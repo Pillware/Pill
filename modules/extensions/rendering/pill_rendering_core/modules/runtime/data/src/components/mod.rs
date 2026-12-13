@@ -30,7 +30,7 @@ mod ambient_light;
 mod directional_light;
 mod fog;
 mod mesh_renderer;
-mod skybox;
+mod sky_component;
 
 // External crates
 pub use pill_engine::common_components::TransformComponent;
@@ -42,7 +42,7 @@ pub use ambient_light::AmbientLightComponent;
 pub use directional_light::DirectionalLightComponent;
 pub use fog::{FogColor, FogColorSource, FogComponent};
 pub use mesh_renderer::{MeshRendererComponent, MeshRendererComponentBuilder};
-pub use skybox::SkyboxComponent;
+pub use sky_component::SkyComponent;
 
 // =============================================================================
 // Free Functions
@@ -62,7 +62,7 @@ pub fn register_components(world: &mut World) {
     mesh_renderer::register(world);
     directional_light::register(world);
     ambient_light::register(world);
-    skybox::register(world);
+    sky_component::register(world);
     fog::register(world);
 }
 
@@ -216,8 +216,8 @@ mod tests {
             Some("pill_rendering::AmbientLightComponent")
         );
         assert_eq!(
-            SkyboxComponent::shared_name(),
-            Some("pill_rendering::SkyboxComponent")
+            SkyComponent::shared_name(),
+            Some("pill_rendering::SkyComponent")
         );
         assert_eq!(
             FogComponent::shared_name(),
@@ -251,8 +251,8 @@ mod tests {
             ["pill_master_renderer::AmbientLightComponent"]
         );
         assert_eq!(
-            SkyboxComponent::former_shared_names(),
-            ["pill_master_renderer::SkyboxComponent"]
+            SkyComponent::former_shared_names(),
+            ["pill_master_renderer::SkyComponent"]
         );
         // Fog is new under this name: no stored scene names it anything else.
         assert!(FogComponent::former_shared_names().is_empty());

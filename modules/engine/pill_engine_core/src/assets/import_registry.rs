@@ -300,14 +300,14 @@ impl ImportFunctions {
     }
 }
 
-/// [`AssetManager::import_standalone`] for `T`. The metadata policy does not
+/// [`AssetManager::import_standalone_asset`] for `T`. The metadata policy does not
 /// apply here, because importing a standalone file never writes a file.
 fn import_standalone_erased<T: StandaloneAsset>(
     assets: &mut AssetManager,
     path: &Path,
     _policy: MetadataPolicy,
 ) -> ErasedImportResult {
-    let outcome = assets.import_standalone::<T>(path)?;
+    let outcome = assets.import_standalone_asset::<T>(path)?;
     Ok(ErasedImportOutcome::from_import::<T>(
         assets,
         T::metadata_type_name(),

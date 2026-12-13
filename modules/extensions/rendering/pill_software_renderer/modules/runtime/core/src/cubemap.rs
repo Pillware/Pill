@@ -24,7 +24,7 @@
 //! embedded device with no HDR target shows anyway.
 //!
 //! Nothing samples a cube yet. The shaders the processor runs have no cube slot,
-//! so this cache waits for the skybox fragment that reads one.
+//! so this cache waits for the sky fragment that reads one.
 
 // External crates
 use half::f16;

@@ -707,7 +707,7 @@ PROFILE_VARIANTS = {
             "internal_strips": "InternalStrips",
         },
     ),
-    "skybox": ("SkyboxSupport", {"clear_or_gradient": "ClearOrGradient", "per_pixel": "PerPixel"}),
+    "sky": ("SkySupport", {"clear_or_gradient": "ClearOrGradient", "per_pixel": "PerPixel"}),
     "filtering": ("Filtering", {"nearest": "Nearest", "bilinear": "Bilinear"}),
 }
 
@@ -936,7 +936,7 @@ def config_literal(profile: dict) -> str:
         f"flash_use_limit_permille: {profile['flash_use_limit_permille']}",
         f"double_buffering: {variant('double_buffering', profile['double_buffering'])}",
         f"max_extra_outputs: {profile['max_extra_outputs']}",
-        f"skybox: {variant('skybox', profile['skybox'])}",
+        f"sky: {variant('sky', profile['sky'])}",
         f"filtering: {variant('filtering', profile['filtering'])}",
         f"mipmaps: {'true' if profile['mipmaps'] else 'false'}",
         f"cubemaps: {'true' if profile['cubemaps'] else 'false'}",

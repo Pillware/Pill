@@ -76,7 +76,7 @@ pub enum PassKind {
     /// depth the geometry passes wrote, so it shows only where no mesh was
     /// drawn. Its shader, usually the one its material names, turns each pixel
     /// into a view direction and samples the sky along it.
-    Skybox,
+    Sky,
 }
 
 // =============================================================================
@@ -157,7 +157,7 @@ pub struct PassSettings {
     /// bloom level.
     ///
     /// Only a fullscreen pass can be scaled. Every attachment of a pass must
-    /// have one size, and a geometry or skybox pass pairs its colour target
+    /// have one size, and a geometry or sky pass pairs its colour target
     /// with the surface's depth buffer, so the renderer refuses a scaled pass
     /// of either kind instead of drawing it at the wrong size.
     pub target_scale: u32,
@@ -239,7 +239,7 @@ pub struct AssetKey(pub u64);
 
 /// The scene's sky, as the frame names it.
 ///
-/// The panorama is the equirectangular texture a skybox pass draws behind the
+/// The panorama is the equirectangular texture a sky pass draws behind the
 /// scene. Its appearance travels with it, because a renderer that samples the
 /// sky by direction - the reflection of a polished surface, for instance - has
 /// to apply the same exposure and tint the pass applies, rather than sampling
@@ -340,7 +340,7 @@ pub struct ResolvedPass {
     /// Key of the shader the pass draws with.
     ///
     /// `None` leaves a geometry pass drawing each instance through the shader
-    /// its own material names. A fullscreen or skybox pass with no shader is
+    /// its own material names. A fullscreen or sky pass with no shader is
     /// not drawn.
     pub shader: Option<AssetKey>,
     /// What the pass draws, where it writes, and how the draw is set up.

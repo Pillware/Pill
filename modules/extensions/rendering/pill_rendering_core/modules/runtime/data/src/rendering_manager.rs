@@ -94,7 +94,7 @@ impl RenderingManager {
     ///
     /// It is what a scene shows behind its geometry: a scene that names no sky
     /// shows it directly, and a scene that draws a
-    /// [`Skybox`](crate::SkyboxComponent) has the sky drawn over it, so the sky
+    /// [`Sky`](crate::SkyComponent) has the sky drawn over it, so the sky
     /// always wins. Both renderers clear to this value.
     #[pill_mirror_method]
     pub fn background(&self) -> [f32; 4] {

@@ -291,7 +291,7 @@ fn scan_pass(
         .and_then(|kind| kind.as_str())
     {
         Some("Fullscreen") => PassKind::Fullscreen,
-        Some("Skybox") => PassKind::Skybox,
+        Some("Sky") => PassKind::Sky,
         _ => PassKind::Geometry,
     };
     let scale = asset

@@ -1,7 +1,7 @@
-// Skybox vertex stage: one fullscreen triangle at the far plane.
+// Sky vertex stage: one fullscreen triangle at the far plane.
 //
 // The same oversized triangle the post-processing passes draw, but placed at
-// depth 1.0 rather than left without depth: a `PassKind::Skybox` pass tests it
+// depth 1.0 rather than left without depth: a `PassKind::Sky` pass tests it
 // against the depth the geometry passes wrote (less-or-equal, no write), so the
 // sky fills only the pixels no mesh covered. The clip-space corner travels to
 // the fragment stage, which turns it back into a world direction.

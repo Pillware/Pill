@@ -1,4 +1,4 @@
-// Skybox fragment stage for a cubemap.
+// Sky fragment stage for a cubemap.
 //
 // Samples the cube along the pixel's view direction. The `sky` slot is declared
 // as `TextureType::Cubemap`, so the renderer binds a six-face half-float cube
@@ -6,7 +6,7 @@
 //
 // Edit here - `pill_assets` regenerates the .wgsl.
 
-#include "skybox_common.hlsl"
+#include "sky_common.hlsl"
 
 [[vk::binding(0, 3)]]
 TextureCube<float4> sky_texture;
@@ -17,9 +17,9 @@ SamplerState sky_sampler;
 [shader("fragment")]
 PixelOutput fs_main(PixelInput input)
 {
-    float3 direction = skybox_direction(input.clip_position);
+    float3 direction = sky_direction(input.clip_position);
 
     PixelOutput result;
-    result.output = skybox_shade(sky_texture.SampleLevel(sky_sampler, direction, 0.0).rgb);
+    result.output = sky_shade(sky_texture.SampleLevel(sky_sampler, direction, 0.0).rgb);
     return result;
 }

@@ -231,7 +231,7 @@ pub fn install(
 
     // Step 3: Build the four passes in the order the frame runs them.
     let prefilter_shader_handle =
-        crate::pipelines::import_shader(assets, PREFILTER_SHADER, PREFILTER_GUID)?;
+        crate::pipelines::create_shader_from_file(assets, PREFILTER_SHADER, PREFILTER_GUID)?;
     let bloom_pass = RenderPass::new(BLOOM_PASS)
         .with_shader(prefilter_shader_handle)
         .with_kind(PassKind::Fullscreen)
@@ -252,7 +252,7 @@ pub fn install(
     )?;
 
     let composite_shader_handle =
-        crate::pipelines::import_shader(assets, COMPOSITE_SHADER, COMPOSITE_GUID)?;
+        crate::pipelines::create_shader_from_file(assets, COMPOSITE_SHADER, COMPOSITE_GUID)?;
     let composite_pass = RenderPass::new(COMPOSITE_PASS)
         .with_shader(composite_shader_handle)
         .with_kind(PassKind::Fullscreen)
@@ -280,7 +280,7 @@ pub fn install(
         MID_GREY_OUT,
     );
     let tonemap_shader_handle =
-        crate::pipelines::import_shader(assets, TONEMAP_SHADER, TONEMAP_GUID)?;
+        crate::pipelines::create_shader_from_file(assets, TONEMAP_SHADER, TONEMAP_GUID)?;
     let tonemap_pass = RenderPass::new(TONEMAP_PASS)
         .with_shader(tonemap_shader_handle)
         .with_kind(PassKind::Fullscreen)
@@ -298,7 +298,8 @@ pub fn install(
     )?;
 
     // The last pass writes the surface, so the chain ends here.
-    let lens_shader_handle = crate::pipelines::import_shader(assets, LENS_SHADER, LENS_GUID)?;
+    let lens_shader_handle =
+        crate::pipelines::create_shader_from_file(assets, LENS_SHADER, LENS_GUID)?;
     let lens_pass = RenderPass::new(LENS_PASS)
         .with_shader(lens_shader_handle)
         .with_kind(PassKind::Fullscreen)

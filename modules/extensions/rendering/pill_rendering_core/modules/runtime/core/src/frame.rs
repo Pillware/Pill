@@ -40,7 +40,7 @@ use pill_renderer_api::{AppendPass, AssetKey, ChainSource, SurfaceCameras};
 use pill_rendering::assets::{asset_key, Material, Mesh, RenderPass, RenderingPipeline, Shader};
 use pill_rendering::components::{
     AmbientLightComponent, CameraComponent, DirectionalLightComponent, FogComponent,
-    MeshRendererComponent, SkyboxComponent, TransformComponent,
+    MeshRendererComponent, SkyComponent, TransformComponent,
 };
 use pill_rendering::AppendPipeline;
 
@@ -119,7 +119,7 @@ pub struct FrameInput<'a> {
     ///
     /// Its irradiance joins the same ambient term the ambient lights feed, so a
     /// lit shader reads one value whether the scene stands in a sky named by a
-    /// [`Skybox`](crate::SkyboxComponent), in ambient lights, or in both. `None`
+    /// [`Sky`](crate::SkyComponent), in ambient lights, or in both. `None`
     /// is a scene with no sky, and then the frame is what it always was.
     pub sky: Option<pill_renderer_api::SkyView>,
     /// The fog the scene declares, its colour already resolved from the colour
@@ -284,11 +284,11 @@ pub fn resolve_passes(
 /// chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChainSky {
-    /// The chain runs no skybox pass at all.
+    /// The chain runs no sky pass at all.
     None,
-    /// The chain holds a skybox pass, and it is switched off.
+    /// The chain holds a sky pass, and it is switched off.
     SwitchedOff { pass_name: String },
-    /// The chain runs this skybox pass.
+    /// The chain runs this sky pass.
     Pass {
         /// The pass's name, for the log.
         pass_name: String,
@@ -297,11 +297,11 @@ pub enum ChainSky {
     },
 }
 
-/// Returns the skybox pass a chain runs first, or why it runs none.
+/// Returns the sky pass a chain runs first, or why it runs none.
 ///
 /// The rule is the one [`resolve_passes`] applies: a switched-off pipeline entry
 /// or a switched-off pass is left out, and the rest run in `order`, with equal
-/// orders keeping the pipeline's order. Only the first skybox pass counts - one
+/// orders keeping the pipeline's order. Only the first sky pass counts - one
 /// sky per frame - and the others are ignored.
 ///
 /// A pipeline that no longer resolves runs the built-in pass, which has no sky.
@@ -315,7 +315,7 @@ pub fn chain_sky(assets: &AssetManager, pipeline: Option<Handle<RenderingPipelin
         let Some(pass) = assets.get(entry.pass) else {
             continue;
         };
-        if pass.settings.kind != PassKind::Skybox {
+        if pass.settings.kind != PassKind::Sky {
             continue;
         }
         if !entry.enabled || !pass.enabled {
@@ -524,7 +524,7 @@ pub fn consumed_component_names() -> Vec<String> {
         MeshRendererComponent::shared_name(),
         DirectionalLightComponent::shared_name(),
         AmbientLightComponent::shared_name(),
-        SkyboxComponent::shared_name(),
+        SkyComponent::shared_name(),
         FogComponent::shared_name(),
     ]
     .into_iter()
@@ -881,7 +881,7 @@ mod tests {
                 "lit",
                 RenderPass::new("lit")
                     .with_kind(PassKind::Geometry)
-                    .with_parameter("skybox_rotation", MaterialParameter::Scalar(90.0)),
+                    .with_parameter("sky_rotation", MaterialParameter::Scalar(90.0)),
             )
             .expect("a free name");
         let pipeline = assets
@@ -892,7 +892,7 @@ mod tests {
 
         assert_eq!(passes.len(), 1);
         assert_eq!(
-            passes[0].parameters.get("skybox_rotation"),
+            passes[0].parameters.get("sky_rotation"),
             Some(&MaterialParameter::Scalar(90.0))
         );
     }
@@ -1361,7 +1361,7 @@ mod tests {
             .add_named(
                 name,
                 RenderPass::new(name)
-                    .with_kind(PassKind::Skybox)
+                    .with_kind(PassKind::Sky)
                     .with_shader(sky_shader)
                     .with_target(PassTarget::Offscreen("hdr".to_owned()))
                     .with_enabled(sky_pass_enabled),
@@ -1451,7 +1451,7 @@ mod tests {
             .add_named(
                 "sky.later",
                 RenderPass::new("sky.later")
-                    .with_kind(PassKind::Skybox)
+                    .with_kind(PassKind::Sky)
                     .with_shader(cubemap)
                     .with_order(5),
             )
@@ -1460,7 +1460,7 @@ mod tests {
             .add_named(
                 "sky.earlier",
                 RenderPass::new("sky.earlier")
-                    .with_kind(PassKind::Skybox)
+                    .with_kind(PassKind::Sky)
                     .with_shader(equirect)
                     .with_order(1),
             )
@@ -1474,7 +1474,7 @@ mod tests {
 
         let first_resolved_sky = resolve_passes(&assets, Some(two_sky_chain))
             .into_iter()
-            .find(|pass| pass.settings.kind == PassKind::Skybox)
+            .find(|pass| pass.settings.kind == PassKind::Sky)
             .expect("the chain runs a sky");
         assert_eq!(
             chain_sky(&assets, Some(two_sky_chain)),

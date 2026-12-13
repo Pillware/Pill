@@ -76,11 +76,11 @@ pub(crate) enum PassSlot {
     /// the pipeline its own material names, so nothing is built for the pass;
     /// this is what the built-in chain uses.
     Unshaded,
-    /// A skybox pass that names no shader. Nothing can be built for it and
+    /// A sky pass that names no shader. Nothing can be built for it and
     /// nothing is reported: a chain whose sky pass names no shader draws no sky,
     /// which is a state, not a fault.
     ///
-    /// Whether a skybox pass that *does* name a shader draws anything is a
+    /// Whether a sky pass that *does* name a shader draws anything is a
     /// frame fact, not a chain fact, so it is decided in [`GpuChain::plan`].
     NoSky,
     /// Cannot be recorded, carrying the reason the log reports.
@@ -143,11 +143,11 @@ pub(crate) enum PassPlan<'a> {
         outputs: Vec<PassOutput<'a>>,
         /// Whether this pass opens the targets it writes.
         clear: bool,
-        /// Whether the triangle is tested against the depth buffer: a skybox
+        /// Whether the triangle is tested against the depth buffer: a sky
         /// is, so it shows only where no mesh drew; a post-processing step is
         /// not.
         tests_depth: bool,
-        /// The scene's sky material, which a skybox pass binds in place of its
+        /// The scene's sky material, which a sky pass binds in place of its
         /// own values: the chain's pass names the shader, and the material
         /// supplies the panorama and the parameters the shader reads.
         ///
@@ -409,7 +409,7 @@ impl GpuChain {
     /// what earlier passes left in the targets it names.
     ///
     /// `sky_material` is the scene's sky as the frame carries it, already
-    /// resolved to the object the store built. A skybox pass draws only when
+    /// resolved to the object the store built. A sky pass draws only when
     /// there is one, and then binds it; with none, the pass plans nothing and
     /// the frame keeps the colour it starts from. That decision is made per
     /// frame because the scene can change its sky between any two of them, and
@@ -535,14 +535,14 @@ impl GpuChain {
                         pass_index,
                     });
                 }
-                PassKind::Fullscreen | PassKind::Skybox => {
-                    // A skybox pass draws the scene's sky, and a frame that has
+                PassKind::Fullscreen | PassKind::Sky => {
+                    // A sky pass draws the scene's sky, and a frame that has
                     // none plans nothing: the frame keeps the colour it starts
                     // from, and that is a state rather than a fault, so nothing
                     // is reported either. Checked before the pass's own state,
                     // because a chain nobody asked for a sky from stays quiet
                     // whatever shape its sky pass is in.
-                    let is_sky = pass.settings.kind == PassKind::Skybox;
+                    let is_sky = pass.settings.kind == PassKind::Sky;
                     if is_sky && sky_material.is_none() {
                         continue;
                     }
@@ -675,7 +675,7 @@ impl GpuChain {
 ///
 /// Every attachment of one render pass must have the same size. The depth
 /// buffer is the surface's size, and a geometry pass draws against it while a
-/// skybox reads it, so neither can pair it with a smaller colour target. A
+/// sky reads it, so neither can pair it with a smaller colour target. A
 /// fullscreen pass attaches no depth buffer, so it may write a scaled target.
 fn scaled_target_refusal_reason(pass: &ResolvedPass) -> Option<String> {
     if pass.settings.target_scale.max(1) == 1 {
@@ -683,7 +683,7 @@ fn scaled_target_refusal_reason(pass: &ResolvedPass) -> Option<String> {
     }
     let depth_buffer_use = match pass.settings.kind {
         PassKind::Geometry => "writes",
-        PassKind::Skybox => "reads",
+        PassKind::Sky => "reads",
         PassKind::Fullscreen => return None,
     };
     Some(format!(
@@ -743,7 +743,7 @@ fn build_pass(
     // shader of its own is the only kind that needs no object built here: it
     // draws through each material's pipeline.
     //
-    // A skybox pass needs one too: it owns the pipeline its sky draws through,
+    // A sky pass needs one too: it owns the pipeline its sky draws through,
     // and the scene's material supplies the values. Whether a sky is there to
     // draw is a frame fact, so a pass that names a shader is always built and
     // the plan decides whether it runs.
@@ -753,7 +753,7 @@ fn build_pass(
             PassKind::Fullscreen => {
                 PassSlot::Unsupported("it names no shader the renderer loaded".to_owned())
             }
-            PassKind::Skybox => PassSlot::NoSky,
+            PassKind::Sky => PassSlot::NoSky,
         };
     };
 
@@ -1223,8 +1223,8 @@ mod tests {
             "a geometry pass writes the surface-sized depth buffer"
         );
         assert!(
-            scaled_target_refusal_reason(&scaled_pass_of_kind(PassKind::Skybox)).is_some(),
-            "a skybox reads the surface-sized depth buffer"
+            scaled_target_refusal_reason(&scaled_pass_of_kind(PassKind::Sky)).is_some(),
+            "a sky reads the surface-sized depth buffer"
         );
         assert!(
             scaled_target_refusal_reason(&scaled_pass_of_kind(PassKind::Fullscreen)).is_none(),
@@ -1305,7 +1305,7 @@ mod tests {
         );
     }
 
-    /// A skybox pass draws the sky the frame carries. With none it plans no
+    /// A sky pass draws the sky the frame carries. With none it plans no
     /// pass at all and says nothing: the frame keeps the colour it starts
     /// from, and that is a state, not a fault.
     ///
@@ -1313,8 +1313,8 @@ mod tests {
     /// sound and a chain whose sky pass names no shader are both quiet until a
     /// scene declares a sky.
     #[test]
-    fn a_skybox_pass_draws_the_frame_s_sky_or_plans_nothing_quietly() {
-        let mut sky = pass(PassKind::Skybox, PassTarget::Offscreen("hdr".to_owned()));
+    fn a_sky_pass_draws_the_frame_s_sky_or_plans_nothing_quietly() {
+        let mut sky = pass(PassKind::Sky, PassTarget::Offscreen("hdr".to_owned()));
         sky.shader = Some(AssetKey(1));
         let sky_material = RendererMaterialHandle::new(0, std::num::NonZeroU32::new(1).unwrap());
 

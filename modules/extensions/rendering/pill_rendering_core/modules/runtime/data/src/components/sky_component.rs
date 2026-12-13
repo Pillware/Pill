@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Define [`SkyboxComponent`]: the material the chain's sky pass draws behind
+//! - Define [`SkyComponent`]: the material the chain's sky pass draws behind
 //!   the scene.
 //!
 //! # Design
@@ -15,11 +15,11 @@
 //! unequal means the pass is skipped and the log says why. Nothing writes the
 //! chain to make a sky appear.
 //!
-//! A sky material is an ordinary [`Material`]: one of the skybox shaders with a
-//! panorama in its `sky` slot and the `skybox_tint`, `skybox_exposure` and
-//! `skybox_rotation` parameters that shader reads. `pill_rendering_shaders`
+//! A sky material is an ordinary [`Material`]: one of the sky shaders with a
+//! panorama in its `sky` slot and the `sky_tint`, `sky_exposure` and
+//! `sky_rotation` parameters that shader reads. `pill_rendering_shaders`
 //! ships `materials/pill.pbr.material.sky` as a sky to start from, and
-//! `skybox::sky_material` builds the same value in code.
+//! `sky::sky_material` builds the same value in code.
 
 // External crates
 use pill_engine::{component, Handle, World};
@@ -28,7 +28,7 @@ use pill_engine::{component, Handle, World};
 use crate::Material;
 
 // =============================================================================
-// SkyboxComponent
+// SkyComponent
 // =============================================================================
 
 /// The sky a scene draws: the material the chain's sky pass draws behind the
@@ -38,19 +38,19 @@ use crate::Material;
 /// chain draws no sky at all: the surfaces keep whatever their passes produced.
 /// A scene that carries more than one draws the sky on the lowest entity id.
 #[component(
-    shared = "pill_rendering::SkyboxComponent",
-    former = "pill_master_renderer::SkyboxComponent",
+    shared = "pill_rendering::SkyComponent",
+    former = "pill_master_renderer::SkyComponent",
     persistable
 )]
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct SkyboxComponent {
+pub struct SkyComponent {
     /// The sky material. A handle that does not resolve draws no sky rather
     /// than failing the frame, the same rule a mesh follows.
     pub material: Handle<Material>,
 }
 
-impl Default for SkyboxComponent {
+impl Default for SkyComponent {
     fn default() -> Self {
         Self {
             material: Handle::INVALID,
@@ -58,9 +58,9 @@ impl Default for SkyboxComponent {
     }
 }
 
-impl SkyboxComponent {
+impl SkyComponent {
     /// A sky drawn with `material`: the sky material a project authored as a
-    /// `.material` file, or built with `skybox::sky_material`.
+    /// `.material` file, or built with `sky::sky_material`.
     pub fn new(material: Handle<Material>) -> Self {
         Self { material }
     }
@@ -70,11 +70,11 @@ impl SkyboxComponent {
 // Registration
 // =============================================================================
 
-/// Registers [`SkyboxComponent`] with the world, field layout included.
+/// Registers [`SkyComponent`] with the world, field layout included.
 ///
-/// The derive generates `__pill_register_SkyboxComponent` as a private item of
+/// The derive generates `__pill_register_SkyComponent` as a private item of
 /// this module, so [`crate::components::register_components`] cannot call it by
 /// path and calls this function instead.
 pub(crate) fn register(world: &mut World) {
-    __pill_register_SkyboxComponent(world);
+    __pill_register_SkyComponent(world);
 }

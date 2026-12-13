@@ -50,7 +50,7 @@ use crate::{
     },
     render_queue::QueuedDraw,
     resources::{RendererMesh, RendererMeshHandle, RendererResourceStorage},
-    sky_panorama::Panorama,
+    texel_buffer::TexelBuffer,
 };
 
 // =============================================================================
@@ -64,7 +64,7 @@ use crate::{
 /// so a polished surface shows the studio it stands in rather than one colour.
 pub(crate) struct SkySample<'a> {
     /// The panorama, uploaded beside its texture.
-    pub(crate) panorama: &'a Panorama,
+    pub(crate) panorama: &'a TexelBuffer,
     /// Multiplies the panorama's radiance.
     pub(crate) exposure: f32,
     /// Linear RGB multiplied into it.

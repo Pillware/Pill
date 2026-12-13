@@ -12,7 +12,7 @@
 shading_methods: [flat, gouraud]
 default_shading_method: flat
 # Geometry only: there is no RAM left over for an offscreen target, so a
-# fullscreen or skybox pass has nowhere to draw.
+# fullscreen or sky pass has nowhere to draw.
 pass_kinds: [Geometry]
 fullscreen_downscale_at_least: 1
 offscreen_formats: []
@@ -25,7 +25,7 @@ texture_ram_budget_bytes: 8192
 surface_budget_bytes: 284672
 double_buffering: unavailable
 max_extra_outputs: 0
-skybox: clear_or_gradient
+sky: clear_or_gradient
 filtering: nearest
 mipmaps: false
 cubemaps: false

@@ -608,10 +608,10 @@ fn import_probe_shader(world: &mut World) -> Result<(), String> {
 /// A message naming the file when the pass or the chain will not load.
 fn load_chain(assets: &mut AssetManager) -> Result<Handle<RenderingPipeline>, String> {
     assets
-        .import_standalone::<RenderPass>(Path::new(PASS_PATH))
+        .import_standalone_asset::<RenderPass>(Path::new(PASS_PATH))
         .map_err(|error| format!("`{PASS_PATH}` did not load: {error}"))?;
     assets
-        .import_standalone::<RenderingPipeline>(Path::new(CHAIN_PATH))
+        .import_standalone_asset::<RenderingPipeline>(Path::new(CHAIN_PATH))
         .map_err(|error| format!("`{CHAIN_PATH}` did not load: {error}"))
         .map(|loaded| loaded.handle)
 }
@@ -627,10 +627,10 @@ fn load_append_pipeline(world: &mut World) -> Result<Handle<RenderingPipeline>, 
         .get_resource_mut::<AssetManager>()
         .expect("Engine always owns an AssetManager");
     assets
-        .import_standalone::<RenderPass>(Path::new(APPEND_PASS_PATH))
+        .import_standalone_asset::<RenderPass>(Path::new(APPEND_PASS_PATH))
         .map_err(|error| format!("`{APPEND_PASS_PATH}` did not load: {error}"))?;
     assets
-        .import_standalone::<RenderingPipeline>(Path::new(APPEND_PIPELINE_PATH))
+        .import_standalone_asset::<RenderingPipeline>(Path::new(APPEND_PIPELINE_PATH))
         .map(|loaded| loaded.handle)
         .map_err(|error| format!("`{APPEND_PIPELINE_PATH}` did not load: {error}"))
 }

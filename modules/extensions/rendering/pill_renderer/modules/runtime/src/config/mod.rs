@@ -28,7 +28,7 @@
 
 // External crates
 pub use pill_rendering_shaders::pipelines::{
-    all_shader_sources, pbr_pipeline, post_processing, simple_pipeline, skybox, ShaderSourceRecord,
+    all_shader_sources, pbr_pipeline, post_processing, simple_pipeline, sky, ShaderSourceRecord,
 };
 
 // =============================================================================

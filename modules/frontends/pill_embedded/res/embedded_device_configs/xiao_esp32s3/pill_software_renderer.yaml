@@ -21,7 +21,7 @@ surface_budget_bytes: null
 # one while the next is filled.
 double_buffering: internal_strips
 max_extra_outputs: 0
-skybox: clear_or_gradient
+sky: clear_or_gradient
 filtering: bilinear
 mipmaps: false
 cubemaps: false

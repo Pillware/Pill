@@ -5,7 +5,7 @@
 //!
 //! - Own the shader tree under `res/shaders/`: the shared headers, the built-in
 //!   material stages, the simple and PBR lit stages, the post-processing stages
-//!   and the skybox stages.
+//!   and the sky stages.
 //! - Declare that root with the asset store, so a built-in shader is imported
 //!   by the path it lives at exactly as a project's shader is.
 //! - Expose the cooked WGSL the GPU renderer embeds, behind the `wgsl` feature.
@@ -64,12 +64,12 @@ const REQUIRED_RESOURCE_FILES: &[&str] = &[
     "shaders/post_processing/tonemap_fragment.hlsl.meta",
     "shaders/simple_pipeline/default_lit_fragment.hlsl",
     "shaders/simple_pipeline/default_lit_fragment.hlsl.meta",
-    "shaders/skybox/include/skybox_common.hlsl",
-    "shaders/skybox/skybox_cubemap_fragment.hlsl",
-    "shaders/skybox/skybox_cubemap_fragment.hlsl.meta",
-    "shaders/skybox/skybox_equirect_fragment.hlsl",
-    "shaders/skybox/skybox_equirect_fragment.hlsl.meta",
-    "shaders/skybox/skybox_vertex.hlsl",
+    "shaders/sky/include/sky_common.hlsl",
+    "shaders/sky/sky_cubemap_fragment.hlsl",
+    "shaders/sky/sky_cubemap_fragment.hlsl.meta",
+    "shaders/sky/sky_equirect_fragment.hlsl",
+    "shaders/sky/sky_equirect_fragment.hlsl.meta",
+    "shaders/sky/sky_vertex.hlsl",
     "shaders/builtin_shaders/include/simple_lighting.hlsl",
     "shaders/builtin_shaders/unlit_fragment.hlsl",
     "shaders/builtin_shaders/unlit_fragment.hlsl.meta",
@@ -171,20 +171,20 @@ cooked_stage!(
 
 #[cfg(feature = "wgsl")]
 cooked_stage!(
-    /// The skybox vertex stage.
-    pub SKYBOX_VERTEX, "shaders/skybox/skybox_vertex.wgsl"
+    /// The sky vertex stage.
+    pub SKY_VERTEX, "shaders/sky/sky_vertex.wgsl"
 );
 
 #[cfg(feature = "wgsl")]
 cooked_stage!(
-    /// The cubemap skybox fragment stage.
-    pub SKYBOX_CUBEMAP_FRAGMENT, "shaders/skybox/skybox_cubemap_fragment.wgsl"
+    /// The cubemap sky fragment stage.
+    pub SKY_CUBEMAP_FRAGMENT, "shaders/sky/sky_cubemap_fragment.wgsl"
 );
 
 #[cfg(feature = "wgsl")]
 cooked_stage!(
-    /// The equirectangular skybox fragment stage.
-    pub SKYBOX_EQUIRECT_FRAGMENT, "shaders/skybox/skybox_equirect_fragment.wgsl"
+    /// The equirectangular sky fragment stage.
+    pub SKY_EQUIRECT_FRAGMENT, "shaders/sky/sky_equirect_fragment.wgsl"
 );
 
 #[cfg(feature = "wgsl")]
@@ -283,9 +283,9 @@ mod tests {
             BLOOM_COMPOSITE_FRAGMENT,
             LENS_FRAGMENT,
             TONEMAP_FRAGMENT,
-            SKYBOX_VERTEX,
-            SKYBOX_CUBEMAP_FRAGMENT,
-            SKYBOX_EQUIRECT_FRAGMENT,
+            SKY_VERTEX,
+            SKY_CUBEMAP_FRAGMENT,
+            SKY_EQUIRECT_FRAGMENT,
             UNLIT_FRAGMENT,
             LAMBERT_FRAGMENT,
             TOON_FRAGMENT,

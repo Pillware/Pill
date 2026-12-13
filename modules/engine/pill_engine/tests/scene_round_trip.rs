@@ -127,7 +127,7 @@ fn a_project_scene_saves_and_loads_back_with_its_references() {
                 .get_resource_mut::<AssetManager>()
                 .expect("an engine owns an asset manager");
             asset_manager
-                .import_standalone::<Scene>(Path::new("props/scenery.scene"))
+                .import_standalone_asset::<Scene>(Path::new("props/scenery.scene"))
                 .expect("the prop scene loads")
         };
         let mount = engine
@@ -188,7 +188,7 @@ fn a_project_scene_saves_and_loads_back_with_its_references() {
             .get_resource_mut::<AssetManager>()
             .expect("an engine owns an asset manager");
         let imported_scene = asset_manager
-            .import_standalone::<Scene>(Path::new("scenes/main.scene"))
+            .import_standalone_asset::<Scene>(Path::new("scenes/main.scene"))
             .expect("the scene file loads");
         assert_eq!(
             imported_scene.guid,

@@ -20,7 +20,7 @@ texture_ram_budget_bytes: null
 surface_budget_bytes: null
 double_buffering: psram_framebuffer
 max_extra_outputs: 2
-skybox: per_pixel
+sky: per_pixel
 filtering: bilinear
 mipmaps: true
 cubemaps: true

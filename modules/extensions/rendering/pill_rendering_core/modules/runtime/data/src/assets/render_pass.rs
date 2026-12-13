@@ -5,7 +5,7 @@
 //! - Hold everything one pass needs: the shader it draws with, its uniform
 //!   parameters, its texture slots, where it reads from and writes to, and the
 //!   order it runs in.
-//! - Be the only pass type. Every pass in the renderer (geometry, skybox,
+//! - Be the only pass type. Every pass in the renderer (geometry, sky,
 //!   post-processing) is one of these values, so adding a pass means supplying
 //!   data in a game, not writing a new struct into the renderer.
 //! - Load a pass from a `.render_pass` file in `res` ([`StandaloneAsset`] with
@@ -19,9 +19,9 @@
 //! therefore holds what a material holds for a mesh, and the renderer draws it
 //! through the same binder it uses for materials.
 //!
-//! A [`PassKind::Skybox`](pill_renderer_api::frame::PassKind::Skybox) pass is the
+//! A [`PassKind::Sky`](pill_renderer_api::frame::PassKind::Sky) pass is the
 //! one that carries no values of its own: it names the shader of the kind of sky
-//! the chain accepts, the scene's `SkyboxComponent` names the material, and the
+//! the chain accepts, the scene's `SkyComponent` names the material, and the
 //! frame hands that material to the renderer, which binds it beside the pass.
 
 // Standard library
@@ -64,7 +64,7 @@ pub struct RenderPass {
     pub name: String,
     /// Shader the pass draws with. [`Handle::INVALID`] leaves a geometry pass
     /// drawing through each instance's own material pipeline; a fullscreen or
-    /// skybox pass without one is not drawn.
+    /// sky pass without one is not drawn.
     pub shader: Handle<Shader>,
     /// Uniform parameters, packed the same way a material packs its own. Each
     /// value fills one 16-byte slot, and the values are written in the order

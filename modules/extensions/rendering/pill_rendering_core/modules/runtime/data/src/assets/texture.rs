@@ -6,11 +6,11 @@
 //!   known by.
 //! - Say how those texels are read ([`TextureType`]): as colour, as a normal
 //!   map, or as an environment (an equirectangular panorama or a cubemap) for
-//!   a skybox.
+//!   a sky.
 //! - Build a texture by decoding an image file ([`Texture::new`]), from an
 //!   RGBA8 buffer ([`Texture::from_rgba`]), or from linear float texels
 //!   ([`Texture::from_rgba_f32`]). A cubemap built this way is projected onto
-//!   its six faces with the direction convention the skybox shaders sample
+//!   its six faces with the direction convention the sky shaders sample
 //!   by.
 //! - Read the import settings from a metadata file ([`ImportedAsset`]):
 //!   [`TextureImportSettings`] in `<image>.meta` says how to read the texels.
@@ -579,7 +579,7 @@ fn expected_byte_count(texture_type: TextureType, width: u32, height: u32) -> us
 ///
 /// Looking down `-Z` maps to the middle of the panorama (`u = 0.5`), `+X` maps
 /// three quarters of the way across, and straight up maps to the top row. The
-/// skybox shaders use the same formula, so a cubemap projected here shows the
+/// sky shaders use the same formula, so a cubemap projected here shows the
 /// same sky as the panorama it came from.
 pub fn equirect_uv(direction: Vec3) -> (f32, f32) {
     let direction = direction.normalize_or(Vec3::NEG_Z);
@@ -592,7 +592,7 @@ pub fn equirect_uv(direction: Vec3) -> (f32, f32) {
 /// blends and how much of the far one it takes.
 ///
 /// This is [`equirect_uv`] carried through to texels, and it is the rule the
-/// shaders follow: the skybox, the reflected rays and the lit shaders all turn
+/// shaders follow: the sky, the reflected rays and the lit shaders all turn
 /// a direction into a sample this way, so a panorama shows the same sky
 /// wherever it is read.
 ///

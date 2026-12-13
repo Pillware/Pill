@@ -130,7 +130,7 @@ pub fn import_scene_document(
     // Step 3: Import the scene and read its document back out. The guid comes
     // from the file's own header, which a standalone scene always carries.
     let scene_import = assets
-        .import_standalone::<Scene>(Path::new(path))
+        .import_standalone_asset::<Scene>(Path::new(path))
         .map_err(|error| format!("`{path}` did not load: {error}"))?;
     let guid = scene_import.guid;
     let document = assets

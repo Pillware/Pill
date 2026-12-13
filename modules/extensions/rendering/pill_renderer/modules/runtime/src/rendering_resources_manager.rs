@@ -40,7 +40,7 @@ use pill_engine::{AssetManager, Handle};
 use crate::{
     assets::{
         asset_key, slots_by_name, Material, MaterialParameter, Mesh, Shader, ShaderParameterSlot,
-        ShaderParameterType, ShaderTextureKind, ShaderTextureSlot, Texture,
+        ShaderParameterType, ShaderTextureKind, ShaderTextureSlot, Texture, TextureType,
     },
     chain::ChainContext,
     error::Result,
@@ -51,7 +51,7 @@ use crate::{
         RendererMaterial, RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
         RendererShaderHandle, RendererTexture, RendererTextureHandle, UniformGroupReads, Vertex,
     },
-    sky_panorama::Panorama,
+    texel_buffer::TexelBuffer,
     Instance,
 };
 
@@ -462,7 +462,7 @@ impl RenderingResourcesManager {
                         .insert(texture_object);
                     self.textures.insert(key, gpu_handle, content_version);
                     texture_object_changed = true;
-                    self.upload_panorama(state, key, texture);
+                    self.upload_texel_buffer(state, key, texture);
                 }
                 // The key stays unrecorded, so a later revision tries again,
                 // and the warning names the asset that is not on the GPU.
@@ -487,28 +487,28 @@ impl RenderingResourcesManager {
                 self.changed_asset_keys.insert(removed_key);
                 texture_object_changed = true;
             }
-            state.sky_panoramas.remove(&removed_key);
+            state.texel_buffers.remove(&removed_key);
         }
         texture_object_changed
     }
 
-    /// Rebuilds the panorama texels behind one texture, replacing whatever the
-    /// last upload left for it.
+    /// Rebuilds the texels behind one texture, replacing whatever the last
+    /// upload left for it.
     ///
-    /// Only an equirectangular texture has any: the sky is the one thing a
-    /// shader samples by direction, and a texture of another type leaves
-    /// nothing behind.
-    /// Rebuilds the panorama texels behind one texture, replacing whatever the
-    /// last upload left for it.
+    /// Which textures get one is this function's decision, not the buffer's: an
+    /// equirectangular image is the kind a shader reads by direction, so the sky
+    /// pass and the traced reflection need its texels. A texture of another type
+    /// is copied here the day something reads it that way, and only here.
     ///
-    /// Only an equirectangular texture has any: the sky is the one thing a
-    /// shader samples by direction, and a texture of another type leaves
-    /// nothing behind. The texture column's version record decides when this
-    /// runs, so an unchanged image is not uploaded twice.
-    fn upload_panorama(&mut self, state: &mut SharedGpuState, key: u64, texture: &Texture) {
-        state.sky_panoramas.remove(&key);
-        if let Some(panorama) = Panorama::new(&state.device, &texture.name, texture) {
-            state.sky_panoramas.insert(key, panorama);
+    /// The texture column's version record decides when this runs, so an
+    /// unchanged image is not uploaded twice.
+    fn upload_texel_buffer(&mut self, state: &mut SharedGpuState, key: u64, texture: &Texture) {
+        state.texel_buffers.remove(&key);
+        if texture.texture_type != TextureType::Equirect {
+            return;
+        }
+        if let Some(texel_buffer) = TexelBuffer::new(&state.device, &texture.name, texture) {
+            state.texel_buffers.insert(key, texel_buffer);
         }
     }
 

@@ -38,7 +38,7 @@ pub mod post_processing;
 pub mod simple_pipeline;
 /// The sky pass drawn where the lit pass wrote nothing.
 #[cfg(feature = "wgsl")]
-pub mod skybox;
+pub mod sky;
 
 // =============================================================================
 // ShaderSourceRecord
@@ -76,7 +76,7 @@ pub fn all_shader_sources() -> impl Iterator<Item = &'static ShaderSourceRecord>
         .iter()
         .chain(post_processing::SHADER_SOURCES)
         .chain(simple_pipeline::SHADER_SOURCES)
-        .chain(skybox::SHADER_SOURCES)
+        .chain(sky::SHADER_SOURCES)
 }
 
 // =============================================================================
@@ -100,7 +100,7 @@ pub fn all_shader_sources() -> impl Iterator<Item = &'static ShaderSourceRecord>
 /// Panics when the shader the store yields does not carry `asset_guid`, which
 /// happens when the source's `.hlsl.meta` is missing or names another guid. A
 /// shader like that would be one no material file could name.
-pub fn import_shader(
+pub fn create_shader_from_file(
     assets: &mut AssetManager,
     shader_source_path: &str,
     asset_guid: AssetGuid,
@@ -152,7 +152,7 @@ mod tests {
             .expect("the engine inserts the store");
         pbr_pipeline::install(assets).expect("the PBR chain installs");
         simple_pipeline::install(assets).expect("a free name");
-        skybox::install(assets).expect("a free name");
+        sky::create_default_assets(assets).expect("a free name");
         post_processing::install(assets).expect("a free name");
 
         let resources_directory = crate::resources_directory();

@@ -71,8 +71,11 @@ mod readback;
 /// sharing a shader, material and mesh next to each other.
 pub mod render_queue;
 
-/// The scene's sky as texels a shader samples by direction.
-mod sky_panorama;
+/// The window surface, its swapchain, and the lifecycle that keeps them live.
+mod surface;
+
+/// A texture's texels, in a buffer a shader indexes instead of sampling.
+mod texel_buffer;
 
 /// The wgpu renderer: the surfaces, the GPU caches and the frame submission.
 pub mod renderer;
@@ -88,9 +91,6 @@ pub mod resources;
 /// A GPU buffer rewritten every surface, shared by the overlay and the UI
 /// painter.
 mod stream_buffer;
-
-/// The window surface, its swapchain, and the lifecycle that keeps them live.
-mod surface;
 
 /// The UI painter: draws the frame's `pill_ui_frame` lists over each surface.
 mod ui;

@@ -138,7 +138,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             "",
             "pass_kinds",
             SettingDefault::List(&["Geometry"]),
-            "The kinds of pass the hardware can run: `Geometry`, `Fullscreen` or `Skybox`.",
+            "The kinds of pass the hardware can run: `Geometry`, `Fullscreen` or `Sky`.",
         )
         .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),
@@ -184,7 +184,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
             "",
-            "skybox",
+            "sky",
             SettingDefault::Text("clear_or_gradient"),
             "How well the sky is drawn: `clear_or_gradient` or `per_pixel`.",
         )

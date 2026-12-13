@@ -1128,7 +1128,7 @@ mod tests {
                 .get_resource_mut::<AssetManager>()
                 .unwrap();
             let scene_import = assets
-                .import_standalone::<Scene>(path)
+                .import_standalone_asset::<Scene>(path)
                 .expect("the scene file loads");
             assert_eq!(
                 scene_import.guid,

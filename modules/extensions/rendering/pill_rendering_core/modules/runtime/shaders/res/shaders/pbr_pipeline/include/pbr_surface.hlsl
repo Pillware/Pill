@@ -32,7 +32,7 @@
 
 #include "lit_common.hlsl"
 
-// The scene's sky, when it has one: the panorama a skybox pass draws behind the
+// The scene's sky, when it has one: the panorama a sky pass draws behind the
 // scene, kept as texels so a lit surface can read the part of it it faces. The
 // buffer holds the image's own `Rgba16Float` values, two `u32`s per texel,
 // because it is uploaded once for the ray tracing path as well and that path has
@@ -72,7 +72,7 @@ float3 sky_texel_at(uint2 texel)
     );
 }
 
-// The sky's radiance along a direction, read the way the skybox pass reads it:
+// The sky's radiance along a direction, read the way the sky pass reads it:
 // the panorama turned by the sky's rotation, sampled bilinearly, then scaled by
 // its exposure and tint. The rule is the one `equirect_footprint` states in Rust
 // and `reflection_raygen.hlsl` repeats: columns wrap around the seam, rows clamp

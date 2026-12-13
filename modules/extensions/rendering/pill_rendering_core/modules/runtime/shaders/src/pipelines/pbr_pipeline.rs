@@ -9,7 +9,7 @@
 //!   ([`DEFAULT_MATERIAL_PATH`]).
 //! - Compose that pass with the post-processing half
 //!   ([`super::post_processing`]) into one pipeline asset. Between them sits an
-//!   enabled skybox pass that names the kind of sky the chain draws; the scene
+//!   enabled sky pass that names the kind of sky the chain draws; the scene
 //!   supplies the material, and the frame decides whether the pass draws it.
 //!
 //! # Design
@@ -22,7 +22,7 @@
 //!
 //! ```text
 //! pill.pbr.pass.opaque   geometry → hdr    the lit surface, in the range lighting produces
-//! pill.pbr.pass.skybox   skybox   → hdr    the sky, where the lit pass drew nothing
+//! pill.pbr.pass.sky   sky   → hdr    the sky, where the lit pass drew nothing
 //! ─── the four post-processing passes, declared in `super::post_processing` ───
 //! ```
 //!
@@ -55,7 +55,7 @@ use pill_rendering::{
 
 // Current crate
 use crate::pipelines::post_processing::{self, HDR_TARGET};
-use crate::pipelines::{skybox, ShaderSourceRecord};
+use crate::pipelines::{sky, ShaderSourceRecord};
 pub use crate::{DEFAULT_VERTEX, PBR_FRAGMENT};
 
 // =============================================================================
@@ -90,8 +90,8 @@ pub const SHADER_GUID: AssetGuid = AssetGuid::from_name(SHADER_GUID_NAME);
 /// draw it.
 pub const DEFAULT_MATERIAL_PATH: &str = pill_rendering::DEFAULT_MATERIAL_PATH;
 
-/// Asset name of the skybox pass, which the scene's sky is drawn by.
-pub const SKYBOX_PASS: &str = "pill.pbr.pass.skybox";
+/// Asset name of the sky pass, which the scene's sky is drawn by.
+pub const SKY_PASS: &str = "pill.pbr.pass.sky";
 
 /// The name the PBR shader's guid is derived from.
 ///
@@ -147,7 +147,7 @@ pub fn neutral_parameters() -> BTreeMap<String, MaterialParameter> {
 pub fn install_pbr_shader(
     assets: &mut AssetManager,
 ) -> Result<Handle<Shader>, Box<dyn std::error::Error>> {
-    crate::pipelines::import_shader(assets, SHADER_PATH, SHADER_GUID)
+    crate::pipelines::create_shader_from_file(assets, SHADER_PATH, SHADER_GUID)
 }
 
 /// Installs the PBR chain, and returns the pipeline asset.
@@ -178,7 +178,7 @@ pub fn install(
     // first because a sky material file names them by guid and can load before
     // this call.
     let (equirect_sky_shader, _cubemap_sky_shader, _shipped_sky_material) =
-        skybox::install(assets)?;
+        sky::create_default_assets(assets)?;
     if let Some(pipeline) = assets.handle_by_name::<RenderingPipeline>(PIPELINE_NAME) {
         return Ok(pipeline);
     }
@@ -187,7 +187,8 @@ pub fn install(
     // imported with the `.hlsl.meta` beside it. The meta declares the four maps
     // the shader reads, the engine and camera groups it binds, and the guid the
     // materials that draw through it name.
-    let pbr_shader_handle = install_pbr_shader(assets)?;
+    let pbr_shader_handle =
+        crate::pipelines::create_shader_from_file(assets, SHADER_PATH, SHADER_GUID)?;
 
     // Step 3: Import the default material, the way every other `.material` is
     // imported: named by its path and keyed by the guid in its header. Each
@@ -195,7 +196,7 @@ pub fn install(
     // back to the renderer's default texture, so the material works before anyone
     // has supplied a map. A project that wants it asks the store for that path.
     assets
-        .import_standalone::<Material>(Path::new(DEFAULT_MATERIAL_PATH))
+        .import_standalone_asset::<Material>(Path::new(DEFAULT_MATERIAL_PATH))
         .map_err(|error| {
             format!(
                 "module '{}' requires its resource '{DEFAULT_MATERIAL_PATH}', which did not import: {error}",
@@ -221,11 +222,13 @@ pub fn install(
     // scene's decision, made from the material the scene names. It carries a
     // guid derived from its name, so a chain file a project authors can name it
     // the way it names the lit pass.
+    let sky_pass = sky::sky_pass(SKY_PASS, PassTarget::Offscreen(HDR_TARGET.to_owned()), 0)
+        .with_shader(equirect_sky_shader);
+
     let sky_pass_handle = assets.add_named_with_guid(
-        SKYBOX_PASS,
-        pill_engine::AssetGuid::from_name(SKYBOX_PASS),
-        skybox::skybox_pass(SKYBOX_PASS, PassTarget::Offscreen(HDR_TARGET.to_owned()), 0)
-            .with_shader(equirect_sky_shader),
+        SKY_PASS,
+        pill_engine::AssetGuid::from_name(SKY_PASS),
+        sky_pass,
     )?;
 
     // The other half of the frame reads the target this one just wrote.
@@ -292,8 +295,8 @@ mod tests {
             .handle_by_name::<RenderPass>(OPAQUE_PASS)
             .expect("the lit pass");
         let sky_pass_handle = assets
-            .handle_by_name::<RenderPass>(SKYBOX_PASS)
-            .expect("the skybox pass");
+            .handle_by_name::<RenderPass>(SKY_PASS)
+            .expect("the sky pass");
         let pipeline = assets
             .get(pipeline_handle)
             .expect("the pipeline it just added");
@@ -311,12 +314,12 @@ mod tests {
             pipeline.passes[1].pass, sky_pass_handle,
             "the sky draws behind it"
         );
-        let sky_pass = assets.get(sky_pass_handle).expect("the skybox pass");
+        let sky_pass = assets.get(sky_pass_handle).expect("the sky pass");
         assert!(sky_pass.enabled, "the pass is installed on");
         assert_eq!(
             sky_pass.shader,
             assets
-                .handle_by_guid::<Shader>(skybox::EQUIRECT_SHADER_GUID)
+                .handle_by_guid::<Shader>(sky::EQUIRECT_SHADER_GUID)
                 .expect("the equirect sky shader"),
             "the pass names the kind of sky the chain accepts"
         );

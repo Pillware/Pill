@@ -20,7 +20,7 @@
 // External crates
 use pill_software_renderer_config::{
     DoubleBuffering, Filtering, OffscreenFormat, OffscreenMemory, ShaderFeatures, ShadingMethod,
-    SkyboxSupport, SoftwareRendererConfig,
+    SkySupport, SoftwareRendererConfig,
 };
 
 // =============================================================================
@@ -48,7 +48,7 @@ pub(crate) fn narrow_config() -> SoftwareRendererConfig {
         flash_use_limit_permille: 900,
         double_buffering: DoubleBuffering::Unavailable,
         max_extra_outputs: 0,
-        skybox: SkyboxSupport::ClearOrGradient,
+        sky: SkySupport::ClearOrGradient,
         filtering: Filtering::Nearest,
         mipmaps: false,
         cubemaps: false,
@@ -91,7 +91,7 @@ pub(crate) fn psram_config() -> SoftwareRendererConfig {
         offscreen_memory: OffscreenMemory::Psram,
         double_buffering: DoubleBuffering::PsramFramebuffer,
         max_extra_outputs: 2,
-        skybox: SkyboxSupport::PerPixel,
+        sky: SkySupport::PerPixel,
         mipmaps: true,
         cubemaps: true,
         shader_features: ShaderFeatures {
@@ -118,7 +118,7 @@ pub(crate) fn desktop_reference() -> SoftwareRendererConfig {
         pass_kinds: vec![
             pill_renderer_api::frame::PassKind::Geometry,
             pill_renderer_api::frame::PassKind::Fullscreen,
-            pill_renderer_api::frame::PassKind::Skybox,
+            pill_renderer_api::frame::PassKind::Sky,
         ],
         fullscreen_downscale_at_least: 1,
         offscreen_formats: vec![OffscreenFormat::Rgba8, OffscreenFormat::Rgba16f],
@@ -129,7 +129,7 @@ pub(crate) fn desktop_reference() -> SoftwareRendererConfig {
         flash_use_limit_permille: 900,
         double_buffering: DoubleBuffering::Unavailable,
         max_extra_outputs: 4,
-        skybox: SkyboxSupport::PerPixel,
+        sky: SkySupport::PerPixel,
         filtering: Filtering::Bilinear,
         mipmaps: true,
         cubemaps: true,

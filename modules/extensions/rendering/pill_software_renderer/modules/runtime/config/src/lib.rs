@@ -105,8 +105,8 @@ impl fmt::Display for ShadingMethod {
 pub enum Fallback {
     /// A shading method the software renderer config does not allow becomes the closest one it does.
     ShadingMethodCapped,
-    /// A skybox the software renderer config cannot draw per pixel becomes a clear colour.
-    SkyboxToClearColour,
+    /// A sky the software renderer config cannot draw per pixel becomes a clear colour.
+    SkyToClearColour,
     /// Bilinear filtering becomes nearest.
     BilinearToNearest,
     /// A texture's mipmaps are dropped and its base level is used.
@@ -127,7 +127,7 @@ impl Fallback {
     /// Every fallback, in declaration order.
     pub const ALL: [Fallback; 8] = [
         Fallback::ShadingMethodCapped,
-        Fallback::SkyboxToClearColour,
+        Fallback::SkyToClearColour,
         Fallback::BilinearToNearest,
         Fallback::MipmapsDropped,
         Fallback::HdrToLdr,
@@ -141,7 +141,7 @@ impl Fallback {
     pub fn name(self) -> &'static str {
         match self {
             Fallback::ShadingMethodCapped => "shading_method_capped",
-            Fallback::SkyboxToClearColour => "skybox_to_clear_colour",
+            Fallback::SkyToClearColour => "sky_to_clear_colour",
             Fallback::BilinearToNearest => "bilinear_to_nearest",
             Fallback::MipmapsDropped => "mipmaps_dropped",
             Fallback::HdrToLdr => "hdr_to_ldr",
@@ -159,7 +159,7 @@ impl Fallback {
     pub fn allowed_by_default(self) -> bool {
         match self {
             Fallback::ShadingMethodCapped
-            | Fallback::SkyboxToClearColour
+            | Fallback::SkyToClearColour
             | Fallback::BilinearToNearest
             | Fallback::MipmapsDropped
             | Fallback::ProjectShaderToDefault => true,
@@ -283,11 +283,11 @@ pub enum DoubleBuffering {
 /// How well a software renderer config can draw a sky.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SkyboxSupport {
+pub enum SkySupport {
     /// A clear colour, or a gradient of the sky's own colours.
     #[default]
     ClearOrGradient,
-    /// The skybox pass, per pixel.
+    /// The sky pass, per pixel.
     PerPixel,
 }
 
@@ -477,7 +477,7 @@ pub struct SoftwareRendererConfig {
     /// How many colour outputs a pass may write beside its target.
     pub max_extra_outputs: u8,
     /// How well the sky is drawn.
-    pub skybox: SkyboxSupport,
+    pub sky: SkySupport,
     /// How textures are sampled.
     pub filtering: Filtering,
     /// Whether mipmaps are kept and sampled.
@@ -779,8 +779,8 @@ pub struct SceneRequirement {
     pub asset: String,
     /// How many directional lights it declares.
     pub directional_lights: usize,
-    /// Whether it asks for a skybox.
-    pub skybox: bool,
+    /// Whether it asks for a sky.
+    pub sky: bool,
     /// Whether it asks for ray-traced shadows.
     pub traced_shadows: bool,
     /// Whether it asks for ray-traced reflections.
@@ -826,7 +826,7 @@ pub enum PassOutcome {
     Skipped,
     /// It is replaced by a clear colour, which is all that is left of a sky the
     /// software renderer config cannot draw.
-    SkyboxToClearColour,
+    SkyToClearColour,
 }
 
 /// The shading method one material draws at.
@@ -1047,16 +1047,15 @@ impl TargetLimits {
             .software_renderer_config
             .pass_kinds
             .contains(&pass.kind);
-        if pass.kind == pill_renderer_api::frame::PassKind::Skybox
-            && (self.software_renderer_config.skybox != SkyboxSupport::PerPixel || !kind_allowed)
+        if pass.kind == pill_renderer_api::frame::PassKind::Sky
+            && (self.software_renderer_config.sky != SkySupport::PerPixel || !kind_allowed)
         {
-            let outcome = self.outcome_for(Fallback::SkyboxToClearColour);
-            let fallback_taken =
-                outcome == CapabilityOutcome::Degraded(Fallback::SkyboxToClearColour);
+            let outcome = self.outcome_for(Fallback::SkyToClearColour);
+            let fallback_taken = outcome == CapabilityOutcome::Degraded(Fallback::SkyToClearColour);
             plan.passes.push(PlannedPass {
                 asset: pass.asset.clone(),
                 outcome: if fallback_taken {
-                    PassOutcome::SkyboxToClearColour
+                    PassOutcome::SkyToClearColour
                 } else {
                     PassOutcome::Skipped
                 },
@@ -1064,7 +1063,7 @@ impl TargetLimits {
             report.push(
                 &pass.asset,
                 outcome,
-                "skybox pass -> clear colour (software renderer config draws no sky per pixel)"
+                "sky pass -> clear colour (software renderer config draws no sky per pixel)"
                     .to_string(),
             );
             return;
@@ -1424,13 +1423,12 @@ impl TargetLimits {
             );
             return;
         }
-        if scene.skybox && self.software_renderer_config.skybox != SkyboxSupport::PerPixel {
-            let outcome = self.outcome_for(Fallback::SkyboxToClearColour);
+        if scene.sky && self.software_renderer_config.sky != SkySupport::PerPixel {
+            let outcome = self.outcome_for(Fallback::SkyToClearColour);
             report.push(
                 &scene.asset,
                 outcome,
-                "skybox -> clear colour (software renderer config draws no sky per pixel)"
-                    .to_string(),
+                "sky -> clear colour (software renderer config draws no sky per pixel)".to_string(),
             );
             return;
         }
@@ -1486,7 +1484,7 @@ mod tests {
             flash_use_limit_permille: 900,
             double_buffering: DoubleBuffering::Unavailable,
             max_extra_outputs: 0,
-            skybox: SkyboxSupport::ClearOrGradient,
+            sky: SkySupport::ClearOrGradient,
             filtering: Filtering::Nearest,
             mipmaps: false,
             cubemaps: false,
@@ -1528,7 +1526,7 @@ mod tests {
             offscreen_memory: OffscreenMemory::Psram,
             double_buffering: DoubleBuffering::PsramFramebuffer,
             max_extra_outputs: 2,
-            skybox: SkyboxSupport::PerPixel,
+            sky: SkySupport::PerPixel,
             mipmaps: true,
             cubemaps: true,
             shader_features: ShaderFeatures {
@@ -1555,7 +1553,7 @@ mod tests {
             pass_kinds: vec![
                 pill_renderer_api::frame::PassKind::Geometry,
                 pill_renderer_api::frame::PassKind::Fullscreen,
-                pill_renderer_api::frame::PassKind::Skybox,
+                pill_renderer_api::frame::PassKind::Sky,
             ],
             fullscreen_downscale_at_least: 1,
             offscreen_formats: vec![OffscreenFormat::Rgba8, OffscreenFormat::Rgba16f],
@@ -1566,7 +1564,7 @@ mod tests {
             flash_use_limit_permille: 900,
             double_buffering: DoubleBuffering::Unavailable,
             max_extra_outputs: 4,
-            skybox: SkyboxSupport::PerPixel,
+            sky: SkySupport::PerPixel,
             filtering: Filtering::Bilinear,
             mipmaps: true,
             cubemaps: true,
@@ -1859,12 +1857,12 @@ mod tests {
         assert!(result.plan.shaders.is_empty());
     }
 
-    /// A skybox the software renderer config cannot draw per pixel becomes a clear colour.
+    /// A sky the software renderer config cannot draw per pixel becomes a clear colour.
     #[test]
-    fn a_skybox_a_config_cannot_draw_becomes_a_clear_colour() {
+    fn a_sky_a_config_cannot_draw_becomes_a_clear_colour() {
         let pass = Requirement::Pass(PassRequirement {
             asset: "passes/sky.render_pass".to_string(),
-            kind: pill_renderer_api::frame::PassKind::Skybox,
+            kind: pill_renderer_api::frame::PassKind::Sky,
             target: None,
             scale: 1.0,
             extra_outputs: 0,
@@ -1873,11 +1871,11 @@ mod tests {
             TargetLimits::new(limited_config()).check("esp32_c6", std::slice::from_ref(&pass));
         assert_eq!(
             esp32_c6.report.findings[0].outcome,
-            CapabilityOutcome::Degraded(Fallback::SkyboxToClearColour)
+            CapabilityOutcome::Degraded(Fallback::SkyToClearColour)
         );
         assert_eq!(
             esp32_c6.plan.passes[0].outcome,
-            PassOutcome::SkyboxToClearColour
+            PassOutcome::SkyToClearColour
         );
 
         let desktop =
@@ -2111,21 +2109,21 @@ mod tests {
                 Requirement::Scene(SceneRequirement {
                     asset: "scenes/lit.scene".to_string(),
                     directional_lights: 2,
-                    skybox: false,
+                    sky: false,
                     traced_shadows: false,
                     traced_reflections: false,
                 }),
                 Requirement::Scene(SceneRequirement {
                     asset: "scenes/shadowed.scene".to_string(),
                     directional_lights: 1,
-                    skybox: false,
+                    sky: false,
                     traced_shadows: true,
                     traced_reflections: false,
                 }),
                 Requirement::Scene(SceneRequirement {
                     asset: "scenes/row.scene".to_string(),
                     directional_lights: 9,
-                    skybox: false,
+                    sky: false,
                     traced_shadows: false,
                     traced_reflections: false,
                 }),

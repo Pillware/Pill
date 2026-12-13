@@ -2915,7 +2915,7 @@ mod tests {
         ];
         let engine_assets = vec![
             built("pill.pbr.opaque", "pill_rendering::RenderPass"),
-            built("pill.pbr.skybox", "pill_rendering::RenderPass"),
+            built("pill.pbr.sky", "pill_rendering::RenderPass"),
             built("pill.pbr.material", "pill_rendering::Material"),
         ];
         let (files, built_assets) = picker_candidates(&assets, &engine_assets, Some("RenderPass"));
@@ -2930,7 +2930,7 @@ mod tests {
             .collect();
         assert_eq!(
             engine_asset_names,
-            ["pill.pbr.opaque", "pill.pbr.skybox"],
+            ["pill.pbr.opaque", "pill.pbr.sky"],
             "the module's passes come after the project's files"
         );
         // A type neither side names offers nothing.

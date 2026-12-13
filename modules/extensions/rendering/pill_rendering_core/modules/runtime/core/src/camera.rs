@@ -51,7 +51,7 @@ pub struct CameraParameters {
     /// positions by the vertex shader.
     pub view_projection_matrix: Matrix4f,
     /// The inverse of [`Self::view_projection_matrix`]. It takes a clip-space
-    /// point back to world space, which is how a skybox turns a pixel into the
+    /// point back to world space, which is how a sky turns a pixel into the
     /// direction the camera looks along.
     pub inverse_view_projection_matrix: Matrix4f,
 }
@@ -122,7 +122,7 @@ impl CameraParameters {
         };
         self.view_projection_matrix = projection * view_matrix(transform_component);
 
-        // Step 3: Invert the combined matrix. A skybox reads the inverse to
+        // Step 3: Invert the combined matrix. A sky reads the inverse to
         // turn a pixel into the direction the camera looks along.
         self.inverse_view_projection_matrix = self.view_projection_matrix.inverse();
         match (perspective_report, orthographic_report) {
@@ -436,7 +436,7 @@ mod tests {
     }
 
     /// The inverse matrix takes a clip-space point back to where it came from,
-    /// which is what a skybox reads it for.
+    /// which is what a sky reads it for.
     #[test]
     fn the_inverse_matrix_undoes_the_view_projection() {
         let mut parameters = CameraParameters::new();

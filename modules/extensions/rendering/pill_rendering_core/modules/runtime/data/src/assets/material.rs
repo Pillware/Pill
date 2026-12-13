@@ -376,7 +376,7 @@ mod tests {
         );
 
         let shipped_import = assets
-            .import_standalone::<Material>(std::path::Path::new(DEFAULT_MATERIAL_PATH))
+            .import_standalone_asset::<Material>(std::path::Path::new(DEFAULT_MATERIAL_PATH))
             .expect("the crate ships its default material");
         let shipped_material = assets
             .get(shipped_import.handle)

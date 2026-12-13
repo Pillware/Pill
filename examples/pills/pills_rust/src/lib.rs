@@ -129,7 +129,7 @@ fn load_assets(
             }),
     )?;
     let material = assets
-        .import_standalone::<Material>(Path::new("materials/pill.material"))?
+        .import_standalone_asset::<Material>(Path::new("materials/pill.material"))?
         .handle;
     Ok((mesh, material))
 }

@@ -1,14 +1,14 @@
 format_version: 1
 asset_type: pill_rendering::Shader
-guid: a6dfb611b11dfb57c5039dd8b6fc1a46
+guid: 65967282c05bbcdc38ada97e62daddaf
 settings:
-  vertex: shaders/skybox/skybox_vertex.wgsl
+  vertex: shaders/sky/sky_vertex.wgsl
   parameters:
-  - name: skybox_tint
+  - name: sky_tint
     type: Color
-  - name: skybox_exposure
+  - name: sky_exposure
     type: Scalar
-  - name: skybox_rotation
+  - name: sky_rotation
     type: Scalar
   textures:
   - name: sky

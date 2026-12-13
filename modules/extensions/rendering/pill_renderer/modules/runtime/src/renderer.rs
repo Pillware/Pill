@@ -976,13 +976,14 @@ pub struct SharedGpuState {
     /// The per-type cache of every GPU resource - shaders, textures, meshes,
     /// materials and cameras - and the engine parameters table.
     pub(crate) renderer_resource_storage: RendererResourceStorage,
-    /// The panorama texels of every equirectangular texture, by asset key.
+    /// The texels of every texture a consumer reads by index, by asset key.
     ///
-    /// A shader that samples the sky by direction reads these instead of an
-    /// image: the ray tracing pass builds its descriptor set by hand and has no
-    /// sampler to give, and the texels are the ones the texture upload already
-    /// holds. Only an equirectangular texture has an entry.
-    pub(crate) sky_panoramas: HashMap<u64, crate::sky_panorama::Panorama>,
+    /// A shader that reads an image without a sampler - the ray tracing pass,
+    /// which builds its descriptor set by hand, and the lit shaders' sky block -
+    /// reads these instead: the texels are the ones the texture upload already
+    /// holds. Which textures get an entry is
+    /// [`RenderingResourcesManager::upload_texel_buffer`]'s decision.
+    pub(crate) texel_buffers: HashMap<u64, crate::texel_buffer::TexelBuffer>,
     /// The raw acceleration structures the frame's ray tracing reads, when the
     /// ray tracing path runs.
     ///
@@ -1153,7 +1154,7 @@ impl SharedGpuState {
                     },
                     // The panorama's texels, and the block saying how the sky
                     // pass draws them: what a surface facing the sky is lit by,
-                    // and the light the skybox pass draws behind it.
+                    // and the light the sky pass draws behind it.
                     wgpu::BindGroupLayoutEntry {
                         binding: 5,
                         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1239,7 +1240,7 @@ impl SharedGpuState {
         };
         let state = Self {
             renderer_resource_storage,
-            sky_panoramas: HashMap::new(),
+            texel_buffers: HashMap::new(),
             #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
             ray_tracing: create_ray_tracing_scene(&provider_host, &device, &instance),
             provider_host,
@@ -1642,7 +1643,7 @@ impl SharedGpuState {
                 queue,
                 renderer_resource_storage,
                 provider_host,
-                sky_panoramas,
+                texel_buffers,
                 ..
             } = self;
             let Some(scene) = ray_tracing.as_mut() else {
@@ -1674,7 +1675,7 @@ impl SharedGpuState {
             // it with. A frame with no sky leaves the dispatch on its flat
             // colour.
             let sky = draw.frame.sky.and_then(|view| {
-                sky_panoramas.get(&view.texture.0).map(|panorama| {
+                texel_buffers.get(&view.texture.0).map(|panorama| {
                     crate::ray_tracing::acceleration::SkySample {
                         panorama,
                         exposure: view.exposure,
@@ -1899,7 +1900,7 @@ impl SharedGpuState {
         // with no sky, or one whose panorama is not on the GPU yet, binds the
         // stand-in and the shaders keep the flat ambient term.
         let sky = frame.sky.and_then(|view| {
-            self.sky_panoramas.get(&view.texture.0).map(|panorama| {
+            self.texel_buffers.get(&view.texture.0).map(|panorama| {
                 let block = SkyBlock::with_sky_panorama(
                     panorama.texel_size(),
                     view.exposure,
@@ -1940,7 +1941,7 @@ impl SharedGpuState {
         let _pass_zone = pill_core::profile_scope!(
             "renderer pass: {}",
             entry.label();
-            [("{} draws", entry.draws())]
+            [("{} draws", entry.draw_count())]
         );
         let Some(color_attachments) = self.pass_color_attachments(entry, target, draw) else {
             return;
@@ -2108,7 +2109,7 @@ impl SharedGpuState {
         let timed = write_gpu_timestamp(&mut self.gpu_profiler, encoder, label);
         // A post-processing step has no depth: it overwrites every pixel it
         // covers, so the depth left behind would describe geometry this
-        // triangle does not represent. A skybox reads that depth without
+        // triangle does not represent. A sky reads that depth without
         // writing it, so it fills only the pixels no mesh covered; when it is
         // the frame's first pass it also clears the buffer to the far plane,
         // the way a geometry pass would.
@@ -2163,7 +2164,7 @@ impl SharedGpuState {
                 &[],
             );
         }
-        // Groups 2 and 3 hold a pass's own values, or - for a skybox pass - the
+        // Groups 2 and 3 hold a pass's own values, or - for a sky pass - the
         // scene's sky material, which the chain's pass does not carry. The
         // frame resolved that material and the plan handed it over, so a sky
         // pass binds the object the store built, exactly as a mesh's draw binds
@@ -2760,7 +2761,7 @@ fn write_gpu_timestamp(
         .is_some()
 }
 
-/// The depth attachment a geometry pass writes, or a skybox reads.
+/// The depth attachment a geometry pass writes, or a sky reads.
 ///
 /// A pass that opens the frame's targets clears it to the far plane, so
 /// geometry drawn afterwards passes the depth test wherever nothing has been

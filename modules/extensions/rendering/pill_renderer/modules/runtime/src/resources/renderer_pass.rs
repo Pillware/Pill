@@ -23,7 +23,7 @@
 //!   post-processing step the default pipeline declares has this shape, and
 //!   this is the shape whose passes carry their own parameters and read
 //!   earlier passes' pictures.
-//! - A skybox draws the same triangle. Its shader puts it at the far plane, and
+//! - A sky draws the same triangle. Its shader puts it at the far plane, and
 //!   it is tested against the depth the geometry passes wrote (less-or-equal,
 //!   without writing), so it draws only where no mesh did.
 //!
@@ -58,7 +58,7 @@ use crate::{
 
 /// One pass of the chain, in the shape its [`PassKind`] asks for: a geometry
 /// pass drawing instances through its own shader, a fullscreen pass, or the
-/// skybox.
+/// sky.
 pub struct RendererPass {
     /// Name of the pass this pipeline was built for.
     pub name: String,
@@ -166,7 +166,7 @@ impl RendererPass {
                 RendererMesh::vertex_buffer_layout(),
                 Instance::vertex_buffer_layout(),
             ],
-            PassKind::Fullscreen | PassKind::Skybox => Vec::new(),
+            PassKind::Fullscreen | PassKind::Sky => Vec::new(),
         };
         let (cull_mode, depth_stencil) = match resolved_pass.settings.kind {
             PassKind::Geometry => (
@@ -193,7 +193,7 @@ impl RendererPass {
             // (depth 1.0), so less-or-equal lets it through exactly where the
             // depth buffer still holds its cleared 1.0 - the pixels no mesh
             // drew.
-            PassKind::Skybox => (
+            PassKind::Sky => (
                 None,
                 Some(wgpu::DepthStencilState {
                     format: depth_format,

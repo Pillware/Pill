@@ -1,25 +1,25 @@
-// What both skybox fragment stages share: the material's parameters and the
+// What both sky fragment stages share: the material's parameters and the
 // pixel's view direction.
 //
 // The parameters follow the engine's packing, one `float4` per slot:
 //
-//   skybox_tint      xyz = colour the sky is multiplied by (Color slot)
-//   skybox_exposure  x   = brightness multiplier (Scalar slot)
-//   skybox_rotation  x   = turn around the world's up axis, degrees (Scalar)
+//   sky_tint      xyz = colour the sky is multiplied by (Color slot)
+//   sky_exposure  x   = brightness multiplier (Scalar slot)
+//   sky_rotation  x   = turn around the world's up axis, degrees (Scalar)
 //
 // Edit here - `pill_assets` re-cooks every stage that includes it.
 
 #include "common.hlsl"
 
-struct SkyboxParams
+struct SkyParams
 {
-    float4 skybox_tint;
-    float4 skybox_exposure;
-    float4 skybox_rotation;
+    float4 sky_tint;
+    float4 sky_exposure;
+    float4 sky_rotation;
 };
 
 [[vk::binding(0, 2)]]
-ConstantBuffer<SkyboxParams> material;
+ConstantBuffer<SkyParams> material;
 
 struct PixelInput
 {
@@ -31,19 +31,19 @@ struct PixelOutput
     [[vk::location(0)]] float4 output : SV_TARGET0;
 };
 
-static const float SKYBOX_PI = 3.14159265359;
+static const float SKY_PI = 3.14159265359;
 
 // The world direction a pixel looks along, turned by the sky's rotation.
 //
 // The far-plane point under the pixel, taken back to world space, minus the
 // camera's position. The rotation turns the sky rather than the camera, so a
 // positive angle swings the sky to the left.
-float3 skybox_direction(float2 clip_position)
+float3 sky_direction(float2 clip_position)
 {
     float4 world = mul(camera.camera_inverse_view_projection, float4(clip_position, 1.0, 1.0));
     float3 direction = world.xyz / world.w - camera.camera_position;
 
-    float angle = radians(material.skybox_rotation.x);
+    float angle = radians(material.sky_rotation.x);
     float cosine = cos(angle);
     float sine = sin(angle);
     direction = float3(
@@ -55,7 +55,7 @@ float3 skybox_direction(float2 clip_position)
 }
 
 // The sky's colour, tinted and exposed.
-float4 skybox_shade(float3 sky)
+float4 sky_shade(float3 sky)
 {
-    return float4(sky * material.skybox_tint.xyz * material.skybox_exposure.x, 1.0);
+    return float4(sky * material.sky_tint.xyz * material.sky_exposure.x, 1.0);
 }

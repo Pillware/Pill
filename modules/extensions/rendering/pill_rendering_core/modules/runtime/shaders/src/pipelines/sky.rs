@@ -1,13 +1,13 @@
-//! The skybox: the two shaders a sky material draws through, and the pass that
+//! The sky: the two shaders a sky material draws through, and the pass that
 //! draws the sky.
 //!
 //! # Responsibilities
 //!
-//! - Install the equirect and cubemap skybox shaders under fixed names and
+//! - Install the equirect and cubemap sky shaders under fixed names and
 //!   guids ([`install_shaders`]), so a `.material` file can name them, and the
 //!   sky material this crate ships as a starting point ([`install`]).
 //! - Build a sky material in code ([`sky_material`]), the pass that draws one
-//!   behind the scene ([`skybox_pass`]), and the values its parameters start
+//!   behind the scene ([`sky_pass`]), and the values its parameters start
 //!   from ([`default_sky_material_parameters`]).
 //!
 //! # Design
@@ -16,25 +16,25 @@
 //! one of the two shaders here in its shader field, and its `sky` slot holds an
 //! [`Equirect`](pill_rendering::TextureType::Equirect) or a
 //! [`Cubemap`](pill_rendering::TextureType::Cubemap) texture. The pass is an
-//! ordinary [`RenderPass`] of kind [`PassKind::Skybox`] that names the shader the
+//! ordinary [`RenderPass`] of kind [`PassKind::Sky`] that names the shader the
 //! chain accepts; the scene's material reaches it through the frame, and a pass
 //! that resolves no panorama draws nothing.
 //! It draws one fullscreen triangle at the far plane and tests it against the
 //! depth the geometry pass wrote, so the sky shows only where no mesh drew.
 //!
 //! A sky material file names its shader by guid:
-//! `5628c9e4d9278fec79998a7adab65bc3` ([`EQUIRECT_SHADER_GUID`]) or
-//! `a6dfb611b11dfb57c5039dd8b6fc1a46` ([`CUBEMAP_SHADER_GUID`]). A material
+//! `79ad2e2929813e8532c45794157f79d4` ([`EQUIRECT_SHADER_GUID`]) or
+//! `65967282c05bbcdc38ada97e62daddaf` ([`CUBEMAP_SHADER_GUID`]). A material
 //! file looks like this:
 //!
 //! ```json
 //! "asset": {
-//!   "shader": "5628c9e4d9278fec79998a7adab65bc3",
+//!   "shader": "79ad2e2929813e8532c45794157f79d4",
 //!   "textures": { "sky": "<guid of an .hdr imported as Equirect>" },
 //!   "parameters": {
-//!     "skybox_tint": { "Color": [1.0, 1.0, 1.0] },
-//!     "skybox_exposure": { "Scalar": 1.0 },
-//!     "skybox_rotation": { "Scalar": 0.0 }
+//!     "sky_tint": { "Color": [1.0, 1.0, 1.0] },
+//!     "sky_exposure": { "Scalar": 1.0 },
+//!     "sky_rotation": { "Scalar": 0.0 }
 //!   }
 //! }
 //! ```
@@ -61,36 +61,36 @@ use pill_rendering::{
 // Current crate
 use crate::pipelines::ShaderSourceRecord;
 pub use crate::{
-    SKYBOX_CUBEMAP_FRAGMENT as CUBEMAP_FRAGMENT, SKYBOX_EQUIRECT_FRAGMENT as EQUIRECT_FRAGMENT,
-    SKYBOX_VERTEX,
+    SKY_CUBEMAP_FRAGMENT as CUBEMAP_FRAGMENT, SKY_EQUIRECT_FRAGMENT as EQUIRECT_FRAGMENT,
+    SKY_VERTEX,
 };
 
 // =============================================================================
 // Constants
 // =============================================================================
 
-/// The asset name of the skybox shader that samples an equirectangular
+/// The asset name of the sky shader that samples an equirectangular
 /// panorama. It is the path the shader's `.hlsl` source is imported under.
-pub const EQUIRECT_SHADER_PATH: &str = "shaders/skybox/skybox_equirect_fragment.hlsl";
+pub const EQUIRECT_SHADER_PATH: &str = "shaders/sky/sky_equirect_fragment.hlsl";
 
-/// The guid the equirect skybox shader is stored under, so a sky material file
+/// The guid the equirect sky shader is stored under, so a sky material file
 /// can name it.
 ///
 /// It is derived from a seed string rather than drawn at random, so every
 /// checkout and every run gives the shader the same guid. The `.hlsl.meta`
 /// beside the source has to carry this value, and [`install_shaders`] checks
 /// that it does.
-pub const EQUIRECT_SHADER_GUID: AssetGuid = AssetGuid::from_name("pill.skybox.shader.equirect");
+pub const EQUIRECT_SHADER_GUID: AssetGuid = AssetGuid::from_name("pill.sky.shader.equirect");
 
-/// The asset name of the skybox shader that samples a cubemap. It is the path
+/// The asset name of the sky shader that samples a cubemap. It is the path
 /// the shader's `.hlsl` source is imported under.
-pub const CUBEMAP_SHADER_PATH: &str = "shaders/skybox/skybox_cubemap_fragment.hlsl";
+pub const CUBEMAP_SHADER_PATH: &str = "shaders/sky/sky_cubemap_fragment.hlsl";
 
-/// The guid the cubemap skybox shader is stored under. See
+/// The guid the cubemap sky shader is stored under. See
 /// [`EQUIRECT_SHADER_GUID`] for how each of the two is derived.
-pub const CUBEMAP_SHADER_GUID: AssetGuid = AssetGuid::from_name("pill.skybox.shader.cubemap");
+pub const CUBEMAP_SHADER_GUID: AssetGuid = AssetGuid::from_name("pill.sky.shader.cubemap");
 
-/// The texture slot both skybox shaders read the sky from.
+/// The texture slot both sky shaders read the sky from.
 pub const SKY_SLOT: &str = "sky";
 
 /// The material file this crate ships as a sky to start from, relative to its
@@ -113,12 +113,12 @@ pub const DEFAULT_SKY_MATERIAL_GUID: AssetGuid = AssetGuid::new(0x9e5d6a7b8c9d4a
 pub const SHADER_SOURCES: &[ShaderSourceRecord] = &[
     ShaderSourceRecord {
         shader_asset_name: EQUIRECT_SHADER_PATH,
-        vertex_path: SKYBOX_VERTEX.relative_path,
+        vertex_path: SKY_VERTEX.relative_path,
         fragment_path: EQUIRECT_FRAGMENT.relative_path,
     },
     ShaderSourceRecord {
         shader_asset_name: CUBEMAP_SHADER_PATH,
-        vertex_path: SKYBOX_VERTEX.relative_path,
+        vertex_path: SKY_VERTEX.relative_path,
         fragment_path: CUBEMAP_FRAGMENT.relative_path,
     },
 ];
@@ -127,7 +127,7 @@ pub const SHADER_SOURCES: &[ShaderSourceRecord] = &[
 // Free Functions
 // =============================================================================
 
-/// Installs the equirect and the cubemap skybox shaders, and returns them in
+/// Installs the equirect and the cubemap sky shaders, and returns them in
 /// that order.
 ///
 /// Idempotent: a store that already holds them hands the same handles back, so
@@ -146,10 +146,16 @@ pub const SHADER_SOURCES: &[ShaderSourceRecord] = &[
 pub fn install_shaders(
     assets: &mut AssetManager,
 ) -> Result<(Handle<Shader>, Handle<Shader>), Box<dyn std::error::Error>> {
-    let equirect_shader =
-        crate::pipelines::import_shader(assets, EQUIRECT_SHADER_PATH, EQUIRECT_SHADER_GUID)?;
-    let cubemap_shader =
-        crate::pipelines::import_shader(assets, CUBEMAP_SHADER_PATH, CUBEMAP_SHADER_GUID)?;
+    let equirect_shader = crate::pipelines::create_shader_from_file(
+        assets,
+        EQUIRECT_SHADER_PATH,
+        EQUIRECT_SHADER_GUID,
+    )?;
+    let cubemap_shader = crate::pipelines::create_shader_from_file(
+        assets,
+        CUBEMAP_SHADER_PATH,
+        CUBEMAP_SHADER_GUID,
+    )?;
     Ok((equirect_shader, cubemap_shader))
 }
 
@@ -157,7 +163,7 @@ pub fn install_shaders(
 /// shader, the cubemap shader, and the sky material this crate ships.
 pub type InstalledSky = (Handle<Shader>, Handle<Shader>, Handle<Material>);
 
-/// Installs both skybox shaders and the sky material this crate ships, and
+/// Installs both sky shaders and the sky material this crate ships, and
 /// returns them in that order.
 ///
 /// Idempotent, so it is safe to call once per generation. The material is
@@ -173,12 +179,14 @@ pub type InstalledSky = (Handle<Shader>, Handle<Shader>, Handle<Material>);
 ///
 /// Panics on the same terms as [`install_shaders`], and when the shipped
 /// material file names a shader no store can resolve.
-pub fn install(assets: &mut AssetManager) -> Result<InstalledSky, Box<dyn std::error::Error>> {
+pub fn create_default_assets(
+    assets: &mut AssetManager,
+) -> Result<InstalledSky, Box<dyn std::error::Error>> {
     let (equirect_shader, cubemap_shader) = install_shaders(assets)?;
     let default_sky_material = match assets.handle_by_name::<Material>(DEFAULT_SKY_MATERIAL_PATH) {
         Some(material_handle) => material_handle,
         None => assets
-            .import_standalone::<Material>(Path::new(DEFAULT_SKY_MATERIAL_PATH))
+            .import_standalone_asset::<Material>(Path::new(DEFAULT_SKY_MATERIAL_PATH))
             .map_err(|error| {
                 format!(
                     "module '{}' requires its resource '{DEFAULT_SKY_MATERIAL_PATH}', which did not import: {error}",
@@ -192,7 +200,7 @@ pub fn install(assets: &mut AssetManager) -> Result<InstalledSky, Box<dyn std::e
 
 /// Builds the material a sky draws through.
 ///
-/// `shader` is one of the two skybox shaders — equirect for a panorama,
+/// `shader` is one of the two sky shaders — equirect for a panorama,
 /// cubemap for a cubemap image — and `texture` is the image bound in
 /// [`SKY_SLOT`]. `exposure` multiplies the image's radiance, `tint` is a linear
 /// RGB colour multiplied into it, and `rotation_degrees` turns the image about
@@ -212,9 +220,9 @@ pub fn sky_material(
     Material::builder(name)
         .shader(&shader)
         .texture(SKY_SLOT, &texture)
-        .color_parameter("skybox_tint", tint)
-        .scalar_parameter("skybox_exposure", exposure)
-        .scalar_parameter("skybox_rotation", rotation_degrees)
+        .color_parameter("sky_tint", tint)
+        .scalar_parameter("sky_exposure", exposure)
+        .scalar_parameter("sky_rotation", rotation_degrees)
         .build()
 }
 
@@ -223,15 +231,15 @@ pub fn sky_material(
 pub fn default_sky_material_parameters() -> BTreeMap<String, MaterialParameter> {
     BTreeMap::from([
         (
-            "skybox_tint".to_owned(),
+            "sky_tint".to_owned(),
             MaterialParameter::Color([1.0, 1.0, 1.0]),
         ),
-        ("skybox_exposure".to_owned(), MaterialParameter::Scalar(1.0)),
-        ("skybox_rotation".to_owned(), MaterialParameter::Scalar(0.0)),
+        ("sky_exposure".to_owned(), MaterialParameter::Scalar(1.0)),
+        ("sky_rotation".to_owned(), MaterialParameter::Scalar(0.0)),
     ])
 }
 
-/// Builds a skybox pass named `pass_name` that draws the scene's sky into
+/// Builds a sky pass named `pass_name` that draws the scene's sky into
 /// `target`.
 ///
 /// `pass_order` places the pass among the geometry passes it sits behind. The
@@ -241,9 +249,9 @@ pub fn default_sky_material_parameters() -> BTreeMap<String, MaterialParameter> 
 /// The pass names no material: its shader names the kind of sky the chain
 /// accepts, and the scene's material reaches it through the frame; a pass that
 /// resolves no panorama draws nothing and reports nothing.
-pub fn skybox_pass(pass_name: impl Into<String>, target: PassTarget, pass_order: u8) -> RenderPass {
+pub fn sky_pass(pass_name: impl Into<String>, target: PassTarget, pass_order: u8) -> RenderPass {
     RenderPass::new(pass_name)
-        .with_kind(PassKind::Skybox)
+        .with_kind(PassKind::Sky)
         .with_target(target)
         .with_depth_write(false)
         .with_order(pass_order)
@@ -265,11 +273,11 @@ mod tests {
     fn the_shader_guids_are_the_ones_material_files_name() {
         assert_eq!(
             EQUIRECT_SHADER_GUID.to_string(),
-            "5628c9e4d9278fec79998a7adab65bc3"
+            "79ad2e2929813e8532c45794157f79d4"
         );
         assert_eq!(
             CUBEMAP_SHADER_GUID.to_string(),
-            "a6dfb611b11dfb57c5039dd8b6fc1a46"
+            "65967282c05bbcdc38ada97e62daddaf"
         );
     }
 
@@ -300,8 +308,9 @@ mod tests {
         let mut assets = AssetManager::new();
         crate::declare_crate_roots();
 
-        let first = install(&mut assets).expect("free names");
-        let second = install(&mut assets).expect("already installed");
+        let first = create_default_assets(&mut assets).expect("free names");
+        let second: (Handle<Shader>, Handle<Shader>, Handle<Material>) =
+            create_default_assets(&mut assets).expect("already installed");
         assert_eq!(first, second);
 
         let material = assets
@@ -323,7 +332,7 @@ mod tests {
     fn a_built_sky_material_binds_the_panorama_and_its_parameters() {
         let mut assets = AssetManager::new();
         crate::declare_crate_roots();
-        let (equirect_shader, _, _) = install(&mut assets).expect("free names");
+        let (equirect_shader, _, _) = create_default_assets(&mut assets).expect("free names");
         let panorama = Handle::INVALID;
 
         let material = sky_material(
@@ -338,15 +347,15 @@ mod tests {
         assert_eq!(material.shader, equirect_shader);
         assert_eq!(material.textures[SKY_SLOT].texture, panorama);
         assert_eq!(
-            material.parameters["skybox_tint"],
+            material.parameters["sky_tint"],
             MaterialParameter::Color([0.5, 0.25, 1.0])
         );
         assert_eq!(
-            material.parameters["skybox_exposure"],
+            material.parameters["sky_exposure"],
             MaterialParameter::Scalar(2.0)
         );
         assert_eq!(
-            material.parameters["skybox_rotation"],
+            material.parameters["sky_rotation"],
             MaterialParameter::Scalar(90.0)
         );
     }
@@ -367,9 +376,9 @@ mod tests {
 
     #[test]
     fn the_sky_pass_is_on() {
-        let pass = skybox_pass("sky", PassTarget::Surface, 0);
+        let pass = sky_pass("sky", PassTarget::Surface, 0);
 
-        assert_eq!(pass.settings.kind, PassKind::Skybox);
+        assert_eq!(pass.settings.kind, PassKind::Sky);
         assert!(
             pass.enabled,
             "the pass is installed on; whether a sky is drawn is the frame's decision"

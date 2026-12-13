@@ -110,7 +110,7 @@ float3 sky_texel(uint2 texel)
     );
 }
 
-// The panorama's radiance looking along a direction, read the way the skybox
+// The panorama's radiance looking along a direction, read the way the sky
 // shader reads it: turned by the sky's rotation, sampled bilinearly, then
 // scaled by the exposure and tint the sky pass draws it with. A reflection
 // therefore shows the sky that is drawn behind the scene, not the image as it

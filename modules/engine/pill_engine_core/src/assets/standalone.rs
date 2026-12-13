@@ -6,7 +6,7 @@
 //!   document written to its file, the one file extension it uses, and how to
 //!   build the asset from that document.
 //! - Load, reload in place and follow a move of a standalone file
-//!   ([`AssetManager::import_standalone`] and its siblings). The identity
+//!   ([`AssetManager::import_standalone_asset`] and its siblings). The identity
 //!   rules match a sourced asset's: the asset is named by its path and keyed
 //!   by the guid in its file.
 //! - Write a new standalone file ([`render_standalone`]), and read or
@@ -137,7 +137,7 @@ impl AssetManager {
     /// [`AssetImportError::Load`] when the file cannot be read, is not a `T`'s
     /// file, or does not build. The guid conflicts are the ones
     /// [`Self::import`] reports.
-    pub fn import_standalone<T: StandaloneAsset>(
+    pub fn import_standalone_asset<T: StandaloneAsset>(
         &mut self,
         path: &Path,
     ) -> Result<ImportOutcome<T>, AssetImportError> {
@@ -190,7 +190,7 @@ impl AssetManager {
     ///
     /// # Errors
     ///
-    /// As [`Self::import_standalone`]. A file whose header now holds a
+    /// As [`Self::import_standalone_asset`]. A file whose header now holds a
     /// different guid than the loaded asset is
     /// [`AssetImportError::PathBoundToOtherGuid`]. On every error the loaded
     /// value stays as it was.
@@ -202,7 +202,7 @@ impl AssetManager {
         // replace, so import it instead.
         let asset_name = asset_name_of(path)?;
         let Some(asset_handle) = self.handle_by_name::<T>(&asset_name) else {
-            let import_outcome = self.import_standalone::<T>(path)?;
+            let import_outcome = self.import_standalone_asset::<T>(path)?;
             return Ok(ReimportOutcome {
                 handle: import_outcome.handle,
                 guid: import_outcome.guid,
@@ -522,7 +522,7 @@ mod tests {
         let picture_handle = add_picture(&mut assets);
 
         let outcome = assets
-            .import_standalone::<Swatch>(Path::new("swatches/a.swatch"))
+            .import_standalone_asset::<Swatch>(Path::new("swatches/a.swatch"))
             .unwrap();
 
         let swatch = assets.get(outcome.handle).unwrap();
@@ -544,10 +544,10 @@ mod tests {
         let mut assets = AssetManager::new();
 
         let first = assets
-            .import_standalone::<Swatch>(Path::new("a.swatch"))
+            .import_standalone_asset::<Swatch>(Path::new("a.swatch"))
             .unwrap();
         let second = assets
-            .import_standalone::<Swatch>(Path::new("a.swatch"))
+            .import_standalone_asset::<Swatch>(Path::new("a.swatch"))
             .unwrap();
 
         assert!(second.already_loaded);
@@ -570,15 +570,15 @@ mod tests {
         .unwrap();
         let mut assets = AssetManager::new();
         assets
-            .import_standalone::<Swatch>(Path::new("a.swatch"))
+            .import_standalone_asset::<Swatch>(Path::new("a.swatch"))
             .unwrap();
 
         assert!(matches!(
-            assets.import_standalone::<Swatch>(Path::new("copy.swatch")),
+            assets.import_standalone_asset::<Swatch>(Path::new("copy.swatch")),
             Err(AssetImportError::DuplicateGuid { .. })
         ));
         assert!(matches!(
-            assets.import_standalone::<Swatch>(Path::new("other.swatch")),
+            assets.import_standalone_asset::<Swatch>(Path::new("other.swatch")),
             Err(AssetImportError::Load(AssetLoadError::Metadata { .. }))
         ));
     }
@@ -589,7 +589,7 @@ mod tests {
         scratch_res.write_swatch("a.swatch", SWATCH_GUID, r#"{"tint": 1}"#);
         let mut assets = AssetManager::new();
         let first = assets
-            .import_standalone::<Swatch>(Path::new("a.swatch"))
+            .import_standalone_asset::<Swatch>(Path::new("a.swatch"))
             .unwrap();
         let version = assets.content_version(first.handle).unwrap();
 
@@ -615,7 +615,7 @@ mod tests {
         scratch_res.write_swatch("a.swatch", SWATCH_GUID, "{}");
         let mut assets = AssetManager::new();
         let first = assets
-            .import_standalone::<Swatch>(Path::new("a.swatch"))
+            .import_standalone_asset::<Swatch>(Path::new("a.swatch"))
             .unwrap();
 
         std::fs::create_dir_all(scratch_res.root.join("moved")).unwrap();
@@ -644,7 +644,7 @@ mod tests {
         let mut assets = AssetManager::new();
 
         let outcome = assets
-            .import_standalone::<Swatch>(Path::new("new.swatch"))
+            .import_standalone_asset::<Swatch>(Path::new("new.swatch"))
             .unwrap();
         assert_eq!(outcome.guid, Some(guid));
         assert_eq!(

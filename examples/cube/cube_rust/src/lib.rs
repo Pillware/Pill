@@ -117,7 +117,7 @@ fn load_assets(world: &mut World) -> Result<(Handle<Mesh>, Handle<Material>), St
         .get_resource_mut::<AssetManager>()
         .ok_or("the engine AssetManager resource is missing")?;
     let material_handle = asset_manager
-        .import_standalone::<Material>(Path::new(CUBE_MATERIAL_PATH))
+        .import_standalone_asset::<Material>(Path::new(CUBE_MATERIAL_PATH))
         .map_err(|error| error.to_string())?
         .handle;
     Ok((mesh_handle, material_handle))

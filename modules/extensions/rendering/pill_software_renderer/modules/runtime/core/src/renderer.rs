@@ -58,7 +58,7 @@ use pill_rendering_core::camera::CameraParameters;
 use pill_rendering_core::frame::consumed_component_names;
 use pill_shader_generated::GeneratedShader;
 use pill_shader_runtime::{Texture2d, Vec3, Vec4};
-use pill_software_renderer_config::{DoubleBuffering, SkyboxSupport, SoftwareRendererConfig};
+use pill_software_renderer_config::{DoubleBuffering, SkySupport, SoftwareRendererConfig};
 
 // Current crate
 use crate::debug_draw;
@@ -584,7 +584,7 @@ impl SoftwareRenderer {
 
     /// Draws one pass into the target it names.
     ///
-    /// A geometry pass draws the frame's instances. A fullscreen or skybox pass
+    /// A geometry pass draws the frame's instances. A fullscreen or sky pass
     /// runs its shader once for every pixel of its target. An offscreen pass
     /// draws over the whole of its own picture, whose size its `target_scale`
     /// sets. A surface pass draws inside the frame's viewport. Returns whether
@@ -650,11 +650,11 @@ impl SoftwareRenderer {
                 }
             },
             PassKind::Fullscreen => self.run_fullscreen_pass(frame, camera, assets, pass),
-            PassKind::Skybox => {
+            PassKind::Sky => {
                 // A config that draws no sky per pixel shows a clear colour
                 // instead: the pass's target is wiped, which is what the clear
                 // it replaces would do. The plan records that outcome for the
-                // pass, and it was decided from the config's `skybox` field.
+                // pass, and it was decided from the config's `sky` field.
                 if !self.config_draws_sky_per_pixel() {
                     self.clear_target_to_background(&settings.target, frame.background);
                     return false;
@@ -664,7 +664,7 @@ impl SoftwareRenderer {
         }
     }
 
-    /// Runs one fullscreen or skybox pass's shader once for every pixel of the
+    /// Runs one fullscreen or sky pass's shader once for every pixel of the
     /// target it names.
     ///
     /// The pass samples the offscreen target its base-colour slot names, or the
@@ -786,11 +786,10 @@ impl SoftwareRenderer {
     }
 
     /// Whether the active config draws a sky per pixel, which is what makes a
-    /// skybox pass worth running.
+    /// sky pass worth running.
     fn config_draws_sky_per_pixel(&self) -> bool {
         self.config().is_none_or(|config| {
-            config.skybox == SkyboxSupport::PerPixel
-                && config.pass_kinds.contains(&PassKind::Skybox)
+            config.sky == SkySupport::PerPixel && config.pass_kinds.contains(&PassKind::Sky)
         })
     }
 
@@ -2056,16 +2055,16 @@ mod tests {
         assert_eq!(renderer.metrics().passes_with_draws, 0);
     }
 
-    /// A config that draws no sky per pixel replaces a skybox pass with a clear
+    /// A config that draws no sky per pixel replaces a sky pass with a clear
     /// colour. The pass wipes its target instead of drawing, and it is not
     /// reported as a skip.
     #[test]
-    fn a_skybox_pass_on_a_config_without_a_per_pixel_sky_is_a_clear_colour() {
+    fn a_sky_pass_on_a_config_without_a_per_pixel_sky_is_a_clear_colour() {
         let (assets, mesh, material) = lit_assets(None);
         let mut config = psram_config();
-        config.skybox = SkyboxSupport::ClearOrGradient;
+        config.sky = SkySupport::ClearOrGradient;
         let mut sky = pass_writing_offscreen("sky", 1);
-        sky.settings.kind = PassKind::Skybox;
+        sky.settings.kind = PassKind::Sky;
         let mut renderer = SoftwareRenderer::default();
         renderer.apply_config(&config);
         let mut frame = frame_with(vec![instance(
@@ -2086,7 +2085,7 @@ mod tests {
         for (channel, expected) in shown.iter().zip([red, green, blue]) {
             assert!(
                 (channel - expected).abs() < 0.02,
-                "the skybox pass showed {shown:?} instead of the background"
+                "the sky pass showed {shown:?} instead of the background"
             );
         }
         assert!(
@@ -2272,7 +2271,7 @@ mod tests {
 
     /// The frame's own background is what the display shows where nothing drew,
     /// so the colour a project sets in the rendering manager reaches the
-    /// picture. A sky draws over it, which the skybox tests cover.
+    /// picture. A sky draws over it, which the sky tests cover.
     #[test]
     fn the_frames_background_is_drawn_where_nothing_covered_it() {
         let mut assets = AssetManager::new();

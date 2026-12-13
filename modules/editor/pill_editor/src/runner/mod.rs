@@ -5797,7 +5797,7 @@ mod tests {
             "a pass built in code has no file, so its row stays"
         );
         assert!(
-            !listing_shows_asset(&listing, Some("ffff"), "pill.pbr.skybox"),
+            !listing_shows_asset(&listing, Some("ffff"), "pill.pbr.sky"),
             "a guid no file declares leaves the store's row alone"
         );
     }

@@ -931,7 +931,7 @@ pub mod assets {
                 let asset_manager = asset_manager_from_slot(packed_arguments)?;
                 let path = read_str(slot(packed_arguments, 1))?;
                 let outcome = asset_manager
-                    .import_standalone::<T>(Path::new(path))
+                    .import_standalone_asset::<T>(Path::new(path))
                     .map_err(|error| format!("import of `{path}` failed: {error}"))?;
                 // SAFETY: `return_buffer` addresses the return buffer the
                 // caller promised for the duration of this call.

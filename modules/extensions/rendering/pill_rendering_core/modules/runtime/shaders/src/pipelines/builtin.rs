@@ -26,7 +26,7 @@ use pill_engine::{AssetGuid, AssetManager};
 use pill_rendering::Material;
 
 // Current crate
-use crate::pipelines::import_shader;
+use crate::pipelines::create_shader_from_file;
 
 // =============================================================================
 // Constants
@@ -87,7 +87,7 @@ pub fn install(assets: &mut AssetManager) -> Result<(), Box<dyn std::error::Erro
     // Step 1: The shaders first, because a material file names one by guid and
     // could load before this runs.
     for (relative_path, asset_guid) in SHADERS {
-        import_shader(assets, relative_path, *asset_guid)?;
+        create_shader_from_file(assets, relative_path, *asset_guid)?;
     }
 
     // Step 2: The materials, named by their path and keyed by their header.
@@ -96,7 +96,7 @@ pub fn install(assets: &mut AssetManager) -> Result<(), Box<dyn std::error::Erro
             continue;
         }
         assets
-            .import_standalone::<Material>(Path::new(relative_path))
+            .import_standalone_asset::<Material>(Path::new(relative_path))
             .map_err(|error| {
                 format!(
                     "module '{}' requires its resource '{relative_path}', which did not import: {error}",

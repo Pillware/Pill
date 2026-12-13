@@ -111,7 +111,8 @@ pub fn install(
 
     // Step 2: Import the shader from its source and its meta. The import also
     // checks that the meta carries the guid this module declares.
-    let shader_handle = crate::pipelines::import_shader(assets, SHADER_PATH, SHADER_GUID)?;
+    let shader_handle =
+        crate::pipelines::create_shader_from_file(assets, SHADER_PATH, SHADER_GUID)?;
 
     // Step 3: Build the pass and the pipeline, and store both under their names.
     let pass = RenderPass::new(PASS_NAME)
