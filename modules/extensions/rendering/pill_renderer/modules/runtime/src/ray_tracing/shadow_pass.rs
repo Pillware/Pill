@@ -52,7 +52,7 @@ const CLOSEST_HIT_STAGE: &[u8] =
 /// slangc gives each stage's SPIR-V module the entry point `main`, whatever the
 /// source function was called. A ray tracing pipeline names the entry point it
 /// wants, so all three stages are addressed by that one name.
-const STAGE_ENTRY: &CStr = c"main";
+const STAGE_ENTRY_POINT_NAME: &CStr = c"main";
 
 /// How many shader groups the pipeline has: one ray generation, one miss and
 /// one hit group.
@@ -102,7 +102,7 @@ impl RayTracingLights {
     /// A frame with no directional light gives the traced passes a black key
     /// light. A frame with no ambient light gives them no fill, so a scene that
     /// declares no light stays unlit in the traced picture too.
-    pub(crate) fn from_block(light_block: &pill_renderer_api::LightBlock) -> Self {
+    pub(crate) fn from_light_block(light_block: &pill_renderer_api::LightBlock) -> Self {
         let directional_light = light_block
             .directional
             .first()
@@ -170,13 +170,13 @@ pub(crate) struct ShadowPass {
     /// The pipeline itself.
     pipeline: vk::Pipeline,
     /// The layout the dispatch binds: the set and the push constants.
-    layout: vk::PipelineLayout,
+    pipeline_layout: vk::PipelineLayout,
     /// The one set: the top-level structure and the mask.
-    descriptor_layout: vk::DescriptorSetLayout,
+    descriptor_set_layout: vk::DescriptorSetLayout,
     /// Where the sets above are allocated from.
     descriptor_pool: vk::DescriptorPool,
     /// One set per (frame slot, surface).
-    sets: HashMap<(usize, u32), vk::DescriptorSet>,
+    descriptor_sets: HashMap<(usize, u32), vk::DescriptorSet>,
     /// The modules the pipeline was built from, kept until it is destroyed.
     shader_modules: Vec<vk::ShaderModule>,
     /// The shader binding table: one record per group.
@@ -202,7 +202,7 @@ impl ShadowPass {
     pub(crate) fn new(raw: &RawDevice) -> Result<Self, String> {
         // Step 1: The device's shader-group handle size and alignments, which
         // the binding table's layout follows.
-        let properties = ray_tracing_properties(raw);
+        let properties = ray_tracing_pipeline_properties(raw);
         let handle_size = properties.shader_group_handle_size as vk::DeviceSize;
         let handle_alignment = properties.shader_group_handle_alignment.max(1) as vk::DeviceSize;
         let base_alignment = properties.shader_group_base_alignment.max(1) as vk::DeviceSize;
@@ -213,21 +213,21 @@ impl ShadowPass {
             raw,
             RAYGEN_STAGE,
             vk::ShaderStageFlags::RAYGEN_KHR,
-            STAGE_ENTRY,
+            STAGE_ENTRY_POINT_NAME,
             "shadow ray generation",
         )?;
         let miss = ShaderStage::new(
             raw,
             MISS_STAGE,
             vk::ShaderStageFlags::MISS_KHR,
-            STAGE_ENTRY,
+            STAGE_ENTRY_POINT_NAME,
             "shadow miss",
         )?;
         let closest_hit = ShaderStage::new(
             raw,
             CLOSEST_HIT_STAGE,
             vk::ShaderStageFlags::CLOSEST_HIT_KHR,
-            STAGE_ENTRY,
+            STAGE_ENTRY_POINT_NAME,
             "shadow closest hit",
         )?;
         let shader_modules: Vec<vk::ShaderModule> = [&raygen, &miss, &closest_hit]
@@ -237,7 +237,7 @@ impl ShadowPass {
 
         // Step 3: The layout of the set the dispatch binds, and the layout the
         // push constants are declared on.
-        let bindings = [
+        let descriptor_bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
@@ -250,9 +250,9 @@ impl ShadowPass {
                 .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR),
         ];
         // SAFETY: the bindings are valid, and the device outlives the layout.
-        let descriptor_layout = unsafe {
+        let descriptor_set_layout = unsafe {
             raw.device().create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&descriptor_bindings),
                 None,
             )
         }
@@ -262,9 +262,9 @@ impl ShadowPass {
             .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
             .offset(0)
             .size(push_constant_size)];
-        let set_layouts = [descriptor_layout];
+        let set_layouts = [descriptor_set_layout];
         // SAFETY: the set layout was just created and the range is a constant.
-        let layout = unsafe {
+        let pipeline_layout = unsafe {
             raw.device().create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&set_layouts)
@@ -282,42 +282,43 @@ impl ShadowPass {
             miss.pipeline_stage(),
             closest_hit.pipeline_stage(),
         ];
-        let unused = vk::SHADER_UNUSED_KHR;
+        let unused_shader_index = vk::SHADER_UNUSED_KHR;
         let groups = [
             vk::RayTracingShaderGroupCreateInfoKHR::default()
                 .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
                 .general_shader(0)
-                .closest_hit_shader(unused)
-                .any_hit_shader(unused)
-                .intersection_shader(unused),
+                .closest_hit_shader(unused_shader_index)
+                .any_hit_shader(unused_shader_index)
+                .intersection_shader(unused_shader_index),
             vk::RayTracingShaderGroupCreateInfoKHR::default()
                 .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
                 .general_shader(1)
-                .closest_hit_shader(unused)
-                .any_hit_shader(unused)
-                .intersection_shader(unused),
+                .closest_hit_shader(unused_shader_index)
+                .any_hit_shader(unused_shader_index)
+                .intersection_shader(unused_shader_index),
             vk::RayTracingShaderGroupCreateInfoKHR::default()
                 .ty(vk::RayTracingShaderGroupTypeKHR::TRIANGLES_HIT_GROUP)
-                .general_shader(unused)
+                .general_shader(unused_shader_index)
                 .closest_hit_shader(2)
-                .any_hit_shader(unused)
-                .intersection_shader(unused),
+                .any_hit_shader(unused_shader_index)
+                .intersection_shader(unused_shader_index),
         ];
-        let pipeline_info = [vk::RayTracingPipelineCreateInfoKHR::default()
+        let pipeline_create_info = [vk::RayTracingPipelineCreateInfoKHR::default()
             .stages(&stages)
             .groups(&groups)
             .max_pipeline_ray_recursion_depth(MAXIMUM_RECURSION_DEPTH)
-            .layout(layout)];
+            .layout(pipeline_layout)];
         // SAFETY: every stage, group and layout was just created on this
         // device, and a pipeline created without a deferred operation needs
         // none.
         let pipelines = unsafe {
-            raw.ray_tracing_pipelines().create_ray_tracing_pipelines(
-                vk::DeferredOperationKHR::null(),
-                vk::PipelineCache::null(),
-                &pipeline_info,
-                None,
-            )
+            raw.ray_tracing_pipeline_functions()
+                .create_ray_tracing_pipelines(
+                    vk::DeferredOperationKHR::null(),
+                    vk::PipelineCache::null(),
+                    &pipeline_create_info,
+                    None,
+                )
         }
         .map_err(|(_, error)| format!("shadow pipeline: {error}"))?;
         let Some(pipeline) = pipelines.first().copied() else {
@@ -329,7 +330,7 @@ impl ShadowPass {
         // SAFETY: the pipeline was just created with three groups, and the
         // buffer is sized for all of their handles.
         let handles = unsafe {
-            raw.ray_tracing_pipelines()
+            raw.ray_tracing_pipeline_functions()
                 .get_ray_tracing_shader_group_handles(
                     pipeline,
                     0,
@@ -361,14 +362,14 @@ impl ShadowPass {
         binding_table.write(raw, &table)?;
         // SAFETY: the table was just written and stays alive with the pass.
         let table_address = unsafe { binding_table.address(raw) };
-        let region = |offset: vk::DeviceSize| vk::StridedDeviceAddressRegionKHR {
+        let binding_table_region = |offset: vk::DeviceSize| vk::StridedDeviceAddressRegionKHR {
             device_address: table_address + offset,
             stride: record_size,
             size: record_size,
         };
-        let raygen_region = region(raygen_offset);
-        let miss_region = region(miss_offset);
-        let hit_region = region(hit_offset);
+        let raygen_region = binding_table_region(raygen_offset);
+        let miss_region = binding_table_region(miss_offset);
+        let hit_region = binding_table_region(hit_offset);
 
         // Step 6: The pool the per-frame sets come from.
         let pool_sizes = [
@@ -393,10 +394,10 @@ impl ShadowPass {
 
         Ok(Self {
             pipeline,
-            layout,
-            descriptor_layout,
+            pipeline_layout,
+            descriptor_set_layout,
             descriptor_pool,
-            sets: HashMap::new(),
+            descriptor_sets: HashMap::new(),
             shader_modules,
             binding_table,
             raygen_region,
@@ -421,7 +422,7 @@ impl ShadowPass {
         command_buffer: vk::CommandBuffer,
         dispatch: ShadowDispatch,
     ) -> Result<(), String> {
-        let set = self.set_for(
+        let descriptor_set = self.descriptor_set_for(
             raw,
             dispatch.slot,
             dispatch.surface,
@@ -448,25 +449,25 @@ impl ShadowPass {
             device.cmd_bind_descriptor_sets(
                 command_buffer,
                 vk::PipelineBindPoint::RAY_TRACING_KHR,
-                self.layout,
+                self.pipeline_layout,
                 0,
-                &[set],
+                &[descriptor_set],
                 &[],
             );
             device.cmd_push_constants(
                 command_buffer,
-                self.layout,
+                self.pipeline_layout,
                 vk::ShaderStageFlags::RAYGEN_KHR,
                 0,
                 push_bytes,
             );
-            let empty = vk::StridedDeviceAddressRegionKHR::default();
-            raw.ray_tracing_pipelines().cmd_trace_rays(
+            let empty_callable_region = vk::StridedDeviceAddressRegionKHR::default();
+            raw.ray_tracing_pipeline_functions().cmd_trace_rays(
                 command_buffer,
                 &self.raygen_region,
                 &self.miss_region,
                 &self.hit_region,
-                &empty,
+                &empty_callable_region,
                 push_constants.mask_width,
                 push_constants.mask_height,
                 1,
@@ -480,7 +481,7 @@ impl ShadowPass {
     ///
     /// A set is rewritten only for the frame slot that is being recorded, which
     /// no submitted frame is still reading.
-    fn set_for(
+    fn descriptor_set_for(
         &mut self,
         raw: &RawDevice,
         slot: usize,
@@ -488,13 +489,13 @@ impl ShadowPass {
         top_level: vk::AccelerationStructureKHR,
         mask: vk::Buffer,
     ) -> Result<vk::DescriptorSet, String> {
-        let set_key = (slot, surface);
-        let set = match self.sets.get(&set_key) {
-            Some(set) => *set,
+        let descriptor_set_key = (slot, surface);
+        let descriptor_set = match self.descriptor_sets.get(&descriptor_set_key) {
+            Some(descriptor_set) => *descriptor_set,
             None => {
-                let layouts = [self.descriptor_layout];
+                let layouts = [self.descriptor_set_layout];
                 // SAFETY: the pool and the layout were created by this pass.
-                let allocated = unsafe {
+                let allocated_descriptor_sets = unsafe {
                     raw.device().allocate_descriptor_sets(
                         &vk::DescriptorSetAllocateInfo::default()
                             .descriptor_pool(self.descriptor_pool)
@@ -502,17 +503,18 @@ impl ShadowPass {
                     )
                 }
                 .map_err(|error| format!("shadow descriptor set: {error}"))?;
-                let Some(set) = allocated.first().copied() else {
+                let Some(descriptor_set) = allocated_descriptor_sets.first().copied() else {
                     return Err("shadow descriptor set: the pool returned none".to_string());
                 };
-                self.sets.insert(set_key, set);
-                set
+                self.descriptor_sets
+                    .insert(descriptor_set_key, descriptor_set);
+                descriptor_set
             }
         };
         let mut acceleration_structure = vk::WriteDescriptorSetAccelerationStructureKHR::default()
             .acceleration_structures(std::slice::from_ref(&top_level));
         let structure_write = vk::WriteDescriptorSet::default()
-            .dst_set(set)
+            .dst_set(descriptor_set)
             .dst_binding(0)
             .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
             .descriptor_count(1)
@@ -522,7 +524,7 @@ impl ShadowPass {
             .offset(0)
             .range(vk::WHOLE_SIZE);
         let mask_write = vk::WriteDescriptorSet::default()
-            .dst_set(set)
+            .dst_set(descriptor_set)
             .dst_binding(1)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
@@ -533,7 +535,7 @@ impl ShadowPass {
             raw.device()
                 .update_descriptor_sets(&[structure_write, mask_write], &[]);
         }
-        Ok(set)
+        Ok(descriptor_set)
     }
 
     /// Destroys every raw object the pass owns.
@@ -545,11 +547,12 @@ impl ShadowPass {
         // SAFETY: forwarded from this function's contract.
         unsafe {
             raw.device().destroy_pipeline(self.pipeline, None);
-            raw.device().destroy_pipeline_layout(self.layout, None);
+            raw.device()
+                .destroy_pipeline_layout(self.pipeline_layout, None);
             raw.device()
                 .destroy_descriptor_pool(self.descriptor_pool, None);
             raw.device()
-                .destroy_descriptor_set_layout(self.descriptor_layout, None);
+                .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             for module in self.shader_modules.drain(..) {
                 raw.device().destroy_shader_module(module, None);
             }
@@ -621,26 +624,26 @@ impl ShaderStage {
 // Free Functions
 // =============================================================================
 
-/// Rounds `value_to_align` up to the next multiple of `alignment`.
+/// Rounds `unaligned_size` up to the next multiple of `alignment`.
 pub(super) fn align_up(
-    value_to_align: vk::DeviceSize,
+    unaligned_size: vk::DeviceSize,
     alignment: vk::DeviceSize,
 ) -> vk::DeviceSize {
     let clamped_alignment = alignment.max(1);
-    value_to_align.div_ceil(clamped_alignment) * clamped_alignment
+    unaligned_size.div_ceil(clamped_alignment) * clamped_alignment
 }
 
 /// The device's ray tracing pipeline properties: the handle size and the
 /// alignments the binding table follows.
-pub(super) fn ray_tracing_properties(
+pub(super) fn ray_tracing_pipeline_properties(
     raw: &RawDevice,
 ) -> vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'_> {
     let mut properties = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
-    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut properties);
+    let mut device_properties = vk::PhysicalDeviceProperties2::default().push_next(&mut properties);
     // SAFETY: the chain is built from live locals.
     unsafe {
         raw.instance()
-            .get_physical_device_properties2(raw.physical_device(), &mut properties2);
+            .get_physical_device_properties2(raw.physical_device(), &mut device_properties);
     }
     properties
 }
@@ -666,7 +669,7 @@ mod tests {
         let mut light_block = pill_renderer_api::LightBlock::new();
         light_block.add_ambient([0.1, 0.2, 0.3], 2.0);
         // No directional light yet: the traced key light is black.
-        let unlit_lights = RayTracingLights::from_block(&light_block);
+        let unlit_lights = RayTracingLights::from_light_block(&light_block);
         assert_eq!(unlit_lights.intensity, 0.0);
         assert_eq!(unlit_lights.colour, [0.0; 3]);
         assert_eq!(unlit_lights.ambient, [0.2, 0.4, 0.6]);
@@ -683,7 +686,7 @@ mod tests {
             colour: [0.0; 3],
             casts_shadows: 1.0,
         });
-        let lit_lights = RayTracingLights::from_block(&light_block);
+        let lit_lights = RayTracingLights::from_light_block(&light_block);
         assert_eq!(lit_lights.direction, [0.0, 1.0, 0.0]);
         assert_eq!(lit_lights.intensity, 3.0);
         assert_eq!(lit_lights.colour, [1.0, 0.9, 0.8]);

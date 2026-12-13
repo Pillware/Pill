@@ -146,13 +146,13 @@ impl RendererMaterial {
 
         // One line per material built, visible only when the `engine::rendering`
         // target logs at debug.
-        let defaulted_texture_names = shader
+        let defaulted_texture_slot_names = shader
             .texture_slots
             .keys()
             .filter(|slot_name| {
                 !textures
                     .iter()
-                    .any(|(bound_name, _)| bound_name == *slot_name)
+                    .any(|(bound_slot_name, _)| bound_slot_name == *slot_name)
             })
             .map(String::as_str)
             .collect::<Vec<_>>()
@@ -161,7 +161,7 @@ impl RendererMaterial {
             target: telemetry_target::RENDERING,
             material = name,
             shader = shader.name.as_str(),
-            defaulted_textures = %defaulted_texture_names,
+            defaulted_textures = %defaulted_texture_slot_names,
             "material created"
         );
 

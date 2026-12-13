@@ -18,7 +18,7 @@
 //! arrived by then.
 //!
 //! Neither a map that failed nor bytes that cannot be read may leave a caller
-//! waiting, so both cases report [`Readback::Failed`], and the caller answers
+//! waiting, so both cases report [`ReadbackOutcome::Failed`], and the caller answers
 //! its own request with nothing.
 //!
 //! The state lives behind an [`Arc`] because the map callback runs on the
@@ -43,12 +43,12 @@ const MAPPING_DONE: u8 = 1;
 const MAPPING_FAILED: u8 = 2;
 
 // =============================================================================
-// Readback
+// ReadbackOutcome
 // =============================================================================
 
 /// What one [`MapState::poll`] found.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Readback<T> {
+pub(crate) enum ReadbackOutcome<T> {
     /// The map has not finished yet. Poll again later.
     Pending,
     /// The map succeeded and the bytes were decoded.
@@ -98,8 +98,8 @@ impl MapState {
         // Step 2: Ask for the map. The callback stores what came of it.
         buffer
             .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let reported_code = if result.is_ok() {
+            .map_async(wgpu::MapMode::Read, move |map_result| {
+                let reported_code = if map_result.is_ok() {
                     MAPPING_DONE
                 } else {
                     MAPPING_FAILED
@@ -130,20 +130,24 @@ impl MapState {
     /// Polls the mapping without waiting.
     ///
     /// When the map is done, the bytes are handed to `read` once and the buffer
-    /// is unmapped. A map the device refused answers [`Readback::Failed`] and
+    /// is unmapped. A map the device refused answers [`ReadbackOutcome::Failed`] and
     /// the buffer is never read.
-    pub(crate) fn poll<T>(&self, buffer: &Buffer, read: impl FnOnce(&[u8]) -> T) -> Readback<T> {
+    pub(crate) fn poll<T>(
+        &self,
+        buffer: &Buffer,
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> ReadbackOutcome<T> {
         match self.outcome() {
-            MapOutcome::Pending => Readback::Pending,
-            MapOutcome::Failed => Readback::Failed,
-            MapOutcome::Mapped => read_mapped(buffer, read),
+            MapOutcome::Pending => ReadbackOutcome::Pending,
+            MapOutcome::Failed => ReadbackOutcome::Failed,
+            MapOutcome::Mapped => read_mapped_buffer(buffer, read),
         }
     }
 
     /// A state whose callback already reported `outcome`, for the tests that
     /// check each outcome without a device.
     #[cfg(test)]
-    pub(crate) fn at_outcome(outcome: MapOutcome) -> Self {
+    pub(crate) fn from_outcome(outcome: MapOutcome) -> Self {
         let outcome_code = match outcome {
             MapOutcome::Pending => MAPPING_PENDING,
             MapOutcome::Mapped => MAPPING_DONE,
@@ -183,17 +187,17 @@ impl MappedReadback {
 
     /// Polls the map without waiting, decoding through `read` once.
     ///
-    /// While no map is under way this answers [`Readback::Pending`], and keeps
+    /// While no map is under way this answers [`ReadbackOutcome::Pending`], and keeps
     /// answering it until [`Self::start`] asks for the next map.
-    pub(crate) fn poll<T>(&mut self, read: impl FnOnce(&[u8]) -> T) -> Readback<T> {
+    pub(crate) fn poll<T>(&mut self, read: impl FnOnce(&[u8]) -> T) -> ReadbackOutcome<T> {
         let Some(map_state) = self.map_state.as_ref() else {
-            return Readback::Pending;
+            return ReadbackOutcome::Pending;
         };
-        let readback = map_state.poll(&self.buffer, read);
-        if !matches!(readback, Readback::Pending) {
+        let readback_outcome = map_state.poll(&self.buffer, read);
+        if !matches!(readback_outcome, ReadbackOutcome::Pending) {
             self.map_state = None;
         }
-        readback
+        readback_outcome
     }
 }
 
@@ -205,17 +209,20 @@ impl MappedReadback {
 ///
 /// A read that fails still unmaps the buffer. Leaving it mapped would stop
 /// every later use of the buffer.
-pub(crate) fn read_mapped<T>(buffer: &Buffer, read: impl FnOnce(&[u8]) -> T) -> Readback<T> {
+pub(crate) fn read_mapped_buffer<T>(
+    buffer: &Buffer,
+    read: impl FnOnce(&[u8]) -> T,
+) -> ReadbackOutcome<T> {
     match buffer.slice(..).get_mapped_range() {
-        Ok(bytes) => {
-            let decoded = read(&bytes);
-            drop(bytes);
+        Ok(mapped_bytes) => {
+            let decoded = read(&mapped_bytes);
+            drop(mapped_bytes);
             buffer.unmap();
-            Readback::Done(decoded)
+            ReadbackOutcome::Done(decoded)
         }
         Err(_) => {
             buffer.unmap();
-            Readback::Failed
+            ReadbackOutcome::Failed
         }
     }
 }
@@ -230,7 +237,7 @@ mod tests {
 
     #[test]
     fn a_failed_map_is_finished_and_reports_failed() {
-        let map_state = MapState::at_outcome(MapOutcome::Failed);
+        let map_state = MapState::from_outcome(MapOutcome::Failed);
 
         assert!(
             map_state.finished(),
@@ -241,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_pending_map_is_not_finished() {
-        let map_state = MapState::at_outcome(MapOutcome::Pending);
+        let map_state = MapState::from_outcome(MapOutcome::Pending);
 
         assert!(!map_state.finished());
         assert_eq!(map_state.outcome(), MapOutcome::Pending);
@@ -249,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_mapped_map_is_finished_and_reports_mapped() {
-        let map_state = MapState::at_outcome(MapOutcome::Mapped);
+        let map_state = MapState::from_outcome(MapOutcome::Mapped);
 
         assert!(map_state.finished());
         assert_eq!(map_state.outcome(), MapOutcome::Mapped);

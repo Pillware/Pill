@@ -72,13 +72,13 @@ const WGSL_MISS: &str = include_str!("wgsl/spike_shadow_miss.wgsl");
 const WGSL_CLOSEST_HIT: &str = include_str!("wgsl/spike_shadow_closesthit.wgsl");
 
 /// The mask's width: the camera sees the triangle across most of it.
-const MASK_WIDTH: u32 = 8;
+const MASK_WIDTH_PIXELS: u32 = 8;
 /// The mask's height.
-const MASK_HEIGHT: u32 = 8;
+const MASK_HEIGHT_PIXELS: u32 = 8;
 
 /// The push block's size, which the pipeline layout declares and the shader
 /// reads as its immediate data.
-const IMMEDIATE_SIZE: u32 = 128;
+const IMMEDIATE_SIZE_BYTES: u32 = 128;
 
 /// The custom data the proof gives its one instance, so the hitting stage's
 /// built-in can be checked against a value the test chose.
@@ -103,8 +103,8 @@ const REFUSAL_TOKEN: &str = "RayTracingKHR";
 // =============================================================================
 
 /// The `u32` words of a cooked `.spv` file.
-fn spirv_words(bytes: &[u8]) -> Vec<u32> {
-    bytes
+fn to_spirv_words(spirv_bytes: &[u8]) -> Vec<u32> {
+    spirv_bytes
         .as_chunks::<4>()
         .0
         .iter()
@@ -116,20 +116,24 @@ fn spirv_words(bytes: &[u8]) -> Vec<u32> {
 ///
 /// The parse error is only readable through the compilation info, so a refusal
 /// comes back as its messages rather than as a bare "parsing error".
-fn refusal_of(device: &wgpu::Device, label: &str, bytes: &[u8]) -> Option<String> {
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = device.create_shader_module(ShaderModuleDescriptor {
-        label: Some(label),
-        source: ShaderSource::SpirV(Cow::Owned(spirv_words(bytes))),
+fn refusal_of_stage(
+    device: &wgpu::Device,
+    stage_label: &str,
+    spirv_bytes: &[u8],
+) -> Option<String> {
+    let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let shader_module = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some(stage_label),
+        source: ShaderSource::SpirV(Cow::Owned(to_spirv_words(spirv_bytes))),
     });
-    pollster::block_on(scope.pop())?;
-    let compilation_info = pollster::block_on(module.get_compilation_info());
-    let reasons: Vec<String> = compilation_info
+    pollster::block_on(error_scope.pop())?;
+    let compilation_info = pollster::block_on(shader_module.get_compilation_info());
+    let compilation_messages: Vec<String> = compilation_info
         .messages
         .iter()
         .map(|message| message.message.clone())
         .collect();
-    Some(reasons.join("; "))
+    Some(compilation_messages.join("; "))
 }
 
 // =============================================================================
@@ -159,14 +163,14 @@ fn safe_pipeline_refuses_the_cooked_stages() {
         ("miss", MISS_STAGE),
         ("closest hit", CLOSEST_HIT_STAGE),
     ];
-    for (name, bytes) in stages {
-        let Some(refusal) = refusal_of(&device, name, bytes) else {
-            panic!("wgpu accepted the {name} stage: the pass can move onto the safe API");
+    for (stage_label, spirv_bytes) in stages {
+        let Some(refusal) = refusal_of_stage(&device, stage_label, spirv_bytes) else {
+            panic!("wgpu accepted the {stage_label} stage: the pass can move onto the safe API");
         };
-        eprintln!("the {name} stage was refused: {refusal}");
+        eprintln!("the {stage_label} stage was refused: {refusal}");
         assert!(
             refusal.contains(REFUSAL_TOKEN),
-            "the {name} stage was refused for another reason: {refusal}"
+            "the {stage_label} stage was refused for another reason: {refusal}"
         );
     }
     eprintln!("all three cooked stages need {REFUSAL_TOKEN} support or a WGSL rewrite");
@@ -209,7 +213,7 @@ fn open_tracing_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     // needs. The limits are the adapter's own: wgpu's defaults leave the
     // acceleration structure counts at zero.
     let mut limits = adapter.limits();
-    limits.max_immediate_size = IMMEDIATE_SIZE;
+    limits.max_immediate_size = IMMEDIATE_SIZE_BYTES;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("ray tracing proof device"),
         required_features: PROOF_FEATURES,
@@ -241,8 +245,8 @@ fn push_block() -> ShadowPushConstants {
     ];
     ShadowPushConstants {
         inverse_view_projection,
-        mask_width: MASK_WIDTH,
-        mask_height: MASK_HEIGHT,
+        mask_width: MASK_WIDTH_PIXELS,
+        mask_height: MASK_HEIGHT_PIXELS,
         reserved: [0; 2],
         lights: RayTracingLights {
             direction: glam::Vec3::new(0.0, 1.0, 1.0).normalize().to_array(),
@@ -257,36 +261,36 @@ fn push_block() -> ShadowPushConstants {
 
 /// Creates a shader module from a WGSL stage, and panics with naga's message
 /// when it refuses it.
-fn wgsl_module(device: &wgpu::Device, label: &str, source: &str) -> ShaderModule {
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = device.create_shader_module(ShaderModuleDescriptor {
-        label: Some(label),
-        source: ShaderSource::Wgsl(Cow::Borrowed(source)),
+fn wgsl_module(device: &wgpu::Device, stage_label: &str, wgsl_source: &str) -> ShaderModule {
+    let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let shader_module = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some(stage_label),
+        source: ShaderSource::Wgsl(Cow::Borrowed(wgsl_source)),
     });
-    if pollster::block_on(scope.pop()).is_none() {
-        return module;
+    if pollster::block_on(error_scope.pop()).is_none() {
+        return shader_module;
     }
-    let compilation_info = pollster::block_on(module.get_compilation_info());
-    let reasons: Vec<String> = compilation_info
+    let compilation_info = pollster::block_on(shader_module.get_compilation_info());
+    let compilation_messages: Vec<String> = compilation_info
         .messages
         .iter()
         .map(|message| message.message.clone())
         .collect();
     panic!(
-        "wgpu refused the {label} stage: {}",
-        if reasons.is_empty() {
+        "wgpu refused the {stage_label} stage: {}",
+        if compilation_messages.is_empty() {
             "no compilation message".to_owned()
         } else {
-            reasons.join("; ")
+            compilation_messages.join("; ")
         }
     );
 }
 
 /// The stage a [`RayTracingPipelineDescriptor`] takes, naming the module's one
 /// entry point.
-fn stage<'a>(module: &'a ShaderModule, entry_point: &'a str) -> RayTracingStage<'a> {
+fn stage<'a>(shader_module: &'a ShaderModule, entry_point: &'a str) -> RayTracingStage<'a> {
     RayTracingStage {
-        module,
+        module: shader_module,
         entry_point: Some(entry_point),
         compilation_options: PipelineCompilationOptions::default(),
     }
@@ -330,7 +334,7 @@ fn safe_pipeline_traces_a_mask() {
         mapped_at_creation: false,
     });
     queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-    let geometry_size = BlasTriangleGeometrySizeDescriptor {
+    let geometry_size_descriptor = BlasTriangleGeometrySizeDescriptor {
         vertex_format: VertexFormat::Float32x3,
         vertex_count: vertices.len() as u32,
         index_format: Some(wgpu::IndexFormat::Uint32),
@@ -352,7 +356,7 @@ fn safe_pipeline_traces_a_mask() {
             update_mode: AccelerationStructureUpdateMode::Build,
         },
         BlasGeometrySizeDescriptors::Triangles {
-            descriptors: vec![geometry_size.clone()],
+            descriptors: vec![geometry_size_descriptor.clone()],
         },
     );
     let mut tlas = device.create_tlas(&CreateTlasDescriptor {
@@ -375,7 +379,7 @@ fn safe_pipeline_traces_a_mask() {
 
     // Step 2: The three buffers the dispatch writes, plus the staging buffers
     // they are read back through.
-    let pixel_count = MASK_WIDTH * MASK_HEIGHT;
+    let pixel_count = MASK_WIDTH_PIXELS * MASK_HEIGHT_PIXELS;
     let mask = device.create_buffer(&BufferDescriptor {
         label: Some("ray tracing proof mask"),
         size: u64::from(pixel_count) * 4,
@@ -400,7 +404,7 @@ fn safe_pipeline_traces_a_mask() {
         usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let custom_readback = device.create_buffer(&BufferDescriptor {
+    let custom_data_readback = device.create_buffer(&BufferDescriptor {
         label: Some("ray tracing proof custom data readback"),
         size: u64::from(pixel_count) * 4,
         usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
@@ -461,7 +465,7 @@ fn safe_pipeline_traces_a_mask() {
     let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: Some("ray tracing proof pipeline layout"),
         bind_group_layouts: &[Some(&bind_group_layout)],
-        immediate_size: IMMEDIATE_SIZE,
+        immediate_size: IMMEDIATE_SIZE_BYTES,
     });
 
     // Step 4: The pipeline, from the three WGSL stages.
@@ -484,10 +488,10 @@ fn safe_pipeline_traces_a_mask() {
     // Step 5: Build the structures, then dispatch and read the three buffers
     // back. The build goes in its own submission: a top level structure has to
     // be built before anything traces against it.
-    let push = push_block();
+    let push_constants = push_block();
     assert_eq!(
         std::mem::size_of::<ShadowPushConstants>(),
-        IMMEDIATE_SIZE as usize,
+        IMMEDIATE_SIZE_BYTES as usize,
         "the block the layout declares is the block the shader reads"
     );
     let mut build_encoder = device.create_command_encoder(&CommandEncoderDescriptor {
@@ -497,7 +501,7 @@ fn safe_pipeline_traces_a_mask() {
         &[BlasBuildEntry {
             blas: &blas,
             geometry: BlasGeometries::TriangleGeometries(vec![BlasTriangleGeometry {
-                size: &geometry_size,
+                size: &geometry_size_descriptor,
                 vertex_buffer: &vertex_buffer,
                 first_vertex: 0,
                 vertex_stride: std::mem::size_of::<[f32; 3]>() as u64,
@@ -542,27 +546,40 @@ fn safe_pipeline_traces_a_mask() {
         ],
     });
 
-    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+    let mut dispatch_encoder = device.create_command_encoder(&CommandEncoderDescriptor {
         label: Some("ray tracing proof encoder"),
     });
     {
-        let mut pass = encoder.begin_ray_tracing_pass(&RayTracingPassDescriptor {
-            label: Some("ray tracing proof dispatch"),
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.set_immediates(0, bytemuck::bytes_of(&push));
-        pass.trace_rays(MASK_WIDTH, MASK_HEIGHT, 1);
+        let mut ray_tracing_pass =
+            dispatch_encoder.begin_ray_tracing_pass(&RayTracingPassDescriptor {
+                label: Some("ray tracing proof dispatch"),
+            });
+        ray_tracing_pass.set_pipeline(&pipeline);
+        ray_tracing_pass.set_bind_group(0, &bind_group, &[]);
+        ray_tracing_pass.set_immediates(0, bytemuck::bytes_of(&push_constants));
+        ray_tracing_pass.trace_rays(MASK_WIDTH_PIXELS, MASK_HEIGHT_PIXELS, 1);
     }
-    let buffer_size = u64::from(pixel_count) * 4;
-    encoder.copy_buffer_to_buffer(&mask, 0, &mask_readback, 0, buffer_size);
-    encoder.copy_buffer_to_buffer(&seen_custom_data, 0, &custom_readback, 0, buffer_size);
-    encoder.copy_buffer_to_buffer(&seen_instance, 0, &instance_readback, 0, buffer_size);
-    queue.submit(std::iter::once(encoder.finish()));
+    let buffer_size_bytes = u64::from(pixel_count) * 4;
+    dispatch_encoder.copy_buffer_to_buffer(&mask, 0, &mask_readback, 0, buffer_size_bytes);
+    dispatch_encoder.copy_buffer_to_buffer(
+        &seen_custom_data,
+        0,
+        &custom_data_readback,
+        0,
+        buffer_size_bytes,
+    );
+    dispatch_encoder.copy_buffer_to_buffer(
+        &seen_instance,
+        0,
+        &instance_readback,
+        0,
+        buffer_size_bytes,
+    );
+    queue.submit(std::iter::once(dispatch_encoder.finish()));
 
     let visibility: Vec<f32> = read_back_f32(&device, &mask_readback, pixel_count);
-    let custom_data: Vec<u32> = read_back_u32(&device, &custom_readback, pixel_count);
-    let instances: Vec<u32> = read_back_u32(&device, &instance_readback, pixel_count);
+    let custom_data: Vec<u32> = read_back_u32(&device, &custom_data_readback, pixel_count);
+    let instance_indices: Vec<u32> = read_back_u32(&device, &instance_readback, pixel_count);
 
     if let Some(error) = pollster::block_on(error_scope.pop()) {
         panic!("wgpu reported a validation error during the proof: {error}");
@@ -573,23 +590,26 @@ fn safe_pipeline_traces_a_mask() {
     // and the miss path all run, but no ray reaches the triangles in either
     // structure. The test asserts that state, so a wgpu release that starts
     // reporting hits turns it red and tells the port it can go ahead.
-    let blocked = visibility.iter().filter(|value| **value < 0.5).count();
-    let missed = visibility
+    let blocked_pixel_count = visibility
         .iter()
-        .filter(|value| (**value - MISS_VALUE).abs() < f32::EPSILON)
+        .filter(|pixel_visibility| **pixel_visibility < 0.5)
+        .count();
+    let missed_pixel_count = visibility
+        .iter()
+        .filter(|pixel_visibility| (**pixel_visibility - MISS_VALUE).abs() < f32::EPSILON)
         .count();
     eprintln!(
-        "the WGSL pipeline dispatched {} rays: {missed} wrote the miss value and {blocked} were \
-         blocked",
+        "the WGSL pipeline dispatched {} rays: {missed_pixel_count} wrote the miss value and \
+         {blocked_pixel_count} were blocked",
         visibility.len()
     );
     assert_eq!(
-        missed,
+        missed_pixel_count,
         visibility.len(),
         "every ray reached the miss stage, so the dispatch and its table work: {visibility:?}"
     );
     assert_eq!(
-        blocked, 0,
+        blocked_pixel_count, 0,
         "a ray was blocked, so wgpu now hits the geometry and the port can go ahead: {visibility:?}"
     );
 
@@ -600,12 +620,12 @@ fn safe_pipeline_traces_a_mask() {
     eprintln!(
         "the hitting stage never ran: custom_data stayed {:?}, instance stayed {:?}",
         custom_data.first(),
-        instances.first()
+        instance_indices.first()
     );
 }
 
 /// Reads a buffer of `f32` values back and returns them.
-fn read_back_f32(device: &wgpu::Device, buffer: &wgpu::Buffer, count: u32) -> Vec<f32> {
+fn read_back_f32(device: &wgpu::Device, buffer: &wgpu::Buffer, element_count: u32) -> Vec<f32> {
     let slice = buffer.slice(..);
     slice.map_async(MapMode::Read, |_| {});
     device
@@ -614,17 +634,18 @@ fn read_back_f32(device: &wgpu::Device, buffer: &wgpu::Buffer, count: u32) -> Ve
             timeout: None,
         })
         .expect("the queue reaches idle");
-    let values: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range().expect("mapped"))
-        .iter()
-        .copied()
-        .take(count as usize)
-        .collect();
+    let buffer_contents: Vec<f32> =
+        bytemuck::cast_slice(&slice.get_mapped_range().expect("mapped"))
+            .iter()
+            .copied()
+            .take(element_count as usize)
+            .collect();
     buffer.unmap();
-    values
+    buffer_contents
 }
 
 /// Reads a buffer of `u32` values back and returns them.
-fn read_back_u32(device: &wgpu::Device, buffer: &wgpu::Buffer, count: u32) -> Vec<u32> {
+fn read_back_u32(device: &wgpu::Device, buffer: &wgpu::Buffer, element_count: u32) -> Vec<u32> {
     let slice = buffer.slice(..);
     slice.map_async(MapMode::Read, |_| {});
     device
@@ -633,11 +654,12 @@ fn read_back_u32(device: &wgpu::Device, buffer: &wgpu::Buffer, count: u32) -> Ve
             timeout: None,
         })
         .expect("the queue reaches idle");
-    let values: Vec<u32> = bytemuck::cast_slice(&slice.get_mapped_range().expect("mapped"))
-        .iter()
-        .copied()
-        .take(count as usize)
-        .collect();
+    let buffer_contents: Vec<u32> =
+        bytemuck::cast_slice(&slice.get_mapped_range().expect("mapped"))
+            .iter()
+            .copied()
+            .take(element_count as usize)
+            .collect();
     buffer.unmap();
-    values
+    buffer_contents
 }

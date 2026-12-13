@@ -35,10 +35,10 @@ pub(crate) struct RawDevice {
     /// The device itself: allocation, buffer creation and destruction.
     device: ash::Device,
     /// The acceleration-structure functions, which no wgpu API exposes.
-    acceleration_structures: ash::khr::acceleration_structure::Device,
+    acceleration_structure_functions: ash::khr::acceleration_structure::Device,
     /// The ray tracing pipeline functions: creating pipelines, reading the
     /// shader group handles and tracing rays.
-    ray_tracing_pipelines: ash::khr::ray_tracing_pipeline::Device,
+    ray_tracing_pipeline_functions: ash::khr::ray_tracing_pipeline::Device,
     /// The memory types and heaps, read once for every allocation.
     memory_properties: vk::PhysicalDeviceMemoryProperties,
 }
@@ -53,10 +53,13 @@ impl RawDevice {
     /// every raw object made from them has to be destroyed before the wgpu
     /// device is. The renderer keeps this value in its own state, whose field
     /// order destroys it first.
-    pub(crate) unsafe fn new(device: &wgpu::Device, instance: &wgpu::Instance) -> Option<Self> {
+    pub(crate) unsafe fn new(
+        wgpu_device: &wgpu::Device,
+        wgpu_instance: &wgpu::Instance,
+    ) -> Option<Self> {
         let (raw_device, physical_device) = {
             // SAFETY: forwarded from this function's contract.
-            let hal_device_guard = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+            let hal_device_guard = unsafe { wgpu_device.as_hal::<wgpu::hal::api::Vulkan>() }?;
             (
                 hal_device_guard.raw_device().clone(),
                 hal_device_guard.raw_physical_device(),
@@ -64,15 +67,15 @@ impl RawDevice {
         };
         let raw_instance = {
             // SAFETY: forwarded from this function's contract.
-            let hal_instance = unsafe { instance.as_hal::<wgpu::hal::api::Vulkan>() }?;
+            let hal_instance = unsafe { wgpu_instance.as_hal::<wgpu::hal::api::Vulkan>() }?;
             hal_instance.shared_instance().raw_instance().clone()
         };
         // SAFETY: the device belongs to the instance, and both outlive it.
-        let acceleration_structures =
+        let acceleration_structure_functions =
             ash::khr::acceleration_structure::Device::new(&raw_instance, &raw_device);
         // SAFETY: the table keeps the raw device handle and the functions
         // resolved through the instance, so both have to outlive it.
-        let ray_tracing_pipelines =
+        let ray_tracing_pipeline_functions =
             ash::khr::ray_tracing_pipeline::Device::new(&raw_instance, &raw_device);
         // SAFETY: the physical device belongs to the instance.
         let memory_properties =
@@ -81,8 +84,8 @@ impl RawDevice {
             instance: raw_instance,
             physical_device,
             device: raw_device,
-            acceleration_structures,
-            ray_tracing_pipelines,
+            acceleration_structure_functions,
+            ray_tracing_pipeline_functions,
             memory_properties,
         })
     }
@@ -104,12 +107,12 @@ impl RawDevice {
 
     /// The acceleration-structure functions.
     pub(crate) fn structures(&self) -> &ash::khr::acceleration_structure::Device {
-        &self.acceleration_structures
+        &self.acceleration_structure_functions
     }
 
     /// The ray tracing pipeline functions.
-    pub(crate) fn ray_tracing_pipelines(&self) -> &ash::khr::ray_tracing_pipeline::Device {
-        &self.ray_tracing_pipelines
+    pub(crate) fn ray_tracing_pipeline_functions(&self) -> &ash::khr::ray_tracing_pipeline::Device {
+        &self.ray_tracing_pipeline_functions
     }
 
     /// The memory types and heaps every allocation is placed in.

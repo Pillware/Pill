@@ -42,10 +42,10 @@ pub use pill_rendering_shaders::pipelines::{
 /// than that, it reallocates the buffer in whole steps of this size, so a frame
 /// only slightly larger than the old buffer still fits. The value sets the
 /// buffer size, not a limit on how many instances a frame may draw.
-pub const INSTANCE_BATCH_SIZE: usize = 10000;
+pub const INSTANCE_BUFFER_GROWTH_STEP: usize = 10000;
 
 /// Initial capacity for a staging vector of instances, sized like
-/// [`INSTANCE_BATCH_SIZE`].
+/// [`INSTANCE_BUFFER_GROWTH_STEP`].
 pub const INITIAL_INSTANCE_VECTOR_CAPACITY: usize = 10000;
 
 /// Bind group the engine's per-frame parameters go in. A shader that reads them

@@ -50,13 +50,13 @@ use crate::stream_buffer::StreamBuffer;
 /// The whole pipeline in one WGSL source. The vertex stage turns physical
 /// pixels into clip space, and the fragment stage returns linear light that an
 /// sRGB target encodes.
-const UI_SHADER: &str = r#"
-struct Globals {
+const UI_SHADER_SOURCE: &str = r#"
+struct ViewportUniforms {
     // Physical target size in .xy; .zw unused.
     viewport: vec4<f32>,
 };
 
-@group(0) @binding(0) var<uniform> globals: Globals;
+@group(0) @binding(0) var<uniform> viewport_uniforms: ViewportUniforms;
 @group(1) @binding(0) var ui_texture: texture_2d<f32>;
 @group(1) @binding(1) var ui_sampler: sampler;
 
@@ -74,16 +74,16 @@ struct VertexOut {
 
 // The sRGB to linear-light transfer function, per channel.
 fn srgb_to_linear(color: vec3<f32>) -> vec3<f32> {
-    let low = color / 12.92;
-    let high = pow((color + 0.055) / 1.055, vec3<f32>(2.4));
-    return select(low, high, color > vec3<f32>(0.04045));
+    let linear_below_threshold = color / 12.92;
+    let linear_above_threshold = pow((color + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(linear_below_threshold, linear_above_threshold, color > vec3<f32>(0.04045));
 }
 
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
-    let normalized = in.position / globals.viewport.xy;
+    let normalized_position = in.position / viewport_uniforms.viewport.xy;
     var out: VertexOut;
-    out.position = vec4<f32>(normalized.x * 2.0 - 1.0, 1.0 - normalized.y * 2.0, 0.0, 1.0);
+    out.position = vec4<f32>(normalized_position.x * 2.0 - 1.0, 1.0 - normalized_position.y * 2.0, 0.0, 1.0);
     out.uv = in.uv;
     out.color = in.color;
     return out;
@@ -94,8 +94,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // The sampled texel is linear already (the texture decodes sRGB); the
     // vertex colour is decoded here, and the sRGB target encodes the result.
     let texel = textureSample(ui_texture, ui_sampler, in.uv);
-    let linear = srgb_to_linear(in.color.rgb) * texel.rgb;
-    return vec4<f32>(linear, in.color.a * texel.a);
+    let linear_color = srgb_to_linear(in.color.rgb) * texel.rgb;
+    return vec4<f32>(linear_color, in.color.a * texel.a);
 }
 "#;
 
@@ -118,7 +118,7 @@ impl GpuVertex {
     /// Returns `vertex` with its logical position multiplied by `scale_factor`
     /// to give physical pixels. Lists drawn at different scale factors can then
     /// share one buffer and one pass.
-    fn scaled(vertex: &UiVertex, scale_factor: f32) -> GpuVertex {
+    fn from_ui_vertex(vertex: &UiVertex, scale_factor: f32) -> GpuVertex {
         GpuVertex {
             position: [
                 vertex.position.x * scale_factor,
@@ -152,9 +152,9 @@ const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
 /// texture changes once per frame ([`Self::apply_texture_set`]) and then calls
 /// [`Self::render`] once per surface.
 pub struct UiRenderer {
-    pipeline: wgpu::RenderPipeline,
-    globals_buffer: wgpu::Buffer,
-    globals_bind_group: wgpu::BindGroup,
+    render_pipeline: wgpu::RenderPipeline,
+    viewport_buffer: wgpu::Buffer,
+    viewport_bind_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
     /// The sampler used for textures that ask for [`UiTextureFilter::Linear`].
     linear_sampler: wgpu::Sampler,
@@ -185,8 +185,8 @@ impl UiRenderer {
     /// surface format's sRGB variant. The shader writes linear light and relies
     /// on the target to encode it.
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> UiRenderer {
-        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pill_ui_frame globals layout"),
+        let viewport_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pill_ui_frame viewport layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX,
@@ -220,18 +220,18 @@ impl UiRenderer {
             ],
         });
 
-        let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pill_ui_frame globals"),
+        let viewport_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pill_ui_frame viewport"),
             size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pill_ui_frame globals bind group"),
-            layout: &globals_layout,
+        let viewport_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pill_ui_frame viewport bind group"),
+            layout: &viewport_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: globals_buffer.as_entire_binding(),
+                resource: viewport_buffer.as_entire_binding(),
             }],
         });
 
@@ -256,20 +256,20 @@ impl UiRenderer {
             ..Default::default()
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pill_ui_frame shader"),
-            source: wgpu::ShaderSource::Wgsl(UI_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(UI_SHADER_SOURCE.into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pill_ui_frame pipeline layout"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout)],
+            bind_group_layouts: &[Some(&viewport_layout), Some(&texture_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pill_ui_frame pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &shader_module,
                 entry_point: Some("vs_main"),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
@@ -286,7 +286,7 @@ impl UiRenderer {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &shader_module,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
@@ -311,9 +311,9 @@ impl UiRenderer {
         });
 
         UiRenderer {
-            pipeline,
-            globals_buffer,
-            globals_bind_group,
+            render_pipeline,
+            viewport_buffer,
+            viewport_bind_group,
             texture_layout,
             linear_sampler,
             nearest_sampler,
@@ -365,14 +365,14 @@ impl UiRenderer {
             UiTextureFilter::Nearest => &self.nearest_sampler,
             UiTextureFilter::Linear => &self.linear_sampler,
         };
-        let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let texture_view = gpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pill_ui_frame texture bind group"),
             layout: &self.texture_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
+                    resource: wgpu::BindingResource::TextureView(&texture_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -391,7 +391,7 @@ impl UiRenderer {
         );
     }
 
-    /// Draws `lists` into `target`, in order, on top of what the target
+    /// Draws `draw_lists` into `target`, in order, on top of what the target
     /// already holds.
     ///
     /// `target_size` is the target's size in physical pixels. Each list comes
@@ -403,18 +403,18 @@ impl UiRenderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        command_encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         target_size: (u32, u32),
-        lists: &[(&DrawList, f32)],
+        draw_lists: &[(&DrawList, f32)],
     ) {
-        if lists.iter().all(|(list, _)| list.is_empty()) {
+        if draw_lists.iter().all(|(list, _)| list.is_empty()) {
             return;
         }
 
         // Step 1: Write the target size the vertex stage divides by.
         queue.write_buffer(
-            &self.globals_buffer,
+            &self.viewport_buffer,
             0,
             bytemuck::cast_slice(&[target_size.0 as f32, target_size.1 as f32, 0.0, 0.0]),
         );
@@ -427,13 +427,13 @@ impl UiRenderer {
         surface_vertices.clear();
         let mut surface_indices = std::mem::take(&mut self.scratch_indices);
         surface_indices.clear();
-        let mut list_starts = Vec::with_capacity(lists.len());
-        for (list, scale_factor) in lists {
-            list_starts.push((surface_vertices.len() as i32, surface_indices.len() as u32));
+        let mut list_start_offsets = Vec::with_capacity(draw_lists.len());
+        for (list, scale_factor) in draw_lists {
+            list_start_offsets.push((surface_vertices.len() as i32, surface_indices.len() as u32));
             surface_vertices.extend(
                 list.vertices
                     .iter()
-                    .map(|vertex| GpuVertex::scaled(vertex, *scale_factor)),
+                    .map(|vertex| GpuVertex::from_ui_vertex(vertex, *scale_factor)),
             );
             surface_indices.extend_from_slice(&list.indices);
         }
@@ -453,7 +453,7 @@ impl UiRenderer {
 
         // Step 3: Record one pass that draws every list of the surface, with the
         // clip that is in force at each draw.
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut render_pass = command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pill_ui_frame"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
@@ -469,12 +469,14 @@ impl UiRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.globals_bind_group, &[]);
-        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-        pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        render_pass.set_pipeline(&self.render_pipeline);
+        render_pass.set_bind_group(0, &self.viewport_bind_group, &[]);
+        render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+        render_pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
 
-        for ((list, scale_factor), (base_vertex, index_offset)) in lists.iter().zip(list_starts) {
+        for ((list, scale_factor), (base_vertex, index_offset)) in
+            draw_lists.iter().zip(list_start_offsets)
+        {
             // A list's clips nest. The innermost one is the scissor in force, and
             // the clip stack gives the previous one back on every pop.
             let full_clip = Rect::new(
@@ -512,10 +514,11 @@ impl UiRenderer {
                         else {
                             continue;
                         };
-                        pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
-                        pass.set_bind_group(1, &held_texture.bind_group, &[]);
+                        render_pass
+                            .set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                        render_pass.set_bind_group(1, &held_texture.bind_group, &[]);
                         let first = index_offset + first_index;
-                        pass.draw_indexed(first..first + index_count, base_vertex, 0..1);
+                        render_pass.draw_indexed(first..first + index_count, base_vertex, 0..1);
                     }
                 }
             }
@@ -600,18 +603,18 @@ fn create_srgb_texture(
 /// Returns `None` when nothing would be drawn, because the clip is empty or
 /// lies entirely outside the target.
 fn physical_scissor(clip: &Rect, scale_factor: f32, target_size: (u32, u32)) -> Option<[u32; 4]> {
-    let min_x = (clip.min.x * scale_factor).floor().max(0.0);
-    let min_y = (clip.min.y * scale_factor).floor().max(0.0);
-    let max_x = (clip.max.x * scale_factor).ceil().min(target_size.0 as f32);
-    let max_y = (clip.max.y * scale_factor).ceil().min(target_size.1 as f32);
-    if max_x <= min_x || max_y <= min_y {
+    let left_pixels = (clip.min.x * scale_factor).floor().max(0.0);
+    let top_pixels = (clip.min.y * scale_factor).floor().max(0.0);
+    let right_pixels = (clip.max.x * scale_factor).ceil().min(target_size.0 as f32);
+    let bottom_pixels = (clip.max.y * scale_factor).ceil().min(target_size.1 as f32);
+    if right_pixels <= left_pixels || bottom_pixels <= top_pixels {
         return None;
     }
     Some([
-        min_x as u32,
-        min_y as u32,
-        (max_x - min_x) as u32,
-        (max_y - min_y) as u32,
+        left_pixels as u32,
+        top_pixels as u32,
+        (right_pixels - left_pixels) as u32,
+        (bottom_pixels - top_pixels) as u32,
     ])
 }
 
@@ -641,9 +644,9 @@ mod tests {
         );
 
         // The clip runs off the top-left and past the bottom-right.
-        let outside = Rect::new(Vector2f::new(-10.0, -10.0), Vector2f::new(500.0, 500.0));
+        let oversize_clip = Rect::new(Vector2f::new(-10.0, -10.0), Vector2f::new(500.0, 500.0));
         assert_eq!(
-            physical_scissor(&outside, 1.0, target_size),
+            physical_scissor(&oversize_clip, 1.0, target_size),
             Some([0, 0, 100, 80])
         );
     }
@@ -651,13 +654,13 @@ mod tests {
     #[test]
     fn physical_scissor_is_none_for_empty_or_outside_clips() {
         let target_size = (100u32, 80u32);
-        let empty = Rect::from_min_size(Vector2f::ZERO, Vector2f::ZERO);
-        assert_eq!(physical_scissor(&empty, 1.0, target_size), None);
-        let outside = Rect::new(Vector2f::new(200.0, 200.0), Vector2f::new(300.0, 300.0));
-        assert_eq!(physical_scissor(&outside, 1.0, target_size), None);
-        let zero_width = Rect::new(Vector2f::new(10.0, 10.0), Vector2f::new(10.0, 20.0));
+        let empty_clip = Rect::from_min_size(Vector2f::ZERO, Vector2f::ZERO);
+        assert_eq!(physical_scissor(&empty_clip, 1.0, target_size), None);
+        let outside_clip = Rect::new(Vector2f::new(200.0, 200.0), Vector2f::new(300.0, 300.0));
+        assert_eq!(physical_scissor(&outside_clip, 1.0, target_size), None);
+        let zero_width_clip = Rect::new(Vector2f::new(10.0, 10.0), Vector2f::new(10.0, 20.0));
         assert_eq!(
-            physical_scissor(&zero_width, 1.0, target_size),
+            physical_scissor(&zero_width_clip, 1.0, target_size),
             None,
             "a clip with no area draws nothing"
         );
@@ -671,7 +674,7 @@ mod tests {
             uv: Vector2f::new(0.25, 0.75),
             color: Color::rgba(0.1, 0.2, 0.3, 0.4),
         };
-        let gpu_vertex = GpuVertex::scaled(&vertex, 2.0);
+        let gpu_vertex = GpuVertex::from_ui_vertex(&vertex, 2.0);
         assert_eq!(
             gpu_vertex.position,
             [2.0, 4.0],

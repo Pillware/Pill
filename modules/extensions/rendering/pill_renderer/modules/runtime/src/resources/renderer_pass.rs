@@ -43,7 +43,7 @@ use pill_renderer_api::DEPTH_INPUT;
 // Current crate
 use crate::{
     assets::Shader,
-    error::{capturing_validation, ErrorContext, RendererError, Result},
+    error::{try_run_gpu_work_capturing_errors, ErrorContext, RendererError, Result},
     frame::{CullMode, PassKind, ResolvedPass},
     resources::{
         check_slot_shape, shader_bindings::shader_bind_groups, RendererMesh,
@@ -86,7 +86,7 @@ impl RendererPass {
     /// the pass writes, in the order the shader declares them.
     /// `offscreen_targets` holds the texture created for each offscreen target
     /// name in the chain, and `depth_texture` is the renderer's own depth
-    /// buffer. `defined_targets` names the targets the passes before this one
+    /// buffer. `declared_target_names` names the targets the passes before this one
     /// declared, which are the only ones this pass may read.
     ///
     /// # Errors
@@ -110,7 +110,7 @@ impl RendererPass {
         offscreen_targets: &HashMap<String, RendererTexture>,
         depth_texture: &RendererTexture,
         textures: &[(String, RendererTextureHandle)],
-        defined_targets: &HashSet<String>,
+        declared_target_names: &HashSet<String>,
     ) -> Result<Self> {
         // Step 1: Create the shader modules and the pipeline layout.
         let vertex_shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -127,18 +127,19 @@ impl RendererPass {
         // its parameters at group 2 and its texture inputs at group 3, so a
         // missing group is padded with an empty layout here. That way a shader
         // never has to declare slots it does not use.
-        let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pass_empty_bind_group_layout"),
-            entries: &[],
-        });
+        let empty_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("pass_empty_bind_group_layout"),
+                entries: &[],
+            });
         let parameters_bind_group_layout = renderer_shader
             .parameters_bind_group_layout
             .as_ref()
-            .unwrap_or(&empty_layout);
+            .unwrap_or(&empty_bind_group_layout);
         let textures_bind_group_layout = renderer_shader
             .textures_bind_group_layout
             .as_ref()
-            .unwrap_or(&empty_layout);
+            .unwrap_or(&empty_bind_group_layout);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(&format!("{}_pipeline_layout", resolved_pass.name)),
@@ -162,8 +163,8 @@ impl RendererPass {
         // a fullscreen triangle, which takes its corners from `SV_VertexID`.
         let vertex_layouts: Vec<wgpu::VertexBufferLayout> = match resolved_pass.settings.kind {
             PassKind::Geometry => vec![
-                RendererMesh::data_layout_descriptor(),
-                Instance::data_layout_descriptor(),
+                RendererMesh::vertex_buffer_layout(),
+                Instance::vertex_buffer_layout(),
             ],
             PassKind::Fullscreen | PassKind::Skybox => Vec::new(),
         };
@@ -228,7 +229,7 @@ impl RendererPass {
         // uncaptured-error handler. When the driver refuses a pipeline - a
         // shader whose entry points do not match the pass's kind, for example -
         // the error becomes this pass's reason for not being drawn.
-        let pipeline = capturing_validation(device, || {
+        let pipeline = try_run_gpu_work_capturing_errors(device, || {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(&format!("{}_pipeline", resolved_pass.name)),
                 layout: Some(&pipeline_layout),
@@ -279,31 +280,31 @@ impl RendererPass {
             &resolved_pass.parameters,
             textures,
             |slot_name, slot| {
-                let Some(target) = resolved_pass.inputs.get(slot_name) else {
+                let Some(target_name) = resolved_pass.inputs.get(slot_name) else {
                     return Ok(None);
                 };
                 // Depth is not an offscreen colour target, but a pass names it
                 // the same way: as something an earlier pass left behind. It is
                 // read through the depth buffer's own sampler, which is a plain
                 // read sampler, not a comparison one.
-                if target == DEPTH_INPUT {
+                if target_name == DEPTH_INPUT {
                     return Ok(Some((&depth_texture.texture_view, &depth_texture.sampler)));
                 }
                 // The target map holds every offscreen target the chain
                 // declares, so it cannot tell an earlier pass's output from
-                // this pass's own or a later pass's. `defined_targets` holds
+                // this pass's own or a later pass's. `declared_target_names` holds
                 // only what the passes before this one wrote, and a target
                 // outside it has not been drawn into yet.
-                if !defined_targets.contains(target.as_str()) {
+                if !declared_target_names.contains(target_name.as_str()) {
                     return Err(RendererError::Other {
                         detail: format!(
-                            "pass {} reads `{target}`, which no earlier pass writes",
+                            "pass {} reads `{target_name}`, which no earlier pass writes",
                             resolved_pass.name
                         ),
                     });
                 }
-                let texture = offscreen_targets.get(target).context(format!(
-                    "pass {} reads `{target}`, which no earlier pass writes",
+                let texture = offscreen_targets.get(target_name).context(format!(
+                    "pass {} reads `{target_name}`, which no earlier pass writes",
                     resolved_pass.name
                 ))?;
                 check_slot_shape(
@@ -330,7 +331,7 @@ impl RendererPass {
                 );
             }
         }
-        for (slot_name, _key) in textures {
+        for (slot_name, _texture_handle) in textures {
             if !renderer_shader.texture_slots.contains_key(slot_name) {
                 warn!(
                     target: telemetry_target::RENDERING,

@@ -7,11 +7,11 @@
 //! - Log the GPU errors that no error scope captured
 //!   ([`report_uncaptured_errors`]), instead of letting wgpu panic on them.
 //! - Latch a lost device ([`latch_device_loss`]) and pass it to the frame path
-//!   ([`device_loss`]). A driver reset then ends the run with a reason, instead
+//!   ([`device_loss_message`]). A driver reset then ends the run with a reason, instead
 //!   of leaving a window that never updates again.
 //! - Capture the errors a block of GPU work provoked. While the renderer is
 //!   built the capture is awaited ([`captured`]). In a native development build
-//!   a capture can also be blocked on during a frame (`capturing_validation`).
+//!   a capture can also be blocked on during a frame (`try_run_gpu_work_capturing_errors`).
 //!
 //! # Design
 //!
@@ -43,7 +43,7 @@ pub use pill_renderer_api::error::{ErrorContext, RendererError, Result};
 /// on a driver thread and the renderer that has to act on it is the one this
 /// image built. A reload makes a fresh image with a fresh static, which is
 /// right: the replacement renderer creates its own device.
-static DEVICE_LOSS_REPORT: Mutex<Option<String>> = Mutex::new(None);
+static DEVICE_LOSS_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
 
 // =============================================================================
 // Types
@@ -54,7 +54,7 @@ static DEVICE_LOSS_REPORT: Mutex<Option<String>> = Mutex::new(None);
 /// wgpu sorts errors into three classes. Each field holds the error for its
 /// class, and stays `None` when no error of that class was reported.
 #[derive(Debug, Default)]
-pub(crate) struct CapturedErrors {
+pub(crate) struct CapturedGpuErrors {
     /// An error wgpu raised while validating a call.
     pub(crate) validation: Option<wgpu::Error>,
     /// The device ran out of memory.
@@ -86,8 +86,8 @@ pub(crate) fn report_uncaptured_errors(device: &wgpu::Device) {
 ///
 /// A lock poisoned by an earlier panic is still used: it holds the last value
 /// written, and that is all a reader needs.
-fn latched_device_loss() -> MutexGuard<'static, Option<String>> {
-    DEVICE_LOSS_REPORT
+fn lock_device_loss_message() -> MutexGuard<'static, Option<String>> {
+    DEVICE_LOSS_MESSAGE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
@@ -98,16 +98,16 @@ fn latched_device_loss() -> MutexGuard<'static, Option<String>> {
 /// polls all return success, and no error is raised, so the frame path cannot
 /// see that the picture stopped moving. The callback wgpu fires for the loss is
 /// the only witness, and it runs on a driver thread. This function stores its
-/// message for [`device_loss`], which the next frame reads.
+/// message for [`device_loss_message`], which the next frame reads.
 ///
 /// Call it beside [`report_uncaptured_errors`] when the device is created. It
 /// also clears a loss that an earlier device of this image recorded.
 pub(crate) fn latch_device_loss(device: &wgpu::Device) {
     // Step 1: Clear any loss an earlier device of this image recorded.
-    *latched_device_loss() = None;
+    *lock_device_loss_message() = None;
     device.set_device_lost_callback(|reason, message| {
         // Step 2: Log the loss and store the message for the frame path.
-        let detail = if message.is_empty() {
+        let device_loss_message = if message.is_empty() {
             format!("the GPU device was lost ({reason:?})")
         } else {
             format!("the GPU device was lost ({reason:?}): {message}")
@@ -118,14 +118,14 @@ pub(crate) fn latch_device_loss(device: &wgpu::Device) {
             error = message.as_str(),
             "GPU device lost; nothing is drawn until the renderer is rebuilt"
         );
-        *latched_device_loss() = Some(detail);
+        *lock_device_loss_message() = Some(device_loss_message);
     });
 }
 
 /// Returns the reason to stop drawing when the device has been lost, or `None`
 /// while it works.
-pub(crate) fn device_loss() -> Option<String> {
-    latched_device_loss().clone()
+pub(crate) fn device_loss_message() -> Option<String> {
+    lock_device_loss_message().clone()
 }
 
 /// Runs `gpu_work` with wgpu's errors captured, and waits for wgpu's answers.
@@ -133,27 +133,27 @@ pub(crate) fn device_loss() -> Option<String> {
 /// Use this for work done while the renderer is built. That work already runs
 /// asynchronously, so both the browser and native builds can wait for the error
 /// scopes.
-pub(crate) async fn captured<T>(
+pub(crate) async fn capture_gpu_work_errors<T>(
     device: &wgpu::Device,
     gpu_work: impl FnOnce() -> T,
-) -> (T, CapturedErrors) {
+) -> (T, CapturedGpuErrors) {
     // Step 1: Push one error scope for each class wgpu reports.
     let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let out_of_memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let block_value = gpu_work();
+    let gpu_work_value = gpu_work();
 
     // Step 2: Pop the scopes. They form a stack, so the scope pushed last is
     // the one popped first.
     let internal = internal_scope.pop().await;
     let out_of_memory = out_of_memory_scope.pop().await;
     let validation = validation_scope.pop().await;
-    let captured_errors = CapturedErrors {
+    let captured_errors = CapturedGpuErrors {
         validation,
         out_of_memory,
         internal,
     };
-    (block_value, captured_errors)
+    (gpu_work_value, captured_errors)
 }
 
 /// Runs `gpu_work` with wgpu's errors captured, and blocks until wgpu answers.
@@ -162,11 +162,11 @@ pub(crate) async fn captured<T>(
 /// block on an error scope, and only development has to survive a refused
 /// shader edit.
 #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
-pub(crate) fn captured_now<T>(
+pub(crate) fn capture_gpu_work_errors_now<T>(
     device: &wgpu::Device,
     gpu_work: impl FnOnce() -> T,
-) -> (T, CapturedErrors) {
-    pill_core::platform::futures::block_on(captured(device, gpu_work))
+) -> (T, CapturedGpuErrors) {
+    pill_core::platform::futures::block_on(capture_gpu_work_errors(device, gpu_work))
 }
 
 /// Runs `gpu_work` without capturing.
@@ -174,11 +174,11 @@ pub(crate) fn captured_now<T>(
 /// An error it provokes reaches the handler [`report_uncaptured_errors`]
 /// installed, which logs it.
 #[cfg(any(not(debug_assertions), target_arch = "wasm32"))]
-pub(crate) fn captured_now<T>(
+pub(crate) fn capture_gpu_work_errors_now<T>(
     _device: &wgpu::Device,
     gpu_work: impl FnOnce() -> T,
-) -> (T, CapturedErrors) {
-    (gpu_work(), CapturedErrors::default())
+) -> (T, CapturedGpuErrors) {
+    (gpu_work(), CapturedGpuErrors::default())
 }
 
 /// Runs a block of GPU work and captures any error wgpu raises for it.
@@ -196,18 +196,18 @@ pub(crate) fn captured_now<T>(
 /// block provoked one; otherwise the text comes from the out-of-memory or
 /// internal error. Returns the block's result as `Ok` when wgpu reported
 /// nothing.
-pub(crate) fn capturing_validation<T>(
+pub(crate) fn try_run_gpu_work_capturing_errors<T>(
     device: &wgpu::Device,
     gpu_work: impl FnOnce() -> T,
 ) -> std::result::Result<T, String> {
-    let (block_value, captured_errors) = captured_now(device, gpu_work);
+    let (gpu_work_value, captured_errors) = capture_gpu_work_errors_now(device, gpu_work);
     match captured_errors
         .validation
         .or(captured_errors.out_of_memory)
         .or(captured_errors.internal)
     {
         Some(error) => Err(error.to_string()),
-        None => Ok(block_value),
+        None => Ok(gpu_work_value),
     }
 }
 
@@ -218,7 +218,7 @@ pub(crate) fn capturing_validation<T>(
 #[cfg(test)]
 mod tests {
     // Current crate
-    use super::{device_loss, latch_device_loss};
+    use super::{device_loss_message, latch_device_loss};
 
     /// A device with no surface, taken from the platform's fallback adapter
     /// (usually the software one).
@@ -267,7 +267,11 @@ mod tests {
         // path reads. It installs the callback through the same entry point the
         // renderer uses.
         latch_device_loss(&device);
-        assert_eq!(device_loss(), None, "a fresh device reports no loss");
+        assert_eq!(
+            device_loss_message(),
+            None,
+            "a fresh device reports no loss"
+        );
 
         device.destroy();
         // wgpu reports the loss only after the queue has drained.
@@ -278,10 +282,11 @@ mod tests {
             })
             .ok();
 
-        let reported = device_loss().expect("the destroyed device is latched as lost");
+        let latched_device_loss_message =
+            device_loss_message().expect("the destroyed device is latched as lost");
         assert!(
-            reported.contains("lost"),
-            "the report says what happened: {reported}"
+            latched_device_loss_message.contains("lost"),
+            "the report says what happened: {latched_device_loss_message}"
         );
     }
 }

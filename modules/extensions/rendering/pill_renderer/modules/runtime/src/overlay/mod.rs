@@ -52,9 +52,9 @@ use pill_ui_frame::{Color, DrawList, Rect, UiTexture};
 use crate::{
     assets::MeshVertex,
     components::RenderViewport,
-    error::{capturing_validation, RendererError, Result},
+    error::{try_run_gpu_work_capturing_errors, RendererError, Result},
     frame::RenderFrame,
-    render_queue::RenderQueueItem,
+    render_queue::QueuedDraw,
     resources::{RendererCamera, RendererMeshHandle, RendererResourceStorage, Vertex},
     stream_buffer::StreamBuffer,
     Instance,
@@ -84,7 +84,7 @@ const LINE_QUAD_SIDES: [f32; 6] = [1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
 const TRIANGLE_FEATHER: f32 = 1.0;
 /// The corner order of a point quad, as `point_quad` returns its six corners:
 /// top-left, top-right, bottom-right, top-left, bottom-right, bottom-left.
-const ICON_QUAD_CORNERS: [usize; 6] = [0, 1, 2, 0, 2, 3];
+const ICON_QUAD_CORNER_INDICES: [usize; 6] = [0, 1, 2, 0, 2, 3];
 /// How far past the icon's own size its quad reaches, in pixels, so the sheet's
 /// edge texels are not clipped by the sampling.
 const ICON_FEATHER: f32 = 0.5;
@@ -134,15 +134,15 @@ struct PointVertex {
     color: [f32; 4],
     offset_pixels: [f32; 2],
     half_size_pixels: f32,
-    shape: u32,
+    shape_code: u32,
 }
 
-/// The outline uniform: colour, and the width in `outline_settings[0]`.
+/// The outline uniform: colour, and the width in `width_and_padding[0]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct OutlineParameters {
     color: [f32; 4],
-    outline_settings: [f32; 4],
+    width_and_padding: [f32; 4],
 }
 
 /// The grid uniform: the cell size in `cell_size[0]`, and the drawing region in
@@ -209,7 +209,7 @@ pub(crate) struct OverlayFrame<'a> {
     /// The render frame this surface draws its overlay from.
     pub frame: &'a RenderFrame,
     /// The frame's queue: queue position is instance index.
-    pub render_queue: &'a [RenderQueueItem],
+    pub render_queue: &'a [QueuedDraw],
     /// The instance buffer the chain drew from.
     pub instance_buffer: &'a wgpu::Buffer,
     /// The storage the queue's meshes are fetched from.
@@ -251,7 +251,7 @@ pub(crate) struct Overlay {
     icon_sheet: Option<(u64, wgpu::BindGroup)>,
     /// The icon counts this renderer last reported, so the log carries a change
     /// rather than every frame of every surface.
-    logged_icons: Option<(u32, u32, i32)>,
+    last_logged_icon_counts: Option<(u32, u32, i32)>,
     tested_lines_buffer: StreamBuffer,
     dimmed_lines_buffer: StreamBuffer,
     on_top_lines_buffer: StreamBuffer,
@@ -286,11 +286,11 @@ impl Overlay {
         depth_format: wgpu::TextureFormat,
         camera_bind_group_layout: &wgpu::BindGroupLayout,
     ) -> Result<Self> {
-        capturing_validation(device, || {
+        try_run_gpu_work_capturing_errors(device, || {
             Self::create(device, color_format, depth_format, camera_bind_group_layout)
         })
-        .map_err(|detail| RendererError::Other {
-            detail: format!("overlay pipelines: {detail}"),
+        .map_err(|error_detail| RendererError::Other {
+            detail: format!("overlay pipelines: {error_detail}"),
         })
     }
 
@@ -467,33 +467,37 @@ impl Overlay {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: attributes![0 => Float32x3],
         };
-        let mesh_buffers = [mesh_position_layout, Instance::data_layout_descriptor()];
+        let mesh_vertex_layouts = [mesh_position_layout, Instance::vertex_buffer_layout()];
 
-        let blended = Some(wgpu::ColorTargetState {
+        let blended_color_target = Some(wgpu::ColorTargetState {
             format: color_format,
             blend: Some(wgpu::BlendState::ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         });
-        let mask_target = Some(wgpu::ColorTargetState {
+        let mask_color_target = Some(wgpu::ColorTargetState {
             format: OUTLINE_MASK_FORMAT,
             blend: None,
             write_mask: wgpu::ColorWrites::ALL,
         });
-        let tested = depth_state(depth_format, wgpu::CompareFunction::LessEqual, false);
-        let on_top = depth_state(depth_format, wgpu::CompareFunction::Always, false);
+        let tested_depth_state =
+            create_depth_state(depth_format, wgpu::CompareFunction::LessEqual, false);
+        let on_top_depth_state =
+            create_depth_state(depth_format, wgpu::CompareFunction::Always, false);
         // A drawing that shows through geometry is drawn only where the scene
         // is nearer than it is, which is exactly the pixels the scene covers.
         // The vertices carry a muted colour and the fragment shader drops every
         // other pixel.
-        let dimmed = depth_state(depth_format, wgpu::CompareFunction::Greater, false);
+        let dimmed_depth_state =
+            create_depth_state(depth_format, wgpu::CompareFunction::Greater, false);
         // The grid is pinned to the far plane, so its own compare keeps it
         // behind the chain's geometry and lets it show everywhere else.
-        let grid_depth = depth_state(depth_format, wgpu::CompareFunction::LessEqual, false);
-        let grid_target = blended.clone();
+        let grid_depth_state =
+            create_depth_state(depth_format, wgpu::CompareFunction::LessEqual, false);
+        let grid_color_target = blended_color_target.clone();
 
         // Step 4: Create one pipeline per draw the overlay records, then the
         // buffers it streams the vertices through.
-        let pipeline = |description: PipelineDescription| {
+        let create_pipeline = |description: PipelineDescription| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(description.label),
                 layout: Some(description.pipeline_layout),
@@ -501,9 +505,9 @@ impl Overlay {
                     module: description.shader_module,
                     entry_point: Some(description.vertex_entry_point),
                     buffers: &description
-                        .vertex_buffers
+                        .vertex_buffer_layouts
                         .iter()
-                        .map(|buffer| Some((*buffer).clone()))
+                        .map(|vertex_buffer_layout| Some((*vertex_buffer_layout).clone()))
                         .collect::<Vec<_>>(),
                     compilation_options: Default::default(),
                 },
@@ -523,48 +527,49 @@ impl Overlay {
                 cache: None,
             })
         };
-        let world = |label,
-                     vertex_entry_point,
-                     fragment_entry_point,
-                     vertex_buffers,
-                     topology,
-                     color_target,
-                     depth_stencil| PipelineDescription {
-            label,
-            pipeline_layout: &camera_pipeline_layout,
-            shader_module: &world_module,
-            vertex_entry_point,
-            fragment_entry_point,
-            vertex_buffers,
-            topology,
-            color_target,
-            depth_stencil,
-        };
-        let line_buffers = std::slice::from_ref(&line_vertex_layout);
-        let triangle_buffers = std::slice::from_ref(&triangle_vertex_layout);
-        let point_buffers = std::slice::from_ref(&point_vertex_layout);
-        let icon_buffers = std::slice::from_ref(&icon_vertex_layout);
-        let icon_tested_pipeline = pipeline(PipelineDescription {
+        let world_pipeline_description =
+            |label,
+             vertex_entry_point,
+             fragment_entry_point,
+             vertex_buffer_layouts,
+             topology,
+             color_target,
+             depth_stencil| PipelineDescription {
+                label,
+                pipeline_layout: &camera_pipeline_layout,
+                shader_module: &world_module,
+                vertex_entry_point,
+                fragment_entry_point,
+                vertex_buffer_layouts,
+                topology,
+                color_target,
+                depth_stencil,
+            };
+        let line_vertex_layouts = std::slice::from_ref(&line_vertex_layout);
+        let triangle_vertex_layouts = std::slice::from_ref(&triangle_vertex_layout);
+        let point_vertex_layouts = std::slice::from_ref(&point_vertex_layout);
+        let icon_vertex_layouts = std::slice::from_ref(&icon_vertex_layout);
+        let icon_tested_pipeline = create_pipeline(PipelineDescription {
             label: "overlay_icons_tested",
             pipeline_layout: &icon_pipeline_layout,
             shader_module: &icon_module,
             vertex_entry_point: "icon_vertex",
             fragment_entry_point: "icon_fragment",
-            vertex_buffers: icon_buffers,
+            vertex_buffer_layouts: icon_vertex_layouts,
             topology: wgpu::PrimitiveTopology::TriangleList,
-            color_target: blended.clone(),
-            depth_stencil: Some(tested.clone()),
+            color_target: blended_color_target.clone(),
+            depth_stencil: Some(tested_depth_state.clone()),
         });
-        let icon_dimmed_pipeline = pipeline(PipelineDescription {
+        let icon_dimmed_pipeline = create_pipeline(PipelineDescription {
             label: "overlay_icons_dimmed",
             pipeline_layout: &icon_pipeline_layout,
             shader_module: &icon_module,
             vertex_entry_point: "icon_vertex",
             fragment_entry_point: "dimmed_icon_fragment",
-            vertex_buffers: icon_buffers,
+            vertex_buffer_layouts: icon_vertex_layouts,
             topology: wgpu::PrimitiveTopology::TriangleList,
-            color_target: blended.clone(),
-            depth_stencil: Some(dimmed.clone()),
+            color_target: blended_color_target.clone(),
+            depth_stencil: Some(dimmed_depth_state.clone()),
         });
         Self {
             icon_tested_pipeline,
@@ -572,7 +577,7 @@ impl Overlay {
             icon_bind_group_layout,
             icon_sampler,
             icon_sheet: None,
-            logged_icons: None,
+            last_logged_icon_counts: None,
             icon_tested_buffer: StreamBuffer::new(
                 "overlay_icons_tested",
                 wgpu::BufferUsages::VERTEX,
@@ -581,80 +586,80 @@ impl Overlay {
                 "overlay_icons_dimmed",
                 wgpu::BufferUsages::VERTEX,
             ),
-            depth_tested_lines_pipeline: pipeline(world(
+            depth_tested_lines_pipeline: create_pipeline(world_pipeline_description(
                 "overlay_lines_tested",
                 "line_vertex",
                 "line_fragment",
-                line_buffers,
+                line_vertex_layouts,
                 wgpu::PrimitiveTopology::TriangleList,
-                blended.clone(),
-                Some(tested),
+                blended_color_target.clone(),
+                Some(tested_depth_state),
             )),
-            on_top_lines_pipeline: pipeline(world(
+            on_top_lines_pipeline: create_pipeline(world_pipeline_description(
                 "overlay_lines_on_top",
                 "line_vertex",
                 "line_fragment",
-                line_buffers,
+                line_vertex_layouts,
                 wgpu::PrimitiveTopology::TriangleList,
-                blended.clone(),
-                Some(on_top.clone()),
+                blended_color_target.clone(),
+                Some(on_top_depth_state.clone()),
             )),
-            dimmed_lines_pipeline: pipeline(world(
+            dimmed_lines_pipeline: create_pipeline(world_pipeline_description(
                 "overlay_lines_dimmed",
                 "line_vertex",
                 "dimmed_line_fragment",
-                line_buffers,
+                line_vertex_layouts,
                 wgpu::PrimitiveTopology::TriangleList,
-                blended.clone(),
-                Some(dimmed),
+                blended_color_target.clone(),
+                Some(dimmed_depth_state),
             )),
-            on_top_triangles_pipeline: pipeline(world(
+            on_top_triangles_pipeline: create_pipeline(world_pipeline_description(
                 "overlay_triangles_on_top",
                 "triangle_vertex",
                 "triangle_fragment",
-                triangle_buffers,
+                triangle_vertex_layouts,
                 wgpu::PrimitiveTopology::TriangleList,
-                blended.clone(),
-                Some(on_top.clone()),
+                blended_color_target.clone(),
+                Some(on_top_depth_state.clone()),
             )),
-            on_top_points_pipeline: pipeline(world(
+            on_top_points_pipeline: create_pipeline(world_pipeline_description(
                 "overlay_points_on_top",
                 "point_vertex",
                 "point_fragment",
-                point_buffers,
+                point_vertex_layouts,
                 wgpu::PrimitiveTopology::TriangleList,
-                blended.clone(),
-                Some(on_top.clone()),
+                blended_color_target.clone(),
+                Some(on_top_depth_state.clone()),
             )),
-            outline_edge_pipeline: pipeline(PipelineDescription {
+            outline_edge_pipeline: create_pipeline(PipelineDescription {
                 label: "overlay_outline_edge",
                 pipeline_layout: &outline_pipeline_layout,
                 shader_module: &outline_module,
                 vertex_entry_point: "fullscreen_vertex",
                 fragment_entry_point: "outline_fragment",
-                vertex_buffers: &[],
+                vertex_buffer_layouts: &[],
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                color_target: blended,
-                depth_stencil: Some(on_top),
+                color_target: blended_color_target,
+                depth_stencil: Some(on_top_depth_state),
             }),
-            grid_pipeline: pipeline(PipelineDescription {
+            grid_pipeline: create_pipeline(PipelineDescription {
                 label: "overlay_grid",
                 pipeline_layout: &grid_pipeline_layout,
                 shader_module: &grid_module,
                 vertex_entry_point: "grid_vertex",
                 fragment_entry_point: "grid_fragment",
-                vertex_buffers: &[],
+                vertex_buffer_layouts: &[],
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                color_target: grid_target,
-                depth_stencil: Some(grid_depth),
+                color_target: grid_color_target,
+                depth_stencil: Some(grid_depth_state),
             }),
-            outline_mask_pipeline: pipeline(world(
+            outline_mask_pipeline: create_pipeline(world_pipeline_description(
                 "overlay_outline_mask",
                 "mesh_mask_vertex",
                 "mask_fragment",
-                &mesh_buffers[..],
+                &mesh_vertex_layouts[..],
                 wgpu::PrimitiveTopology::TriangleList,
-                mask_target,
+                mask_color_target,
                 None,
             )),
             grid_parameters_buffer,
@@ -691,7 +696,7 @@ impl Overlay {
     ) -> OverlayTargets {
         let width = width.max(1);
         let height = height.max(1);
-        let mask = create_target_texture(
+        let mask_texture = create_target_texture(
             device,
             "overlay_outline_mask",
             width,
@@ -699,7 +704,7 @@ impl Overlay {
             OUTLINE_MASK_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
-        let mask_view = mask.create_view(&wgpu::TextureViewDescriptor::default());
+        let mask_view = mask_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let outline_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("overlay_outline"),
             layout: &self.outline_bind_group_layout,
@@ -740,7 +745,7 @@ impl Overlay {
         {
             return;
         }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let sheet_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("overlay_icon_sheet"),
             size: wgpu::Extent3d {
                 width: icon_sheet.width.max(1),
@@ -757,7 +762,7 @@ impl Overlay {
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &texture,
+                texture: &sheet_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -774,14 +779,14 @@ impl Overlay {
                 depth_or_array_layers: 1,
             },
         );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let sheet_view = sheet_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let icon_sheet_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("overlay_icon_sheet"),
             layout: &self.icon_bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
+                    resource: wgpu::BindingResource::TextureView(&sheet_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -789,7 +794,7 @@ impl Overlay {
                 },
             ],
         });
-        self.icon_sheet = Some((icon_sheet.revision, bind_group));
+        self.icon_sheet = Some((icon_sheet.revision, icon_sheet_bind_group));
     }
 
     /// Records one surface's overlay after its chain has drawn: the outlines,
@@ -800,32 +805,32 @@ impl Overlay {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        targets: &mut OverlayTargets,
+        overlay_targets: &mut OverlayTargets,
         overlay_frame: OverlayFrame,
     ) {
         // Step 1: Work out what this surface draws.
-        let frame = overlay_frame.frame;
+        let render_frame = overlay_frame.frame;
         // The editor's chrome (outlines and gizmo handles) belongs only on the
         // surfaces the frame marks as editor views; the game's own
         // window draws the game and nothing else. The project's own debug lines
         // are not chrome, so they draw on every surface.
-        let editor_view = frame
+        let is_editor_view = render_frame
             .editor_views
             .contains(&pill_renderer_api::SurfaceId(overlay_frame.surface));
-        let outlined_queue_positions = if editor_view {
-            outlined_queue_positions(frame, overlay_frame.render_queue)
+        let outlined_queue_positions = if is_editor_view {
+            outlined_queue_positions(render_frame, overlay_frame.render_queue)
         } else {
             Vec::new()
         };
         // The scene grid, when the frame asked for one on this surface. The
         // editor draws it on the viewports bound to a view; a game's surface
         // never draws one.
-        let grid_cell_size = if editor_view {
-            frame.grid_cell_size
+        let grid_cell_size = if is_editor_view {
+            render_frame.grid_cell_size
         } else {
             None
         };
-        if frame.debug.is_empty()
+        if render_frame.debug.is_empty()
             && outlined_queue_positions.is_empty()
             && grid_cell_size.is_none()
             && overlay_frame.icons.is_empty()
@@ -836,10 +841,15 @@ impl Overlay {
         // Step 2: Prepare the pass inputs. That means the outline mask, the
         // outline and grid uniforms, and the vertex buffers.
         if !outlined_queue_positions.is_empty() {
-            self.record_outline_mask(encoder, targets, &overlay_frame, &outlined_queue_positions);
+            self.record_outline_mask(
+                encoder,
+                overlay_targets,
+                &overlay_frame,
+                &outlined_queue_positions,
+            );
             let outline_parameters = OutlineParameters {
-                color: frame.outlines.color,
-                outline_settings: [OUTLINE_WIDTH, 0.0, 0.0, 0.0],
+                color: render_frame.outlines.color,
+                width_and_padding: [OUTLINE_WIDTH, 0.0, 0.0, 0.0],
             };
             queue.write_buffer(
                 &self.outline_parameters_buffer,
@@ -854,27 +864,40 @@ impl Overlay {
             overlay_frame.viewport.width.max(1) as f32,
             overlay_frame.viewport.height.max(1) as f32,
         );
-        let (tested, dimmed, on_top) =
-            line_vertices(&frame.debug, view_projection, viewport_size, editor_view);
-        let triangles =
-            triangle_vertices(&frame.debug, view_projection, viewport_size, editor_view);
-        let points = point_vertices(&frame.debug, view_projection, viewport_size, editor_view);
-        let tested_count = tested.len() as u32;
-        let dimmed_count = dimmed.len() as u32;
-        let on_top_count = on_top.len() as u32;
-        let triangle_count = triangles.len() as u32;
-        let point_count = points.len() as u32;
+        let (tested_vertices, dimmed_vertices, on_top_vertices) = line_vertices(
+            &render_frame.debug,
+            view_projection,
+            viewport_size,
+            is_editor_view,
+        );
+        let triangles = triangle_vertices(
+            &render_frame.debug,
+            view_projection,
+            viewport_size,
+            is_editor_view,
+        );
+        let points = point_vertices(
+            &render_frame.debug,
+            view_projection,
+            viewport_size,
+            is_editor_view,
+        );
+        let tested_vertex_count = tested_vertices.len() as u32;
+        let dimmed_vertex_count = dimmed_vertices.len() as u32;
+        let on_top_vertex_count = on_top_vertices.len() as u32;
+        let triangle_vertex_count = triangles.len() as u32;
+        let point_vertex_count = points.len() as u32;
         let tested_buffer = self
             .tested_lines_buffer
-            .write(device, queue, bytemuck::cast_slice(&tested))
+            .write(device, queue, bytemuck::cast_slice(&tested_vertices))
             .cloned();
         let dimmed_buffer = self
             .dimmed_lines_buffer
-            .write(device, queue, bytemuck::cast_slice(&dimmed))
+            .write(device, queue, bytemuck::cast_slice(&dimmed_vertices))
             .cloned();
         let on_top_buffer = self
             .on_top_lines_buffer
-            .write(device, queue, bytemuck::cast_slice(&on_top))
+            .write(device, queue, bytemuck::cast_slice(&on_top_vertices))
             .cloned();
         let triangles_buffer = self
             .triangles_buffer
@@ -886,17 +909,17 @@ impl Overlay {
             .cloned();
         // The scene icons, split into the depth-tested list and the covered one
         // the same way a dimmed line is.
-        let (icon_tested, icon_dimmed) =
+        let (icon_tested_vertices, icon_dimmed_vertices) =
             icon_vertices(overlay_frame.icons, view_projection, viewport_size);
-        let icon_tested_count = icon_tested.len() as u32;
-        let icon_dimmed_count = icon_dimmed.len() as u32;
+        let icon_tested_vertex_count = icon_tested_vertices.len() as u32;
+        let icon_dimmed_vertex_count = icon_dimmed_vertices.len() as u32;
         let icon_tested_buffer = self
             .icon_tested_buffer
-            .write(device, queue, bytemuck::cast_slice(&icon_tested))
+            .write(device, queue, bytemuck::cast_slice(&icon_tested_vertices))
             .cloned();
         let icon_dimmed_buffer = self
             .icon_dimmed_buffer
-            .write(device, queue, bytemuck::cast_slice(&icon_dimmed))
+            .write(device, queue, bytemuck::cast_slice(&icon_dimmed_vertices))
             .cloned();
 
         let draws_into_surface = !outlined_queue_positions.is_empty()
@@ -912,19 +935,19 @@ impl Overlay {
         // Both lists hold every quad, because the depth buffer decides per
         // pixel which pass a fragment belongs to, so a count is all a log can
         // say about them.
-        let icon_report = (
-            icon_tested_count / 6,
-            icon_dimmed_count / 6,
+        let icon_quad_counts = (
+            icon_tested_vertex_count / 6,
+            icon_dimmed_vertex_count / 6,
             overlay_frame.surface as i32,
         );
-        if icon_report.0 > 0 && self.logged_icons != Some(icon_report) {
-            self.logged_icons = Some(icon_report);
+        if icon_quad_counts.0 > 0 && self.last_logged_icon_counts != Some(icon_quad_counts) {
+            self.last_logged_icon_counts = Some(icon_quad_counts);
             let has_icon_sheet = self.icon_sheet.is_some();
             pill_core::info!(
                 target: telemetry_target::RENDERING,
                 surface = overlay_frame.surface,
-                drawn = icon_report.0,
-                covered = icon_report.1,
+                drawn = icon_quad_counts.0,
+                covered = icon_quad_counts.1,
                 sheet = has_icon_sheet,
                 "icon quads"
             );
@@ -983,7 +1006,7 @@ impl Overlay {
             // stays visible.
             if !outlined_queue_positions.is_empty() {
                 pass.set_pipeline(&self.outline_edge_pipeline);
-                pass.set_bind_group(0, &targets.outline_bind_group, &[]);
+                pass.set_bind_group(0, &overlay_targets.outline_bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
             pass.set_bind_group(0, &overlay_frame.camera.bind_group, &[]);
@@ -991,16 +1014,28 @@ impl Overlay {
                 (
                     &self.depth_tested_lines_pipeline,
                     &tested_buffer,
-                    tested_count,
+                    tested_vertex_count,
                 ),
-                (&self.dimmed_lines_pipeline, &dimmed_buffer, dimmed_count),
-                (&self.on_top_lines_pipeline, &on_top_buffer, on_top_count),
+                (
+                    &self.dimmed_lines_pipeline,
+                    &dimmed_buffer,
+                    dimmed_vertex_count,
+                ),
+                (
+                    &self.on_top_lines_pipeline,
+                    &on_top_buffer,
+                    on_top_vertex_count,
+                ),
                 (
                     &self.on_top_triangles_pipeline,
                     &triangles_buffer,
-                    triangle_count,
+                    triangle_vertex_count,
                 ),
-                (&self.on_top_points_pipeline, &points_buffer, point_count),
+                (
+                    &self.on_top_points_pipeline,
+                    &points_buffer,
+                    point_vertex_count,
+                ),
             ];
             for (pipeline, buffer, count) in world_draws {
                 if let Some(buffer) = buffer {
@@ -1019,12 +1054,12 @@ impl Overlay {
                     (
                         &self.icon_tested_pipeline,
                         &icon_tested_buffer,
-                        icon_tested_count,
+                        icon_tested_vertex_count,
                     ),
                     (
                         &self.icon_dimmed_pipeline,
                         &icon_dimmed_buffer,
-                        icon_dimmed_count,
+                        icon_dimmed_vertex_count,
                     ),
                 ] {
                     if let Some(buffer) = buffer {
@@ -1041,14 +1076,14 @@ impl Overlay {
     fn record_outline_mask(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        targets: &OverlayTargets,
+        overlay_targets: &OverlayTargets,
         overlay_frame: &OverlayFrame,
         outlined_queue_positions: &[u32],
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("overlay_outline_mask"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.mask_view,
+                view: &overlay_targets.mask_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -1084,7 +1119,7 @@ struct PipelineDescription<'a> {
     shader_module: &'a wgpu::ShaderModule,
     vertex_entry_point: &'a str,
     fragment_entry_point: &'a str,
-    vertex_buffers: &'a [wgpu::VertexBufferLayout<'a>],
+    vertex_buffer_layouts: &'a [wgpu::VertexBufferLayout<'a>],
     topology: wgpu::PrimitiveTopology,
     color_target: Option<wgpu::ColorTargetState>,
     depth_stencil: Option<wgpu::DepthStencilState>,
@@ -1096,7 +1131,7 @@ struct PipelineDescription<'a> {
 
 /// A depth state that reads `format` with `compare`, writing when
 /// `writes_depth`.
-fn depth_state(
+fn create_depth_state(
     format: wgpu::TextureFormat,
     compare: wgpu::CompareFunction,
     writes_depth: bool,
@@ -1150,21 +1185,22 @@ fn set_viewport(pass: &mut wgpu::RenderPass, viewport: RenderViewport) {
 }
 
 /// The queue positions of the instances whose entity is outlined.
-fn outlined_queue_positions(frame: &RenderFrame, render_queue: &[RenderQueueItem]) -> Vec<u32> {
-    if frame.outlines.entities.is_empty() {
+fn outlined_queue_positions(render_frame: &RenderFrame, render_queue: &[QueuedDraw]) -> Vec<u32> {
+    if render_frame.outlines.entities.is_empty() {
         return Vec::new();
     }
-    let outlined_entities: HashSet<Entity> = frame.outlines.entities.iter().copied().collect();
+    let outlined_entities: HashSet<Entity> =
+        render_frame.outlines.entities.iter().copied().collect();
     render_queue
         .iter()
         .enumerate()
-        .filter(|(_, item)| {
-            frame
+        .filter(|(_, queue_item)| {
+            render_frame
                 .instances
-                .get(item.frame_instance_index as usize)
+                .get(queue_item.frame_instance_index as usize)
                 .is_some_and(|instance| outlined_entities.contains(&instance.entity))
         })
-        .map(|(position, _)| position as u32)
+        .map(|(queue_position, _)| queue_position as u32)
         .collect()
 }
 
@@ -1223,13 +1259,13 @@ fn icon_vertices(
     view_projection: &pill_core::math::Matrix4f,
     viewport_size: (f32, f32),
 ) -> (Vec<IconVertex>, Vec<IconVertex>) {
-    let mut tested = Vec::new();
-    let mut dimmed = Vec::new();
+    let mut tested_vertices = Vec::new();
+    let mut dimmed_vertices = Vec::new();
     if icons.is_empty() {
-        return (tested, dimmed);
+        return (tested_vertices, dimmed_vertices);
     }
-    let hidden = HiddenLook::default();
-    let brightness = hidden.brightness.clamp(0.0, 1.0);
+    let hidden_look = HiddenLook::default();
+    let hidden_brightness = hidden_look.brightness.clamp(0.0, 1.0);
     for quad in icons {
         let Some(corners) = pill_rendering_core::projection::point_quad(
             quad.world_position,
@@ -1240,7 +1276,7 @@ fn icon_vertices(
         ) else {
             continue;
         };
-        let (uv, shape) = match quad.shape {
+        let (uv, shape_code) = match quad.shape {
             IconShape::Sheet => (
                 [
                     [quad.uv[0], quad.uv[1]],
@@ -1256,24 +1292,24 @@ fn icon_vertices(
             for (index, clip_position) in corners.iter().enumerate() {
                 vertices.push(IconVertex {
                     clip_position: *clip_position,
-                    uv: uv[ICON_QUAD_CORNERS[index]],
+                    uv: uv[ICON_QUAD_CORNER_INDICES[index]],
                     tint,
-                    style_parameters: [quad.brightness, shape, 0.0, 0.0],
+                    style_parameters: [quad.brightness, shape_code, 0.0, 0.0],
                 });
             }
         };
-        push_quad(&mut tested, quad.tint);
+        push_quad(&mut tested_vertices, quad.tint);
         push_quad(
-            &mut dimmed,
+            &mut dimmed_vertices,
             [
-                quad.tint[0] * brightness,
-                quad.tint[1] * brightness,
-                quad.tint[2] * brightness,
+                quad.tint[0] * hidden_brightness,
+                quad.tint[1] * hidden_brightness,
+                quad.tint[2] * hidden_brightness,
                 quad.tint[3],
             ],
         );
     }
-    (tested, dimmed)
+    (tested_vertices, dimmed_vertices)
 }
 
 /// Turns the frame's debug lines and gizmo lines into screen-space quads. The
@@ -1284,28 +1320,34 @@ fn icon_vertices(
 /// on each side. Every corner carries its distance from the line's centre, so
 /// the fragment shader can fade the edge. The widening happens in screen space
 /// after projection, so a line keeps the same width at any depth. When
-/// `editor_view` is false, the project's own debug lines still draw but the
+/// `is_editor_view` is false, the project's own debug lines still draw but the
 /// editor's own line drawings - its drag guides and its gizmo handles - do not.
 fn line_vertices(
     debug_frame: &DebugFrame,
     view_projection: &pill_core::math::Matrix4f,
     viewport_size: (f32, f32),
-    editor_view: bool,
+    is_editor_view: bool,
 ) -> (Vec<LineVertex>, Vec<LineVertex>, Vec<LineVertex>) {
-    let offset = LINE_HALF_WIDTH + LINE_FEATHER;
-    let push_line = |output: &mut Vec<LineVertex>,
+    let quad_half_width_pixels = LINE_HALF_WIDTH + LINE_FEATHER;
+    let push_line = |vertices: &mut Vec<LineVertex>,
                      start: [f32; 3],
                      end: [f32; 3],
                      color: [f32; 4],
                      checker: f32| {
-        let Some(quad) = line_quad(start, end, view_projection, viewport_size, offset) else {
+        let Some(quad) = line_quad(
+            start,
+            end,
+            view_projection,
+            viewport_size,
+            quad_half_width_pixels,
+        ) else {
             return;
         };
         for (clip_position, side) in quad.into_iter().zip(LINE_QUAD_SIDES) {
-            output.push(LineVertex {
+            vertices.push(LineVertex {
                 clip_position,
                 color,
-                across_pixels: side * offset,
+                across_pixels: side * quad_half_width_pixels,
                 checker,
             });
         }
@@ -1318,24 +1360,26 @@ fn line_vertices(
             color[3],
         ]
     };
-    let mut tested = Vec::new();
-    let mut dimmed = Vec::new();
-    let mut on_top = Vec::new();
-    for line in debug_frame.visible_lines(editor_view) {
+    let mut tested_vertices = Vec::new();
+    let mut dimmed_vertices = Vec::new();
+    let mut on_top_vertices = Vec::new();
+    for line in debug_frame.visible_lines(is_editor_view) {
         match line.depth {
-            DebugDepth::OnTop => push_line(&mut on_top, line.start, line.end, line.color, 0.0),
+            DebugDepth::OnTop => {
+                push_line(&mut on_top_vertices, line.start, line.end, line.color, 0.0);
+            }
             DebugDepth::Hidden => {
-                push_line(&mut tested, line.start, line.end, line.color, 0.0);
+                push_line(&mut tested_vertices, line.start, line.end, line.color, 0.0);
             }
             DebugDepth::Dimmed { hidden } => {
                 // The part in front of the geometry keeps the line's colour.
                 // The part the geometry covers is drawn as well, muted, from
                 // the same vertices, under the pipeline that keeps only the
                 // pixels the scene is in front of.
-                push_line(&mut tested, line.start, line.end, line.color, 0.0);
+                push_line(&mut tested_vertices, line.start, line.end, line.color, 0.0);
                 let checker = if hidden.checker { 1.0 } else { 0.0 };
                 push_line(
-                    &mut dimmed,
+                    &mut dimmed_vertices,
                     line.start,
                     line.end,
                     dim(line.color, hidden.brightness.clamp(0.0, 1.0)),
@@ -1344,31 +1388,37 @@ fn line_vertices(
             }
         }
     }
-    for line in &debug_frame.gizmo_lines {
-        if editor_view {
-            push_line(&mut on_top, line.start, line.end, line.color, 0.0);
+    for gizmo_line in &debug_frame.gizmo_lines {
+        if is_editor_view {
+            push_line(
+                &mut on_top_vertices,
+                gizmo_line.start,
+                gizmo_line.end,
+                gizmo_line.color,
+                0.0,
+            );
         }
     }
-    (tested, dimmed, on_top)
+    (tested_vertices, dimmed_vertices, on_top_vertices)
 }
 
 /// The frame's gizmo triangles as screen-space triangles whose corners are
 /// pushed `TRIANGLE_FEATHER` pixels out, and which the fragment shader feathers
 /// back down to the silhouette the triangles really have. Returns an empty list
-/// when `editor_view` is false; see [`line_vertices`].
+/// when `is_editor_view` is false; see [`line_vertices`].
 fn triangle_vertices(
     debug_frame: &DebugFrame,
     view_projection: &pill_core::math::Matrix4f,
     viewport_size: (f32, f32),
-    editor_view: bool,
+    is_editor_view: bool,
 ) -> Vec<TriangleVertex> {
-    if !editor_view {
+    if !is_editor_view {
         return Vec::new();
     }
     let mut vertices = Vec::new();
     for triangle in &debug_frame.gizmo_triangles {
         let barycentric_corners = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let polygon: Vec<ClipVertex> = triangle
+        let projected_polygon: Vec<ClipVertex> = triangle
             .corners
             .iter()
             .zip(barycentric_corners)
@@ -1379,14 +1429,17 @@ fn triangle_vertices(
                 (clip_position, barycentric)
             })
             .collect();
-        let polygon = clip_polygon_to_near(&polygon);
+        let polygon = clip_polygon_to_near(&projected_polygon);
         if polygon.len() < 3 {
             continue;
         }
-        let expanded = expand_polygon(&polygon, viewport_size, TRIANGLE_FEATHER);
-        for index in 1..expanded.len() - 1 {
-            for (clip_position, barycentric) in [expanded[0], expanded[index], expanded[index + 1]]
-            {
+        let expanded_polygon = expand_polygon(&polygon, viewport_size, TRIANGLE_FEATHER);
+        for index in 1..expanded_polygon.len() - 1 {
+            for (clip_position, barycentric) in [
+                expanded_polygon[0],
+                expanded_polygon[index],
+                expanded_polygon[index + 1],
+            ] {
                 vertices.push(TriangleVertex {
                     clip_position,
                     color: triangle.color,
@@ -1401,14 +1454,14 @@ fn triangle_vertices(
 /// The frame's gizmo points as screen-aligned quads of the requested pixel
 /// size, each corner carrying its offset from the point's centre so the
 /// fragment shader can test the silhouette per sample. Returns an empty list
-/// when `editor_view` is false; see [`line_vertices`].
+/// when `is_editor_view` is false; see [`line_vertices`].
 fn point_vertices(
     debug_frame: &DebugFrame,
     view_projection: &pill_core::math::Matrix4f,
     viewport_size: (f32, f32),
-    editor_view: bool,
+    is_editor_view: bool,
 ) -> Vec<PointVertex> {
-    if !editor_view {
+    if !is_editor_view {
         return Vec::new();
     }
     let mut vertices = Vec::new();
@@ -1433,7 +1486,7 @@ fn point_vertices(
             [half_size_pixels, half_size_pixels],
             [-half_size_pixels, half_size_pixels],
         ];
-        let shape = match point.shape {
+        let shape_code = match point.shape {
             GizmoPointShape::Circle => 0,
             GizmoPointShape::Square => 1,
             GizmoPointShape::Diamond => 2,
@@ -1444,7 +1497,7 @@ fn point_vertices(
                 color: point.color,
                 offset_pixels,
                 half_size_pixels,
-                shape,
+                shape_code,
             });
         }
     }
@@ -1461,7 +1514,7 @@ pub(crate) fn label_list(
     debug_frame: &DebugFrame,
     view_projection: &pill_core::math::Matrix4f,
     viewport: RenderViewport,
-    editor_view: bool,
+    is_editor_view: bool,
 ) -> DrawList {
     let mut draw_list = DrawList::new();
     let (atlas_width, atlas_height) = font::atlas_size();
@@ -1474,14 +1527,14 @@ pub(crate) fn label_list(
             color[3],
         )
     };
-    for label in debug_frame.visible_labels(editor_view) {
+    for label in debug_frame.visible_labels(is_editor_view) {
         let Some((x, y)) = label_origin(label.anchor, view_projection, viewport) else {
             continue;
         };
         let scale = label.scale.max(0.1);
         let width = font::text_width(&label.text, scale);
         let height = font::line_height(scale);
-        let x = match label.align {
+        let aligned_x = match label.align {
             LabelAlign::Left => x,
             LabelAlign::Center => x - width * 0.5,
             LabelAlign::Right => x - width,
@@ -1489,7 +1542,7 @@ pub(crate) fn label_list(
         if let Some(background) = label.background {
             draw_list.push_quad(
                 font::FONT_TEXTURE,
-                Rect::from_min_size(Vector2f::new(x, y), Vector2f::new(width, height)),
+                Rect::from_min_size(Vector2f::new(aligned_x, y), Vector2f::new(width, height)),
                 Vector2f::new(0.0, 0.0),
                 Vector2f::new(0.0, 0.0),
                 to_painter_color(background),
@@ -1499,8 +1552,8 @@ pub(crate) fn label_list(
             (font::GLYPH_SCALE * scale, LABEL_SHADOW_COLOR),
             (0.0, label.color),
         ] {
-            let color = to_painter_color(color);
-            for quad in font::layout_text(&label.text, x + offset, y + offset, scale) {
+            let painter_color = to_painter_color(color);
+            for quad in font::layout_text(&label.text, aligned_x + offset, y + offset, scale) {
                 let rect = Rect::from_min_size(
                     Vector2f::new(quad.origin[0], quad.origin[1]),
                     Vector2f::new(quad.size[0], quad.size[1]),
@@ -1513,7 +1566,7 @@ pub(crate) fn label_list(
                     (quad.atlas_origin[0] + font::GLYPH_WIDTH) as f32 / atlas_width,
                     (quad.atlas_origin[1] + font::GLYPH_HEIGHT) as f32 / atlas_height,
                 );
-                draw_list.push_quad(font::FONT_TEXTURE, rect, uv_min, uv_max, color);
+                draw_list.push_quad(font::FONT_TEXTURE, rect, uv_min, uv_max, painter_color);
             }
         }
     }
@@ -1836,20 +1889,20 @@ mod tests {
             .ok()
     }
 
-    /// Draw `draw_list` with `painter` into a transparent sRGB target of `size`
-    /// and read its pixels back as tightly packed RGBA8 rows.
+    /// Draw `draw_list` with `painter` into a transparent sRGB target of
+    /// `target_size` and read its pixels back as tightly packed RGBA8 rows.
     fn render_pixels(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         painter: &mut UiRenderer,
-        size: (u32, u32),
+        target_size: (u32, u32),
         draw_list: &DrawList,
     ) -> Vec<u8> {
         let target_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("overlay label test target"),
             size: wgpu::Extent3d {
-                width: size.0,
-                height: size.1,
+                width: target_size.0,
+                height: target_size.1,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -1860,14 +1913,14 @@ mod tests {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
         // A texture-to-buffer copy pads every row to the copy alignment.
-        let row_bytes = size.0 as usize * 4;
+        let row_bytes = target_size.0 as usize * 4;
         let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
         let padded_row_bytes = row_bytes.div_ceil(alignment) * alignment;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("overlay label test readback"),
-            size: (padded_row_bytes * size.1 as usize) as u64,
+            size: (padded_row_bytes * target_size.1 as usize) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -1878,8 +1931,8 @@ mod tests {
             device,
             queue,
             &mut encoder,
-            &view,
-            size,
+            &target_view,
+            target_size,
             &[(draw_list, 1.0)],
         );
         encoder.copy_texture_to_buffer(
@@ -1890,24 +1943,24 @@ mod tests {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
+                buffer: &readback_buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_row_bytes as u32),
-                    rows_per_image: Some(size.1),
+                    rows_per_image: Some(target_size.1),
                 },
             },
             wgpu::Extent3d {
-                width: size.0,
-                height: size.1,
+                width: target_size.0,
+                height: target_size.1,
                 depth_or_array_layers: 1,
             },
         );
         queue.submit(Some(encoder.finish()));
 
-        let slice = readback.slice(..);
+        let readback_slice = readback_buffer.slice(..);
         let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
+        readback_slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
         device
@@ -1920,11 +1973,11 @@ mod tests {
             .recv()
             .expect("the map callback ran")
             .expect("the readback maps");
-        let mapped = slice.get_mapped_range().expect("the mapped range");
-        let mut pixels = Vec::with_capacity(row_bytes * size.1 as usize);
-        for row in 0..size.1 as usize {
+        let mapped_bytes = readback_slice.get_mapped_range().expect("the mapped range");
+        let mut pixels = Vec::with_capacity(row_bytes * target_size.1 as usize);
+        for row in 0..target_size.1 as usize {
             let start = row * padded_row_bytes;
-            pixels.extend_from_slice(&mapped[start..start + row_bytes]);
+            pixels.extend_from_slice(&mapped_bytes[start..start + row_bytes]);
         }
         pixels
     }

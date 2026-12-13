@@ -255,8 +255,8 @@ mod tests {
         let atlas = build_atlas();
         assert_eq!(atlas.texels.len(), (atlas.width * atlas.height) as usize);
         // The top-left pixel of `#` is off, the second one is on.
-        let index = GLYPHS.iter().position(|(glyph, _)| *glyph == '#').unwrap();
-        let (x, y) = cell_origin(index);
+        let hash_glyph_index = GLYPHS.iter().position(|(glyph, _)| *glyph == '#').unwrap();
+        let (x, y) = cell_origin(hash_glyph_index);
         assert_eq!(atlas.texels[(y * atlas.width + x) as usize], 0);
         assert_eq!(atlas.texels[(y * atlas.width + x + 1) as usize], 255);
     }

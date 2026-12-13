@@ -116,15 +116,15 @@ pub fn apply_shader_source<'a>(
 pub unsafe extern "C" fn pill_render_data_shader_changed(
     world: *mut World,
     path: *const u8,
-    path_len: usize,
+    path_length: usize,
     wgsl: *const u8,
-    wgsl_len: usize,
+    wgsl_length: usize,
 ) -> u32 {
     // Step 1: Read both buffers as UTF-8 text.
     // SAFETY: the caller guarantees that each buffer is readable for the length
-    // it passes, which is what `read_text` requires.
-    let (Some(path), Some(wgsl)) = (unsafe { read_text(path, path_len) }, unsafe {
-        read_text(wgsl, wgsl_len)
+    // it passes, which is what `read_utf8_text` requires.
+    let (Some(path), Some(wgsl)) = (unsafe { read_utf8_text(path, path_length) }, unsafe {
+        read_utf8_text(wgsl, wgsl_length)
     }) else {
         return SHADER_CHANGE_REFUSED;
     };
@@ -158,7 +158,7 @@ pub unsafe extern "C" fn pill_render_data_shader_changed(
 /// `pointer` must point at `length` readable bytes, unless `length` is zero.
 /// The returned text borrows those bytes, so whoever holds it must keep them
 /// alive and unmodified for as long as it is used.
-unsafe fn read_text<'a>(pointer: *const u8, length: usize) -> Option<&'a str> {
+unsafe fn read_utf8_text<'a>(pointer: *const u8, length: usize) -> Option<&'a str> {
     if length == 0 {
         return Some("");
     }
@@ -179,26 +179,26 @@ mod tests {
     use super::*;
 
     /// A record for one vertex and one fragment file, stored as `test.shader`.
-    const RECORD: ShaderSourceRecord = ShaderSourceRecord {
+    const TEST_SHADER_RECORD: ShaderSourceRecord = ShaderSourceRecord {
         shader_asset_name: "test.shader",
         vertex_path: "test/test_vertex.wgsl",
         fragment_path: "test/test_fragment.wgsl",
     };
 
     /// The vertex text the test shader is built from.
-    const RECORD_VERTEX: &str = "vertex one";
+    const TEST_SHADER_VERTEX_WGSL: &str = "vertex one";
     /// The fragment text the test shader is built from.
-    const RECORD_FRAGMENT: &str = "fragment one";
+    const TEST_SHADER_FRAGMENT_WGSL: &str = "fragment one";
 
     /// A store holding `test.shader`, built from the two texts above.
     fn store_with_shader() -> (AssetManager, pill_engine::Handle<Shader>) {
         let mut assets = AssetManager::new();
         let shader = Shader::new("test")
-            .with_wgsl(RECORD_VERTEX, RECORD_FRAGMENT)
+            .with_wgsl(TEST_SHADER_VERTEX_WGSL, TEST_SHADER_FRAGMENT_WGSL)
             .build()
             .expect("both stages set");
         let shader_handle = assets
-            .add_named(RECORD.shader_asset_name, shader)
+            .add_named(TEST_SHADER_RECORD.shader_asset_name, shader)
             .expect("a free name");
         (assets, shader_handle)
     }
@@ -212,13 +212,13 @@ mod tests {
             &mut assets,
             "test/test_fragment.wgsl",
             "fragment two",
-            [&RECORD],
+            [&TEST_SHADER_RECORD],
         );
 
         assert_eq!(changed_shader_asset_names, ["test.shader"]);
         let shader = assets.get(shader_handle).expect("still live");
         assert_eq!(shader.fragment_wgsl, "fragment two");
-        assert_eq!(shader.vertex_wgsl, RECORD_VERTEX);
+        assert_eq!(shader.vertex_wgsl, TEST_SHADER_VERTEX_WGSL);
         assert_ne!(
             assets.content_version(shader_handle),
             content_version_before
@@ -233,8 +233,8 @@ mod tests {
         let changed_shader_asset_names = apply_shader_source(
             &mut assets,
             "test/test_vertex.wgsl",
-            RECORD_VERTEX,
-            [&RECORD],
+            TEST_SHADER_VERTEX_WGSL,
+            [&TEST_SHADER_RECORD],
         );
 
         assert!(changed_shader_asset_names.is_empty());
@@ -249,8 +249,12 @@ mod tests {
         let (mut assets, shader_handle) = store_with_shader();
         let content_version_before = assets.content_version(shader_handle);
 
-        let changed_shader_asset_names =
-            apply_shader_source(&mut assets, "other/other.wgsl", "text", [&RECORD]);
+        let changed_shader_asset_names = apply_shader_source(
+            &mut assets,
+            "other/other.wgsl",
+            "text",
+            [&TEST_SHADER_RECORD],
+        );
 
         assert!(changed_shader_asset_names.is_empty());
         assert_eq!(
@@ -263,16 +267,20 @@ mod tests {
     fn a_shader_the_store_does_not_hold_is_skipped() {
         let mut assets = AssetManager::new();
 
-        assert!(
-            apply_shader_source(&mut assets, "test/test_vertex.wgsl", "text", [&RECORD]).is_empty()
-        );
+        assert!(apply_shader_source(
+            &mut assets,
+            "test/test_vertex.wgsl",
+            "text",
+            [&TEST_SHADER_RECORD]
+        )
+        .is_empty());
     }
 
     #[test]
     fn the_export_writes_through_a_world() {
         // One of the shared shader crate's records, so the export's table
         // finds it.
-        let record = all_shader_sources()
+        let shader_source_record = all_shader_sources()
             .next()
             .expect("the crate records shaders");
         let mut assets = AssetManager::new();
@@ -281,15 +289,15 @@ mod tests {
             .build()
             .expect("both stages set");
         let shader_handle = assets
-            .add_named(record.shader_asset_name, shader)
+            .add_named(shader_source_record.shader_asset_name, shader)
             .expect("a free name");
         let mut world = World::new();
         world.insert_resource(assets);
-        let path = record.fragment_path;
+        let path = shader_source_record.fragment_path;
         let edited_wgsl = "edited fragment";
 
         // SAFETY: a live, unshared world and two valid UTF-8 buffers.
-        let changed = unsafe {
+        let changed_shader_asset_count = unsafe {
             pill_render_data_shader_changed(
                 &mut world,
                 path.as_ptr(),
@@ -299,11 +307,11 @@ mod tests {
             )
         };
 
-        assert_eq!(changed, 1);
+        assert_eq!(changed_shader_asset_count, 1);
         let assets = world.get_resource::<AssetManager>().expect("inserted");
-        let shader = assets.get(shader_handle).expect("still live");
-        assert_eq!(shader.fragment_wgsl, edited_wgsl);
-        assert_eq!(shader.vertex_wgsl, "vertex one");
+        let stored_shader = assets.get(shader_handle).expect("still live");
+        assert_eq!(stored_shader.fragment_wgsl, edited_wgsl);
+        assert_eq!(stored_shader.vertex_wgsl, "vertex one");
     }
 
     #[test]
@@ -312,7 +320,7 @@ mod tests {
         let invalid_utf8_bytes = [0xff_u8, 0xfe];
 
         // SAFETY: a null world is part of the contract; the buffers are valid.
-        let null_world = unsafe {
+        let null_world_refusal = unsafe {
             pill_render_data_shader_changed(
                 std::ptr::null_mut(),
                 path.as_ptr(),
@@ -323,7 +331,7 @@ mod tests {
         };
         let mut world = World::new();
         // SAFETY: a live world; `invalid_utf8_bytes` is two readable bytes.
-        let bad_text = unsafe {
+        let invalid_utf8_refusal = unsafe {
             pill_render_data_shader_changed(
                 &mut world,
                 path.as_ptr(),
@@ -333,7 +341,7 @@ mod tests {
             )
         };
 
-        assert_eq!(null_world, SHADER_CHANGE_REFUSED);
-        assert_eq!(bad_text, SHADER_CHANGE_REFUSED);
+        assert_eq!(null_world_refusal, SHADER_CHANGE_REFUSED);
+        assert_eq!(invalid_utf8_refusal, SHADER_CHANGE_REFUSED);
     }
 }

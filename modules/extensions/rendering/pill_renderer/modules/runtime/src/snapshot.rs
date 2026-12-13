@@ -33,7 +33,7 @@ use pill_renderer_api::editor::{PreviewImage, SnapshotOutput, SnapshotRequest, S
 
 // Current crate
 use crate::budgeted_cache::BudgetedCache;
-use crate::readback::{MappedReadback, Readback};
+use crate::readback::{MappedReadback, ReadbackOutcome};
 use crate::resources::Vertex;
 
 // =============================================================================
@@ -132,7 +132,7 @@ impl RenderTarget {
 struct PendingReadback {
     readback: MappedReadback,
     /// The request this answers.
-    id: u64,
+    request_id: u64,
     /// Which value the copied texels hold.
     output_kind: SnapshotOutput,
     /// The target's edge length, so a colour image can be unpacked.
@@ -154,7 +154,7 @@ pub(super) struct SnapshotRenderer {
     texture_bind_group_layout: wgpu::BindGroupLayout,
     texture_pipeline: wgpu::RenderPipeline,
     /// The sampler a texture snapshot reads through.
-    sampler: wgpu::Sampler,
+    texture_sampler: wgpu::Sampler,
     /// The background of the request being drawn, rewritten before each
     /// texture pass.
     background_buffer: wgpu::Buffer,
@@ -274,7 +274,7 @@ impl SnapshotRenderer {
                 entry_point: Some("mesh_pick_vertex"),
                 buffers: &[
                     Some(MESH_POSITION_LAYOUT),
-                    Some(crate::Instance::data_layout_descriptor()),
+                    Some(crate::Instance::vertex_buffer_layout()),
                 ],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
@@ -302,7 +302,7 @@ impl SnapshotRenderer {
         });
         // Step 3: The sampler a texture snapshot reads through, and the
         // background uniform that one pass rewrites.
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let texture_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("snapshot_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -321,7 +321,7 @@ impl SnapshotRenderer {
         Self {
             texture_bind_group_layout,
             texture_pipeline,
-            sampler,
+            texture_sampler,
             background_buffer,
             colour_target: None,
             id_target: None,
@@ -427,7 +427,7 @@ impl SnapshotRenderer {
     /// modified time is remembered, so a file that changed is decoded again and
     /// a re-imported texture snapshots its new pixels. Returns `None` when the
     /// file cannot be read or decoded.
-    pub(super) fn texture(
+    pub(super) fn load_texture(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -439,7 +439,7 @@ impl SnapshotRenderer {
             .ok()
             .and_then(|metadata| metadata.modified().ok());
         if let Some(view) = self.texture_sources.fresh_value(path, modified) {
-            return Some((view, self.sampler.clone()));
+            return Some((view, self.texture_sampler.clone()));
         }
         // Step 2: Read and decode the file, then upload it as a texture.
         let source_bytes = std::fs::read(path).ok()?;
@@ -477,22 +477,22 @@ impl SnapshotRenderer {
         );
         // Step 3: Cache the view and log the entries the budget dropped.
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bytes = u64::from(extent.width) * u64::from(extent.height) * 4;
-        let dropped = self
-            .texture_sources
-            .insert(path, modified, view.clone(), bytes);
-        self.report_trimmed(&dropped);
-        Some((view, self.sampler.clone()))
+        let texture_bytes = u64::from(extent.width) * u64::from(extent.height) * 4;
+        let dropped_paths =
+            self.texture_sources
+                .insert(path, modified, view.clone(), texture_bytes);
+        self.report_texture_cache_trim(&dropped_paths);
+        Some((view, self.texture_sampler.clone()))
     }
 
     /// Logs what the decode cache dropped and how many bytes it holds now.
-    fn report_trimmed(&self, dropped: &[String]) {
-        if dropped.is_empty() {
+    fn report_texture_cache_trim(&self, dropped_paths: &[String]) {
+        if dropped_paths.is_empty() {
             return;
         }
         pill_core::info!(
             target: telemetry_target::RENDERING,
-            dropped = dropped.len(),
+            dropped = dropped_paths.len(),
             bytes = self.texture_sources.bytes,
             cache = "snapshot",
             "snapshot cache trimmed"
@@ -515,8 +515,8 @@ impl SnapshotRenderer {
             0,
             bytemuck::cast_slice(&[request.background]),
         );
-        let (texture_view, sampler) = source;
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let (texture_view, texture_sampler) = source;
+        let texture_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("snapshot_bind_group"),
             layout: &self.texture_bind_group_layout,
             entries: &[
@@ -526,7 +526,7 @@ impl SnapshotRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
+                    resource: wgpu::BindingResource::Sampler(&texture_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -536,12 +536,12 @@ impl SnapshotRenderer {
         });
         // Step 2: Draw the fullscreen triangle into the colour target.
         self.ensure_colour_target(device, request.size);
-        let (view, _) = self.colour_views();
+        let (colour_view, _) = self.colour_views();
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("snapshot_texture"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
+                    view: colour_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -555,7 +555,7 @@ impl SnapshotRenderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.texture_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, &texture_bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         // Step 3: Record the copy of the square into a readback buffer.
@@ -622,7 +622,7 @@ impl SnapshotRenderer {
         );
         self.pending_readbacks.push(PendingReadback {
             readback: MappedReadback::new(buffer),
-            id: request.id,
+            request_id: request.id,
             output_kind: request.output,
             size,
         });
@@ -632,7 +632,7 @@ impl SnapshotRenderer {
     ///
     /// Call this after the submissions that recorded them: a buffer asked to
     /// map before its copy is submitted makes the submission fail.
-    pub(super) fn after_submit(&mut self) {
+    pub(super) fn start_readback_maps(&mut self) {
         for pending_readback in &mut self.pending_readbacks {
             pending_readback.readback.start();
         }
@@ -642,36 +642,40 @@ impl SnapshotRenderer {
     ///
     /// A readback that failed is answered as a refusal rather than leaving its
     /// caller waiting forever.
-    pub(super) fn collect(&mut self, device: &wgpu::Device) -> Vec<SnapshotResult> {
+    pub(super) fn take_finished_answers(&mut self, device: &wgpu::Device) -> Vec<SnapshotResult> {
         // Step 1: Ask for progress without waiting. A readback that is not
         // done yet is answered on a later call.
         if !self.pending_readbacks.is_empty() {
             let _ = device.poll(wgpu::PollType::Poll);
         }
         // Step 2: Poll every readback and decode what arrived.
-        let mut still_pending = Vec::with_capacity(self.pending_readbacks.len());
+        let mut still_pending_readbacks = Vec::with_capacity(self.pending_readbacks.len());
         for PendingReadback {
             mut readback,
-            id,
+            request_id,
             output_kind,
             size,
         } in self.pending_readbacks.drain(..)
         {
-            let outcome = readback.poll(|mapped_bytes| decode(mapped_bytes, id, output_kind, size));
+            let outcome = readback
+                .poll(|mapped_bytes| decode_readback(mapped_bytes, request_id, output_kind, size));
             match outcome {
-                Readback::Done(answer) => self.finished_answers.push(SnapshotResult { id, answer }),
-                Readback::Failed => {
+                ReadbackOutcome::Done(answer) => self.finished_answers.push(SnapshotResult {
+                    id: request_id,
+                    answer,
+                }),
+                ReadbackOutcome::Failed => {
                     pill_core::warn!(
                         target: telemetry_target::RENDERING,
-                        request = id,
+                        request = request_id,
                         "snapshot readback failed; the request is refused"
                     );
                     self.finished_answers.push(SnapshotResult {
-                        id,
+                        id: request_id,
                         answer: match output_kind {
                             SnapshotOutput::Colour => {
                                 pill_renderer_api::editor::SnapshotAnswer::Colour(
-                                    PreviewImage::refused(id),
+                                    PreviewImage::refused(request_id),
                                 )
                             }
                             SnapshotOutput::InstanceIds => {
@@ -680,15 +684,15 @@ impl SnapshotRenderer {
                         },
                     });
                 }
-                Readback::Pending => still_pending.push(PendingReadback {
+                ReadbackOutcome::Pending => still_pending_readbacks.push(PendingReadback {
                     readback,
-                    id,
+                    request_id,
                     output_kind,
                     size,
                 }),
             }
         }
-        self.pending_readbacks = still_pending;
+        self.pending_readbacks = still_pending_readbacks;
         // Step 3: Hand out what is ready.
         std::mem::take(&mut self.finished_answers)
     }
@@ -707,9 +711,9 @@ fn aligned_row_bytes(size: u32) -> u32 {
 }
 
 /// Decodes one mapped readback into the answer its request asked for.
-fn decode(
+fn decode_readback(
     mapped_bytes: &[u8],
-    id: u64,
+    request_id: u64,
     output_kind: SnapshotOutput,
     size: u32,
 ) -> pill_renderer_api::editor::SnapshotAnswer {
@@ -719,19 +723,19 @@ fn decode(
             let row_bytes = size as usize * 4;
             let mut rgba = Vec::with_capacity(row_bytes * size as usize);
             for row in 0..size as usize {
-                let start = row * bytes_per_row;
-                match mapped_bytes.get(start..start + row_bytes) {
+                let row_start_byte = row * bytes_per_row;
+                match mapped_bytes.get(row_start_byte..row_start_byte + row_bytes) {
                     Some(row_bytes) => rgba.extend_from_slice(row_bytes),
                     // A short read leaves no pixels, which reads as a refusal.
                     None => {
                         return pill_renderer_api::editor::SnapshotAnswer::Colour(
-                            PreviewImage::refused(id),
+                            PreviewImage::refused(request_id),
                         )
                     }
                 }
             }
             pill_renderer_api::editor::SnapshotAnswer::Colour(PreviewImage {
-                id,
+                id: request_id,
                 width: size,
                 height: size,
                 rgba,
@@ -767,12 +771,12 @@ mod tests {
     /// 1-pixel image is its four bytes and a wide one keeps every row.
     #[test]
     fn colour_rows_drop_the_readback_padding() {
-        let mut mapped = vec![0u8; 256 * 2];
-        mapped[0..4].copy_from_slice(&[1, 2, 3, 255]);
-        mapped[256..260].copy_from_slice(&[4, 5, 6, 255]);
+        let mut mapped_bytes = vec![0u8; 256 * 2];
+        mapped_bytes[0..4].copy_from_slice(&[1, 2, 3, 255]);
+        mapped_bytes[256..260].copy_from_slice(&[4, 5, 6, 255]);
 
         let pill_renderer_api::editor::SnapshotAnswer::Colour(image) =
-            decode(&mapped, 9, SnapshotOutput::Colour, 1)
+            decode_readback(&mapped_bytes, 9, SnapshotOutput::Colour, 1)
         else {
             unreachable!("it is a colour answer");
         };
@@ -786,14 +790,14 @@ mod tests {
     /// nothing rather than failing.
     #[test]
     fn an_id_answer_reads_the_first_texel() {
-        let mut mapped = vec![0u8; 256];
-        mapped[0..4].copy_from_slice(&7u32.to_le_bytes());
+        let mut mapped_bytes = vec![0u8; 256];
+        mapped_bytes[0..4].copy_from_slice(&7u32.to_le_bytes());
         assert_eq!(
-            decode(&mapped, 1, SnapshotOutput::InstanceIds, 1),
+            decode_readback(&mapped_bytes, 1, SnapshotOutput::InstanceIds, 1),
             pill_renderer_api::editor::SnapshotAnswer::InstanceIds(7)
         );
         assert_eq!(
-            decode(&[], 1, SnapshotOutput::InstanceIds, 1),
+            decode_readback(&[], 1, SnapshotOutput::InstanceIds, 1),
             pill_renderer_api::editor::SnapshotAnswer::InstanceIds(0)
         );
     }
@@ -803,7 +807,7 @@ mod tests {
     #[test]
     fn a_short_colour_read_is_a_refusal() {
         let pill_renderer_api::editor::SnapshotAnswer::Colour(image) =
-            decode(&[], 3, SnapshotOutput::Colour, 2)
+            decode_readback(&[], 3, SnapshotOutput::Colour, 2)
         else {
             unreachable!("it is a colour answer");
         };

@@ -49,7 +49,7 @@ use crate::{
 /// A reload gives the module a fresh image with fresh statics, so the flag
 /// answers "has this image asked yet?". It starts false, so the first frame
 /// that finds a UI slot asks for every texture again.
-static UI_TEXTURES_REQUESTED: AtomicBool = AtomicBool::new(false);
+static UI_TEXTURES_RESEND_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 // =============================================================================
 // Types
@@ -63,7 +63,7 @@ static UI_TEXTURES_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// producer, the slot a game's own UI publishes into
 /// ([`UiFrameSlot`](pill_ui_frame::UiFrameSlot)); a world that never installed
 /// a slot has no UI.
-type RenderingExtras<'w> = (
+type RenderingSystemExtraResources<'w> = (
     Res<'w, pill_engine::Time>,
     Res<'w, pill_renderer_api::SurfaceCameras>,
     ResMut<'w, pill_renderer_api::DebugDraw>,
@@ -97,13 +97,13 @@ pub(crate) use pill_rendering_core::frame::consumed_component_names;
 /// does, so the radiance is divided here to keep the two from being counted
 /// twice. An exposure of zero is an unlit sky, and a negative one is clamped to
 /// it rather than darkening the scene below nothing.
-fn sky_irradiance_of(skybox: SkyboxComponent, texture: &pill_rendering::Texture) -> [f32; 3] {
-    let average = texture.average_radiance();
-    let exposure = skybox.exposure.max(0.0) / std::f32::consts::PI;
+fn sky_irradiance(skybox: SkyboxComponent, panorama: &pill_rendering::Texture) -> [f32; 3] {
+    let average_radiance = panorama.average_radiance();
+    let exposure_over_pi = skybox.exposure.max(0.0) / std::f32::consts::PI;
     [
-        average[0] * exposure * skybox.tint[0],
-        average[1] * exposure * skybox.tint[1],
-        average[2] * exposure * skybox.tint[2],
+        average_radiance[0] * exposure_over_pi * skybox.tint[0],
+        average_radiance[1] * exposure_over_pi * skybox.tint[1],
+        average_radiance[2] * exposure_over_pi * skybox.tint[2],
     ]
 }
 
@@ -114,13 +114,13 @@ fn sky_irradiance_of(skybox: SkyboxComponent, texture: &pill_rendering::Texture)
 /// rotating the panorama moves both. There is no division by pi here, unlike
 /// the irradiance above, because this is the radiance a viewer sees rather than
 /// the light a surface receives.
-fn sky_horizon_of(skybox: SkyboxComponent, texture: &pill_rendering::Texture) -> [f32; 3] {
-    let horizon = texture.horizon_radiance();
+fn sky_horizon(skybox: SkyboxComponent, panorama: &pill_rendering::Texture) -> [f32; 3] {
+    let horizon_radiance = panorama.horizon_radiance();
     let exposure = skybox.exposure.max(0.0);
     [
-        horizon[0] * exposure * skybox.tint[0],
-        horizon[1] * exposure * skybox.tint[1],
-        horizon[2] * exposure * skybox.tint[2],
+        horizon_radiance[0] * exposure * skybox.tint[0],
+        horizon_radiance[1] * exposure * skybox.tint[1],
+        horizon_radiance[2] * exposure * skybox.tint[2],
     ]
 }
 
@@ -131,20 +131,17 @@ fn sky_horizon_of(skybox: SkyboxComponent, texture: &pill_rendering::Texture) ->
 /// answers only move when the sky's texture, exposure or tint does, so they are
 /// kept together and recomputed on those three. The cache is one entry deep,
 /// because a scene stands in one sky.
-fn cached_sky_light(
-    assets: &pill_engine::AssetManager,
-    skybox: &SkyboxComponent,
-) -> CachedSkyLight {
-    let cached = SKY_LIGHT.lock().ok().and_then(|cached| *cached);
-    if let Some(cached) = cached {
-        if cached.texture == skybox.texture
-            && cached.exposure == skybox.exposure
-            && cached.tint == skybox.tint
+fn load_sky_light(assets: &pill_engine::AssetManager, skybox: &SkyboxComponent) -> CachedSkyLight {
+    let cached_sky_light = SKY_LIGHT_CACHE.lock().ok().and_then(|cached| *cached);
+    if let Some(cached_sky_light) = cached_sky_light {
+        if cached_sky_light.texture == skybox.texture
+            && cached_sky_light.exposure == skybox.exposure
+            && cached_sky_light.tint == skybox.tint
         {
-            return cached;
+            return cached_sky_light;
         }
     }
-    let Some(texture) = assets.get(skybox.texture) else {
+    let Some(panorama) = assets.get(skybox.texture) else {
         return CachedSkyLight {
             texture: skybox.texture,
             exposure: skybox.exposure,
@@ -153,17 +150,17 @@ fn cached_sky_light(
             horizon: [0.0; 3],
         };
     };
-    let light = CachedSkyLight {
+    let sky_light = CachedSkyLight {
         texture: skybox.texture,
         exposure: skybox.exposure,
         tint: skybox.tint,
-        irradiance: sky_irradiance_of(*skybox, texture),
-        horizon: sky_horizon_of(*skybox, texture),
+        irradiance: sky_irradiance(*skybox, panorama),
+        horizon: sky_horizon(*skybox, panorama),
     };
-    if let Ok(mut cached) = SKY_LIGHT.lock() {
-        *cached = Some(light);
+    if let Ok(mut cached) = SKY_LIGHT_CACHE.lock() {
+        *cached = Some(sky_light);
     }
-    light
+    sky_light
 }
 
 /// One sky's light, kept so a frame does not read the panorama again.
@@ -178,11 +175,11 @@ struct CachedSkyLight {
     horizon: [f32; 3],
 }
 
-/// The cache [`cached_sky_light`] fills.
+/// The cache [`load_sky_light`] fills.
 ///
 /// A static resets with each generation of this module, so a reload reads the
 /// panorama once and every frame after it costs three comparisons.
-static SKY_LIGHT: std::sync::Mutex<Option<CachedSkyLight>> = std::sync::Mutex::new(None);
+static SKY_LIGHT_CACHE: std::sync::Mutex<Option<CachedSkyLight>> = std::sync::Mutex::new(None);
 
 /// The fog a frame draws, with its colour resolved.
 ///
@@ -214,7 +211,7 @@ fn resolve_fog(
 
 /// The world's lights, its sky and its fog, which the frame is built from.
 ///
-/// They share one parameter for the reason [`RenderingExtras`] gives: a system
+/// They share one parameter for the reason [`RenderingSystemExtraResources`] gives: a system
 /// function can take at most seven parameters, and this system already has six
 /// others.
 type SceneEnvironment<'w> = (
@@ -249,10 +246,10 @@ pub fn rendering_system(
         time,
         surface_cameras,
         mut debug_draw,
-        outlines,
+        selection_outlines,
         mut ui_slot,
         (ray_traced_shadows, ray_traced_reflections, editor_icons, mut snapshot_requests),
-    ): RenderingExtras<'_>,
+    ): RenderingSystemExtraResources<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
     mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
     mut lights: SceneEnvironment<'_>,
@@ -268,7 +265,7 @@ pub fn rendering_system(
 
     // Step 2: Gather this frame's inputs from the world's resources into
     // plain values before the builder runs.
-    let inputs_zone = pill_core::profile_scope!("frame: gather inputs");
+    let frame_inputs_zone = pill_core::profile_scope!("frame: gather inputs");
 
     // The debug geometry the systems drew. Items with a timed lifetime are aged
     // by this frame's step, so a world with no clock keeps the step the frame
@@ -283,7 +280,7 @@ pub fn rendering_system(
         .unwrap_or_default();
     // The selection outlines an editor asked for, copied from the resource. A
     // world without the resource outlines nothing.
-    let outlines = outlines
+    let selection_outlines = selection_outlines
         .get()
         .cloned()
         .unwrap_or_else(pill_renderer_api::editor::SelectionOutlines::default);
@@ -300,7 +297,7 @@ pub fn rendering_system(
     // that finds a slot asks for all of them again.
     let ui = match ui_slot.get_mut() {
         Some(mut slot) => {
-            if !UI_TEXTURES_REQUESTED.swap(true, Ordering::Relaxed) {
+            if !UI_TEXTURES_RESEND_REQUESTED.swap(true, Ordering::Relaxed) {
                 slot.request_texture_resend();
             }
             Some(slot.take())
@@ -318,22 +315,24 @@ pub fn rendering_system(
         .get()
         .map(|rendering_manager| rendering_manager.append_pipelines().cloned().collect())
         .unwrap_or_default();
-    drop(inputs_zone);
+    drop(frame_inputs_zone);
 
     // The world's lights, in entity order. A query returns components
     // archetype by archetype rather than by entity id, so the rows are sorted
     // here. The light block keeps the first four, and which four a scene
     // declares must not depend on storage order.
-    let mut lights_with_ids: Vec<(u64, TransformComponent, DirectionalLightComponent)> = lights
-        .0
-        .iter_mut()
-        .map(|(entity, transform, light)| (entity.id(), *transform, *light))
-        .collect();
-    lights_with_ids.sort_unstable_by_key(|(id, _, _)| *id);
-    let directional_lights: Vec<(TransformComponent, DirectionalLightComponent)> = lights_with_ids
-        .into_iter()
-        .map(|(_, transform, light)| (transform, light))
-        .collect();
+    let mut lights_with_entity_ids: Vec<(u64, TransformComponent, DirectionalLightComponent)> =
+        lights
+            .0
+            .iter_mut()
+            .map(|(entity, transform, light)| (entity.id(), *transform, *light))
+            .collect();
+    lights_with_entity_ids.sort_unstable_by_key(|(id, _, _)| *id);
+    let directional_lights: Vec<(TransformComponent, DirectionalLightComponent)> =
+        lights_with_entity_ids
+            .into_iter()
+            .map(|(_, transform, light)| (transform, light))
+            .collect();
     let ambient_lights: Vec<AmbientLightComponent> = lights.1.iter_mut().copied().collect();
     // The sky's own image and radiance: the average, scaled by its exposure and
     // tint, is what the ambient term carries, and the appearance travels with
@@ -344,7 +343,7 @@ pub fn rendering_system(
     let skybox = lights.2.iter_mut().next();
     let sky_light = skybox
         .filter(|skybox| assets.get(skybox.texture).is_some())
-        .map(|skybox| (skybox, cached_sky_light(assets, skybox)));
+        .map(|skybox| (skybox, load_sky_light(assets, skybox)));
     let sky = sky_light.map(|(skybox, light)| pill_renderer_api::SkyView {
         texture: pill_renderer_api::AssetKey(pill_rendering::assets::asset_key(skybox.texture)),
         exposure: skybox.exposure,
@@ -376,7 +375,7 @@ pub fn rendering_system(
             append_pipelines: &append_pipelines,
             delta_seconds,
             debug: debug_frame,
-            outlines,
+            outlines: selection_outlines,
             snapshot_requests,
             surface_cameras: surface_cameras.get(),
             ui,
@@ -463,29 +462,35 @@ mod tests {
         };
 
         // The panorama averages 1.0, 1.0 and 4.0; half of that over pi, tinted.
-        let half_over_pi = 0.5 / std::f32::consts::PI;
-        let expected = [half_over_pi, half_over_pi * 0.5, 4.0 * half_over_pi * 0.25];
-        let measured = sky_irradiance_of(skybox, &texture);
-        for (measured, expected) in measured.into_iter().zip(expected) {
+        let half_exposure_over_pi = 0.5 / std::f32::consts::PI;
+        let expected_irradiance = [
+            half_exposure_over_pi,
+            half_exposure_over_pi * 0.5,
+            4.0 * half_exposure_over_pi * 0.25,
+        ];
+        let measured_irradiance = sky_irradiance(skybox, &texture);
+        for (measured_channel, expected_channel) in
+            measured_irradiance.into_iter().zip(expected_irradiance)
+        {
             assert!(
-                (measured - expected).abs() < 1.0e-6,
-                "the exposure and the tint scale the sky's light: {measured} against {expected}"
+                (measured_channel - expected_channel).abs() < 1.0e-6,
+                "the exposure and the tint scale the sky's light: {measured_channel} against {expected_channel}"
             );
         }
         // Ignoring the exposure would give the untinted average back.
         assert_ne!(
-            sky_irradiance_of(
+            sky_irradiance(
                 SkyboxComponent {
                     exposure: 1.0,
                     ..skybox
                 },
                 &texture
             ),
-            measured
+            measured_irradiance
         );
         // An unlit sky gives no light, however bright the image is.
         assert_eq!(
-            sky_irradiance_of(
+            sky_irradiance(
                 SkyboxComponent {
                     exposure: 0.0,
                     ..skybox
@@ -524,7 +529,7 @@ mod tests {
             rotation_degrees: 0.0,
         };
 
-        assert_eq!(sky_horizon_of(skybox, &texture), [2.0, 0.5, 0.0]);
+        assert_eq!(sky_horizon(skybox, &texture), [2.0, 0.5, 0.0]);
     }
 
     /// A scene that declares no fog draws none: the engine block reads zero
@@ -544,7 +549,7 @@ mod tests {
             color_source: crate::components::FogColorSource::Fixed,
         };
         let skybox = SkyboxComponent::default();
-        let light = CachedSkyLight {
+        let sky_light = CachedSkyLight {
             texture: pill_engine::Handle::INVALID,
             exposure: 1.0,
             tint: [1.0; 3],
@@ -553,7 +558,7 @@ mod tests {
         };
 
         assert_eq!(
-            resolve_fog(Some(&fog), Some((&skybox, light))),
+            resolve_fog(Some(&fog), Some((&skybox, sky_light))),
             pill_renderer_api::FogView {
                 color: [0.2, 0.3, 0.4],
                 density: 0.02
@@ -572,7 +577,7 @@ mod tests {
             color_source: crate::components::FogColorSource::Sky,
         };
         let skybox = SkyboxComponent::default();
-        let light = CachedSkyLight {
+        let sky_light = CachedSkyLight {
             texture: pill_engine::Handle::INVALID,
             exposure: 1.0,
             tint: [1.0; 3],
@@ -581,7 +586,7 @@ mod tests {
         };
 
         assert_eq!(
-            resolve_fog(Some(&fog), Some((&skybox, light))),
+            resolve_fog(Some(&fog), Some((&skybox, sky_light))),
             pill_renderer_api::FogView {
                 color: [0.7, 0.8, 0.9],
                 density: 0.0

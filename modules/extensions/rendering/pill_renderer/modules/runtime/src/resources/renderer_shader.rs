@@ -115,7 +115,7 @@ impl RendererShader {
         texture_slots: &IndexMap<String, ShaderTextureSlot>,
         engine_bind_group_layout: &wgpu::BindGroupLayout,
         camera_bind_group_layout: &wgpu::BindGroupLayout,
-        uniform_groups: UniformGroups,
+        uniform_groups: UniformGroupReads,
     ) -> Result<Self> {
         // Step 1: Create the two shader modules. The WGSL is not written by
         // hand: a build script compiles the HLSL sources into it, and a shader
@@ -303,7 +303,7 @@ impl RendererShader {
         // Capture wgpu's error so a refused shader is reported against the
         // asset that named it, and not only through the device's
         // uncaptured-error handler.
-        let render_pipeline = crate::error::capturing_validation(device, || {
+        let render_pipeline = crate::error::try_run_gpu_work_capturing_errors(device, || {
             device.create_render_pipeline(&render_pipeline_descriptor)
         })
         .map_err(|detail| RendererError::Other { detail })?;
@@ -316,13 +316,13 @@ impl RendererShader {
             textures_bind_group_layout,
             texture_slots: texture_slots.clone(),
             parameters_bind_group_layout,
-            reads_engine_parameters: uniform_groups.engine,
-            reads_camera_parameters: uniform_groups.camera,
+            reads_engine_parameters: uniform_groups.reads_engine_parameters,
+            reads_camera_parameters: uniform_groups.reads_camera_parameters,
         };
 
         // One line per shader, hidden unless `engine::rendering` is at debug:
         // the slots it declares and the two uniform-group flags.
-        let joined_slot_names = |slot_names: Vec<&String>| {
+        let join_slot_names = |slot_names: Vec<&String>| {
             slot_names
                 .into_iter()
                 .map(String::as_str)
@@ -332,10 +332,10 @@ impl RendererShader {
         debug!(
             target: telemetry_target::RENDERING,
             shader = name,
-            parameters = %joined_slot_names(parameter_slots.keys().collect()),
-            textures = %joined_slot_names(texture_slots.keys().collect()),
-            engine_parameters = uniform_groups.engine,
-            camera_parameters = uniform_groups.camera,
+            parameters = %join_slot_names(parameter_slots.keys().collect()),
+            textures = %join_slot_names(texture_slots.keys().collect()),
+            engine_parameters = uniform_groups.reads_engine_parameters,
+            camera_parameters = uniform_groups.reads_camera_parameters,
             "shader created"
         );
 
@@ -344,7 +344,7 @@ impl RendererShader {
 }
 
 // =============================================================================
-// UniformGroups
+// UniformGroupReads
 // =============================================================================
 
 /// Says which of the renderer's shared uniform groups a shader reads.
@@ -353,11 +353,11 @@ impl RendererShader {
 /// twelve arguments, and two bare booleans at the end of the call would not
 /// say which group each one turns on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct UniformGroups {
+pub struct UniformGroupReads {
     /// The shader reads group 0, the engine's parameters.
-    pub engine: bool,
+    pub reads_engine_parameters: bool,
     /// The shader reads group 1, the camera's parameters.
-    pub camera: bool,
+    pub reads_camera_parameters: bool,
 }
 
 // =============================================================================
@@ -387,7 +387,7 @@ pub(crate) fn slot_view_dimension(kind: ShaderTextureKind) -> wgpu::TextureViewD
 /// Returns [`RendererError::Other`] when the texture's view shape differs from
 /// the shape the slot declares.
 pub(crate) fn check_slot_shape(
-    owner_label: &str,
+    slot_owner_label: &str,
     slot_name: &str,
     slot_kind: ShaderTextureKind,
     texture: &crate::resources::RendererTexture,
@@ -398,7 +398,7 @@ pub(crate) fn check_slot_shape(
     }
     Err(RendererError::Other {
         detail: format!(
-            "{owner_label} binds a {:?} texture to slot `{slot_name}`, which its shader declares as {slot_kind:?}",
+            "{slot_owner_label} binds a {:?} texture to slot `{slot_name}`, which its shader declares as {slot_kind:?}",
             texture.view_dimension
         ),
     })

@@ -84,21 +84,21 @@ pub fn skybox_system(
     // Step 3: A handle that names no loaded panorama draws no sky, the same
     // rule a mesh follows. The material is still cleared so a sky that was
     // replaced by a broken reference does not keep drawing the old image.
-    let texture = if assets.get(skybox.texture).is_some() {
+    let texture_handle = if assets.get(skybox.texture).is_some() {
         skybox.texture
     } else {
         Handle::INVALID
     };
 
     // Step 4: Write the material, then hand it to the pass.
-    let Some(shader) = assets.handle_by_guid::<Shader>(skybox::EQUIRECT_SHADER_GUID) else {
+    let Some(shader_handle) = assets.handle_by_guid::<Shader>(skybox::EQUIRECT_SHADER_GUID) else {
         pill_core::warn!(
             target: telemetry_target::RENDERING,
             "the sky is not drawn: the equirect skybox shader is not in the store"
         );
         return Ok(());
     };
-    if let Err(error) = write_sky_material(&mut assets, shader, texture, &skybox) {
+    if let Err(error) = write_sky_material(&mut assets, shader_handle, texture_handle, &skybox) {
         pill_core::warn!(
             target: telemetry_target::RENDERING,
             "the sky is not drawn: {error}"
@@ -108,13 +108,13 @@ pub fn skybox_system(
 
     // Step 5: The pass draws that material, or nothing when the reference did
     // not resolve.
-    let material = assets.handle_by_name::<Material>(SKY_MATERIAL_NAME);
-    let material = if texture == Handle::INVALID {
+    let material_handle = assets.handle_by_name::<Material>(SKY_MATERIAL_NAME);
+    let material_handle = if texture_handle == Handle::INVALID {
         None
     } else {
-        material
+        material_handle
     };
-    if let Err(error) = pbr_pipeline::set_skybox(&mut assets, material) {
+    if let Err(error) = pbr_pipeline::set_skybox(&mut assets, material_handle) {
         pill_core::warn!(
             target: telemetry_target::RENDERING,
             "the sky is not drawn: {error}"
@@ -138,67 +138,72 @@ pub fn skybox_system(
 /// type.
 fn write_sky_material(
     assets: &mut AssetManager,
-    shader: Handle<Shader>,
-    texture: Handle<Texture>,
+    shader_handle: Handle<Shader>,
+    texture_handle: Handle<Texture>,
     skybox: &SkyboxComponent,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut wanted = sky_material(shader, texture, skybox);
-    let existing = assets.handle_by_name::<Material>(SKY_MATERIAL_NAME);
-    let Some(existing) = existing else {
-        assets.add_named(SKY_MATERIAL_NAME, wanted)?;
+    let mut desired_material = sky_material(shader_handle, texture_handle, skybox);
+    let existing_material_handle = assets.handle_by_name::<Material>(SKY_MATERIAL_NAME);
+    let Some(existing_material_handle) = existing_material_handle else {
+        assets.add_named(SKY_MATERIAL_NAME, desired_material)?;
         return Ok(());
     };
-    let Some(current) = assets.get(existing) else {
-        assets.add_named(SKY_MATERIAL_NAME, wanted)?;
+    let Some(stored_material) = assets.get(existing_material_handle) else {
+        assets.add_named(SKY_MATERIAL_NAME, desired_material)?;
         return Ok(());
     };
-    if current.shader == wanted.shader
-        && current.parameters == wanted.parameters
-        && current.rendering_order == wanted.rendering_order
-        && bound_sky_texture(current) == Some(texture)
+    if stored_material.shader == desired_material.shader
+        && stored_material.parameters == desired_material.parameters
+        && stored_material.rendering_order == desired_material.rendering_order
+        && bound_sky_texture_handle(stored_material) == Some(texture_handle)
     {
         return Ok(());
     }
     // The name keeps its handle, so the pass that already draws this material
     // keeps drawing it: only the values move.
-    wanted.name = current.name.clone();
-    if let Some(slot) = assets.get_mut(existing) {
-        *slot = wanted;
+    desired_material.name = stored_material.name.clone();
+    if let Some(slot) = assets.get_mut(existing_material_handle) {
+        *slot = desired_material;
     }
     Ok(())
 }
 
 /// The panorama the material binds in the sky slot, if it binds one.
-fn bound_sky_texture(material: &Material) -> Option<Handle<Texture>> {
+fn bound_sky_texture_handle(material: &Material) -> Option<Handle<Texture>> {
     material.textures.get(SKY_SLOT).map(|bound| bound.texture)
 }
 
 /// The material a sky component asks for.
 fn sky_material(
-    shader: Handle<Shader>,
-    texture: Handle<Texture>,
+    shader_handle: Handle<Shader>,
+    texture_handle: Handle<Texture>,
     skybox: &SkyboxComponent,
 ) -> Material {
-    let mut parameters = skybox::default_sky_material_parameters();
-    parameters.insert(
+    let mut material_parameters = skybox::default_sky_material_parameters();
+    material_parameters.insert(
         "skybox_tint".to_owned(),
         MaterialParameter::Color(skybox.tint),
     );
-    parameters.insert(
+    material_parameters.insert(
         "skybox_exposure".to_owned(),
         MaterialParameter::Scalar(skybox.exposure),
     );
-    parameters.insert(
+    material_parameters.insert(
         "skybox_rotation".to_owned(),
         MaterialParameter::Scalar(skybox.rotation_degrees),
     );
-    let mut textures = std::collections::BTreeMap::new();
-    textures.insert(SKY_SLOT.to_owned(), MaterialTexture { texture });
+    let mut material_textures = std::collections::BTreeMap::new();
+    material_textures.insert(
+        SKY_SLOT.to_owned(),
+        MaterialTexture {
+            texture: texture_handle,
+        },
+    );
     Material {
         name: SKY_MATERIAL_NAME.to_owned(),
-        shader,
-        textures,
-        parameters,
+        shader: shader_handle,
+        textures: material_textures,
+        parameters: material_parameters,
         // The sky draws over everything it is allowed to cover, so its order
         // among material draws never matters.
         rendering_order: u8::MAX,

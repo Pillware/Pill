@@ -26,44 +26,48 @@ use wgpu::util::DeviceExt;
 use crate::assets::{Texture, TextureType};
 
 // =============================================================================
-// SkyPanorama
+// Panorama
 // =============================================================================
 
 /// One panorama's texels on the GPU, and how many there are.
-pub(crate) struct SkyPanorama {
+pub(crate) struct Panorama {
     /// The texels, two `u32`s each, in row-major order.
-    buffer: wgpu::Buffer,
+    texel_buffer: wgpu::Buffer,
     /// The panorama's size in texels.
-    size: (u32, u32),
+    texel_size: (u32, u32),
 }
 
-impl SkyPanorama {
+impl Panorama {
     /// Uploads `texture` as a panorama, or returns `None` when it is not one:
     /// only an equirectangular image is read by direction, and an image with no
     /// texels has nothing to read.
-    pub(crate) fn new(device: &wgpu::Device, name: &str, texture: &Texture) -> Option<Self> {
-        let byte_count = upload_size(texture)?;
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(&format!("{name}_panorama")),
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        texture_name: &str,
+        texture: &Texture,
+    ) -> Option<Self> {
+        let byte_count = upload_byte_count(texture)?;
+        let texel_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{texture_name}_panorama")),
             contents: &texture.rgba[..byte_count as usize],
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         // The initial contents are the whole upload; the renderer only rebuilds
         // one of these when the image changes.
         Some(Self {
-            buffer,
-            size: (texture.width, texture.height),
+            texel_buffer,
+            texel_size: (texture.width, texture.height),
         })
     }
 
     /// The texels, as a storage buffer.
-    pub(crate) fn buffer(&self) -> &wgpu::Buffer {
-        &self.buffer
+    pub(crate) fn texel_buffer(&self) -> &wgpu::Buffer {
+        &self.texel_buffer
     }
 
     /// The panorama's size in texels.
-    pub(crate) fn size(&self) -> (u32, u32) {
-        (self.size.0, self.size.1)
+    pub(crate) fn texel_size(&self) -> (u32, u32) {
+        (self.texel_size.0, self.texel_size.1)
     }
 }
 
@@ -75,7 +79,7 @@ impl SkyPanorama {
 /// buffer holds, or `None` when the texture is not one or does not hold them.
 ///
 /// The whole image is held, so the count is the size the shader indexes with.
-fn upload_size(texture: &Texture) -> Option<u64> {
+fn upload_byte_count(texture: &Texture) -> Option<u64> {
     if texture.texture_type != TextureType::Equirect {
         return None;
     }
@@ -98,7 +102,7 @@ fn upload_size(texture: &Texture) -> Option<u64> {
 mod tests {
     use super::*;
 
-    fn panorama(width: u32, height: u32) -> Texture {
+    fn panorama_texture(width: u32, height: u32) -> Texture {
         // Eight bytes per texel of an environment image, so the length says the
         // image is whole for the size it declares.
         Texture {
@@ -115,7 +119,10 @@ mod tests {
     /// shader indexes with.
     #[test]
     fn a_panorama_uploads_all_of_its_texels() {
-        assert_eq!(upload_size(&panorama(2048, 1024)), Some(2048 * 1024 * 8));
+        assert_eq!(
+            upload_byte_count(&panorama_texture(2048, 1024)),
+            Some(2048 * 1024 * 8)
+        );
     }
 
     /// A texture that is not a panorama, or whose texels are not all there, has
@@ -125,16 +132,16 @@ mod tests {
     fn only_a_whole_panorama_uploads() {
         let colour_map = Texture {
             texture_type: TextureType::Color,
-            ..panorama(4, 2)
+            ..panorama_texture(4, 2)
         };
-        assert_eq!(upload_size(&colour_map), None);
+        assert_eq!(upload_byte_count(&colour_map), None);
 
-        let short = Texture {
+        let truncated_texture = Texture {
             rgba: vec![0; 4 * 2 * 8 - 1],
-            ..panorama(4, 2)
+            ..panorama_texture(4, 2)
         };
-        assert_eq!(upload_size(&short), None);
+        assert_eq!(upload_byte_count(&truncated_texture), None);
 
-        assert_eq!(upload_size(&panorama(0, 0)), None);
+        assert_eq!(upload_byte_count(&panorama_texture(0, 0)), None);
     }
 }

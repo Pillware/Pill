@@ -43,7 +43,7 @@ use pill_rendering_shaders::layouts::SkyBlock;
 use crate::ray_tracing::{
     device::RawDevice,
     memory::{MemoryUse, RawBuffer},
-    shadow_pass::{align_up, ray_tracing_properties, ShaderStage},
+    shadow_pass::{align_up, ray_tracing_pipeline_properties, ShaderStage},
 };
 
 // =============================================================================
@@ -60,7 +60,7 @@ const CLOSEST_HIT_STAGE: &[u8] =
 
 /// The entry point every stage's module carries, the same name the shadow pass
 /// uses.
-const STAGE_ENTRY: &CStr = c"main";
+const STAGE_ENTRY_POINT_NAME: &CStr = c"main";
 
 /// How many shader groups the pipeline has: one ray generation, one miss and
 /// one hit group.
@@ -99,7 +99,7 @@ pub(crate) struct SkyAppearance {
 
 impl SkyAppearance {
     /// The block the ray generation stage reads for this sky.
-    fn block(self) -> SkyBlock {
+    fn sky_block(self) -> SkyBlock {
         SkyBlock::with_sky_panorama(
             self.size,
             self.exposure,
@@ -204,14 +204,14 @@ pub(crate) struct ReflectionPass {
     /// The pipeline itself.
     pipeline: vk::Pipeline,
     /// The layout the dispatch binds: the set and the push constants.
-    layout: vk::PipelineLayout,
+    pipeline_layout: vk::PipelineLayout,
     /// The one set: the structure, the colour buffer and the three tables.
-    descriptor_layout: vk::DescriptorSetLayout,
+    descriptor_set_layout: vk::DescriptorSetLayout,
     /// Where the sets above are allocated from.
     descriptor_pool: vk::DescriptorPool,
     /// One set per (frame slot, surface, panorama buffer), because a set points
     /// at one sky's texels for as long as that sky is the scene's.
-    sets: HashMap<(usize, u32, u64), vk::DescriptorSet>,
+    descriptor_sets: HashMap<(usize, u32, u64), vk::DescriptorSet>,
     /// The modules the pipeline was built from, kept until it is destroyed.
     shader_modules: Vec<vk::ShaderModule>,
     /// The shader binding table: one record per group.
@@ -245,7 +245,7 @@ impl ReflectionPass {
     pub(crate) fn new(raw: &RawDevice) -> Result<Self, String> {
         // Step 1: The device's shader-group handle size and alignments, which
         // the binding table's layout follows.
-        let properties = ray_tracing_properties(raw);
+        let properties = ray_tracing_pipeline_properties(raw);
         let handle_size = properties.shader_group_handle_size as vk::DeviceSize;
         let handle_alignment = properties.shader_group_handle_alignment.max(1) as vk::DeviceSize;
         let base_alignment = properties.shader_group_base_alignment.max(1) as vk::DeviceSize;
@@ -256,21 +256,21 @@ impl ReflectionPass {
             raw,
             RAYGEN_STAGE,
             vk::ShaderStageFlags::RAYGEN_KHR,
-            STAGE_ENTRY,
+            STAGE_ENTRY_POINT_NAME,
             "reflection ray generation",
         )?;
         let miss = ShaderStage::new(
             raw,
             MISS_STAGE,
             vk::ShaderStageFlags::MISS_KHR,
-            STAGE_ENTRY,
+            STAGE_ENTRY_POINT_NAME,
             "reflection miss",
         )?;
         let closest_hit = ShaderStage::new(
             raw,
             CLOSEST_HIT_STAGE,
             vk::ShaderStageFlags::CLOSEST_HIT_KHR,
-            STAGE_ENTRY,
+            STAGE_ENTRY_POINT_NAME,
             "reflection closest hit",
         )?;
         let shader_modules: Vec<vk::ShaderModule> = [&raygen, &miss, &closest_hit]
@@ -282,7 +282,7 @@ impl ReflectionPass {
         // visible to the ray generation and the closest-hit stage, the colour
         // buffer to the ray generation stage, and the three tables to the
         // closest hit, which is why the stages differ per binding.
-        let bindings = [
+        let descriptor_bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
@@ -325,9 +325,9 @@ impl ReflectionPass {
                 .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR),
         ];
         // SAFETY: the bindings are valid, and the device outlives the layout.
-        let descriptor_layout = unsafe {
+        let descriptor_set_layout = unsafe {
             raw.device().create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&descriptor_bindings),
                 None,
             )
         }
@@ -337,9 +337,9 @@ impl ReflectionPass {
             .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
             .offset(0)
             .size(push_constant_size)];
-        let set_layouts = [descriptor_layout];
+        let set_layouts = [descriptor_set_layout];
         // SAFETY: the set layout was just created and the range is a constant.
-        let layout = unsafe {
+        let pipeline_layout = unsafe {
             raw.device().create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&set_layouts)
@@ -357,42 +357,43 @@ impl ReflectionPass {
             miss.pipeline_stage(),
             closest_hit.pipeline_stage(),
         ];
-        let unused = vk::SHADER_UNUSED_KHR;
+        let unused_shader_index = vk::SHADER_UNUSED_KHR;
         let groups = [
             vk::RayTracingShaderGroupCreateInfoKHR::default()
                 .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
                 .general_shader(0)
-                .closest_hit_shader(unused)
-                .any_hit_shader(unused)
-                .intersection_shader(unused),
+                .closest_hit_shader(unused_shader_index)
+                .any_hit_shader(unused_shader_index)
+                .intersection_shader(unused_shader_index),
             vk::RayTracingShaderGroupCreateInfoKHR::default()
                 .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
                 .general_shader(1)
-                .closest_hit_shader(unused)
-                .any_hit_shader(unused)
-                .intersection_shader(unused),
+                .closest_hit_shader(unused_shader_index)
+                .any_hit_shader(unused_shader_index)
+                .intersection_shader(unused_shader_index),
             vk::RayTracingShaderGroupCreateInfoKHR::default()
                 .ty(vk::RayTracingShaderGroupTypeKHR::TRIANGLES_HIT_GROUP)
-                .general_shader(unused)
+                .general_shader(unused_shader_index)
                 .closest_hit_shader(2)
-                .any_hit_shader(unused)
-                .intersection_shader(unused),
+                .any_hit_shader(unused_shader_index)
+                .intersection_shader(unused_shader_index),
         ];
-        let pipeline_info = [vk::RayTracingPipelineCreateInfoKHR::default()
+        let pipeline_create_info = [vk::RayTracingPipelineCreateInfoKHR::default()
             .stages(&stages)
             .groups(&groups)
             .max_pipeline_ray_recursion_depth(MAXIMUM_RECURSION_DEPTH)
-            .layout(layout)];
+            .layout(pipeline_layout)];
         // SAFETY: every stage, group and layout was just created on this
         // device, and a pipeline created without a deferred operation needs
         // none.
         let pipelines = unsafe {
-            raw.ray_tracing_pipelines().create_ray_tracing_pipelines(
-                vk::DeferredOperationKHR::null(),
-                vk::PipelineCache::null(),
-                &pipeline_info,
-                None,
-            )
+            raw.ray_tracing_pipeline_functions()
+                .create_ray_tracing_pipelines(
+                    vk::DeferredOperationKHR::null(),
+                    vk::PipelineCache::null(),
+                    &pipeline_create_info,
+                    None,
+                )
         }
         .map_err(|(_, error)| format!("reflection pipeline: {error}"))?;
         let Some(pipeline) = pipelines.first().copied() else {
@@ -404,7 +405,7 @@ impl ReflectionPass {
         // SAFETY: the pipeline was just created with three groups, and the
         // buffer is sized for all of their handles.
         let handles = unsafe {
-            raw.ray_tracing_pipelines()
+            raw.ray_tracing_pipeline_functions()
                 .get_ray_tracing_shader_group_handles(
                     pipeline,
                     0,
@@ -436,14 +437,14 @@ impl ReflectionPass {
         binding_table.write(raw, &table)?;
         // SAFETY: the table was just written and stays alive with the pass.
         let table_address = unsafe { binding_table.address(raw) };
-        let region = |offset: vk::DeviceSize| vk::StridedDeviceAddressRegionKHR {
+        let binding_table_region = |offset: vk::DeviceSize| vk::StridedDeviceAddressRegionKHR {
             device_address: table_address + offset,
             stride: record_size,
             size: record_size,
         };
-        let raygen_region = region(raygen_offset);
-        let miss_region = region(miss_offset);
-        let hit_region = region(hit_offset);
+        let raygen_region = binding_table_region(raygen_offset);
+        let miss_region = binding_table_region(miss_offset);
+        let hit_region = binding_table_region(hit_offset);
 
         // Step 6: The pool the per-frame sets come from.
         let pool_sizes = [
@@ -490,10 +491,10 @@ impl ReflectionPass {
 
         Ok(Self {
             pipeline,
-            layout,
-            descriptor_layout,
+            pipeline_layout,
+            descriptor_set_layout,
             descriptor_pool,
-            sets: HashMap::new(),
+            descriptor_sets: HashMap::new(),
             shader_modules,
             binding_table,
             raygen_region,
@@ -520,10 +521,10 @@ impl ReflectionPass {
         // The sky's block is rewritten first: the set this dispatch binds reads
         // it, and the sky's exposure and rotation can move without the
         // panorama's texels changing.
-        let sky_parameters = dispatch.sky.appearance.block();
+        let sky_block = dispatch.sky.appearance.sky_block();
         self.sky_parameters
-            .write(raw, bytemuck::bytes_of(&sky_parameters))?;
-        let set = self.set_for(raw, &dispatch)?;
+            .write(raw, bytemuck::bytes_of(&sky_block))?;
+        let descriptor_set = self.descriptor_set_for(raw, &dispatch)?;
         let push_constants = ReflectionPushConstants {
             inverse_view_projection: dispatch.inverse_view_projection,
             width: dispatch.size.0.max(1),
@@ -544,25 +545,25 @@ impl ReflectionPass {
             device.cmd_bind_descriptor_sets(
                 command_buffer,
                 vk::PipelineBindPoint::RAY_TRACING_KHR,
-                self.layout,
+                self.pipeline_layout,
                 0,
-                &[set],
+                &[descriptor_set],
                 &[],
             );
             device.cmd_push_constants(
                 command_buffer,
-                self.layout,
+                self.pipeline_layout,
                 vk::ShaderStageFlags::RAYGEN_KHR,
                 0,
                 push_bytes,
             );
-            let empty = vk::StridedDeviceAddressRegionKHR::default();
-            raw.ray_tracing_pipelines().cmd_trace_rays(
+            let empty_callable_region = vk::StridedDeviceAddressRegionKHR::default();
+            raw.ray_tracing_pipeline_functions().cmd_trace_rays(
                 command_buffer,
                 &self.raygen_region,
                 &self.miss_region,
                 &self.hit_region,
-                &empty,
+                &empty_callable_region,
                 push_constants.width,
                 push_constants.height,
                 1,
@@ -573,19 +574,19 @@ impl ReflectionPass {
 
     /// Returns the set for this dispatch, pointing it at the frame's structure,
     /// the surface's colour buffer and the three tables.
-    fn set_for(
+    fn descriptor_set_for(
         &mut self,
         raw: &RawDevice,
         dispatch: &ReflectionDispatch,
     ) -> Result<vk::DescriptorSet, String> {
-        let sky_texels = dispatch.sky.texels.unwrap_or(self.sky_stand_in.handle());
-        let set_key = (dispatch.slot, dispatch.surface, sky_texels.as_raw());
-        let set = match self.sets.get(&set_key) {
-            Some(set) => *set,
+        let sky_texel_buffer = dispatch.sky.texels.unwrap_or(self.sky_stand_in.handle());
+        let descriptor_set_key = (dispatch.slot, dispatch.surface, sky_texel_buffer.as_raw());
+        let descriptor_set = match self.descriptor_sets.get(&descriptor_set_key) {
+            Some(descriptor_set) => *descriptor_set,
             None => {
-                let layouts = [self.descriptor_layout];
+                let layouts = [self.descriptor_set_layout];
                 // SAFETY: the pool and the layout were created by this pass.
-                let allocated = unsafe {
+                let allocated_descriptor_sets = unsafe {
                     raw.device().allocate_descriptor_sets(
                         &vk::DescriptorSetAllocateInfo::default()
                             .descriptor_pool(self.descriptor_pool)
@@ -593,17 +594,18 @@ impl ReflectionPass {
                     )
                 }
                 .map_err(|error| format!("reflection descriptor set: {error}"))?;
-                let Some(set) = allocated.first().copied() else {
+                let Some(descriptor_set) = allocated_descriptor_sets.first().copied() else {
                     return Err("reflection descriptor set: the pool returned none".to_string());
                 };
-                self.sets.insert(set_key, set);
-                set
+                self.descriptor_sets
+                    .insert(descriptor_set_key, descriptor_set);
+                descriptor_set
             }
         };
         let mut acceleration_structure = vk::WriteDescriptorSetAccelerationStructureKHR::default()
             .acceleration_structures(std::slice::from_ref(&dispatch.top_level));
         let structure_write = vk::WriteDescriptorSet::default()
-            .dst_set(set)
+            .dst_set(descriptor_set)
             .dst_binding(0)
             .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
             .descriptor_count(1)
@@ -618,8 +620,8 @@ impl ReflectionPass {
         let instance_info = buffer_info(dispatch.instances);
         let pool_info = buffer_info(dispatch.pool);
         let index_info = buffer_info(dispatch.pool_indices);
-        let sky_texels = dispatch.sky.texels.unwrap_or(self.sky_stand_in.handle());
-        let sky_texels_info = buffer_info(sky_texels);
+        let sky_texel_buffer = dispatch.sky.texels.unwrap_or(self.sky_stand_in.handle());
+        let sky_texel_buffer_info = buffer_info(sky_texel_buffer);
         let sky_parameters_info = [vk::DescriptorBufferInfo::default()
             .buffer(self.sky_parameters.handle())
             .offset(0)
@@ -629,37 +631,37 @@ impl ReflectionPass {
         // closure cannot tie the life of what it returns to the life of its
         // argument.
         let colour_write = vk::WriteDescriptorSet::default()
-            .dst_set(set)
+            .dst_set(descriptor_set)
             .dst_binding(1)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
             .buffer_info(&colour_info);
         let instance_write = vk::WriteDescriptorSet::default()
-            .dst_set(set)
+            .dst_set(descriptor_set)
             .dst_binding(2)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
             .buffer_info(&instance_info);
         let pool_write = vk::WriteDescriptorSet::default()
-            .dst_set(set)
+            .dst_set(descriptor_set)
             .dst_binding(3)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
             .buffer_info(&pool_info);
         let index_write = vk::WriteDescriptorSet::default()
-            .dst_set(set)
+            .dst_set(descriptor_set)
             .dst_binding(4)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
             .buffer_info(&index_info);
-        let sky_texels_write = vk::WriteDescriptorSet::default()
-            .dst_set(set)
+        let sky_texel_buffer_write = vk::WriteDescriptorSet::default()
+            .dst_set(descriptor_set)
             .dst_binding(5)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
-            .buffer_info(&sky_texels_info);
+            .buffer_info(&sky_texel_buffer_info);
         let sky_parameters_write = vk::WriteDescriptorSet::default()
-            .dst_set(set)
+            .dst_set(descriptor_set)
             .dst_binding(6)
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
             .descriptor_count(1)
@@ -670,7 +672,7 @@ impl ReflectionPass {
             instance_write,
             pool_write,
             index_write,
-            sky_texels_write,
+            sky_texel_buffer_write,
             sky_parameters_write,
         ];
         // SAFETY: the set belongs to this pool, and every write names a live
@@ -678,7 +680,7 @@ impl ReflectionPass {
         unsafe {
             raw.device().update_descriptor_sets(&writes, &[]);
         }
-        Ok(set)
+        Ok(descriptor_set)
     }
 
     /// Destroys every raw object the pass owns.
@@ -690,11 +692,12 @@ impl ReflectionPass {
         // SAFETY: forwarded from this function's contract.
         unsafe {
             raw.device().destroy_pipeline(self.pipeline, None);
-            raw.device().destroy_pipeline_layout(self.layout, None);
+            raw.device()
+                .destroy_pipeline_layout(self.pipeline_layout, None);
             raw.device()
                 .destroy_descriptor_pool(self.descriptor_pool, None);
             raw.device()
-                .destroy_descriptor_set_layout(self.descriptor_layout, None);
+                .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             for module in self.shader_modules.drain(..) {
                 raw.device().destroy_shader_module(module, None);
             }
@@ -727,29 +730,29 @@ mod tests {
     /// sky.
     #[test]
     fn a_dispatch_with_no_panorama_says_so() {
-        let block = SkyAppearance {
+        let sky_block = SkyAppearance {
             size: (0, 0),
             exposure: 4.0,
             ..Default::default()
         }
-        .block();
-        assert_eq!(block.size_and_rotation[3], 0.0);
+        .sky_block();
+        assert_eq!(sky_block.size_and_rotation[3], 0.0);
     }
 
     /// A dispatch with a panorama carries its size, so the shader can turn a uv
     /// into a texel, and the appearance the sky pass draws it with.
     #[test]
     fn a_dispatch_carries_the_panorama_size_and_appearance() {
-        let block = SkyAppearance {
+        let sky_block = SkyAppearance {
             size: (2048, 1024),
             exposure: 2.0,
             tint: [1.0, 0.5, 0.25],
             rotation_degrees: 10.0,
             irradiance: [0.3, 0.2, 0.1],
         }
-        .block();
-        assert_eq!(block.exposure_and_tint, [2.0, 1.0, 0.5, 0.25]);
-        assert_eq!(block.size_and_rotation, [2048.0, 1024.0, 10.0, 1.0]);
-        assert_eq!(block.irradiance, [0.3, 0.2, 0.1, 0.0]);
+        .sky_block();
+        assert_eq!(sky_block.exposure_and_tint, [2.0, 1.0, 0.5, 0.25]);
+        assert_eq!(sky_block.size_and_rotation, [2048.0, 1024.0, 10.0, 1.0]);
+        assert_eq!(sky_block.irradiance, [0.3, 0.2, 0.1, 0.0]);
     }
 }

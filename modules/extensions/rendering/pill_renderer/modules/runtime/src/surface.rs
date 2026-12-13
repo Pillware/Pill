@@ -30,7 +30,9 @@ use pill_core::{info, warn};
 use pill_renderer_api::RawWindowData;
 
 // Current crate
-use crate::error::{captured, captured_now, CapturedErrors, RendererError, Result};
+use crate::error::{
+    capture_gpu_work_errors, capture_gpu_work_errors_now, CapturedGpuErrors, RendererError, Result,
+};
 
 // =============================================================================
 // Surface
@@ -39,7 +41,7 @@ use crate::error::{captured, captured_now, CapturedErrors, RendererError, Result
 /// A window's swapchain, its configuration, and the colour format its
 /// pipelines draw in.
 ///
-/// [`Surface::create`] or [`Surface::create_additional`] builds it, and it is
+/// [`Surface::create`] or [`Surface::create_additional_surface`] builds it, and it is
 /// reconfigured in place for the rest of its life. It does not hold the device
 /// it was configured on: the same device creates every other GPU object in the
 /// renderer, so holding it here would make this type look like the device's
@@ -53,7 +55,7 @@ pub struct Surface {
     render_format: wgpu::TextureFormat,
     /// The graphics API the device runs on, which the GPU profiler uses to
     /// label its timeline.
-    backend: wgpu::Backend,
+    gpu_backend: wgpu::Backend,
 }
 
 impl Surface {
@@ -62,7 +64,8 @@ impl Surface {
     /// Returns the surface beside the device and queue it was configured with,
     /// the instance and adapter it was built from, and the provider host it built
     /// from the providers' declarations:
-    /// [`Surface::create_additional`] needs the instance and the adapter to
+    /// [`Surface::create_additional_surface`] needs the instance and the adapter
+    /// to
     /// build further surfaces.
     ///
     /// # Errors
@@ -139,13 +142,13 @@ impl Surface {
                 detail: format!("no compatible GPU adapter: {error}"),
             })?;
         let adapter_info = adapter.get_info();
-        let backend = adapter_info.backend;
+        let gpu_backend = adapter_info.backend;
         info!(target: telemetry_target::RENDERING, adapter = adapter_info.name.as_str(), backend = ?adapter_info.backend, "using GPU");
         // The providers are stated before the device exists, because the device has
         // to be opened with the features they need. Their declarations are what
         // the request below is built from.
         let provider_host = crate::providers::ProviderHost::new(vec![crate::ray_tracing::probe(
-            backend,
+            gpu_backend,
             adapter.features(),
         )]);
         let mut wanted_features =
@@ -155,7 +158,7 @@ impl Surface {
         // device only for what it uses. Occlusion queries need no feature,
         // because wgpu has them built in.
         if crate::profiler::gpu_profiling_requested() {
-            wanted_features |= crate::profiler::GPU_PROFILE_FEATURES;
+            wanted_features |= crate::profiler::GPU_PROFILING_FEATURES;
         }
         // Step 3: Decide whether this run traces rays. The answer is logged
         // either way, so a run that expected the path and did not get it can
@@ -170,14 +173,14 @@ impl Surface {
             None => info!(
                 target: telemetry_target::RENDERING,
                 state = "on",
-                backend = ?backend,
+                backend = ?gpu_backend,
                 "ray tracing"
             ),
             Some(reason) => info!(
                 target: telemetry_target::RENDERING,
                 state = "off",
                 reason,
-                backend = ?backend,
+                backend = ?gpu_backend,
                 "ray tracing"
             ),
         }
@@ -197,7 +200,7 @@ impl Surface {
                 // its own code is behind the `ray_tracing` feature, so the
                 // token is only taken when a provider asked for an experimental
                 // feature and can run.
-                experimental_features: if provider_host.requirements().experimental {
+                experimental_features: if provider_host.requirements().has_experimental_feature {
                     // SAFETY: the opt-in token for wgpu's experimental features.
                     // The ray tracing path asked for it: the build carries the
                     // feature and the adapter reports the extensions.
@@ -256,7 +259,7 @@ impl Surface {
                 surface,
                 surface_configuration,
                 render_format,
-                backend,
+                gpu_backend,
             },
             device,
             queue,
@@ -287,7 +290,7 @@ impl Surface {
     ///
     /// `window` must name a live window that outlives the returned surface.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn create_additional(
+    pub unsafe fn create_additional_surface(
         instance: &wgpu::Instance,
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
@@ -295,7 +298,7 @@ impl Surface {
         width: u32,
         height: u32,
         render_format: wgpu::TextureFormat,
-        present: pill_renderer_api::PresentPreference,
+        present_preference: pill_renderer_api::PresentPreference,
     ) -> Result<Self> {
         // Step 1: Create the window's surface and check that the adapter can
         // present to it.
@@ -337,7 +340,8 @@ impl Surface {
                 detail: "the surface offers no alpha mode to present with".to_owned(),
             }
         })?;
-        let present_mode = preferred_present_mode(present, &surface_capabilities.present_modes);
+        let present_mode =
+            preferred_present_mode(present_preference, &surface_capabilities.present_modes);
         let mut surface_configuration = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: color_format,
@@ -367,20 +371,20 @@ impl Surface {
             surface,
             surface_configuration,
             render_format,
-            backend: adapter.get_info().backend,
+            gpu_backend: adapter.get_info().backend,
         })
     }
 
     /// The graphics API the device behind this surface runs on.
-    pub fn backend(&self) -> wgpu::Backend {
-        self.backend
+    pub fn gpu_backend(&self) -> wgpu::Backend {
+        self.gpu_backend
     }
 
     /// The colour format every pipeline rendering to this surface declares,
     /// and the format of the view each frame is drawn through: the configured
     /// format's sRGB variant, or the configured format itself where the
     /// surface has no sRGB variant.
-    pub fn format(&self) -> wgpu::TextureFormat {
+    pub fn render_format(&self) -> wgpu::TextureFormat {
         self.render_format
     }
 
@@ -406,7 +410,7 @@ impl Surface {
     }
 
     /// The whole configuration, for resources sized alongside the surface.
-    pub fn configuration(&self) -> &wgpu::SurfaceConfiguration {
+    pub fn surface_configuration(&self) -> &wgpu::SurfaceConfiguration {
         &self.surface_configuration
     }
 
@@ -573,15 +577,17 @@ fn preferred_present_mode(
 /// swizzle, then plain Bgra, which can still be viewed as sRGB. Any other
 /// format is taken only when the surface offers none of those, because a poor
 /// format beats refusing to start.
-fn pick_color_format(available_formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+fn pick_color_format(
+    available_color_formats: &[wgpu::TextureFormat],
+) -> Option<wgpu::TextureFormat> {
     [
         wgpu::TextureFormat::Rgba8UnormSrgb,
         wgpu::TextureFormat::Bgra8UnormSrgb,
         wgpu::TextureFormat::Bgra8Unorm,
     ]
     .into_iter()
-    .find(|format| available_formats.contains(format))
-    .or_else(|| available_formats.first().copied())
+    .find(|format| available_color_formats.contains(format))
+    .or_else(|| available_color_formats.first().copied())
 }
 
 /// The alpha mode to ask a new surface for.
@@ -644,7 +650,7 @@ async fn configure_first(
     let mut failures = Vec::new();
     for alpha_mode in alpha_mode_candidates(surface_configuration.alpha_mode) {
         surface_configuration.alpha_mode = alpha_mode;
-        let (probe_outcome, captured_errors) = captured(device, || {
+        let (probe_outcome, captured_errors) = capture_gpu_work_errors(device, || {
             configure_and_probe(surface, device, surface_configuration)
         })
         .await;
@@ -684,7 +690,7 @@ fn configure(
     let mut failures = Vec::new();
     for alpha_mode in alpha_mode_candidates(surface_configuration.alpha_mode) {
         surface_configuration.alpha_mode = alpha_mode;
-        let (probe_outcome, captured_errors) = captured_now(device, || {
+        let (probe_outcome, captured_errors) = capture_gpu_work_errors_now(device, || {
             configure_and_probe(surface, device, surface_configuration)
         });
         match configuration_attempt_failure(probe_outcome, captured_errors) {
@@ -729,7 +735,7 @@ fn configure_and_probe(
 /// nothing was captured.
 fn configuration_attempt_failure(
     probe_outcome: std::result::Result<Option<wgpu::SurfaceTexture>, String>,
-    captured_errors: CapturedErrors,
+    captured_errors: CapturedGpuErrors,
 ) -> Option<String> {
     let reported_error = captured_errors
         .internal

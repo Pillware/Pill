@@ -83,7 +83,7 @@ pub struct RendererCamera {
     shadow_mask_buffer: Option<wgpu::Buffer>,
     /// One readable value, bound in the mask's place while the pass does not
     /// run, so a shader never reads a buffer that does not exist.
-    shadow_stand_in: wgpu::Buffer,
+    shadow_mask_stand_in: wgpu::Buffer,
     /// The reflection block the shaders read: whether the reflection pass ran
     /// for this surface, and the buffer's size.
     reflection_parameters_uniform_buffer: wgpu::Buffer,
@@ -95,20 +95,20 @@ pub struct RendererCamera {
     reflection_colour_buffer: Option<wgpu::Buffer>,
     /// One zero value, bound in the reflection buffer's place while the pass
     /// does not run.
-    reflection_stand_in: wgpu::Buffer,
+    reflection_colour_stand_in: wgpu::Buffer,
     /// The sky block the lit shaders read: whether the scene stands in a sky,
     /// how its pass draws the panorama, and the average radiance the ambient
     /// term already carries.
     sky_parameters_uniform_buffer: wgpu::Buffer,
     /// The panorama's asset key the bind group currently points at, or zero for
     /// the stand-in, so the group is rebuilt only when the scene's sky changes.
-    sky_key: u64,
+    sky_panorama_key: u64,
     /// The panorama the bind group currently points at, kept so the group can be
     /// rebuilt when another binding changes.
-    sky_texture_buffer: Option<wgpu::Buffer>,
+    sky_texels_buffer: Option<wgpu::Buffer>,
     /// One zeroed texel, bound in the panorama's place while the scene stands in
     /// no sky.
-    sky_stand_in: wgpu::Buffer,
+    sky_texels_stand_in: wgpu::Buffer,
     /// Whether the last update already found unusable projection values and
     /// warned about them. It keeps that warning to once per change instead of
     /// once per frame, and clears when the values become usable.
@@ -143,7 +143,7 @@ impl RendererCamera {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
         // A stand-in the shader can always read: one value, fully lit.
-        let shadow_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let shadow_mask_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shadow_mask_stand_in"),
             contents: bytemuck::cast_slice(&[1.0_f32]),
             usage: wgpu::BufferUsages::STORAGE,
@@ -158,11 +158,12 @@ impl RendererCamera {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
         // One black pixel, so a shader that reads it blends in nothing.
-        let reflection_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("reflection_colour_stand_in"),
-            contents: bytemuck::cast_slice(&[[0.0_f32; 4]]),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let reflection_colour_stand_in =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("reflection_colour_stand_in"),
+                contents: bytemuck::cast_slice(&[[0.0_f32; 4]]),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
 
         // The sky starts off: a block with no panorama and no average light, and
         // one zeroed texel for the binding to point at.
@@ -172,7 +173,7 @@ impl RendererCamera {
                 contents: bytemuck::bytes_of(&SkyBlock::off()),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
-        let sky_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let sky_texels_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sky_texels_stand_in"),
             contents: bytemuck::cast_slice(&[[0u32; 2]]),
             usage: wgpu::BufferUsages::STORAGE,
@@ -186,16 +187,16 @@ impl RendererCamera {
                 (
                     Role::ShadowVisibility,
                     &shadow_parameters_uniform_buffer,
-                    &shadow_stand_in,
+                    &shadow_mask_stand_in,
                 ),
                 (
                     Role::ReflectionColour,
                     &reflection_parameters_uniform_buffer,
-                    &reflection_stand_in,
+                    &reflection_colour_stand_in,
                 ),
             ],
             &sky_parameters_uniform_buffer,
-            &sky_stand_in,
+            &sky_texels_stand_in,
         );
 
         Self {
@@ -206,15 +207,15 @@ impl RendererCamera {
             shadow_parameters_uniform_buffer,
             shadow_binding_size: None,
             shadow_mask_buffer: None,
-            shadow_stand_in,
+            shadow_mask_stand_in,
             reflection_parameters_uniform_buffer,
             reflection_binding_size: None,
             reflection_colour_buffer: None,
-            reflection_stand_in,
+            reflection_colour_stand_in,
             sky_parameters_uniform_buffer,
-            sky_key: 0,
-            sky_texture_buffer: None,
-            sky_stand_in,
+            sky_panorama_key: 0,
+            sky_texels_buffer: None,
+            sky_texels_stand_in,
             unusable_projection_reported: false,
         }
     }
@@ -233,20 +234,22 @@ impl RendererCamera {
         queue: &wgpu::Queue,
         sky: Option<(u64, &wgpu::Buffer, SkyBlock)>,
     ) {
-        let (key, texels, block) = match sky {
-            Some((key, texels, block)) => (key, Some(texels), block),
+        let (panorama_key, texels, sky_block) = match sky {
+            Some((panorama_key, texels, sky_block)) => (panorama_key, Some(texels), sky_block),
             None => (0, None, SkyBlock::off()),
         };
         queue.write_buffer(
             &self.sky_parameters_uniform_buffer,
             0,
-            bytemuck::bytes_of(&block),
+            bytemuck::bytes_of(&sky_block),
         );
-        if key == self.sky_key && texels.is_some() == self.sky_texture_buffer.is_some() {
+        if panorama_key == self.sky_panorama_key
+            && texels.is_some() == self.sky_texels_buffer.is_some()
+        {
             return;
         }
-        self.sky_key = key;
-        self.sky_texture_buffer = texels.cloned();
+        self.sky_panorama_key = panorama_key;
+        self.sky_texels_buffer = texels.cloned();
         self.rebuild_bind_group(device);
     }
 
@@ -268,9 +271,9 @@ impl RendererCamera {
         if wanted_binding_size == self.shadow_binding_size {
             return;
         }
-        let fill = roles::RoleFill::from_size(wanted_binding_size);
-        let shadow_parameters = if fill.is_filled() {
-            ShadowParametersData::with_traced_mask(fill.size().0, fill.size().1)
+        let role_fill = roles::RoleFill::from_size(wanted_binding_size);
+        let shadow_parameters = if role_fill.is_filled() {
+            ShadowParametersData::with_traced_mask(role_fill.size().0, role_fill.size().1)
         } else {
             ShadowParametersData::off()
         };
@@ -301,9 +304,9 @@ impl RendererCamera {
         if wanted_binding_size == self.reflection_binding_size {
             return;
         }
-        let fill = roles::RoleFill::from_size(wanted_binding_size);
-        let reflection_parameters = if fill.is_filled() {
-            ReflectionParametersData::with_traced_buffer(fill.size().0, fill.size().1)
+        let role_fill = roles::RoleFill::from_size(wanted_binding_size);
+        let reflection_parameters = if role_fill.is_filled() {
+            ReflectionParametersData::with_traced_buffer(role_fill.size().0, role_fill.size().1)
         } else {
             ReflectionParametersData::off()
         };
@@ -350,15 +353,15 @@ impl RendererCamera {
         let shadow_mask = self
             .shadow_mask_buffer
             .as_ref()
-            .unwrap_or(&self.shadow_stand_in);
+            .unwrap_or(&self.shadow_mask_stand_in);
         let reflection_colour = self
             .reflection_colour_buffer
             .as_ref()
-            .unwrap_or(&self.reflection_stand_in);
+            .unwrap_or(&self.reflection_colour_stand_in);
         let sky_texels = self
-            .sky_texture_buffer
+            .sky_texels_buffer
             .as_ref()
-            .unwrap_or(&self.sky_stand_in);
+            .unwrap_or(&self.sky_texels_stand_in);
         self.bind_group = Self::create_bind_group(
             device,
             &self.bind_group_layout,
@@ -385,40 +388,40 @@ impl RendererCamera {
     /// parameters and its value, then the sky's block and its texels.
     fn create_bind_group(
         device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        parameters: &wgpu::Buffer,
-        role_values: [(Role, &wgpu::Buffer, &wgpu::Buffer); 2],
+        bind_group_layout: &wgpu::BindGroupLayout,
+        parameters_uniform_buffer: &wgpu::Buffer,
+        role_bindings: [(Role, &wgpu::Buffer, &wgpu::Buffer); 2],
         sky_parameters: &wgpu::Buffer,
         sky_texels: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        let mut entries = vec![wgpu::BindGroupEntry {
+        let mut bind_group_entries = vec![wgpu::BindGroupEntry {
             binding: roles::CAMERA_VALUES_BINDING,
-            resource: parameters.as_entire_binding(),
+            resource: parameters_uniform_buffer.as_entire_binding(),
         }];
-        for (role, role_parameters, value) in role_values {
-            let slot = roles::slot(role)
+        for (role, role_parameters, role_value_buffer) in role_bindings {
+            let role_slot = roles::slot(role)
                 .unwrap_or_else(|| panic!("{} has no binding in the camera", role.name()));
-            entries.push(wgpu::BindGroupEntry {
-                binding: slot.parameters_binding,
+            bind_group_entries.push(wgpu::BindGroupEntry {
+                binding: role_slot.parameters_binding,
                 resource: role_parameters.as_entire_binding(),
             });
-            entries.push(wgpu::BindGroupEntry {
-                binding: slot.value_binding,
-                resource: value.as_entire_binding(),
+            bind_group_entries.push(wgpu::BindGroupEntry {
+                binding: role_slot.value_binding,
+                resource: role_value_buffer.as_entire_binding(),
             });
         }
-        entries.push(wgpu::BindGroupEntry {
+        bind_group_entries.push(wgpu::BindGroupEntry {
             binding: roles::SKY_PARAMETERS_BINDING,
             resource: sky_parameters.as_entire_binding(),
         });
-        entries.push(wgpu::BindGroupEntry {
+        bind_group_entries.push(wgpu::BindGroupEntry {
             binding: roles::SKY_TEXELS_BINDING,
             resource: sky_texels.as_entire_binding(),
         });
-        entries.sort_by_key(|entry| entry.binding);
+        bind_group_entries.sort_by_key(|entry| entry.binding);
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout,
-            entries: &entries,
+            layout: bind_group_layout,
+            entries: &bind_group_entries,
             label: Some("camera_parameters_bind_group"),
         })
     }
@@ -437,13 +440,13 @@ impl RendererCamera {
         aspect: f32,
     ) {
         // Step 1: Rebuild the values for this frame.
-        let substitution_report = self.parameters_data.update_from_components(
+        let projection_substitution_report = self.parameters_data.update_from_components(
             camera_component,
             transform_component,
             aspect,
         );
         // Step 2: Warn once for each change, not once per frame.
-        match substitution_report {
+        match projection_substitution_report {
             Some(reason) if !self.unusable_projection_reported => {
                 pill_core::warn!(
                     target: telemetry_target::RENDERING,

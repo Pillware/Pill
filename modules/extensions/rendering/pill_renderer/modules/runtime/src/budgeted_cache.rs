@@ -28,10 +28,10 @@ use std::time::SystemTime;
 pub(crate) struct BudgetedCache<V> {
     /// The cached values by path, each with the modified time it was built
     /// from.
-    cached_entries: HashMap<String, (Option<SystemTime>, V)>,
+    cached_values_by_path: HashMap<String, (Option<SystemTime>, V)>,
     /// The paths, oldest first, each with the bytes it holds. This is the
     /// order entries are dropped in.
-    pub(crate) eviction_order: VecDeque<(String, u64)>,
+    pub(crate) paths_oldest_first: VecDeque<(String, u64)>,
     /// The bytes every entry holds together.
     pub(crate) bytes: u64,
     /// How many bytes the cache may hold.
@@ -42,25 +42,29 @@ impl<V: Clone> BudgetedCache<V> {
     /// An empty cache that may hold `byte_budget` bytes.
     pub(crate) fn new(byte_budget: u64) -> Self {
         Self {
-            cached_entries: HashMap::new(),
-            eviction_order: VecDeque::new(),
+            cached_values_by_path: HashMap::new(),
+            paths_oldest_first: VecDeque::new(),
             bytes: 0,
             byte_budget,
         }
     }
 
-    /// Returns the cached value for `path` if it was built from `modified`.
+    /// Returns the cached value for `path` if it was built from `modified_at`.
     ///
     /// Using the value makes its entry the newest one.
-    pub(crate) fn fresh_value(&mut self, path: &str, modified: Option<SystemTime>) -> Option<V> {
-        let (cached_modified, stored_value) = self.cached_entries.get(path)?;
-        if *cached_modified != modified {
+    pub(crate) fn fresh_value(&mut self, path: &str, modified_at: Option<SystemTime>) -> Option<V> {
+        let (cached_modified_at, cached_value) = self.cached_values_by_path.get(path)?;
+        if *cached_modified_at != modified_at {
             return None;
         }
-        let stored_value = stored_value.clone();
-        if let Some(index) = self.eviction_order.iter().position(|(key, _)| key == path) {
-            if let Some(entry) = self.eviction_order.remove(index) {
-                self.eviction_order.push_back(entry);
+        let stored_value = cached_value.clone();
+        if let Some(index) = self
+            .paths_oldest_first
+            .iter()
+            .position(|(key, _)| key == path)
+        {
+            if let Some(used_entry) = self.paths_oldest_first.remove(index) {
+                self.paths_oldest_first.push_back(used_entry);
             }
         }
         Some(stored_value)
@@ -74,23 +78,23 @@ impl<V: Clone> BudgetedCache<V> {
     pub(crate) fn insert(
         &mut self,
         path: &str,
-        modified: Option<SystemTime>,
+        modified_at: Option<SystemTime>,
         value: V,
         value_bytes: u64,
     ) -> Vec<String> {
         self.forget_held_bytes(path);
-        self.cached_entries
-            .insert(path.to_owned(), (modified, value));
-        self.eviction_order
+        self.cached_values_by_path
+            .insert(path.to_owned(), (modified_at, value));
+        self.paths_oldest_first
             .push_back((path.to_owned(), value_bytes));
         self.bytes += value_bytes;
         let mut dropped_paths = Vec::new();
-        while self.bytes > self.byte_budget && self.eviction_order.len() > 1 {
-            let Some((evicted_path, evicted_bytes)) = self.eviction_order.pop_front() else {
+        while self.bytes > self.byte_budget && self.paths_oldest_first.len() > 1 {
+            let Some((evicted_path, evicted_bytes)) = self.paths_oldest_first.pop_front() else {
                 break;
             };
             self.bytes = self.bytes.saturating_sub(evicted_bytes);
-            self.cached_entries.remove(&evicted_path);
+            self.cached_values_by_path.remove(&evicted_path);
             dropped_paths.push(evicted_path);
         }
         dropped_paths
@@ -100,8 +104,12 @@ impl<V: Clone> BudgetedCache<V> {
     /// this before it replaces that entry, so its old bytes are not counted
     /// twice.
     fn forget_held_bytes(&mut self, path: &str) {
-        if let Some(index) = self.eviction_order.iter().position(|(key, _)| key == path) {
-            if let Some((_, removed_bytes)) = self.eviction_order.remove(index) {
+        if let Some(index) = self
+            .paths_oldest_first
+            .iter()
+            .position(|(key, _)| key == path)
+        {
+            if let Some((_, removed_bytes)) = self.paths_oldest_first.remove(index) {
                 self.bytes = self.bytes.saturating_sub(removed_bytes);
             }
         }
@@ -131,7 +139,7 @@ mod tests {
             // The cache drops as it grows, so it holds at most the budget,
             // unless one texture alone is larger than the whole budget.
             assert!(
-                cache.bytes <= BUDGET || cache.eviction_order.len() == 1,
+                cache.bytes <= BUDGET || cache.paths_oldest_first.len() == 1,
                 "{} bytes held after {index} textures",
                 cache.bytes
             );
@@ -140,10 +148,13 @@ mod tests {
         // The texture inserted last is the one that stays, because it is the
         // newest.
         assert_eq!(
-            cache.eviction_order.back().map(|(path, _)| path.as_str()),
+            cache
+                .paths_oldest_first
+                .back()
+                .map(|(path, _)| path.as_str()),
             Some("textures/t99.png")
         );
-        assert_eq!(cache.eviction_order.len(), 1);
+        assert_eq!(cache.paths_oldest_first.len(), 1);
         assert_eq!(cache.fresh_value("textures/t99.png", None), Some(99));
     }
 
@@ -156,7 +167,7 @@ mod tests {
         let dropped_paths = cache.insert("huge.png", None, 1, BUDGET * 4);
 
         assert!(dropped_paths.is_empty());
-        assert_eq!(cache.eviction_order.len(), 1);
+        assert_eq!(cache.paths_oldest_first.len(), 1);
         assert_eq!(cache.bytes, BUDGET * 4);
         assert_eq!(cache.fresh_value("huge.png", None), Some(1));
     }

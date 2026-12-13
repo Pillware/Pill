@@ -45,18 +45,18 @@ use crate::{
     chain::ChainContext,
     error::Result,
     frame::RenderFrame,
-    render_queue::{compose_render_queue_key, RenderQueueItem},
-    renderer::State,
+    render_queue::{compose_render_queue_key, QueuedDraw},
+    renderer::SharedGpuState,
     resources::{
         RendererMaterial, RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
-        RendererShaderHandle, RendererTexture, RendererTextureHandle, UniformGroups, Vertex,
+        RendererShaderHandle, RendererTexture, RendererTextureHandle, UniformGroupReads, Vertex,
     },
-    sky_panorama::SkyPanorama,
+    sky_panorama::Panorama,
     Instance,
 };
 
 // =============================================================================
-// GpuColumn
+// GpuObjectColumn
 // =============================================================================
 
 /// One asset type's GPU objects, keyed by asset key.
@@ -68,11 +68,11 @@ use crate::{
 /// forgets the version, so the next sync rebuilds the object even though the
 /// asset's own content did not change. That is what a material asks for when
 /// its shader or texture changed.
-pub(crate) struct GpuColumn<H> {
+pub(crate) struct GpuObjectColumn<H> {
     objects_by_asset_key: HashMap<u64, (H, Option<u64>)>,
 }
 
-impl<H: Copy> GpuColumn<H> {
+impl<H: Copy> GpuObjectColumn<H> {
     /// Creates a column that holds no objects yet.
     pub(crate) fn new() -> Self {
         Self {
@@ -81,22 +81,24 @@ impl<H: Copy> GpuColumn<H> {
     }
 
     /// The handle of the object behind `key`, when one is there.
-    pub(crate) fn handle(&self, key: u64) -> Option<H> {
+    pub(crate) fn object_handle(&self, key: u64) -> Option<H> {
         self.objects_by_asset_key
             .get(&key)
             .map(|(gpu_handle, _)| *gpu_handle)
     }
 
-    /// Returns whether `key`'s object was built from content version
-    /// `version`.
-    fn is_current(&self, key: u64, version: u64) -> bool {
-        matches!(self.objects_by_asset_key.get(&key), Some((_, Some(built))) if *built == version)
+    /// Returns whether `key`'s object was built from `content_version`.
+    fn is_current(&self, key: u64, content_version: u64) -> bool {
+        matches!(
+            self.objects_by_asset_key.get(&key),
+            Some((_, Some(built))) if *built == content_version
+        )
     }
 
-    /// Records `gpu_handle` as `key`'s object, built from `version`.
-    fn insert(&mut self, key: u64, gpu_handle: H, version: u64) {
+    /// Records `gpu_handle` as `key`'s object, built from `content_version`.
+    fn insert(&mut self, key: u64, gpu_handle: H, content_version: u64) {
         self.objects_by_asset_key
-            .insert(key, (gpu_handle, Some(version)));
+            .insert(key, (gpu_handle, Some(content_version)));
     }
 
     /// Removes `key`'s entry and hands back its handle, for the rebuild that
@@ -110,8 +112,8 @@ impl<H: Copy> GpuColumn<H> {
     /// Keeps `key`'s handle but forgets the version, so the next sync rebuilds
     /// it from the assets it depends on as they are now.
     fn invalidate(&mut self, key: u64) {
-        if let Some((_, version)) = self.objects_by_asset_key.get_mut(&key) {
-            *version = None;
+        if let Some((_, content_version)) = self.objects_by_asset_key.get_mut(&key) {
+            *content_version = None;
         }
     }
 
@@ -123,8 +125,8 @@ impl<H: Copy> GpuColumn<H> {
     /// Forgets every object's version and keeps the handles, so the next sync
     /// rebuilds all of them.
     fn invalidate_all(&mut self) {
-        for (_, version) in self.objects_by_asset_key.values_mut() {
-            *version = None;
+        for (_, content_version) in self.objects_by_asset_key.values_mut() {
+            *content_version = None;
         }
     }
 }
@@ -144,13 +146,13 @@ pub(crate) struct RenderingResourcesManager {
     /// revision.
     synced_revision: Option<u64>,
     /// Shader objects by asset key.
-    shaders: GpuColumn<RendererShaderHandle>,
+    shaders: GpuObjectColumn<RendererShaderHandle>,
     /// Material objects by asset key.
-    materials: GpuColumn<RendererMaterialHandle>,
+    materials: GpuObjectColumn<RendererMaterialHandle>,
     /// Texture objects by asset key.
-    textures: GpuColumn<RendererTextureHandle>,
+    textures: GpuObjectColumn<RendererTextureHandle>,
     /// Mesh objects by asset key.
-    meshes: GpuColumn<RendererMeshHandle>,
+    meshes: GpuObjectColumn<RendererMeshHandle>,
     /// The shader an instance draws with when its material names a shader that
     /// did not load, when its material is not in the resource storage, and when
     /// its material names none while the chain's shader is missing.
@@ -183,14 +185,14 @@ impl RenderingResourcesManager {
     /// shader or the material built from it will not build. Both defaults are
     /// built here and every later fallback depends on them, so this is the one
     /// creation failure that stops the renderer from starting.
-    pub(crate) fn new(state: &mut State) -> Result<Self> {
-        let (default_shader, default_material) = install_default_material(state)?;
+    pub(crate) fn new(state: &mut SharedGpuState) -> Result<Self> {
+        let (default_shader, default_material) = install_default_shader_and_material(state)?;
         Ok(Self {
             synced_revision: None,
-            shaders: GpuColumn::new(),
-            materials: GpuColumn::new(),
-            textures: GpuColumn::new(),
-            meshes: GpuColumn::new(),
+            shaders: GpuObjectColumn::new(),
+            materials: GpuObjectColumn::new(),
+            textures: GpuObjectColumn::new(),
+            meshes: GpuObjectColumn::new(),
             default_shader,
             default_material,
             resource_epoch: 0,
@@ -212,7 +214,7 @@ impl RenderingResourcesManager {
     /// The two scratch sets are fields rather than locals, because this runs on
     /// every frame in which the store changed and a game that edits assets
     /// changes it often.
-    pub(crate) fn sync(&mut self, assets: &AssetManager, state: &mut State) {
+    pub(crate) fn sync(&mut self, assets: &AssetManager, state: &mut SharedGpuState) {
         if self.synced_revision == Some(assets.revision()) {
             return;
         }
@@ -222,8 +224,8 @@ impl RenderingResourcesManager {
         // handle. Only these two advance the epoch, because they are the
         // objects a pass's bind groups hold.
         self.changed_asset_keys.clear();
-        let mut epoch_moved = self.sync_textures(assets, state);
-        epoch_moved |= self.sync_shaders(assets, state);
+        let mut epoch_advanced = self.sync_textures(assets, state);
+        epoch_advanced |= self.sync_shaders(assets, state);
         // Step 2: Meshes. The draw path looks up a mesh handle every frame, so
         // a rebuilt mesh needs no epoch change.
         self.sync_meshes(assets, state);
@@ -237,7 +239,7 @@ impl RenderingResourcesManager {
         self.sync_materials(assets, state);
         // Step 4: Increase the epoch once, if a shader or texture object
         // changed.
-        if epoch_moved {
+        if epoch_advanced {
             self.resource_epoch = self.resource_epoch.wrapping_add(1);
         }
     }
@@ -265,7 +267,11 @@ impl RenderingResourcesManager {
     /// resource storage does not hold draws with the default shader. A partly
     /// broken revision therefore still draws something, which is what the two
     /// defaults are for.
-    pub(crate) fn build_queue(&self, frame: &RenderFrame, state: &State) -> Vec<RenderQueueItem> {
+    pub(crate) fn build_render_queue(
+        &self,
+        frame: &RenderFrame,
+        state: &SharedGpuState,
+    ) -> Vec<QueuedDraw> {
         let resolve_zone = pill_core::profile_scope!("build queue: resolve instances");
         let mut queue = Vec::with_capacity(frame.instances.len());
         // The mesh and material keys resolved last time round, with the handles
@@ -275,9 +281,9 @@ impl RenderingResourcesManager {
         // of this function's time once thousands of instances share one mesh and
         // material. Nothing changes the caches during the call, so a remembered
         // answer is the one a fresh lookup would give.
-        let mut last_resolved_handles = None;
+        let mut last_resolved_draw = None;
         for (index, instance) in frame.instances.iter().enumerate() {
-            let resolved_handles = match last_resolved_handles {
+            let draw_handles = match last_resolved_draw {
                 Some((mesh_key, material_key, resolved_handles))
                     if mesh_key == instance.mesh && material_key == instance.material =>
                 {
@@ -288,16 +294,15 @@ impl RenderingResourcesManager {
                     // frame names it as a typed key.
                     let resolved_handles =
                         self.resolve_draw_handles(instance.mesh.0, instance.material.0, state);
-                    last_resolved_handles =
-                        Some((instance.mesh, instance.material, resolved_handles));
+                    last_resolved_draw = Some((instance.mesh, instance.material, resolved_handles));
                     resolved_handles
                 }
             };
-            let Some((shader_handle, material_handle, mesh_handle)) = resolved_handles else {
+            let Some((shader_handle, material_handle, mesh_handle)) = draw_handles else {
                 continue;
             };
-            queue.push(RenderQueueItem {
-                key: compose_render_queue_key(
+            queue.push(QueuedDraw {
+                sort_key: compose_render_queue_key(
                     instance.rendering_order,
                     shader_handle,
                     material_handle,
@@ -324,16 +329,16 @@ impl RenderingResourcesManager {
         &self,
         mesh_key: u64,
         material_key: u64,
-        state: &State,
+        state: &SharedGpuState,
     ) -> Option<(
         RendererShaderHandle,
         RendererMaterialHandle,
         RendererMeshHandle,
     )> {
-        let mesh_handle = self.meshes.handle(mesh_key)?;
+        let mesh_handle = self.meshes.object_handle(mesh_key)?;
         let material_handle = self
             .materials
-            .handle(material_key)
+            .object_handle(material_key)
             .unwrap_or(self.default_material);
         let shader_handle = state
             .renderer_resource_storage
@@ -346,7 +351,7 @@ impl RenderingResourcesManager {
 
     /// Returns the shader column, which the chain reads to find the pipeline
     /// behind a pass's shader.
-    pub(crate) fn shader_handles(&self) -> &GpuColumn<RendererShaderHandle> {
+    pub(crate) fn shader_handles(&self) -> &GpuObjectColumn<RendererShaderHandle> {
         &self.shaders
     }
 
@@ -361,18 +366,18 @@ impl RenderingResourcesManager {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn chain_context<'a>(
         &'a self,
-        state: &'a mut State,
+        state: &'a mut SharedGpuState,
         surface_format: wgpu::TextureFormat,
-        size: (u32, u32),
+        surface_size: (u32, u32),
         depth_texture: &'a RendererTexture,
-        offscreen: &'a mut HashMap<String, RendererTexture>,
+        offscreen_targets: &'a mut HashMap<String, RendererTexture>,
     ) -> ChainContext<'a> {
         ChainContext {
             state,
             surface_format,
-            size,
+            surface_size,
             depth_texture,
-            offscreen,
+            offscreen_targets,
             shader_handles: &self.shaders,
             texture_handles: &self.textures,
             resource_epoch: self.resource_epoch,
@@ -410,8 +415,8 @@ impl RenderingResourcesManager {
     /// Returns whether any texture object was created, recreated or dropped.
     /// Keys whose object changed are recorded in `changed_asset_keys`, so the
     /// materials built against them can be rebuilt too.
-    fn sync_textures(&mut self, assets: &AssetManager, state: &mut State) -> bool {
-        let mut texture_object_moved = false;
+    fn sync_textures(&mut self, assets: &AssetManager, state: &mut SharedGpuState) -> bool {
+        let mut texture_object_changed = false;
         // The keys the store still holds, collected while the rebuild loop goes
         // over it. These caches key by asset key and `AssetManager` looks assets
         // up by handle, so reading the whole store is the only way to tell
@@ -421,8 +426,8 @@ impl RenderingResourcesManager {
         for (handle, texture) in assets.iter_handles::<Texture>() {
             let key = asset_key(handle);
             self.live_asset_keys.insert(key);
-            let version = assets.content_version(handle).unwrap_or(0);
-            if self.textures.is_current(key, version) {
+            let content_version = assets.content_version(handle).unwrap_or(0);
+            if self.textures.is_current(key, content_version) {
                 continue;
             }
             // Recorded before the rebuild: a creation that fails has already
@@ -445,8 +450,8 @@ impl RenderingResourcesManager {
                         .renderer_resource_storage
                         .textures
                         .insert(texture_object);
-                    self.textures.insert(key, gpu_handle, version);
-                    texture_object_moved = true;
+                    self.textures.insert(key, gpu_handle, content_version);
+                    texture_object_changed = true;
                     self.upload_panorama(state, key, texture);
                 }
                 // The key stays unrecorded, so a later revision tries again,
@@ -466,15 +471,15 @@ impl RenderingResourcesManager {
             .keys()
             .filter(|key| !self.live_asset_keys.contains(key))
             .collect();
-        for key in removed_keys {
-            if let Some(gpu_handle) = self.textures.remove(key) {
+        for removed_key in removed_keys {
+            if let Some(gpu_handle) = self.textures.remove(removed_key) {
                 state.renderer_resource_storage.textures.remove(gpu_handle);
-                self.changed_asset_keys.insert(key);
-                texture_object_moved = true;
+                self.changed_asset_keys.insert(removed_key);
+                texture_object_changed = true;
             }
-            state.sky_panoramas.remove(&key);
+            state.sky_panoramas.remove(&removed_key);
         }
-        texture_object_moved
+        texture_object_changed
     }
 
     /// Rebuilds the panorama texels behind one texture, replacing whatever the
@@ -490,9 +495,9 @@ impl RenderingResourcesManager {
     /// shader samples by direction, and a texture of another type leaves
     /// nothing behind. The texture column's version record decides when this
     /// runs, so an unchanged image is not uploaded twice.
-    fn upload_panorama(&mut self, state: &mut State, key: u64, texture: &Texture) {
+    fn upload_panorama(&mut self, state: &mut SharedGpuState, key: u64, texture: &Texture) {
         state.sky_panoramas.remove(&key);
-        if let Some(panorama) = SkyPanorama::new(&state.device, &texture.name, texture) {
+        if let Some(panorama) = Panorama::new(&state.device, &texture.name, texture) {
             state.sky_panoramas.insert(key, panorama);
         }
     }
@@ -502,8 +507,8 @@ impl RenderingResourcesManager {
     /// Returns whether any shader object was created, recreated or dropped.
     /// Keys whose object changed are recorded in `changed_asset_keys`, so the
     /// materials built against them can be rebuilt too.
-    fn sync_shaders(&mut self, assets: &AssetManager, state: &mut State) -> bool {
-        let mut shader_object_moved = false;
+    fn sync_shaders(&mut self, assets: &AssetManager, state: &mut SharedGpuState) -> bool {
+        let mut shader_object_changed = false;
         // See `sync_textures`: reading the store is how this learns which cached
         // keys are still live.
         self.live_asset_keys.clear();
@@ -511,8 +516,8 @@ impl RenderingResourcesManager {
         for (handle, shader) in assets.iter_handles::<Shader>() {
             let key = asset_key(handle);
             self.live_asset_keys.insert(key);
-            let version = assets.content_version(handle).unwrap_or(0);
-            if self.shaders.is_current(key, version) {
+            let content_version = assets.content_version(handle).unwrap_or(0);
+            if self.shaders.is_current(key, content_version) {
                 continue;
             }
             self.changed_asset_keys.insert(key);
@@ -530,8 +535,8 @@ impl RenderingResourcesManager {
                 state.surface_format,
                 Some(state.depth_format),
                 &[
-                    RendererMesh::data_layout_descriptor(),
-                    Instance::data_layout_descriptor(),
+                    RendererMesh::vertex_buffer_layout(),
+                    Instance::vertex_buffer_layout(),
                 ],
                 &shader.vertex_wgsl,
                 &shader.fragment_wgsl,
@@ -542,9 +547,9 @@ impl RenderingResourcesManager {
                     .engine_parameters
                     .bind_group_layout,
                 &state.camera_bind_group_layout,
-                UniformGroups {
-                    engine: shader.pass_engine_parameters,
-                    camera: shader.pass_camera_parameters,
+                UniformGroupReads {
+                    reads_engine_parameters: shader.pass_engine_parameters,
+                    reads_camera_parameters: shader.pass_camera_parameters,
                 },
             );
             match compiled_shader {
@@ -553,16 +558,16 @@ impl RenderingResourcesManager {
                         .renderer_resource_storage
                         .shaders
                         .insert(shader_object);
-                    self.shaders.insert(key, gpu_handle, version);
+                    self.shaders.insert(key, gpu_handle, content_version);
                     if shader_recompiled {
                         pill_core::info!(
                             target: telemetry_target::RENDERING,
                             shader = shader.name.as_str(),
-                            version,
+                            version = content_version,
                             "shader recompiled"
                         );
                     }
-                    shader_object_moved = true;
+                    shader_object_changed = true;
                 }
                 Err(error) => pill_core::warn!(
                     target: telemetry_target::RENDERING,
@@ -577,14 +582,14 @@ impl RenderingResourcesManager {
             .keys()
             .filter(|key| !self.live_asset_keys.contains(key))
             .collect();
-        for key in removed_keys {
-            if let Some(gpu_handle) = self.shaders.remove(key) {
+        for removed_key in removed_keys {
+            if let Some(gpu_handle) = self.shaders.remove(removed_key) {
                 state.renderer_resource_storage.shaders.remove(gpu_handle);
-                self.changed_asset_keys.insert(key);
-                shader_object_moved = true;
+                self.changed_asset_keys.insert(removed_key);
+                shader_object_changed = true;
             }
         }
-        shader_object_moved
+        shader_object_changed
     }
 
     /// Updates or rebuilds the meshes whose asset changed.
@@ -593,25 +598,25 @@ impl RenderingResourcesManager {
     /// existing buffers; any other change replaces them. Meshes need no epoch
     /// increase. The draw path resolves a mesh handle per frame, so a rebuilt
     /// mesh is picked up without any pipeline going out of date.
-    fn sync_meshes(&mut self, assets: &AssetManager, state: &mut State) {
+    fn sync_meshes(&mut self, assets: &AssetManager, state: &mut SharedGpuState) {
         self.live_asset_keys.clear();
 
         for (handle, mesh) in assets.iter_handles::<Mesh>() {
             let key = asset_key(handle);
             self.live_asset_keys.insert(key);
-            let version = assets.content_version(handle).unwrap_or(0);
-            if self.meshes.is_current(key, version) {
+            let content_version = assets.content_version(handle).unwrap_or(0);
+            if self.meshes.is_current(key, content_version) {
                 continue;
             }
             // Step 1: a same-sized change goes into the buffers it has.
-            if let Some(gpu_handle) = self.meshes.handle(key) {
+            if let Some(gpu_handle) = self.meshes.object_handle(key) {
                 let updated_in_place = state
                     .renderer_resource_storage
                     .meshes
                     .get_mut(gpu_handle)
                     .is_some_and(|mesh_object| mesh_object.update_in_place(&state.queue, mesh));
                 if updated_in_place {
-                    self.meshes.insert(key, gpu_handle, version);
+                    self.meshes.insert(key, gpu_handle, content_version);
                     state.mesh_structure_changed(gpu_handle);
                     continue;
                 }
@@ -624,7 +629,7 @@ impl RenderingResourcesManager {
             match RendererMesh::new(&state.device, &mesh.name, mesh, state.traces_rays()) {
                 Ok(mesh_object) => {
                     let gpu_handle = state.renderer_resource_storage.meshes.insert(mesh_object);
-                    self.meshes.insert(key, gpu_handle, version);
+                    self.meshes.insert(key, gpu_handle, content_version);
                     state.mesh_structure_changed(gpu_handle);
                 }
                 Err(error) => pill_core::warn!(
@@ -640,8 +645,8 @@ impl RenderingResourcesManager {
             .keys()
             .filter(|key| !self.live_asset_keys.contains(key))
             .collect();
-        for key in removed_keys {
-            if let Some(gpu_handle) = self.meshes.remove(key) {
+        for removed_key in removed_keys {
+            if let Some(gpu_handle) = self.meshes.remove(removed_key) {
                 state.renderer_resource_storage.meshes.remove(gpu_handle);
                 state.mesh_structure_removed(gpu_handle);
             }
@@ -649,7 +654,7 @@ impl RenderingResourcesManager {
     }
 
     /// Drops and rebuilds the materials whose asset changed.
-    fn sync_materials(&mut self, assets: &AssetManager, state: &mut State) {
+    fn sync_materials(&mut self, assets: &AssetManager, state: &mut SharedGpuState) {
         self.live_asset_keys.clear();
         // A material that names no shader draws through the chain's shader, so
         // look that up once for the whole pass instead of once per material.
@@ -658,8 +663,8 @@ impl RenderingResourcesManager {
         for (handle, material) in assets.iter_handles::<Material>() {
             let key = asset_key(handle);
             self.live_asset_keys.insert(key);
-            let version = assets.content_version(handle).unwrap_or(0);
-            if self.materials.is_current(key, version) {
+            let content_version = assets.content_version(handle).unwrap_or(0);
+            if self.materials.is_current(key, content_version) {
                 continue;
             }
             if let Some(old_handle) = self.materials.remove(key) {
@@ -671,7 +676,7 @@ impl RenderingResourcesManager {
                 // is what the shipped default material relies on: it names no
                 // shader so that any renderer can draw the same file.
                 chain_shader.unwrap_or(self.default_shader)
-            } else if let Some(shader_handle) = self.shaders.handle(shader_key) {
+            } else if let Some(shader_handle) = self.shaders.object_handle(shader_key) {
                 shader_handle
             } else {
                 pill_core::warn!(
@@ -684,10 +689,10 @@ impl RenderingResourcesManager {
             let textures = material
                 .textures
                 .iter()
-                .filter_map(|(slot, texture)| {
+                .filter_map(|(slot_name, texture)| {
                     self.textures
-                        .handle(asset_key(texture.texture))
-                        .map(|gpu_handle| (slot.clone(), gpu_handle))
+                        .object_handle(asset_key(texture.texture))
+                        .map(|gpu_handle| (slot_name.clone(), gpu_handle))
                 })
                 .collect::<Vec<_>>();
             match RendererMaterial::new(
@@ -704,7 +709,7 @@ impl RenderingResourcesManager {
                         .renderer_resource_storage
                         .materials
                         .insert(material_object);
-                    self.materials.insert(key, gpu_handle, version);
+                    self.materials.insert(key, gpu_handle, content_version);
                 }
                 Err(error) => pill_core::warn!(
                     target: telemetry_target::RENDERING,
@@ -719,8 +724,8 @@ impl RenderingResourcesManager {
             .keys()
             .filter(|key| !self.live_asset_keys.contains(key))
             .collect();
-        for key in removed_keys {
-            if let Some(gpu_handle) = self.materials.remove(key) {
+        for removed_key in removed_keys {
+            if let Some(gpu_handle) = self.materials.remove(removed_key) {
                 state.renderer_resource_storage.materials.remove(gpu_handle);
             }
         }
@@ -738,7 +743,7 @@ impl RenderingResourcesManager {
     /// names, or `None` when that shader has no object on the GPU.
     fn chain_shader(&self, assets: &AssetManager) -> Option<RendererShaderHandle> {
         self.chain_shader_key(assets)
-            .and_then(|key| self.shaders.handle(key))
+            .and_then(|key| self.shaders.object_handle(key))
     }
 }
 
@@ -775,8 +780,8 @@ fn drawn_shader_key(material: &Material, chain_shader_key: Option<u64>) -> Optio
 /// Returns a [`RendererError`](crate::RendererError) when wgpu refuses the
 /// built-in shader's pipeline or the material's bind groups. Both point at this
 /// fallback rather than at a project's own asset.
-fn install_default_material(
-    state: &mut State,
+fn install_default_shader_and_material(
+    state: &mut SharedGpuState,
 ) -> Result<(RendererShaderHandle, RendererMaterialHandle)> {
     // Step 1: Build the shader from the two embedded stages and store it.
     let parameter_slots = slots_by_name(
@@ -801,8 +806,8 @@ fn install_default_material(
         state.surface_format,
         Some(state.depth_format),
         &[
-            RendererMesh::data_layout_descriptor(),
-            Instance::data_layout_descriptor(),
+            RendererMesh::vertex_buffer_layout(),
+            Instance::vertex_buffer_layout(),
         ],
         crate::config::simple_pipeline::DEFAULT_VERTEX.source,
         crate::config::simple_pipeline::DEFAULT_LIT_FRAGMENT.source,
@@ -813,9 +818,9 @@ fn install_default_material(
             .engine_parameters
             .bind_group_layout,
         &state.camera_bind_group_layout,
-        UniformGroups {
-            engine: true,
-            camera: true,
+        UniformGroupReads {
+            reads_engine_parameters: true,
+            reads_camera_parameters: true,
         },
     )?;
     let shader_handle = state.renderer_resource_storage.shaders.insert(shader);
@@ -850,13 +855,13 @@ mod tests {
     /// its version, so the next sync rebuilds it against the new object.
     #[test]
     fn forgetting_a_version_keeps_the_handle_and_asks_for_a_rebuild() {
-        let mut column: GpuColumn<u32> = GpuColumn::new();
+        let mut column: GpuObjectColumn<u32> = GpuObjectColumn::new();
         column.insert(7, 42, 3);
         assert!(column.is_current(7, 3));
 
         column.invalidate(7);
 
-        assert_eq!(column.handle(7), Some(42), "the handle stays");
+        assert_eq!(column.object_handle(7), Some(42), "the handle stays");
         assert!(!column.is_current(7, 3), "and the next sync rebuilds it");
     }
 
@@ -864,11 +869,11 @@ mod tests {
     /// remove it from the resource storage.
     #[test]
     fn removing_an_entry_hands_back_its_handle() {
-        let mut column: GpuColumn<u32> = GpuColumn::new();
+        let mut column: GpuObjectColumn<u32> = GpuObjectColumn::new();
         column.insert(1, 10, 0);
 
         assert_eq!(column.remove(1), Some(10));
-        assert_eq!(column.handle(1), None);
+        assert_eq!(column.object_handle(1), None);
         assert_eq!(column.remove(1), None, "removing twice is harmless");
     }
 
@@ -876,7 +881,7 @@ mod tests {
     /// neighbours' objects alone.
     #[test]
     fn a_moved_version_only_touches_its_own_key() {
-        let mut column: GpuColumn<u32> = GpuColumn::new();
+        let mut column: GpuObjectColumn<u32> = GpuObjectColumn::new();
         column.insert(1, 10, 0);
         column.insert(2, 20, 0);
 
@@ -885,7 +890,7 @@ mod tests {
         assert!(column.is_current(1, 1));
         assert!(!column.is_current(1, 0));
         assert!(column.is_current(2, 0), "its neighbour is untouched");
-        assert_eq!(column.handle(2), Some(20));
+        assert_eq!(column.object_handle(2), Some(20));
     }
 
     /// A material that names no shader is built against the chain's shader, so

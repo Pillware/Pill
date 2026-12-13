@@ -56,7 +56,7 @@ pub trait Vertex {
     /// The descriptor gives the stride between vertices and where each
     /// attribute sits inside it. It has to match the bytes uploaded into the
     /// buffer and the shader locations the vertex shader declares.
-    fn data_layout_descriptor<'a>() -> wgpu::VertexBufferLayout<'a>;
+    fn vertex_buffer_layout<'a>() -> wgpu::VertexBufferLayout<'a>;
 }
 
 // =============================================================================
@@ -117,23 +117,23 @@ impl RendererMesh {
         // A mesh that the ray tracing path builds an acceleration structure
         // from needs `BLAS_INPUT` as well, which is the one usage wgpu does not
         // add on its own.
-        let mut vertex_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
-        let mut index_usage = wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST;
+        let mut vertex_buffer_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        let mut index_buffer_usage = wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST;
         if traces_rays {
-            vertex_usage |= wgpu::BufferUsages::BLAS_INPUT;
-            index_usage |= wgpu::BufferUsages::BLAS_INPUT;
+            vertex_buffer_usage |= wgpu::BufferUsages::BLAS_INPUT;
+            index_buffer_usage |= wgpu::BufferUsages::BLAS_INPUT;
         }
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{:?}_vertex_buffer", name)),
             contents: bytemuck::cast_slice(&mesh.vertices),
             // `COPY_DST` lets a same-sized update be written in place.
-            usage: vertex_usage,
+            usage: vertex_buffer_usage,
         });
 
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{:?}_index_buffer", name)),
             contents: bytemuck::cast_slice(&mesh.indices),
-            usage: index_usage,
+            usage: index_buffer_usage,
         });
 
         // Step 3: Keep the buffers, the name and the index count for the draw.
@@ -217,7 +217,7 @@ impl RendererMesh {
 }
 
 impl Vertex for RendererMesh {
-    fn data_layout_descriptor<'a>() -> wgpu::VertexBufferLayout<'a> {
+    fn vertex_buffer_layout<'a>() -> wgpu::VertexBufferLayout<'a> {
         wgpu::VertexBufferLayout {
             array_stride: mem::size_of::<MeshVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,

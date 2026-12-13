@@ -27,7 +27,7 @@
 pub(crate) struct StreamBuffer {
     debug_label: &'static str,
     usage: wgpu::BufferUsages,
-    allocated_buffer: Option<wgpu::Buffer>,
+    gpu_buffer: Option<wgpu::Buffer>,
     capacity_bytes: u64,
 }
 
@@ -39,7 +39,7 @@ impl StreamBuffer {
         Self {
             debug_label,
             usage,
-            allocated_buffer: None,
+            gpu_buffer: None,
             capacity_bytes: 0,
         }
     }
@@ -64,9 +64,9 @@ impl StreamBuffer {
         // Step 1: Allocate the buffer on first use, or replace it when this
         // surface's bytes do not fit.
         let needed_bytes = bytes.len() as u64;
-        if self.allocated_buffer.is_none() || needed_bytes > self.capacity_bytes {
+        if self.gpu_buffer.is_none() || needed_bytes > self.capacity_bytes {
             self.capacity_bytes = needed_bytes.next_power_of_two().max(4096);
-            self.allocated_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            self.gpu_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(self.debug_label),
                 size: self.capacity_bytes,
                 usage: self.usage | wgpu::BufferUsages::COPY_DST,
@@ -75,8 +75,8 @@ impl StreamBuffer {
         }
         // Step 2: Copy the bytes into the buffer. The draw recorded after this
         // reads them.
-        let written_buffer = self.allocated_buffer.as_ref()?;
-        queue.write_buffer(written_buffer, 0, bytes);
-        Some(written_buffer)
+        let gpu_buffer = self.gpu_buffer.as_ref()?;
+        queue.write_buffer(gpu_buffer, 0, bytes);
+        Some(gpu_buffer)
     }
 }

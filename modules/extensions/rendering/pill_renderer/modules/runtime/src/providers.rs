@@ -6,7 +6,7 @@
 //! - Turn what every provider declares into one set of device requirements, before
 //!   the device is created ([`ProviderHost::requirements`]).
 //! - Ask the compile, project and device gates once at startup, and the update
-//!   gate once per frame ([`ProviderHost::gate_update`]).
+//!   gate once per frame ([`ProviderHost::ask_update_gate`]).
 //! - Keep one row per provider and log one line per provider ([`ProviderHost::log`]).
 //!
 //! # Design
@@ -51,7 +51,7 @@ pub(crate) struct DeviceRequirements {
     pub features: Features,
     /// Whether any of them uses wgpu's experimental API, which the device
     /// cannot be asked for without the opt-in token.
-    pub experimental: bool,
+    pub has_experimental_feature: bool,
 }
 
 /// One provider the host keeps, with the two decisions the host owns.
@@ -73,7 +73,7 @@ pub(crate) struct ProviderHost {
     /// A provider's work is recorded into its own encoder - wgpu refuses to mix
     /// raw and its own recording in one - and handed here, so the frame
     /// submits it at one point instead of each pass reaching the queue itself.
-    pending: Vec<wgpu::CommandBuffer>,
+    pending_command_buffers: Vec<wgpu::CommandBuffer>,
 }
 
 // =============================================================================
@@ -89,13 +89,13 @@ impl ProviderHost {
             let mut decision = probe.decision;
             // A provider is only ever asked of the device for what it can run, so a
             // refused provider's features are never requested.
-            let mut wanted = DeviceRequirements::default();
-            for name in &probe.declaration.device_features {
-                match feature_from_name(name) {
+            let mut wanted_requirements = DeviceRequirements::default();
+            for feature_name in &probe.declaration.device_features {
+                match feature_from_name(feature_name) {
                     Some(feature) => {
-                        wanted.features |= feature;
-                        if name.starts_with(EXPERIMENTAL_PREFIX) {
-                            wanted.experimental = true;
+                        wanted_requirements.features |= feature;
+                        if feature_name.starts_with(EXPERIMENTAL_PREFIX) {
+                            wanted_requirements.has_experimental_feature = true;
                         }
                     }
                     // The declaration asked for something this renderer has no
@@ -104,14 +104,15 @@ impl ProviderHost {
                     None => {
                         decision = ProviderDecision::off(
                             ProviderGate::Device,
-                            format!("this renderer has no device feature named '{name}'"),
+                            format!("this renderer has no device feature named '{feature_name}'"),
                         );
                     }
                 }
             }
             if decision.is_on() {
-                requirements.features |= wanted.features;
-                requirements.experimental |= wanted.experimental;
+                requirements.features |= wanted_requirements.features;
+                requirements.has_experimental_feature |=
+                    wanted_requirements.has_experimental_feature;
             }
             providers.push(HostedProvider {
                 declaration: probe.declaration,
@@ -122,7 +123,7 @@ impl ProviderHost {
         Self {
             requirements,
             providers,
-            pending: Vec::new(),
+            pending_command_buffers: Vec::new(),
         }
     }
 
@@ -131,8 +132,8 @@ impl ProviderHost {
     /// Only the providers this build carries record anything: a build without one
     /// submits an empty list and the frame draws exactly what it drew before.
     #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
-    pub(crate) fn record(&mut self, encoder: wgpu::CommandEncoder) {
-        self.pending.push(encoder.finish());
+    pub(crate) fn record_provider_commands(&mut self, encoder: wgpu::CommandEncoder) {
+        self.pending_command_buffers.push(encoder.finish());
     }
 
     /// Submits what the providers recorded, in the order they recorded it.
@@ -141,11 +142,11 @@ impl ProviderHost {
     /// commands: one queue keeps the order the passes need, and one submission
     /// point is what makes a provider's dispatch part of the frame rather than a
     /// submit racing it from the middle of the surface's recording.
-    pub(crate) fn submit(&mut self, queue: &wgpu::Queue) {
-        if self.pending.is_empty() {
+    pub(crate) fn submit_recorded_commands(&mut self, queue: &wgpu::Queue) {
+        if self.pending_command_buffers.is_empty() {
             return;
         }
-        queue.submit(self.pending.drain(..));
+        queue.submit(self.pending_command_buffers.drain(..));
     }
 
     /// What the providers that can run ask of the device.
@@ -153,24 +154,27 @@ impl ProviderHost {
         self.requirements
     }
 
-    /// What `provider`'s own code and this device decided, or `None` when the
-    /// renderer does not host a provider of that name.
-    pub(crate) fn startup_decision(&self, provider: &str) -> Option<&ProviderDecision> {
+    /// What `provider_name`'s own code and this device decided, or `None` when
+    /// the renderer does not host a provider of that name.
+    pub(crate) fn startup_decision(&self, provider_name: &str) -> Option<&ProviderDecision> {
         self.providers
             .iter()
-            .find(|hosted| hosted.declaration.name == provider)
-            .map(|hosted| &hosted.startup)
+            .find(|hosted_provider| hosted_provider.declaration.name == provider_name)
+            .map(|hosted_provider| &hosted_provider.startup)
     }
 
-    /// Whether `provider` runs: it passed its startup gates and the game wants it.
+    /// Whether `provider_name` runs: it passed its startup gates and the game
+    /// wants it.
     ///
     /// A provider the renderer does not host does not run, which keeps a caller
     /// that names a provider in a build without it working the same way.
-    pub(crate) fn runs(&self, provider: &str) -> bool {
+    pub(crate) fn runs(&self, provider_name: &str) -> bool {
         self.providers
             .iter()
-            .find(|hosted| hosted.declaration.name == provider)
-            .is_some_and(|hosted| hosted.startup.is_on() && hosted.update.is_on())
+            .find(|hosted_provider| hosted_provider.declaration.name == provider_name)
+            .is_some_and(|hosted_provider| {
+                hosted_provider.startup.is_on() && hosted_provider.update.is_on()
+            })
     }
 
     /// Asks the update gate, and logs the line when the answer changes.
@@ -179,35 +183,35 @@ impl ProviderHost {
     /// this build or this device refused stays refused whatever the game wants.
     /// A provider runs while any role it provides is wanted, and a role the game
     /// says nothing about stays wanted.
-    pub(crate) fn gate_update(&mut self, provider: &str, toggles: &ProviderToggles) {
-        let Some(hosted) = self
+    pub(crate) fn ask_update_gate(&mut self, provider_name: &str, toggles: &ProviderToggles) {
+        let Some(hosted_provider) = self
             .providers
             .iter_mut()
-            .find(|hosted| hosted.declaration.name == provider)
+            .find(|hosted_provider| hosted_provider.declaration.name == provider_name)
         else {
             return;
         };
-        if !hosted.startup.is_on() {
+        if !hosted_provider.startup.is_on() {
             return;
         }
-        let wanted = hosted
+        let wanted = hosted_provider
             .declaration
             .provides
             .iter()
             .any(|role| toggles.resolves(role.name(), true));
-        let next = if wanted {
+        let next_update_decision = if wanted {
             ProviderDecision::On
         } else {
             ProviderDecision::off(ProviderGate::Update, "the game turned it off this update")
         };
-        if next == hosted.update {
+        if next_update_decision == hosted_provider.update {
             return;
         }
-        hosted.update = next;
+        hosted_provider.update = next_update_decision;
         log_decision(
-            provider,
-            hosted.declaration.granularity.name(),
-            &hosted.update,
+            provider_name,
+            hosted_provider.declaration.granularity.name(),
+            &hosted_provider.update,
         );
     }
 
@@ -217,13 +221,13 @@ impl ProviderHost {
     /// and the startup decision is its answer until then.
     pub(crate) fn report(&self) -> ProviderReport {
         let mut report = ProviderReport::new();
-        for hosted in &self.providers {
-            let decision = if hosted.startup.is_on() {
-                &hosted.update
+        for hosted_provider in &self.providers {
+            let decision = if hosted_provider.startup.is_on() {
+                &hosted_provider.update
             } else {
-                &hosted.startup
+                &hosted_provider.startup
             };
-            report.record(hosted.declaration.name.clone(), decision.clone());
+            report.record(hosted_provider.declaration.name.clone(), decision.clone());
         }
         report
     }
@@ -235,8 +239,8 @@ impl ProviderHost {
             let granularity = self
                 .providers
                 .iter()
-                .find(|hosted| hosted.declaration.name == row.name)
-                .map(|hosted| hosted.declaration.granularity.name())
+                .find(|hosted_provider| hosted_provider.declaration.name == row.name)
+                .map(|hosted_provider| hosted_provider.declaration.granularity.name())
                 .unwrap_or("none");
             log_decision(row.name.as_str(), granularity, &row.decision);
         }
@@ -256,27 +260,27 @@ const EXPERIMENTAL_PREFIX: &str = "experimental_";
 ///
 /// The contract cannot name wgpu's types, so it names features in words; this is
 /// the one place those words become something the device can be asked for.
-fn feature_from_name(name: &str) -> Option<Features> {
-    match name {
+fn feature_from_name(feature_name: &str) -> Option<Features> {
+    match feature_name {
         "experimental_ray_query" => Some(Features::EXPERIMENTAL_RAY_QUERY),
         "experimental_ray_tracing_pipelines" => Some(Features::EXPERIMENTAL_RAY_TRACING_PIPELINES),
         _ => None,
     }
 }
 
-/// Logs one line for the provider `name`, naming the first gate that said no.
-fn log_decision(name: &str, granularity: &str, decision: &ProviderDecision) {
+/// Logs one line for the provider `provider_name`, naming the first gate that said no.
+fn log_decision(provider_name: &str, granularity: &str, decision: &ProviderDecision) {
     match decision.reason() {
         None => info!(
             target: telemetry_target::RENDERING,
-            provider = name,
+            provider = provider_name,
             state = "on",
             granularity,
             "rendering provider"
         ),
         Some(reason) => info!(
             target: telemetry_target::RENDERING,
-            provider = name,
+            provider = provider_name,
             state = "off",
             gate = decision.gate().map(ProviderGate::name).unwrap_or("none"),
             reason,
@@ -294,12 +298,15 @@ mod tests {
     use super::*;
     use pill_renderer_api::providers::{ProviderBackend, ProviderGranularity, Role};
 
-    fn probe(name: &str, features: &[&str], decision: ProviderDecision) -> ProviderProbe {
+    fn probe(provider_name: &str, features: &[&str], decision: ProviderDecision) -> ProviderProbe {
         ProviderProbe {
             declaration: ProviderDeclaration {
-                name: name.to_owned(),
+                name: provider_name.to_owned(),
                 backend: ProviderBackend::Vulkan,
-                device_features: features.iter().map(|name| (*name).to_owned()).collect(),
+                device_features: features
+                    .iter()
+                    .map(|feature_name| (*feature_name).to_owned())
+                    .collect(),
                 provides: vec![Role::ShadowVisibility],
                 reads: Vec::new(),
                 granularity: ProviderGranularity::PerView,
@@ -325,7 +332,7 @@ mod tests {
         ]);
         let requirements = host.requirements();
         assert_eq!(requirements.features, Features::EXPERIMENTAL_RAY_QUERY);
-        assert!(requirements.experimental);
+        assert!(requirements.has_experimental_feature);
         assert!(!host.runs("second"));
     }
 
@@ -371,8 +378,8 @@ mod tests {
         // answer speaks for all of them.
         let mut toggles = ProviderToggles::new();
         toggles.set(Role::ShadowVisibility.name(), false);
-        host.gate_update("live", &toggles);
-        host.gate_update("refused", &toggles);
+        host.ask_update_gate("live", &toggles);
+        host.ask_update_gate("refused", &toggles);
         assert!(!host.runs("live"));
         assert!(!host.runs("refused"));
         assert_eq!(
@@ -396,11 +403,11 @@ mod tests {
         }]);
         let mut toggles = ProviderToggles::new();
         toggles.set(Role::ShadowVisibility.name(), false);
-        host.gate_update("both", &toggles);
+        host.ask_update_gate("both", &toggles);
         assert!(host.runs("both"), "one role is still wanted");
 
         toggles.set(Role::ReflectionColour.name(), false);
-        host.gate_update("both", &toggles);
+        host.ask_update_gate("both", &toggles);
         assert!(!host.runs("both"), "no role is wanted");
     }
 }

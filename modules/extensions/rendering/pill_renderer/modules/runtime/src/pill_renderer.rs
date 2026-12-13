@@ -253,17 +253,17 @@ fn note_default_shader(world: &mut World) {
 /// leaves no answer, so no file names a shader nothing can resolve.
 fn default_shader_guid(world: &World) -> Option<AssetGuid> {
     let assets = world.get_resource::<AssetManager>()?;
-    let chain_shader = world
+    let chain_shader_guid = world
         .get_resource::<RenderingManager>()
-        .and_then(|manager| manager.pipeline())
+        .and_then(|rendering_manager| rendering_manager.pipeline())
         .and_then(|pipeline_handle| assets.get(pipeline_handle))
         .and_then(|pipeline| {
             pipeline
                 .passes
                 .iter()
-                .filter(|entry| entry.enabled)
-                .find_map(|entry| {
-                    let pass = assets.get(entry.pass)?;
+                .filter(|pass_entry| pass_entry.enabled)
+                .find_map(|pass_entry| {
+                    let pass = assets.get(pass_entry.pass)?;
                     if !pass.enabled {
                         return None;
                     }
@@ -280,7 +280,7 @@ fn default_shader_guid(world: &World) -> Option<AssetGuid> {
                     assets.guid_of(shader)
                 })
         });
-    chain_shader.or_else(|| {
+    chain_shader_guid.or_else(|| {
         assets
             .handle_by_guid::<crate::assets::Shader>(config::pbr_pipeline::SHADER_GUID)
             .map(|_| config::pbr_pipeline::SHADER_GUID)
@@ -436,7 +436,7 @@ mod tests {
 
     /// An engine with the data crate registered, the way a host loads it: the
     /// data module comes first, and the renderer fills what it leaves open.
-    fn engine_with_the_data_registered() -> Engine {
+    fn engine_with_pill_rendering_registered() -> Engine {
         let mut engine = Engine::new();
         assert_eq!(pill_rendering::register(&mut engine), 0);
         engine
@@ -480,7 +480,7 @@ mod tests {
     /// project that declares no pipeline still draws.
     #[test]
     fn registering_installs_the_pbr_pipeline_as_the_default_frame() {
-        let mut engine = engine_with_the_data_registered();
+        let mut engine = engine_with_pill_rendering_registered();
 
         assert_eq!(register(&mut engine), 0);
 
@@ -498,7 +498,7 @@ mod tests {
     /// A reload calls `register` again on a store that already holds the chain.
     #[test]
     fn installing_the_chain_twice_returns_the_same_assets() {
-        let mut engine = engine_with_the_data_registered();
+        let mut engine = engine_with_pill_rendering_registered();
         register(&mut engine);
         let pipeline_before_reload = installed_pipeline(&engine);
 
@@ -512,7 +512,7 @@ mod tests {
     /// instead of leaving it to a substitution the person cannot see.
     #[test]
     fn registering_names_the_shader_a_created_file_should_use() {
-        let mut engine = engine_with_the_data_registered();
+        let mut engine = engine_with_pill_rendering_registered();
         pill_renderer_api::editor::ensure_editor_resources(engine.world_mut());
 
         register(&mut engine);
@@ -542,8 +542,8 @@ mod tests {
     /// A world without the host's value is left alone: a renderer registers no
     /// data of its own, so a test world is not given a resource it never had.
     #[test]
-    fn registering_a_world_without_the_value_inserts_nothing() {
-        let mut engine = engine_with_the_data_registered();
+    fn registering_a_world_without_the_default_shader_inserts_nothing() {
+        let mut engine = engine_with_pill_rendering_registered();
 
         register(&mut engine);
 
@@ -560,7 +560,7 @@ mod tests {
     /// fills a manager that has none.
     #[test]
     fn a_pipeline_a_project_set_survives_a_later_register() {
-        let mut engine = engine_with_the_data_registered();
+        let mut engine = engine_with_pill_rendering_registered();
         register(&mut engine);
         let project_pipeline = {
             let assets = engine

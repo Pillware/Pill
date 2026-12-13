@@ -208,10 +208,11 @@ impl RendererResourceStorage {
 
     /// Creates one stand-in texture.
     ///
-    /// `name` labels the texture and names it in any error. When `path` names a
-    /// file the module ships and the file can be read, the texture is built
-    /// from it; otherwise it is a 1x1 texture built from `texel_bytes`. A file
-    /// that cannot be read is logged and replaced by that built-in texel.
+    /// `name` labels the texture and names it in any error. When
+    /// `shipped_texture_path` names a file the module ships and the file can be
+    /// read, the texture is built from it; otherwise it is a 1x1 texture built
+    /// from `texel_bytes`. A file that cannot be read is logged and replaced by
+    /// that built-in texel.
     ///
     /// # Errors
     ///
@@ -221,12 +222,12 @@ impl RendererResourceStorage {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         name: &str,
-        path: Option<&str>,
+        shipped_texture_path: Option<&str>,
         texture_type: TextureType,
         texel_bytes: &[u8],
     ) -> Result<RendererTexture> {
-        if let Some(path) = path {
-            match pill_rendering::load_shipped_texture(path, texture_type) {
+        if let Some(shipped_texture_path) = shipped_texture_path {
+            match pill_rendering::load_shipped_texture(shipped_texture_path, texture_type) {
                 Ok(texture) => {
                     return RendererTexture::new_texture(
                         device,
@@ -240,7 +241,7 @@ impl RendererResourceStorage {
                 }
                 Err(error) => pill_core::warn!(
                     target: telemetry_target::RENDERING,
-                    "stand-in texture `{path}` is not readable; using the built-in texel: {error}"
+                    "stand-in texture `{shipped_texture_path}` is not readable; using the built-in texel: {error}"
                 ),
             }
         }

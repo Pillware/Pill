@@ -30,7 +30,7 @@ use pill_core::rayon::prelude::*;
 // Current crate
 use crate::components::TransformComponent;
 use crate::frame::RenderInstance;
-use crate::render_queue::RenderQueueItem;
+use crate::render_queue::QueuedDraw;
 use crate::resources::Vertex;
 
 // =============================================================================
@@ -76,9 +76,9 @@ impl Instance {
 }
 
 impl Vertex for Instance {
-    fn data_layout_descriptor<'a>() -> wgpu::VertexBufferLayout<'a> {
+    fn vertex_buffer_layout<'a>() -> wgpu::VertexBufferLayout<'a> {
         use std::mem;
-        const MODEL_ROW_SIZE: wgpu::BufferAddress =
+        const MODEL_ROW_SIZE_BYTES: wgpu::BufferAddress =
             mem::size_of::<[f32; 4]>() as wgpu::BufferAddress;
         wgpu::VertexBufferLayout {
             array_stride: mem::size_of::<Instance>() as wgpu::BufferAddress,
@@ -94,13 +94,13 @@ impl Vertex for Instance {
                 },
                 wgpu::VertexAttribute {
                     // Model matrix row 1. slangc maps TEXCOORD2 to @location(2).
-                    offset: MODEL_ROW_SIZE,
+                    offset: MODEL_ROW_SIZE_BYTES,
                     shader_location: 2,
                     format: wgpu::VertexFormat::Float32x4,
                 },
                 wgpu::VertexAttribute {
                     // Model matrix row 2. slangc maps TEXCOORD3 to @location(3).
-                    offset: 2 * MODEL_ROW_SIZE,
+                    offset: 2 * MODEL_ROW_SIZE_BYTES,
                     shader_location: 3,
                     format: wgpu::VertexFormat::Float32x4,
                 },
@@ -129,7 +129,7 @@ impl Vertex for Instance {
 /// Panics when a queue item names a frame instance index that
 /// `frame_instances` does not have.
 pub(crate) fn build_queued_instances(
-    render_queue_items: &[RenderQueueItem],
+    render_queue_items: &[QueuedDraw],
     frame_instances: &[RenderInstance],
     instance_matrices: &mut Vec<Instance>,
 ) {
@@ -162,10 +162,10 @@ mod tests {
 
     /// A queue item for `frame_instance_index`. The handles are irrelevant to
     /// the instance it builds.
-    fn queue_item(frame_instance_index: u32) -> RenderQueueItem {
+    fn queue_item(frame_instance_index: u32) -> QueuedDraw {
         let version = std::num::NonZeroU32::new(1).unwrap();
-        RenderQueueItem {
-            key: 0,
+        QueuedDraw {
+            sort_key: 0,
             frame_instance_index,
             shader: crate::resources::RendererShaderHandle::new(0, version),
             material: crate::resources::RendererMaterialHandle::new(0, version),
@@ -182,11 +182,14 @@ mod tests {
         // as garbled transforms, not as a compile error.
         assert_eq!(std::mem::size_of::<Instance>(), 48);
 
-        let layout = <Instance as Vertex>::data_layout_descriptor();
+        let instance_vertex_buffer_layout = <Instance as Vertex>::vertex_buffer_layout();
 
-        assert_eq!(layout.array_stride, 48);
-        assert_eq!(layout.step_mode, wgpu::VertexStepMode::Instance);
-        let attributes: Vec<(u64, u32, wgpu::VertexFormat)> = layout
+        assert_eq!(instance_vertex_buffer_layout.array_stride, 48);
+        assert_eq!(
+            instance_vertex_buffer_layout.step_mode,
+            wgpu::VertexStepMode::Instance
+        );
+        let attributes: Vec<(u64, u32, wgpu::VertexFormat)> = instance_vertex_buffer_layout
             .attributes
             .iter()
             .map(|attribute| {
@@ -229,11 +232,11 @@ mod tests {
             })
             .collect();
         // The queue in reverse entity order.
-        let queue: Vec<RenderQueueItem> =
+        let queue_items: Vec<QueuedDraw> =
             (0..instance_count as u32).rev().map(queue_item).collect();
         let mut built_instances = Vec::new();
 
-        build_queued_instances(&queue, &frame_instances, &mut built_instances);
+        build_queued_instances(&queue_items, &frame_instances, &mut built_instances);
 
         assert_eq!(built_instances.len(), instance_count);
         for (position, instance) in built_instances.iter().enumerate() {
@@ -259,10 +262,10 @@ mod tests {
                 rendering_order: 0,
             })
             .collect();
-        let queue = [2, 0, 1].map(queue_item);
+        let queue_items = [2, 0, 1].map(queue_item);
         let mut built_instances = Vec::new();
 
-        build_queued_instances(&queue, &frame_instances, &mut built_instances);
+        build_queued_instances(&queue_items, &frame_instances, &mut built_instances);
 
         let translations: Vec<f32> = built_instances
             .iter()

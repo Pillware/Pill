@@ -31,7 +31,7 @@ pub use renderer_material::RendererMaterial;
 pub use renderer_mesh::{RendererMesh, Vertex};
 pub use renderer_pass::RendererPass;
 pub use renderer_resource_storage::RendererResourceStorage;
-pub use renderer_shader::{RendererShader, UniformGroups};
+pub use renderer_shader::{RendererShader, UniformGroupReads};
 pub use renderer_texture::RendererTexture;
 
 // The handles are keys into the renderer's own slot maps, and `check_slot_shape`

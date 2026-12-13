@@ -1,5 +1,5 @@
 //! The master renderer: draws a frame's chain and instances on the device and
-//! state that [`State`] owns.
+//! state that [`SharedGpuState`] owns.
 //!
 //! # Responsibilities
 //!
@@ -8,7 +8,7 @@
 //!   per-type sync helpers).
 //! - Hold each surface's chain in a [`GpuChain`]. Rebuild it when the frame
 //!   says the chain changed, and plan each frame's passes.
-//! - Submit through [`State`]: one command encoder, one wgpu render pass per
+//! - Submit through [`SharedGpuState`]: one command encoder, one wgpu render pass per
 //!   planned pass, then the present.
 //! - Draw into several surfaces from one device. Each surface is an entry of
 //!   one map ([`SurfaceTarget`]), and each is drawn through its own camera:
@@ -28,7 +28,7 @@
 //! A surface owns what is sized to it: its swapchain, depth buffer, offscreen
 //! targets, their pass objects, its camera handle and the overlay's targets.
 //! That holds whether it is the primary surface or one attached later. The
-//! device, the asset caches and the queue are shared, and [`State`] draws a
+//! device, the asset caches and the queue are shared, and [`SharedGpuState`] draws a
 //! surface by being handed its target, so no per-surface field is ever swapped
 //! in and out.
 
@@ -54,15 +54,15 @@ use crate::{
     components::RenderViewport,
     config::{
         CAMERA_PARAMETERS_BIND_GROUP_LAYOUT_INDEX, ENGINE_PARAMETERS_BIND_GROUP_LAYOUT_INDEX,
-        INSTANCE_BATCH_SIZE, MATERIAL_PARAMETERS_BIND_GROUP_LAYOUT_INDEX,
+        INSTANCE_BUFFER_GROWTH_STEP, MATERIAL_PARAMETERS_BIND_GROUP_LAYOUT_INDEX,
         MATERIAL_TEXTURES_BIND_GROUP_LAYOUT_INDEX,
     },
     drawers::mesh_drawer::MeshDrawer,
-    error::{capturing_validation, RendererError, Result},
+    error::{try_run_gpu_work_capturing_errors, RendererError, Result},
     frame::RenderFrame,
     overlay::{self, Overlay, OverlayFrame, OverlayTargets},
-    profiler::Profiler,
-    render_queue::RenderQueueItem,
+    profiler::GpuProfiler,
+    render_queue::QueuedDraw,
     rendering_resources_manager::RenderingResourcesManager,
     resources::{RendererCamera, RendererCameraHandle, RendererResourceStorage, RendererTexture},
     surface::Surface,
@@ -85,7 +85,7 @@ pub(crate) const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg
 /// Frames between two sampled log reports: one from the GPU profiler and one
 /// from the UI pass. Tracy records every frame, but these two logs report a
 /// sample so they stay readable.
-const GPU_REPORT_INTERVAL: u32 = 120;
+const GPU_REPORT_FRAME_INTERVAL: u32 = 120;
 
 /// What a frame leaves outside a viewport that does not cover the whole target.
 ///
@@ -120,7 +120,7 @@ const REFLECTION_BYTES_PER_PIXEL: u64 = 16;
 /// surface's chain.
 pub struct Renderer {
     /// The wgpu device, queue and shared caches this renderer draws from.
-    pub state: State,
+    pub state: SharedGpuState,
     /// The GPU object behind every live asset, with the asset version it was
     /// built from. Comparing those versions is how a frame finds what changed,
     /// one asset type at a time.
@@ -155,18 +155,18 @@ pub(crate) struct SurfaceTarget {
     /// Its depth buffer, sized to it.
     depth_texture: RendererTexture,
     /// Its offscreen targets, sized to it.
-    offscreen: HashMap<String, RendererTexture>,
+    offscreen_targets: HashMap<String, RendererTexture>,
     /// The chain's pass objects bound to this surface's targets.
     chain: GpuChain,
     /// The pass objects for the passes owners append after the chain, bound to
     /// the same targets.
-    appended: GpuChain,
+    appended_chain: GpuChain,
     /// The append passes last written to the log for this surface, so an
     /// unchanged set does not write a line per frame.
     appended_log: Option<String>,
     /// The camera this surface is drawn through, as a handle into the shared
     /// camera storage.
-    camera: RendererCameraHandle,
+    camera_handle: RendererCameraHandle,
     /// The overlay's targets, sized to it.
     overlay_targets: OverlayTargets,
     /// The region drawn to, or `None` for the whole surface.
@@ -188,7 +188,7 @@ pub(crate) struct SurfaceTarget {
     shadow_reported: bool,
     /// How many frames this surface traced, so the evidence line reads back a
     /// mask a dispatch actually filled.
-    shadow_frames: u32,
+    shadow_frame_count: u32,
     /// Whether the last frame traced this surface's shadows, so a change of the
     /// switch is reported once.
     shadow_traced: bool,
@@ -200,7 +200,7 @@ pub(crate) struct SurfaceTarget {
     reflection_colour: Option<SurfaceBuffer>,
     /// How many frames this surface traced reflections, so the evidence line
     /// reads back colours a dispatch actually filled.
-    reflection_frames: u32,
+    reflection_frame_count: u32,
     /// Whether the reflection pass's own line - its count, or why it is off -
     /// was already logged for the current state of the switch.
     reflection_reported: bool,
@@ -294,14 +294,14 @@ impl SurfaceTarget {
         // buffer in place instead of half of each.
         let depth_texture = RendererTexture::new_depth_texture(
             device,
-            self.surface.configuration(),
+            self.surface.surface_configuration(),
             "depth_texture",
         )?;
         self.depth_texture = depth_texture;
         self.overlay_targets = overlay.new_targets(device, self.surface.size());
         // Step 3: Drop the offscreen targets, so the chain rebuilds the passes
         // bound to them on the next frame.
-        self.offscreen.clear();
+        self.offscreen_targets.clear();
         self.chain.invalidate_targets();
         Ok(())
     }
@@ -330,11 +330,11 @@ struct SurfaceDraw<'a> {
     /// The region of it this frame covers.
     viewport: RenderViewport,
     /// The camera this surface is drawn through.
-    camera: RendererCameraHandle,
+    camera_handle: RendererCameraHandle,
     /// The frame being drawn.
     frame: &'a RenderFrame,
     /// The frame's queue: in it, a queue position is an instance index.
-    render_queue: &'a [RenderQueueItem],
+    render_queue: &'a [QueuedDraw],
 }
 
 /// The passes one surface draws: its chain's, then the ones owners appended.
@@ -344,26 +344,27 @@ struct SurfaceDraw<'a> {
 /// the picture it left.
 struct SurfacePlans<'a> {
     /// The passes of the surface's chain, in the order the chain names them.
-    chain: &'a [PassPlan<'a>],
+    chain_passes: &'a [PassPlan<'a>],
     /// The passes appended after the chain, already planned to keep what is
     /// there.
-    appended: &'a [PassPlan<'a>],
+    appended_passes: &'a [PassPlan<'a>],
 }
 
-/// The passes owners appended after `surface`'s chain, ready to plan.
+/// The passes owners appended after the chain of surface `surface_id`, ready to
+/// plan.
 ///
 /// A pass is included when its `surfaces` setting matches the surface asked
 /// for: [`PassSurfaces::Every`] matches every surface, and
 /// [`PassSurfaces::EditorViews`] matches only the frame's editor views. That is
 /// what keeps an editor's own pass off a game's window.
-fn append_passes_for(frame: &RenderFrame, surface: SurfaceId) -> Vec<ResolvedPass> {
-    let editor_view = frame.editor_views.contains(&surface);
+fn appended_passes_for(frame: &RenderFrame, surface_id: SurfaceId) -> Vec<ResolvedPass> {
+    let is_editor_view = frame.editor_views.contains(&surface_id);
     frame
         .append_passes
         .iter()
         .filter(|append| match append.surfaces {
             PassSurfaces::Every => true,
-            PassSurfaces::EditorViews => editor_view,
+            PassSurfaces::EditorViews => is_editor_view,
         })
         .map(|append| append.pass.clone())
         .collect()
@@ -374,20 +375,20 @@ impl Renderer {
     ///
     /// The line names the surface and every pass that ran on it, so a suite can
     /// read where an appended pass drew instead of inferring it from pixels.
-    fn note_append_passes(target: &mut SurfaceTarget, passes: &[ResolvedPass]) {
-        let pass_names = passes
+    fn note_append_passes(target: &mut SurfaceTarget, appended_passes: &[ResolvedPass]) {
+        let comma_separated_pass_names = appended_passes
             .iter()
             .map(|pass| pass.name.as_str())
             .collect::<Vec<&str>>()
             .join(", ");
-        if target.appended_log.as_deref() == Some(pass_names.as_str()) {
+        if target.appended_log.as_deref() == Some(comma_separated_pass_names.as_str()) {
             return;
         }
-        target.appended_log = Some(pass_names.clone());
+        target.appended_log = Some(comma_separated_pass_names.clone());
         info!(
             target: telemetry_target::RENDERING,
             surface = target.id.0,
-            passes = pass_names.as_str(),
+            passes = comma_separated_pass_names.as_str(),
             "append passes"
         );
     }
@@ -431,7 +432,7 @@ impl Renderer {
         info!(target: telemetry_target::RENDERING, "initializing the renderer");
         // Step 1: Build the shared state and the primary surface's target.
         // SAFETY: forwarded from this function's own contract.
-        let (mut state, primary) = unsafe { State::new(window, width, height) }.await?;
+        let (mut state, primary) = unsafe { SharedGpuState::new(window, width, height) }.await?;
         // Step 2: Build the cache that keeps the GPU's copy of each asset
         // current with the asset store.
         let rendering_resources_manager = RenderingResourcesManager::new(&mut state)?;
@@ -449,7 +450,7 @@ impl Renderer {
     /// A frame with ray tracing off does nothing here, and so does a frame
     /// whose structures could not be built: without structures the frame loses
     /// its ray-traced effects but still draws.
-    fn build_acceleration_structures(&mut self, render_queue: &[RenderQueueItem]) {
+    fn build_acceleration_structures(&mut self, render_queue: &[QueuedDraw]) {
         #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
         {
             let Self {
@@ -467,11 +468,11 @@ impl Renderer {
                 render_queue,
                 queued_instances,
             ) {
-                Ok(report) if report.meshes > 0 => {
+                Ok(report) if report.mesh_count > 0 => {
                     pill_core::debug!(
                         target: telemetry_target::RENDERING,
-                        meshes = report.meshes,
-                        instances = report.instances,
+                        meshes = report.mesh_count,
+                        instances = report.instance_count,
                         "acceleration structures built"
                     );
                 }
@@ -585,7 +586,7 @@ impl PillRenderer for Renderer {
         let queue_zone = pill_core::profile_scope!("renderer: build queue");
         let render_queue = self
             .rendering_resources_manager
-            .build_queue(frame, &self.state);
+            .build_render_queue(frame, &self.state);
         drop(queue_zone);
         let instances_zone = pill_core::profile_scope!(
             "renderer: build instances",
@@ -635,10 +636,10 @@ impl PillRenderer for Renderer {
         let primary_plan = {
             let chain_context = self.rendering_resources_manager.chain_context(
                 &mut self.state,
-                primary_target.surface.format(),
+                primary_target.surface.render_format(),
                 primary_target.surface.size(),
                 &primary_target.depth_texture,
-                &mut primary_target.offscreen,
+                &mut primary_target.offscreen_targets,
             );
             primary_target.chain.ensure(
                 &frame.passes,
@@ -656,7 +657,7 @@ impl PillRenderer for Renderer {
         };
         self.metrics.passes_with_draws = primary_plan
             .iter()
-            .filter(|entry| entry.draws() > 0)
+            .filter(|entry| entry.draw_count() > 0)
             .count() as u32;
         self.metrics.passes = primary_plan.len() as u32;
 
@@ -678,10 +679,10 @@ impl PillRenderer for Renderer {
                 let _extra_zone = pill_core::profile_scope!("renderer: extra surface");
                 let chain_context = self.rendering_resources_manager.chain_context(
                     &mut self.state,
-                    target.surface.format(),
+                    target.surface.render_format(),
                     target.surface.size(),
                     &target.depth_texture,
-                    &mut target.offscreen,
+                    &mut target.offscreen_targets,
                 );
                 target.chain.ensure(
                     &frame.passes,
@@ -699,25 +700,25 @@ impl PillRenderer for Renderer {
             // The passes appended after this surface's chain. Their objects are
             // built by the same chain builder, so they read the same depth
             // buffer and targets a chain pass does.
-            let appended_passes = append_passes_for(frame, SurfaceId(id));
+            let appended_passes = appended_passes_for(frame, SurfaceId(id));
             Self::note_append_passes(target, &appended_passes);
             let appended_plan = if appended_passes.is_empty() {
                 Vec::new()
             } else {
                 let chain_context = self.rendering_resources_manager.chain_context(
                     &mut self.state,
-                    target.surface.format(),
+                    target.surface.render_format(),
                     target.surface.size(),
                     &target.depth_texture,
-                    &mut target.offscreen,
+                    &mut target.offscreen_targets,
                 );
-                target.appended.ensure(
+                target.appended_chain.ensure(
                     &appended_passes,
                     assets_manager,
                     frame.chain_generation,
                     chain_context,
                 );
-                target.appended.plan(
+                target.appended_chain.plan(
                     &appended_passes,
                     &render_queue,
                     self.rendering_resources_manager.shader_handles(),
@@ -727,13 +728,13 @@ impl PillRenderer for Renderer {
             // what it left, so it never clears.
             let mut appended_plan = appended_plan;
             for entry in &mut appended_plan {
-                entry.keep_existing();
+                entry.keep_existing_contents();
             }
             let surface_render = self.state.render(
                 target,
                 SurfacePlans {
-                    chain: surface_plan,
-                    appended: &appended_plan,
+                    chain_passes: surface_plan,
+                    appended_passes: &appended_plan,
                 },
                 frame,
                 view_camera,
@@ -784,7 +785,7 @@ impl PillRenderer for Renderer {
         // reaches the bind groups that reference the old ones.
         self.rendering_resources_manager.invalidate();
         for target in self.surface_targets.values_mut() {
-            target.chain.invalidate();
+            target.chain.invalidate_passes();
         }
     }
 
@@ -805,7 +806,7 @@ impl PillRenderer for Renderer {
         // SAFETY: the window outlives the surface, which is this function's
         // own contract with its caller.
         let surface = unsafe {
-            Surface::create_additional(
+            Surface::create_additional_surface(
                 &self.state.instance,
                 &self.state.adapter,
                 &self.state.device,
@@ -818,32 +819,32 @@ impl PillRenderer for Renderer {
         }?;
         let depth_texture = RendererTexture::new_depth_texture(
             &self.state.device,
-            surface.configuration(),
+            surface.surface_configuration(),
             "depth_texture",
         )?;
         let overlay_targets = self
             .state
             .overlay
             .new_targets(&self.state.device, surface.size());
-        let camera = self
-            .state
-            .renderer_resource_storage
-            .cameras
-            .insert(RendererCamera::new(
-                &self.state.device,
-                self.state.camera_bind_group_layout.clone(),
-            ));
+        let camera_handle =
+            self.state
+                .renderer_resource_storage
+                .cameras
+                .insert(RendererCamera::new(
+                    &self.state.device,
+                    self.state.camera_bind_group_layout.clone(),
+                ));
         // Step 2: Build the target and insert it, replacing any surface already
         // attached under this id.
         let target = SurfaceTarget {
             id,
             surface,
             depth_texture,
-            offscreen: HashMap::new(),
+            offscreen_targets: HashMap::new(),
             chain: GpuChain::new(),
-            appended: GpuChain::new(),
+            appended_chain: GpuChain::new(),
             appended_log: None,
-            camera,
+            camera_handle,
             overlay_targets,
             viewport: None,
             minimized: width == 0 || height == 0,
@@ -851,18 +852,18 @@ impl PillRenderer for Renderer {
             presented: false,
             shadow_mask: None,
             shadow_reported: false,
-            shadow_frames: 0,
+            shadow_frame_count: 0,
             shadow_traced: false,
             reflection_traced: false,
             reflection_colour: None,
-            reflection_frames: 0,
+            reflection_frame_count: 0,
             reflection_reported: false,
         };
         if let Some(replaced_target) = self.surface_targets.insert(id.0, target) {
             self.state
                 .renderer_resource_storage
                 .cameras
-                .remove(replaced_target.camera);
+                .remove(replaced_target.camera_handle);
         }
         info!(
             target: telemetry_target::RENDERING,
@@ -894,7 +895,7 @@ impl PillRenderer for Renderer {
         self.state
             .renderer_resource_storage
             .cameras
-            .remove(target.camera);
+            .remove(target.camera_handle);
         drop(target);
         info!(
             target: telemetry_target::RENDERING,
@@ -942,12 +943,14 @@ impl PillRenderer for Renderer {
     }
 
     fn take_snapshot_results(&mut self) -> Vec<pill_renderer_api::editor::SnapshotResult> {
-        self.state.snapshot.collect(&self.state.device)
+        self.state
+            .snapshot
+            .take_finished_answers(&self.state.device)
     }
 }
 
 // =============================================================================
-// State
+// SharedGpuState
 // =============================================================================
 
 /// The wgpu state every surface shares: the device, the queue, the caches and
@@ -957,7 +960,7 @@ impl PillRenderer for Renderer {
 /// shared GPU objects have one home and the asset caches stay separate.
 /// Nothing sized to a single surface lives here; that belongs to
 /// [`SurfaceTarget`], one per surface.
-pub struct State {
+pub struct SharedGpuState {
     /// The per-type cache of every GPU resource - shaders, textures, meshes,
     /// materials and cameras - and the engine parameters table.
     pub(crate) renderer_resource_storage: RendererResourceStorage,
@@ -967,7 +970,7 @@ pub struct State {
     /// image: the ray tracing pass builds its descriptor set by hand and has no
     /// sampler to give, and the texels are the ones the texture upload already
     /// holds. Only an equirectangular texture has an entry.
-    pub(crate) sky_panoramas: HashMap<u64, crate::sky_panorama::SkyPanorama>,
+    pub(crate) sky_panoramas: HashMap<u64, crate::sky_panorama::Panorama>,
     /// The raw acceleration structures the frame's ray tracing reads, when the
     /// ray tracing path runs.
     ///
@@ -999,7 +1002,7 @@ pub struct State {
     mesh_drawer: MeshDrawer,
     /// GPU timestamps and pipeline statistics, when `engine.gpu_profiling`
     /// asked for them and the device has the features.
-    gpu_profiler: Option<Profiler>,
+    gpu_profiler: Option<GpuProfiler>,
     /// Frames rendered since the GPU profiler last logged its numbers.
     frames_since_gpu_report: u32,
     /// Layout every camera bind group is built from.
@@ -1031,7 +1034,7 @@ pub struct State {
     frames_since_ui_report: u32,
 }
 
-impl State {
+impl SharedGpuState {
     /// The shared state, beside the primary surface's target.
     ///
     /// The surface is one of the surfaces the state draws rather than part of
@@ -1064,14 +1067,17 @@ impl State {
         // renders into it declares the same one, so the constant is the only
         // place the format is written.
         let depth_format = RendererTexture::DEPTH_FORMAT;
-        let surface_format = surface.format();
-        let depth_texture =
-            RendererTexture::new_depth_texture(&device, surface.configuration(), "depth_texture")?;
+        let surface_format = surface.render_format();
+        let depth_texture = RendererTexture::new_depth_texture(
+            &device,
+            surface.surface_configuration(),
+            "depth_texture",
+        )?;
         // Built inside the error-capture wrapper, like every other object
         // created here: without it, a refused layout would reach wgpu's
         // uncaptured-error handler and take the host down before a
         // `RendererError` could explain it.
-        let camera_bind_group_layout = capturing_validation(&device, || {
+        let camera_bind_group_layout = try_run_gpu_work_capturing_errors(&device, || {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("camera_parameters_bind_group_layout"),
                 entries: &[
@@ -1172,15 +1178,15 @@ impl State {
         let mut ui_renderer = UiRenderer::new(&device, surface_format);
         ui_renderer.apply_texture_set(&device, &queue, &overlay::font::texture_set());
         let mut renderer_resource_storage = RendererResourceStorage::new(&device, &queue)?;
-        let mesh_drawer = MeshDrawer::new(&device, INSTANCE_BATCH_SIZE);
-        let gpu_profiler = create_gpu_profiler(&device, &queue, surface.backend());
+        let mesh_drawer = MeshDrawer::new(&device, INSTANCE_BUFFER_GROWTH_STEP);
+        let gpu_profiler = create_gpu_profiler(&device, &queue, surface.gpu_backend());
         let snapshot = crate::snapshot::SnapshotRenderer::new(
             &device,
             surface_format,
             &camera_bind_group_layout,
         );
         let overlay_targets = overlay.new_targets(&device, surface.size());
-        let camera = renderer_resource_storage
+        let camera_handle = renderer_resource_storage
             .cameras
             .insert(RendererCamera::new(
                 &device,
@@ -1200,11 +1206,11 @@ impl State {
             id: SurfaceId::PRIMARY,
             surface,
             depth_texture,
-            offscreen: HashMap::new(),
+            offscreen_targets: HashMap::new(),
             chain: GpuChain::new(),
-            appended: GpuChain::new(),
+            appended_chain: GpuChain::new(),
             appended_log: None,
-            camera,
+            camera_handle,
             overlay_targets,
             viewport: None,
             minimized: width == 0 || height == 0,
@@ -1212,11 +1218,11 @@ impl State {
             presented: true,
             shadow_mask: None,
             shadow_reported: false,
-            shadow_frames: 0,
+            shadow_frame_count: 0,
             shadow_traced: false,
             reflection_traced: false,
             reflection_colour: None,
-            reflection_frames: 0,
+            reflection_frame_count: 0,
             reflection_reported: false,
         };
         let state = Self {
@@ -1283,7 +1289,7 @@ impl State {
             .map(|(draw_list, _)| draw_list.vertices.len())
             .sum();
         self.frames_since_ui_report += 1;
-        if self.frames_since_ui_report >= GPU_REPORT_INTERVAL {
+        if self.frames_since_ui_report >= GPU_REPORT_FRAME_INTERVAL {
             self.frames_since_ui_report = 0;
             info!(
                 target: telemetry_target::UI,
@@ -1314,7 +1320,7 @@ impl State {
         frame: &RenderFrame,
         camera: &CameraComponent,
         transform: &TransformComponent,
-        render_queue: &[RenderQueueItem],
+        render_queue: &[QueuedDraw],
     ) -> Result<bool> {
         // Step 1: Acquire the image and prepare everything the passes read.
         let Some(draw) =
@@ -1331,7 +1337,7 @@ impl State {
         // frame carries the game's answer per role, and the provider runs while any
         // role it provides is wanted.
         self.provider_host
-            .gate_update(crate::ray_tracing::PROVIDER_NAME, &frame.provider_toggles);
+            .ask_update_gate(crate::ray_tracing::PROVIDER_NAME, &frame.provider_toggles);
         // Step 2: Trace this surface's shadows when the frame asked for them,
         // before the passes that read the mask the dispatch writes.
         self.trace_surface_shadows(target, &draw);
@@ -1342,13 +1348,13 @@ impl State {
         // Step 3: Record one wgpu render pass per pass of the chain, into the
         // same encoder. The first pass clears the targets it writes. The rest
         // add to what is there.
-        for entry in plans.chain {
+        for entry in plans.chain_passes {
             self.record_pass(&mut encoder, entry, target, &draw);
         }
         // Step 3b: The passes owners appended after the chain, over the picture
         // it produced and under the overlay. A surface the append list leaves
         // out records none.
-        for entry in plans.appended {
+        for entry in plans.appended_passes {
             self.record_pass(&mut encoder, entry, target, &draw);
         }
         // Step 4: Draw the overlay and the UI over the chain's picture.
@@ -1390,8 +1396,12 @@ impl State {
         if !traced {
             target.shadow_mask = None;
             target.shadow_reported = false;
-            target.shadow_frames = 0;
-            if let Some(camera) = self.renderer_resource_storage.cameras.get_mut(draw.camera) {
+            target.shadow_frame_count = 0;
+            if let Some(camera) = self
+                .renderer_resource_storage
+                .cameras
+                .get_mut(draw.camera_handle)
+            {
                 camera.bind_role(
                     &self.device,
                     &self.queue,
@@ -1413,7 +1423,7 @@ impl State {
         );
         if rebuilt {
             target.shadow_reported = false;
-            target.shadow_frames = 0;
+            target.shadow_frame_count = 0;
         }
         Some((buffer, size))
     }
@@ -1421,7 +1431,7 @@ impl State {
     /// Reports how many pixels the mask found shadowed, once per state of the
     /// switch.
     fn report_shadow_evidence(&mut self, target: &mut SurfaceTarget) {
-        if target.shadow_reported || target.shadow_frames < 4 {
+        if target.shadow_reported || target.shadow_frame_count < 4 {
             return;
         }
         let surface = target.id.0;
@@ -1522,7 +1532,7 @@ impl State {
         ) || !self.provider_host.runs(crate::ray_tracing::PROVIDER_NAME)
         {
             target.reflection_colour = None;
-            target.reflection_frames = 0;
+            target.reflection_frame_count = 0;
             return None;
         }
         let size = (draw.size.0.max(1), draw.size.1.max(1));
@@ -1536,7 +1546,7 @@ impl State {
         );
         if rebuilt {
             target.reflection_reported = false;
-            target.reflection_frames = 0;
+            target.reflection_frame_count = 0;
         }
         Some(buffer)
     }
@@ -1544,7 +1554,7 @@ impl State {
     /// Reports how many pixels the reflection pass lit, once per state of the
     /// switch.
     fn report_reflection_evidence(&mut self, target: &mut SurfaceTarget) {
-        if target.reflection_reported || target.reflection_frames < 4 {
+        if target.reflection_reported || target.reflection_frame_count < 4 {
             return;
         }
         let surface = target.id.0;
@@ -1598,20 +1608,23 @@ impl State {
     fn trace_surface_reflections(&mut self, target: &mut SurfaceTarget, draw: &SurfaceDraw<'_>) {
         let Some(buffer) = self.prepare_reflection_colour(target, draw) else {
             // The switch is off: the lit shaders blend no reflection in.
-            let State {
+            let SharedGpuState {
                 device,
                 queue,
                 renderer_resource_storage,
                 ..
             } = self;
-            if let Some(camera) = renderer_resource_storage.cameras.get_mut(draw.camera) {
+            if let Some(camera) = renderer_resource_storage
+                .cameras
+                .get_mut(draw.camera_handle)
+            {
                 camera.bind_role(device, queue, Role::ReflectionColour, None, (0, 0));
             }
             return;
         };
         #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
         {
-            let State {
+            let SharedGpuState {
                 ray_tracing,
                 device,
                 queue,
@@ -1624,7 +1637,7 @@ impl State {
                 target.reflection_colour = None;
                 return;
             };
-            let Some(camera) = renderer_resource_storage.cameras.get(draw.camera) else {
+            let Some(camera) = renderer_resource_storage.cameras.get(draw.camera_handle) else {
                 return;
             };
             let inverse_view_projection = camera
@@ -1641,8 +1654,9 @@ impl State {
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("reflection pass"),
                 });
-            let lights =
-                crate::ray_tracing::shadow_pass::RayTracingLights::from_block(&draw.frame.lights);
+            let lights = crate::ray_tracing::shadow_pass::RayTracingLights::from_light_block(
+                &draw.frame.lights,
+            );
             // The sky the reflected rays see when they leave the scene: the
             // panorama the frame names, with the appearance the sky pass draws
             // it with. A frame with no sky leaves the dispatch on its flat
@@ -1658,7 +1672,7 @@ impl State {
                     }
                 })
             });
-            let outcome = scene.trace_reflections(
+            let reflection_trace_outcome = scene.trace_reflections(
                 &mut reflection_encoder,
                 surface,
                 &buffer,
@@ -1667,9 +1681,9 @@ impl State {
                 lights,
                 sky,
             );
-            match outcome {
+            match reflection_trace_outcome {
                 Ok(()) => {
-                    provider_host.record(reflection_encoder);
+                    provider_host.record_provider_commands(reflection_encoder);
                 }
                 Err(error) => {
                     if !target.reflection_reported {
@@ -1680,7 +1694,10 @@ impl State {
                         );
                     }
                     target.reflection_colour = None;
-                    if let Some(camera) = renderer_resource_storage.cameras.get_mut(draw.camera) {
+                    if let Some(camera) = renderer_resource_storage
+                        .cameras
+                        .get_mut(draw.camera_handle)
+                    {
                         camera.bind_role(device, queue, Role::ReflectionColour, None, (0, 0));
                     }
                     return;
@@ -1688,7 +1705,10 @@ impl State {
             }
             // The lit pass reads the colours the dispatch just wrote, so the
             // camera's set points at them for the rest of this surface's frame.
-            if let Some(camera) = renderer_resource_storage.cameras.get_mut(draw.camera) {
+            if let Some(camera) = renderer_resource_storage
+                .cameras
+                .get_mut(draw.camera_handle)
+            {
                 camera.bind_role(device, queue, Role::ReflectionColour, Some(&buffer), size);
             }
         }
@@ -1699,7 +1719,7 @@ impl State {
         // The evidence line is read back from colours the GPU has finished
         // writing: a few frames have to pass after the switch before the count
         // describes whole dispatches rather than the one in flight.
-        target.reflection_frames = target.reflection_frames.saturating_add(1);
+        target.reflection_frame_count = target.reflection_frame_count.saturating_add(1);
         self.report_reflection_evidence(target);
     }
 
@@ -1716,7 +1736,7 @@ impl State {
         };
         #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
         {
-            let State {
+            let SharedGpuState {
                 ray_tracing,
                 device,
                 queue,
@@ -1730,7 +1750,7 @@ impl State {
             };
             // The camera's world-to-clip matrix, inverted, so the ray
             // generation stage can turn a pixel into a world-space ray.
-            let Some(camera) = renderer_resource_storage.cameras.get(draw.camera) else {
+            let Some(camera) = renderer_resource_storage.cameras.get(draw.camera_handle) else {
                 return;
             };
             let inverse_view_projection = camera
@@ -1746,9 +1766,10 @@ impl State {
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("shadow pass"),
                 });
-            let lights =
-                crate::ray_tracing::shadow_pass::RayTracingLights::from_block(&draw.frame.lights);
-            let outcome = scene.trace_shadows(
+            let lights = crate::ray_tracing::shadow_pass::RayTracingLights::from_light_block(
+                &draw.frame.lights,
+            );
+            let shadow_trace_outcome = scene.trace_shadows(
                 &mut shadow_encoder,
                 surface,
                 &buffer,
@@ -1756,9 +1777,9 @@ impl State {
                 inverse_view_projection,
                 lights,
             );
-            match outcome {
+            match shadow_trace_outcome {
                 Ok(()) => {
-                    provider_host.record(shadow_encoder);
+                    provider_host.record_provider_commands(shadow_encoder);
                 }
                 Err(error) => {
                     if !target.shadow_reported {
@@ -1772,7 +1793,10 @@ impl State {
                     return;
                 }
             }
-            if let Some(camera) = renderer_resource_storage.cameras.get_mut(draw.camera) {
+            if let Some(camera) = renderer_resource_storage
+                .cameras
+                .get_mut(draw.camera_handle)
+            {
                 camera.bind_role(device, queue, Role::ShadowVisibility, Some(&buffer), size);
             }
         }
@@ -1783,7 +1807,7 @@ impl State {
         // The evidence line is read back from a mask the GPU has finished
         // writing: a few frames have to pass after the switch before the count
         // describes whole dispatches rather than the one in flight.
-        target.shadow_frames = target.shadow_frames.saturating_add(1);
+        target.shadow_frame_count = target.shadow_frame_count.saturating_add(1);
         self.report_shadow_evidence(target);
     }
 
@@ -1803,13 +1827,13 @@ impl State {
         frame: &'a RenderFrame,
         camera: &CameraComponent,
         transform: &TransformComponent,
-        render_queue: &'a [RenderQueueItem],
+        render_queue: &'a [QueuedDraw],
     ) -> Result<Option<SurfaceDraw<'a>>> {
         // Step 1: Refuse the frame when the device was lost. A lost device
         // draws nothing and reports nothing, so the loss the callback latched
         // is the frame path's only chance to say so. Returning it here ends
         // the run with a reason instead of a frozen picture.
-        if let Some(detail) = crate::error::device_loss() {
+        if let Some(detail) = crate::error::device_loss_message() {
             return Err(RendererError::Other { detail });
         }
         // Step 2: Acquire the image and make the view the passes draw into.
@@ -1824,7 +1848,7 @@ impl State {
         // Through the sRGB view the pipelines were built for, which is not the
         // texture's own format on a surface without sRGB formats.
         let view = image.texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(target.surface.format()),
+            format: Some(target.surface.render_format()),
             ..Default::default()
         });
         // Step 3: Refresh the parameters and the camera this frame draws with,
@@ -1846,7 +1870,7 @@ impl State {
             .viewport
             .and_then(|requested_viewport| requested_viewport.clamped_to(size.0, size.1))
             .unwrap_or_else(|| RenderViewport::full(size.0, size.1));
-        let camera_handle = target.camera;
+        let camera_handle = target.camera_handle;
         let renderer_camera = self
             .renderer_resource_storage
             .cameras
@@ -1865,13 +1889,13 @@ impl State {
         let sky = frame.sky.and_then(|view| {
             self.sky_panoramas.get(&view.texture.0).map(|panorama| {
                 let block = SkyBlock::with_sky_panorama(
-                    panorama.size(),
+                    panorama.texel_size(),
                     view.exposure,
                     view.tint,
                     view.rotation_degrees,
                     view.irradiance,
                 );
-                (view.texture.0, panorama.buffer(), block)
+                (view.texture.0, panorama.texel_buffer(), block)
             })
         });
         renderer_camera.bind_sky(&self.device, &self.queue, sky);
@@ -1884,7 +1908,7 @@ impl State {
             view,
             size,
             viewport,
-            camera: camera_handle,
+            camera_handle,
             frame,
             render_queue,
         }))
@@ -1944,7 +1968,7 @@ impl State {
             match output {
                 PassOutput::Surface => views.push(&draw.view),
                 PassOutput::Offscreen(name) => {
-                    views.push(&target.offscreen.get(*name)?.texture_view);
+                    views.push(&target.offscreen_targets.get(*name)?.texture_view);
                 }
             }
         }
@@ -1997,7 +2021,7 @@ impl State {
     ) -> bool {
         let PassPlan::Geometry {
             label,
-            queue,
+            render_queue,
             ranges,
             pass_index,
             ..
@@ -2005,7 +2029,11 @@ impl State {
         else {
             return false;
         };
-        let Some(camera) = self.renderer_resource_storage.cameras.get(draw.camera) else {
+        let Some(camera) = self
+            .renderer_resource_storage
+            .cameras
+            .get(draw.camera_handle)
+        else {
             return false;
         };
         let timed = write_gpu_timestamp(&mut self.gpu_profiler, encoder, label);
@@ -2024,7 +2052,7 @@ impl State {
             color_attachments,
             depth_attachment(&target.depth_texture.texture_view, clear),
             camera,
-            queue,
+            render_queue,
             ranges,
             draw.viewport,
             self.gpu_profiler.as_ref(),
@@ -2057,7 +2085,11 @@ impl State {
         let Some(PassSlot::Drawable(pass)) = target.chain.passes().get(*pass_index) else {
             return false;
         };
-        let Some(camera) = self.renderer_resource_storage.cameras.get(draw.camera) else {
+        let Some(camera) = self
+            .renderer_resource_storage
+            .cameras
+            .get(draw.camera_handle)
+        else {
             return false;
         };
         let timed = write_gpu_timestamp(&mut self.gpu_profiler, encoder, label);
@@ -2093,7 +2125,7 @@ impl State {
         let (target_width, target_height) = match entry.outputs().first() {
             Some(PassOutput::Offscreen(name)) => {
                 target
-                    .offscreen
+                    .offscreen_targets
                     .get(*name)
                     .map_or((width, height), |texture| {
                         let extent = texture.texture.size();
@@ -2143,10 +2175,14 @@ impl State {
         // Over the chain's picture: outlines, debug lines and labels, gizmos,
         // and the pick buffer when this surface has picks waiting.
         let overlay_zone = pill_core::profile_scope!("renderer: overlay");
-        let Some(camera) = self.renderer_resource_storage.cameras.get(draw.camera) else {
+        let Some(camera) = self
+            .renderer_resource_storage
+            .cameras
+            .get(draw.camera_handle)
+        else {
             return;
         };
-        let editor_view = draw
+        let is_editor_view = draw
             .frame
             .editor_views
             .contains(&pill_renderer_api::SurfaceId(draw.surface_id));
@@ -2154,18 +2190,18 @@ impl State {
             &draw.frame.debug,
             &camera.parameters_data.view_projection_matrix,
             draw.viewport,
-            editor_view,
+            is_editor_view,
         );
         // The icon sheet an editor published, uploaded once per revision.
         if let Some(sheet) = draw.frame.icon_sheet.as_ref() {
             self.overlay
                 .set_icon_sheet(&self.device, &self.queue, sheet);
         }
-        let surface = pill_renderer_api::SurfaceId(surface_id);
+        let icon_surface_id = pill_renderer_api::SurfaceId(surface_id);
         let icons = draw
             .frame
             .icon_quads
-            .get(&surface)
+            .get(&icon_surface_id)
             .map(Vec::as_slice)
             .unwrap_or_default();
         self.overlay.record(
@@ -2221,14 +2257,14 @@ impl State {
         // a provider recorded writes what this frame's passes read, so it has to
         // reach the queue before them.
         let queue_submit_zone = pill_core::profile_scope!("renderer: queue submit");
-        let State {
+        let SharedGpuState {
             device,
             queue,
             provider_host,
             ..
         } = self;
-        capturing_validation(device, || {
-            provider_host.submit(queue);
+        try_run_gpu_work_capturing_errors(device, || {
+            provider_host.submit_recorded_commands(queue);
             queue.submit(std::iter::once(encoder.finish()));
         })
         .map_err(|detail| RendererError::Other {
@@ -2243,10 +2279,11 @@ impl State {
         if let Some(profiler) = &mut self.gpu_profiler {
             profiler.end_frame();
             self.frames_since_gpu_report += 1;
-            if self.frames_since_gpu_report >= GPU_REPORT_INTERVAL {
+            if self.frames_since_gpu_report >= GPU_REPORT_FRAME_INTERVAL {
                 self.frames_since_gpu_report = 0;
-                profiler
-                    .log_latest(u64::from(draw.viewport.width) * u64::from(draw.viewport.height));
+                profiler.log_latest_measurements(
+                    u64::from(draw.viewport.width) * u64::from(draw.viewport.height),
+                );
             }
         }
         Ok(())
@@ -2270,7 +2307,7 @@ impl State {
     pub(crate) fn mesh_structure_changed(&mut self, mesh: crate::resources::RendererMeshHandle) {
         #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
         if let Some(scene) = self.ray_tracing.as_mut() {
-            scene.mesh_changed(mesh);
+            scene.mark_mesh_changed(mesh);
         }
         #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
         let _ = mesh;
@@ -2280,7 +2317,7 @@ impl State {
     pub(crate) fn mesh_structure_removed(&mut self, mesh: crate::resources::RendererMeshHandle) {
         #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
         if let Some(scene) = self.ray_tracing.as_mut() {
-            scene.mesh_removed(mesh);
+            scene.forget_removed_mesh(mesh);
         }
         #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
         let _ = mesh;
@@ -2350,7 +2387,7 @@ fn record_snapshots(renderer: &mut Renderer, frame: &RenderFrame) {
             }
         }
     }
-    renderer.state.snapshot.after_submit();
+    renderer.state.snapshot.start_readback_maps();
 }
 
 /// Draw one snapshot through its own encoder and submission, and record the
@@ -2370,7 +2407,7 @@ fn draw_snapshot(
             let source = renderer
                 .state
                 .snapshot
-                .texture(&renderer.state.device, &renderer.state.queue, path)
+                .load_texture(&renderer.state.device, &renderer.state.queue, path)
                 .ok_or("the texture file could not be decoded")?;
             let mut encoder =
                 renderer
@@ -2424,7 +2461,7 @@ fn draw_scene_snapshot(
     frame.instances.extend(instances.iter().cloned());
     let render_queue = renderer
         .rendering_resources_manager
-        .build_queue(&frame, &renderer.state);
+        .build_render_queue(&frame, &renderer.state);
     if render_queue.is_empty() {
         return Err("the instances have no GPU object yet");
     }
@@ -2532,8 +2569,8 @@ fn draw_scene_snapshot(
                 },
             })];
             let ranges = [crate::chain::DrawRange {
-                range: 0..render_queue.len() as u32,
-                own_pipeline: false,
+                queue_range: 0..render_queue.len() as u32,
+                uses_own_pipeline: false,
             }];
             let Some(renderer_camera) = renderer
                 .state
@@ -2637,13 +2674,13 @@ fn create_gpu_profiler(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     backend: wgpu::Backend,
-) -> Option<Profiler> {
+) -> Option<GpuProfiler> {
     if !crate::profiler::gpu_profiling_requested() {
         return None;
     }
     if !device
         .features()
-        .contains(crate::profiler::GPU_PROFILE_FEATURES)
+        .contains(crate::profiler::GPU_PROFILING_FEATURES)
     {
         pill_core::warn!(
             target: telemetry_target::RENDERING,
@@ -2653,9 +2690,9 @@ fn create_gpu_profiler(
     }
     pill_core::info!(
         target: telemetry_target::RENDERING,
-        "GPU profiling on: pass timings every {GPU_REPORT_INTERVAL} frames"
+        "GPU profiling on: pass timings every {GPU_REPORT_FRAME_INTERVAL} frames"
     );
-    let mut profiler = Profiler::new(
+    let mut profiler = GpuProfiler::new(
         device,
         queue,
         // A timestamp before and after each pass.
@@ -2676,14 +2713,14 @@ fn create_gpu_profiler(
         wgpu::Backend::Gl => pill_core::profiling::GpuApi::OpenGL,
         _ => pill_core::profiling::GpuApi::Other,
     };
-    profiler.attach_timeline(gpu_api);
+    profiler.set_gpu_timeline_api(gpu_api);
     Some(profiler)
 }
 
 /// Writes a GPU timestamp named `label` between passes, when profiling.
 /// Returns whether one was written.
 fn write_gpu_timestamp(
-    profiler: &mut Option<Profiler>,
+    profiler: &mut Option<GpuProfiler>,
     encoder: &mut wgpu::CommandEncoder,
     label: &str,
 ) -> bool {
@@ -2848,7 +2885,7 @@ mod tests {
         };
 
         let pass_names = |surface: u32| {
-            append_passes_for(&frame, SurfaceId(surface))
+            appended_passes_for(&frame, SurfaceId(surface))
                 .into_iter()
                 .map(|pass| pass.name)
                 .collect::<Vec<String>>()

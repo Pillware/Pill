@@ -98,20 +98,20 @@ impl RawBuffer {
         // Step 2: Allocate memory of its own, with the device-address flag the
         // buffers read through an address need.
         let Some(memory_type_index) =
-            find_memory_type(raw.memory_properties(), requirements, memory_use)
+            find_memory_type_index(raw.memory_properties(), requirements, memory_use)
         else {
             // SAFETY: `buffer` was created here and is not bound.
             unsafe { raw.device().destroy_buffer(buffer, None) };
             return Err(format!("`{name}`: no memory type fits its requirements"));
         };
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-        let mut flags =
+        let mut dedicated_allocation = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+        let mut allocation_flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let allocate_info = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(memory_type_index)
-            .push_next(&mut flags)
-            .push_next(&mut dedicated);
+            .push_next(&mut allocation_flags)
+            .push_next(&mut dedicated_allocation);
         // SAFETY: the allocate info outlives the call and names a live buffer.
         let memory = match unsafe { raw.device().allocate_memory(&allocate_info, None) } {
             Ok(memory) => memory,
@@ -222,7 +222,7 @@ impl RawBuffer {
 /// GPU. The type bits the buffer set must also allow the type: a type the
 /// driver did not offer for this buffer is not a candidate, whatever its flags
 /// say.
-fn find_memory_type(
+fn find_memory_type_index(
     properties: vk::PhysicalDeviceMemoryProperties,
     requirements: vk::MemoryRequirements,
     memory_use: MemoryUse,
@@ -235,8 +235,8 @@ fn find_memory_type(
     };
     (0..properties.memory_type_count).find(|index| {
         let supported = requirements.memory_type_bits & (1 << index) != 0;
-        let flags = properties.memory_types[*index as usize].property_flags;
-        supported && flags.contains(required_flags)
+        let property_flags = properties.memory_types[*index as usize].property_flags;
+        supported && property_flags.contains(required_flags)
     })
 }
 
@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn device_memory_is_taken_from_a_device_local_type() {
         assert_eq!(
-            find_memory_type(
+            find_memory_type_index(
                 two_memory_types(),
                 first_memory_type_only(),
                 MemoryUse::DeviceOnly
@@ -289,7 +289,7 @@ mod tests {
             ..first_memory_type_only()
         };
         assert_eq!(
-            find_memory_type(two_memory_types(), requirements, MemoryUse::Upload),
+            find_memory_type_index(two_memory_types(), requirements, MemoryUse::Upload),
             Some(1)
         );
     }
@@ -298,7 +298,7 @@ mod tests {
     fn a_buffer_no_offered_type_fits_reports_nothing() {
         // Host-visible memory exists, but this buffer may not be placed in it.
         assert_eq!(
-            find_memory_type(
+            find_memory_type_index(
                 two_memory_types(),
                 first_memory_type_only(),
                 MemoryUse::Upload
