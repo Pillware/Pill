@@ -355,6 +355,16 @@ impl RenderingResourcesManager {
         &self.shaders
     }
 
+    /// Returns the material object the store built for `raw_key`, when it holds
+    /// one.
+    ///
+    /// The frame carries the scene's sky as a material key, and the chain
+    /// resolves it here to the bind groups the sky pass binds. A material that
+    /// never built has no object, and then the frame draws no sky.
+    pub(crate) fn material_of_key(&self, raw_key: u64) -> Option<RendererMaterialHandle> {
+        self.materials.object_handle(raw_key)
+    }
+
     /// Returns what the chain needs from these caches to build its GPU objects.
     ///
     /// The chain reads the shader and texture columns by key, plus the epoch

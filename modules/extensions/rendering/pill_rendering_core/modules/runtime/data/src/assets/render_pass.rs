@@ -9,7 +9,7 @@
 //!   post-processing) is one of these values, so adding a pass means supplying
 //!   data in a game, not writing a new struct into the renderer.
 //! - Load a pass from a `.render_pass` file in `res` ([`StandaloneAsset`] with
-//!   [`RenderPassDocument`]). The file names the pass's shader, material and
+//!   [`RenderPassDocument`]). The file names the pass's shader, parameters and
 //!   textures by guid.
 //!
 //! # Design
@@ -19,11 +19,10 @@
 //! therefore holds what a material holds for a mesh, and the renderer draws it
 //! through the same binder it uses for materials.
 //!
-//! A pass can also name a [`Material`](crate::Material) outright
-//! ([`RenderPass::material`]). The material supplies the shader, parameters and
-//! textures, and anything the pass sets itself wins. That is how a skybox pass
-//! draws a sky: the sky is a `.material` file an artist edits, and the pass only
-//! says when and where it is drawn.
+//! A [`PassKind::Skybox`](pill_renderer_api::frame::PassKind::Skybox) pass is the
+//! one that carries no values of its own: it names the shader of the kind of sky
+//! the chain accepts, the scene's `SkyboxComponent` names the material, and the
+//! frame hands that material to the renderer, which binds it beside the pass.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -38,7 +37,7 @@ use pill_renderer_api::frame::{CullMode, MaterialParameter, PassKind, PassSettin
 use serde::{Deserialize, Serialize};
 
 // Current crate
-use crate::{Material, Shader, Texture};
+use crate::{Shader, Texture};
 
 // =============================================================================
 // RenderPass
@@ -67,12 +66,6 @@ pub struct RenderPass {
     /// drawing through each instance's own material pipeline; a fullscreen or
     /// skybox pass without one is not drawn.
     pub shader: Handle<Shader>,
-    /// Material the pass draws with. It supplies the shader, parameters and
-    /// textures, and anything this pass sets itself wins. [`Handle::INVALID`]
-    /// names no material.
-    ///
-    /// A [`PassKind::Skybox`] pass takes its sky from here.
-    pub material: Handle<Material>,
     /// Uniform parameters, packed the same way a material packs its own. Each
     /// value fills one 16-byte slot, and the values are written in the order
     /// the shader declares its slots.
@@ -108,7 +101,6 @@ impl RenderPass {
         Self {
             name: name.into(),
             shader: Handle::INVALID,
-            material: Handle::INVALID,
             parameters: BTreeMap::new(),
             textures: BTreeMap::new(),
             inputs: BTreeMap::new(),
@@ -120,12 +112,6 @@ impl RenderPass {
     /// Set the shader the pass draws with.
     pub fn with_shader(mut self, shader: Handle<Shader>) -> Self {
         self.shader = shader;
-        self
-    }
-
-    /// Draw with a material's shader, parameters and textures.
-    pub fn with_material(mut self, material: Handle<Material>) -> Self {
-        self.material = material;
         self
     }
 
@@ -210,9 +196,9 @@ impl RenderPass {
 /// A pass as written in its `.render_pass` file.
 ///
 /// The file holds this document under the standard asset header. Its shader,
-/// material and textures are guids ([`AssetReference`]), resolved when the file
-/// loads. Every other field means the same as the [`RenderPass`] field of the
-/// same name.
+/// parameters and textures are guids ([`AssetReference`]), resolved when the
+/// file loads. Every other field means the same as the [`RenderPass`] field of
+/// the same name.
 ///
 /// The default document is the pass [`RenderPass::new`] builds: a geometry pass
 /// onto the surface with no shader of its own. The renderer draws that pass as
@@ -222,8 +208,6 @@ impl RenderPass {
 pub struct RenderPassDocument {
     /// See [`RenderPass::shader`]; unset names no shader of its own.
     pub shader: AssetReference<Shader>,
-    /// See [`RenderPass::material`]; unset for none.
-    pub material: AssetReference<Material>,
     /// See [`RenderPass::parameters`].
     pub parameters: BTreeMap<String, MaterialParameter>,
     /// See [`RenderPass::textures`].
@@ -243,7 +227,6 @@ impl Default for RenderPassDocument {
     fn default() -> Self {
         Self {
             shader: AssetReference::unset(),
-            material: AssetReference::unset(),
             parameters: BTreeMap::new(),
             textures: BTreeMap::new(),
             inputs: BTreeMap::new(),
@@ -277,7 +260,6 @@ impl StandaloneAsset for RenderPass {
         Ok(Self {
             name: name.to_owned(),
             shader: document.shader.resolve(assets),
-            material: document.material.resolve(assets),
             parameters: document.parameters,
             textures,
             inputs: document.inputs,
@@ -363,7 +345,6 @@ mod tests {
             "extra_targets": [],
             "inputs": {},
             "kind": "Geometry",
-            "material": null,
             "order": 0,
             "parameters": {},
             "shader": { "guid": "73cff470b05f0370f5e4fba32f4d9b09" },

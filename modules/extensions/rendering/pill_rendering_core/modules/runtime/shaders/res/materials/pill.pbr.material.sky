@@ -1,0 +1,17 @@
+format_version: 1
+asset_type: pill_rendering::Material
+guid: 9e5d6a7b8c9d4aeb0c1d2e3f40516273
+asset:
+  shader: 5628c9e4d9278fec79998a7adab65bc3
+  textures: {}
+  parameters:
+    skybox_tint:
+      Color:
+      - 1.0
+      - 1.0
+      - 1.0
+    skybox_exposure:
+      Scalar: 1.0
+    skybox_rotation:
+      Scalar: 0.0
+  rendering_order: 255

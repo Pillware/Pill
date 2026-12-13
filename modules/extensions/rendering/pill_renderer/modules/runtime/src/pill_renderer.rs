@@ -64,9 +64,6 @@ mod ray_tracing;
 /// them and the report they leave behind.
 mod providers;
 
-/// The scene's sky: a `SkyboxComponent` becomes the chain's sky pass.
-mod skybox;
-
 /// Mapping a GPU buffer back to the CPU without stalling a frame.
 mod readback;
 
@@ -118,7 +115,7 @@ pub mod shader_hot_reload;
 use std::path::Path;
 // External crates
 use pill_core::telemetry::telemetry_target;
-use pill_engine::{pill_module, AssetGuid, AssetManager, Engine, Handle, World};
+use pill_engine::{pill_module, AssetGuid, AssetManager, Engine, World};
 use pill_renderer_api::editor::{DefaultShader, PreviewGeneration};
 
 // The contract and the data crates are re-exported here - their items and
@@ -247,10 +244,10 @@ fn note_default_shader(world: &mut World) {
 /// draws through.
 ///
 /// The chain is the project's rather than this renderer's, so the answer comes
-/// from the passes: the first enabled one that names a shader, its own or the
-/// one its material carries. A chain that names none falls back to the shader
-/// this renderer ships for its own lit pass, and a store that holds neither
-/// leaves no answer, so no file names a shader nothing can resolve.
+/// from the passes: the first enabled one that names a shader of its own. A
+/// chain that names none falls back to the shader this renderer ships for its
+/// own lit pass, and a store that holds neither leaves no answer, so no file
+/// names a shader nothing can resolve.
 fn default_shader_guid(world: &World) -> Option<AssetGuid> {
     let assets = world.get_resource::<AssetManager>()?;
     let chain_shader_guid = world
@@ -267,17 +264,9 @@ fn default_shader_guid(world: &World) -> Option<AssetGuid> {
                     if !pass.enabled {
                         return None;
                     }
-                    // A pass that names no shader of its own draws through the
-                    // shader of the material it names, and the chain's own
-                    // default when it names none of either.
-                    let shader = if pass.shader != Handle::INVALID {
-                        pass.shader
-                    } else if pass.material != Handle::INVALID {
-                        assets.get(pass.material).map(|material| material.shader)?
-                    } else {
-                        Handle::INVALID
-                    };
-                    assets.guid_of(shader)
+                    // A pass that names no shader draws each instance through
+                    // its own material pipeline, so it offers no default.
+                    assets.guid_of(pass.shader)
                 })
         });
     chain_shader_guid.or_else(|| {

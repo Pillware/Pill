@@ -615,6 +615,15 @@ impl PillRenderer for Renderer {
         self.metrics.prepare_micros = prepare_started_at.elapsed().as_micros() as u64;
         self.metrics.instance_bytes = (render_queue.len() * std::mem::size_of::<Instance>()) as u64;
 
+        // The scene's sky, as the object the store built for it. Resolved once
+        // per frame, because a scene can change its sky between any two frames
+        // and nothing about the chain moves when it does. A sky whose material
+        // never built draws none, and the frame planned that already.
+        let frame_sky_material = frame.sky.and_then(|sky| {
+            self.rendering_resources_manager
+                .material_of_key(sky.material.0)
+        });
+
         // Step 4: Plan the primary surface's chain.
         //
         // Planning is cheap because the frame carries a chain generation: the
@@ -651,6 +660,7 @@ impl PillRenderer for Renderer {
                 &frame.passes,
                 &render_queue,
                 self.rendering_resources_manager.shader_handles(),
+                frame_sky_material,
             );
             primary_target.chain.log(&chain_plan);
             chain_plan
@@ -694,6 +704,7 @@ impl PillRenderer for Renderer {
                     &frame.passes,
                     &render_queue,
                     self.rendering_resources_manager.shader_handles(),
+                    frame_sky_material,
                 );
                 extra_plan.as_slice()
             };
@@ -722,6 +733,7 @@ impl PillRenderer for Renderer {
                     &appended_passes,
                     &render_queue,
                     self.rendering_resources_manager.shader_handles(),
+                    None,
                 )
             };
             // The chain owns opening the surface; an appended pass draws over
@@ -2077,6 +2089,7 @@ impl SharedGpuState {
             label,
             pass_index,
             tests_depth,
+            sky_material,
             ..
         } = entry
         else {
@@ -2150,14 +2163,31 @@ impl SharedGpuState {
                 &[],
             );
         }
-        if let Some(bind_group) = &pass.parameters_bind_group {
+        // Groups 2 and 3 hold a pass's own values, or - for a skybox pass - the
+        // scene's sky material, which the chain's pass does not carry. The
+        // frame resolved that material and the plan handed it over, so a sky
+        // pass binds the object the store built, exactly as a mesh's draw binds
+        // its material.
+        let sky =
+            sky_material.and_then(|handle| self.renderer_resource_storage.materials.get(handle));
+        let (parameters_bind_group, textures_bind_group) = match sky {
+            Some(material) => (
+                material.parameters_bind_group.as_ref(),
+                material.textures_bind_group.as_ref(),
+            ),
+            None => (
+                pass.parameters_bind_group.as_ref(),
+                pass.textures_bind_group.as_ref(),
+            ),
+        };
+        if let Some(bind_group) = parameters_bind_group {
             render_pass.set_bind_group(
                 MATERIAL_PARAMETERS_BIND_GROUP_LAYOUT_INDEX,
                 bind_group,
                 &[],
             );
         }
-        if let Some(bind_group) = &pass.textures_bind_group {
+        if let Some(bind_group) = textures_bind_group {
             render_pass.set_bind_group(MATERIAL_TEXTURES_BIND_GROUP_LAYOUT_INDEX, bind_group, &[]);
         }
         render_pass.draw(0..3, 0..1);

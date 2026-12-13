@@ -1007,9 +1007,9 @@ mod tests {
                 extension: "material".to_string(),
             },
             StandaloneTypeInfo {
-                type_name: "pill_rendering::Skybox".to_string(),
-                display_name: "Skybox".to_string(),
-                extension: "skybox".to_string(),
+                type_name: "pill_rendering::RenderPass".to_string(),
+                display_name: "Render pass".to_string(),
+                extension: "render_pass".to_string(),
             },
         ]
     }

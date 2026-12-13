@@ -1,0 +1,17 @@
+asset:
+  blend: false
+  cull: Back
+  depth_write: true
+  enabled: true
+  extra_targets: []
+  inputs: {}
+  kind: Geometry
+  order: 0
+  parameters: {}
+  shader: 8cedb4197c9f26a86708b1cd14399eab
+  target: Surface
+  target_scale: 1
+  textures: {}
+asset_type: pill_rendering::RenderPass
+format_version: 1
+guid: 4c0bbeb21c90e02efd5943eb9c513748

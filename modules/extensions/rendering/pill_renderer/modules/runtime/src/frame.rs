@@ -25,10 +25,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // External crates
-use pill_engine::{system, AssetManager, Entity, Query, Res, ResMut, SystemError};
+use pill_core::telemetry::telemetry_target;
+use pill_core::warn;
+use pill_engine::{system, AssetManager, Entity, Handle, Query, Res, ResMut, SystemError};
 pub use pill_renderer_api::frame::{
     CullMode, PassKind, PassTarget, RenderFrame, RenderInstance, ResolvedPass,
 };
+use pill_rendering::{Material, MaterialParameter, Texture};
+use pill_rendering_shaders::pipelines::skybox;
 
 // Current crate
 use crate::{
@@ -51,9 +55,127 @@ use crate::{
 /// that finds a UI slot asks for every texture again.
 static UI_TEXTURES_RESEND_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// The sky decision this image last reported, so a sky the chain cannot draw
+/// costs one log line per change instead of one per frame.
+///
+/// It is module state and not a frame field: the decision is about the world the
+/// last frame read, and a reload gives the image a fresh static, which reports
+/// the state it finds again.
+static REPORTED_SKY_DECISION: std::sync::Mutex<Option<SkyDecision>> = std::sync::Mutex::new(None);
+
+/// Whether this image has already said that a scene declares more than one sky.
+static SEVERAL_SKIES_REPORTED: AtomicBool = AtomicBool::new(false);
+
 // =============================================================================
 // Types
 // =============================================================================
+
+/// What the frame does with the sky the world declares, and why.
+///
+/// The pass and the material are two assets that have to agree: the pass is
+/// built for one shader's pipeline, and the scene's material names the shader it
+/// is drawn through. Only the frame sees both, so this is where the agreement is
+/// checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkyDecision {
+    /// The scene names no sky, so nothing is expected of the chain.
+    Undeclared,
+    /// The chain's first skybox pass draws the scene's material.
+    Drawn { material: Handle<Material> },
+    /// The chain runs no skybox pass.
+    NoPass,
+    /// The chain holds a skybox pass, and it is switched off.
+    PassSwitchedOff,
+    /// The pass and the material do not name the same shader.
+    ShaderMismatch,
+    /// The material the scene names, or the shader it names, does not resolve.
+    MaterialUnusable,
+    /// The material binds no panorama the store holds.
+    NoPanorama,
+}
+
+/// Decides what the frame does with the sky the scene declares.
+///
+/// The material is the sky's value; the chain's pass says which shader the chain
+/// is willing to draw it through. A pass that names another shader cannot draw
+/// this material, and a material with no panorama has nothing to draw, so both
+/// are refused rather than drawn wrongly.
+fn decide_sky(
+    assets: &AssetManager,
+    declared_sky_material: Option<Handle<Material>>,
+    chain_sky: &pill_rendering_core::frame::ChainSky,
+) -> SkyDecision {
+    let Some(material_handle) = declared_sky_material else {
+        return SkyDecision::Undeclared;
+    };
+    let Some(material) = assets.get(material_handle) else {
+        return SkyDecision::MaterialUnusable;
+    };
+    if material.shader == Handle::INVALID {
+        return SkyDecision::MaterialUnusable;
+    }
+    let pass_shader = match chain_sky {
+        pill_rendering_core::frame::ChainSky::None => return SkyDecision::NoPass,
+        pill_rendering_core::frame::ChainSky::SwitchedOff { .. } => {
+            return SkyDecision::PassSwitchedOff
+        }
+        pill_rendering_core::frame::ChainSky::Pass { shader, .. } => *shader,
+    };
+    let Some(pass_shader) = pass_shader else {
+        return SkyDecision::ShaderMismatch;
+    };
+    if pill_rendering_core::frame::frame_asset_key(pass_shader)
+        != pill_rendering_core::frame::frame_asset_key(material.shader)
+    {
+        return SkyDecision::ShaderMismatch;
+    }
+    let Some(panorama) = material.textures.get(skybox::SKY_SLOT) else {
+        return SkyDecision::NoPanorama;
+    };
+    if assets.get(panorama.texture).is_none() {
+        return SkyDecision::NoPanorama;
+    }
+    SkyDecision::Drawn {
+        material: material_handle,
+    }
+}
+
+/// Reports a sky the chain will not draw, once per distinct cause.
+///
+/// A scene that stands in no sky, or in one that is drawn, says nothing: the
+/// editor gains no hint and a scene never fails to load for it.
+fn report_sky_decision(decision: SkyDecision) {
+    let Ok(mut reported) = REPORTED_SKY_DECISION.lock() else {
+        return;
+    };
+    if *reported == Some(decision) {
+        return;
+    }
+    match decision {
+        SkyDecision::Undeclared | SkyDecision::Drawn { .. } => {}
+        SkyDecision::NoPass => warn!(
+            target: telemetry_target::RENDERING,
+            "the scene's sky is not drawn: the pipeline holds no skybox pass"
+        ),
+        SkyDecision::PassSwitchedOff => warn!(
+            target: telemetry_target::RENDERING,
+            "the scene's sky is not drawn: its skybox pass is switched off"
+        ),
+        SkyDecision::ShaderMismatch => warn!(
+            target: telemetry_target::RENDERING,
+            "the scene's sky is not drawn: its shader differs from the skybox pass's"
+        ),
+        SkyDecision::MaterialUnusable => warn!(
+            target: telemetry_target::RENDERING,
+            "the scene's sky is not drawn: the sky material does not resolve"
+        ),
+        SkyDecision::NoPanorama => warn!(
+            target: telemetry_target::RENDERING,
+            "the scene's sky is not drawn: the sky material binds no panorama"
+        ),
+    }
+    *reported = Some(decision);
+}
 
 /// The resources [`rendering_system`] reads besides the frame, the assets and
 /// the rendering manager.
@@ -97,13 +219,13 @@ pub(crate) use pill_rendering_core::frame::consumed_component_names;
 /// does, so the radiance is divided here to keep the two from being counted
 /// twice. An exposure of zero is an unlit sky, and a negative one is clamped to
 /// it rather than darkening the scene below nothing.
-fn sky_irradiance(skybox: SkyboxComponent, panorama: &pill_rendering::Texture) -> [f32; 3] {
+fn sky_irradiance(exposure: f32, tint: [f32; 3], panorama: &Texture) -> [f32; 3] {
     let average_radiance = panorama.average_radiance();
-    let exposure_over_pi = skybox.exposure.max(0.0) / std::f32::consts::PI;
+    let exposure_over_pi = exposure.max(0.0) / std::f32::consts::PI;
     [
-        average_radiance[0] * exposure_over_pi * skybox.tint[0],
-        average_radiance[1] * exposure_over_pi * skybox.tint[1],
-        average_radiance[2] * exposure_over_pi * skybox.tint[2],
+        average_radiance[0] * exposure_over_pi * tint[0],
+        average_radiance[1] * exposure_over_pi * tint[1],
+        average_radiance[2] * exposure_over_pi * tint[2],
     ]
 }
 
@@ -114,48 +236,118 @@ fn sky_irradiance(skybox: SkyboxComponent, panorama: &pill_rendering::Texture) -
 /// rotating the panorama moves both. There is no division by pi here, unlike
 /// the irradiance above, because this is the radiance a viewer sees rather than
 /// the light a surface receives.
-fn sky_horizon(skybox: SkyboxComponent, panorama: &pill_rendering::Texture) -> [f32; 3] {
+fn sky_horizon(exposure: f32, tint: [f32; 3], panorama: &Texture) -> [f32; 3] {
     let horizon_radiance = panorama.horizon_radiance();
-    let exposure = skybox.exposure.max(0.0);
+    let exposure = exposure.max(0.0);
     [
-        horizon_radiance[0] * exposure * skybox.tint[0],
-        horizon_radiance[1] * exposure * skybox.tint[1],
-        horizon_radiance[2] * exposure * skybox.tint[2],
+        horizon_radiance[0] * exposure * tint[0],
+        horizon_radiance[1] * exposure * tint[1],
+        horizon_radiance[2] * exposure * tint[2],
     ]
+}
+
+/// What one sky material gives the frame: the panorama it draws, how it is
+/// aimed, and the light it casts.
+#[derive(Clone, Copy)]
+struct SceneSky {
+    panorama: Handle<Texture>,
+    exposure: f32,
+    tint: [f32; 3],
+    rotation_degrees: f32,
+    light: CachedSkyLight,
+}
+
+/// Reads a sky material out of the store, or `None` when it or its panorama is
+/// missing.
+///
+/// The material is the whole declaration: the panorama sits in the skybox
+/// shaders' slot, and [`skybox::SKY_SLOT`], the three `skybox_*` parameters and
+/// their neutral values are the shader contract this reads. A material that
+/// leaves a parameter unset gets that neutral value, so a material authored
+/// with only a panorama still draws.
+fn resolve_sky(assets: &AssetManager, material_handle: Handle<Material>) -> Option<SceneSky> {
+    let material = assets.get(material_handle)?;
+    let panorama = material.textures.get(skybox::SKY_SLOT)?.texture;
+    let panorama_texture = assets.get(panorama)?;
+    let (exposure, tint, rotation_degrees) = sky_parameters(material);
+    Some(SceneSky {
+        panorama,
+        exposure,
+        tint,
+        rotation_degrees,
+        light: load_sky_light(
+            assets,
+            material_handle,
+            panorama,
+            panorama_texture,
+            exposure,
+            tint,
+        ),
+    })
+}
+
+/// The three values a sky material is drawn with, with the neutral value for
+/// each one it leaves unset.
+fn sky_parameters(material: &Material) -> (f32, [f32; 3], f32) {
+    let neutral = skybox::default_sky_material_parameters();
+    let scalar = |slot: &str, fallback: f32| match material.parameters.get(slot) {
+        Some(MaterialParameter::Scalar(value)) => *value,
+        _ => fallback,
+    };
+    let color = |slot: &str, fallback: [f32; 3]| match material.parameters.get(slot) {
+        Some(MaterialParameter::Color(value)) => *value,
+        _ => fallback,
+    };
+    let neutral_scalar = |slot: &str| match neutral.get(slot) {
+        Some(MaterialParameter::Scalar(value)) => *value,
+        _ => 0.0,
+    };
+    let neutral_color = |slot: &str| match neutral.get(slot) {
+        Some(MaterialParameter::Color(value)) => *value,
+        _ => [1.0; 3],
+    };
+    (
+        scalar("skybox_exposure", neutral_scalar("skybox_exposure")),
+        color("skybox_tint", neutral_color("skybox_tint")),
+        scalar("skybox_rotation", neutral_scalar("skybox_rotation")),
+    )
 }
 
 /// What the scene's sky gives the frame, cached between frames: the light it
 /// casts and the colour it shows at eye level.
 ///
 /// Reading a panorama's texels is not something a frame can afford: both
-/// answers only move when the sky's texture, exposure or tint does, so they are
-/// kept together and recomputed on those three. The cache is one entry deep,
-/// because a scene stands in one sky.
-fn load_sky_light(assets: &pill_engine::AssetManager, skybox: &SkyboxComponent) -> CachedSkyLight {
+/// answers only move when the material, or the panorama it binds, changes, so
+/// they are kept together and recomputed on the material's content version and
+/// the panorama's. The cache is one entry deep, because a scene stands in one
+/// sky.
+fn load_sky_light(
+    assets: &AssetManager,
+    material_handle: Handle<Material>,
+    panorama: Handle<Texture>,
+    panorama_texture: &Texture,
+    exposure: f32,
+    tint: [f32; 3],
+) -> CachedSkyLight {
+    let material_content_version = assets.content_version(material_handle);
+    let panorama_content_version = assets.content_version(panorama);
     let cached_sky_light = SKY_LIGHT_CACHE.lock().ok().and_then(|cached| *cached);
     if let Some(cached_sky_light) = cached_sky_light {
-        if cached_sky_light.texture == skybox.texture
-            && cached_sky_light.exposure == skybox.exposure
-            && cached_sky_light.tint == skybox.tint
+        if cached_sky_light.material == material_handle
+            && cached_sky_light.material_content_version == material_content_version
+            && cached_sky_light.panorama == panorama
+            && cached_sky_light.panorama_content_version == panorama_content_version
         {
             return cached_sky_light;
         }
     }
-    let Some(panorama) = assets.get(skybox.texture) else {
-        return CachedSkyLight {
-            texture: skybox.texture,
-            exposure: skybox.exposure,
-            tint: skybox.tint,
-            irradiance: [0.0; 3],
-            horizon: [0.0; 3],
-        };
-    };
     let sky_light = CachedSkyLight {
-        texture: skybox.texture,
-        exposure: skybox.exposure,
-        tint: skybox.tint,
-        irradiance: sky_irradiance(*skybox, panorama),
-        horizon: sky_horizon(*skybox, panorama),
+        material: material_handle,
+        material_content_version,
+        panorama,
+        panorama_content_version,
+        irradiance: sky_irradiance(exposure, tint, panorama_texture),
+        horizon: sky_horizon(exposure, tint, panorama_texture),
     };
     if let Ok(mut cached) = SKY_LIGHT_CACHE.lock() {
         *cached = Some(sky_light);
@@ -166,9 +358,13 @@ fn load_sky_light(assets: &pill_engine::AssetManager, skybox: &SkyboxComponent) 
 /// One sky's light, kept so a frame does not read the panorama again.
 #[derive(Clone, Copy)]
 struct CachedSkyLight {
-    texture: pill_engine::Handle<pill_rendering::Texture>,
-    exposure: f32,
-    tint: [f32; 3],
+    material: Handle<Material>,
+    /// The material's content version, or `None` when the store gave it no
+    /// version yet.
+    material_content_version: Option<u64>,
+    panorama: Handle<Texture>,
+    /// The panorama's content version, so a reimported image is read again.
+    panorama_content_version: Option<u64>,
     /// The light the sky casts, which the ambient term carries.
     irradiance: [f32; 3],
     /// The colour it shows at eye level, which fog blends toward.
@@ -190,16 +386,14 @@ static SKY_LIGHT_CACHE: std::sync::Mutex<Option<CachedSkyLight>> = std::sync::Mu
 /// wall.
 fn resolve_fog(
     fog: Option<&FogComponent>,
-    sky_light: Option<(&SkyboxComponent, CachedSkyLight)>,
+    sky_light: Option<CachedSkyLight>,
 ) -> pill_renderer_api::FogView {
     let Some(fog) = fog else {
         return pill_renderer_api::FogView::default();
     };
     let color = match fog.requested_fog_color() {
         FogColor::Fixed(color) => color,
-        FogColor::Sky => sky_light
-            .map(|(_, light)| light.horizon)
-            .unwrap_or(fog.color),
+        FogColor::Sky => sky_light.map(|light| light.horizon).unwrap_or(fog.color),
     };
     pill_renderer_api::FogView {
         color,
@@ -224,7 +418,7 @@ type SceneEnvironment<'w> = (
         ),
     >,
     Query<'w, &'w AmbientLightComponent>,
-    Query<'w, &'w SkyboxComponent>,
+    Query<'w, (Entity, &'w SkyboxComponent)>,
     Query<'w, &'w FogComponent>,
 );
 
@@ -334,27 +528,66 @@ pub fn rendering_system(
             .map(|(_, transform, light)| (transform, light))
             .collect();
     let ambient_lights: Vec<AmbientLightComponent> = lights.1.iter_mut().copied().collect();
+    // One sky per frame: a scene that declares several draws the one on the
+    // lowest entity id, so which sky a scene shows does not depend on storage
+    // order, and the others are named once.
+    let mut declared_sky_materials: Vec<(u64, Handle<Material>)> = lights
+        .2
+        .iter_mut()
+        .map(|(entity, skybox)| (entity.id(), skybox.material))
+        .collect();
+    declared_sky_materials.sort_unstable_by_key(|(entity_id, _)| *entity_id);
+    if declared_sky_materials.len() > 1 && !SEVERAL_SKIES_REPORTED.swap(true, Ordering::Relaxed) {
+        warn!(
+            target: telemetry_target::RENDERING,
+            skies = declared_sky_materials.len(),
+            "the scene declares more than one sky; the entity with the lowest id is drawn"
+        );
+    }
+    let declared_sky_material = declared_sky_materials
+        .first()
+        .map(|(_, sky_material)| *sky_material);
+    // The chain's sky pass and the scene's material have to agree, and only the
+    // frame holds both: the pass says which shader the chain is willing to draw,
+    // the material names its own. A sky the chain cannot draw is skipped here,
+    // and its light, its fog colour and its traced image go with it, so
+    // appearance and lighting cannot diverge. A scene that declares no sky, or
+    // one that is drawn, says nothing.
+    let chain_sky = pill_rendering_core::frame::chain_sky(
+        assets,
+        rendering_manager
+            .get()
+            .and_then(|rendering_manager| rendering_manager.pipeline()),
+    );
+    let sky_decision = decide_sky(assets, declared_sky_material, &chain_sky);
+    report_sky_decision(sky_decision);
     // The sky's own image and radiance: the average, scaled by its exposure and
     // tint, is what the ambient term carries, and the appearance travels with
-    // the texels so a shader can sample the panorama itself. The panorama is read
-    // once per frame from the store through a cache; a scene with no sky, or with
-    // a handle that no longer resolves, contributes nothing and the ambient term
-    // is what it always was.
-    let skybox = lights.2.iter_mut().next();
-    let sky_light = skybox
-        .filter(|skybox| assets.get(skybox.texture).is_some())
-        .map(|skybox| (skybox, load_sky_light(assets, skybox)));
-    let sky = sky_light.map(|(skybox, light)| pill_renderer_api::SkyView {
-        texture: pill_renderer_api::AssetKey(pill_rendering::assets::asset_key(skybox.texture)),
-        exposure: skybox.exposure,
-        tint: skybox.tint,
-        rotation_degrees: skybox.rotation_degrees,
-        irradiance: light.irradiance,
+    // the texels so a shader can sample the panorama itself. The material is
+    // read once per frame from the store through a cache; a scene with no sky,
+    // or with a material or panorama that no longer resolves, contributes
+    // nothing and the ambient term is what it always was.
+    let drawn_sky_material = match sky_decision {
+        SkyDecision::Drawn { material } => Some(material),
+        _ => None,
+    };
+    let scene_sky = drawn_sky_material.and_then(|sky_material| {
+        resolve_sky(assets, sky_material).map(|scene_sky| (sky_material, scene_sky))
     });
-    let sky_irradiance = sky.map(|sky| sky.irradiance).unwrap_or([0.0; 3]);
+    let sky = scene_sky.map(|(sky_material, scene_sky)| pill_renderer_api::SkyView {
+        material: pill_rendering_core::frame::frame_asset_key(sky_material),
+        texture: pill_renderer_api::AssetKey(pill_rendering::assets::asset_key(scene_sky.panorama)),
+        exposure: scene_sky.exposure,
+        tint: scene_sky.tint,
+        rotation_degrees: scene_sky.rotation_degrees,
+        irradiance: scene_sky.light.irradiance,
+    });
     // The fog's colour: the scene's own, or the horizon of the sky resolved
     // just above, so a scene that changes its sky changes its fog with it.
-    let fog = resolve_fog(lights.3.iter_mut().next(), sky_light);
+    let fog = resolve_fog(
+        lights.3.iter_mut().next(),
+        scene_sky.map(|(_, scene_sky)| scene_sky.light),
+    );
     // The colour the frame starts from: whatever the world's rendering manager
     // names, or the engine default when it names nothing. A scene's sky draws
     // over it, so a scene that stands in a sky never shows it.
@@ -381,8 +614,10 @@ pub fn rendering_system(
             ui,
             directional_lights: &directional_lights,
             ambient_lights: &ambient_lights,
-            sky_irradiance,
             sky,
+            // The frame carries the material, not its values: the renderer
+            // binds the store's object for it when the sky pass runs, so a
+            // scene that swaps or edits its sky rebuilds no chain.
             fog,
             background,
         },
@@ -454,12 +689,7 @@ mod tests {
             1,
         )
         .expect("a panorama");
-        let skybox = SkyboxComponent {
-            texture: pill_engine::Handle::INVALID,
-            exposure: 0.5,
-            tint: [1.0, 0.5, 0.25],
-            rotation_degrees: 0.0,
-        };
+        let skybox_tint = [1.0, 0.5, 0.25];
 
         // The panorama averages 1.0, 1.0 and 4.0; half of that over pi, tinted.
         let half_exposure_over_pi = 0.5 / std::f32::consts::PI;
@@ -468,7 +698,7 @@ mod tests {
             half_exposure_over_pi * 0.5,
             4.0 * half_exposure_over_pi * 0.25,
         ];
-        let measured_irradiance = sky_irradiance(skybox, &texture);
+        let measured_irradiance = sky_irradiance(0.5, skybox_tint, &texture);
         for (measured_channel, expected_channel) in
             measured_irradiance.into_iter().zip(expected_irradiance)
         {
@@ -479,26 +709,11 @@ mod tests {
         }
         // Ignoring the exposure would give the untinted average back.
         assert_ne!(
-            sky_irradiance(
-                SkyboxComponent {
-                    exposure: 1.0,
-                    ..skybox
-                },
-                &texture
-            ),
+            sky_irradiance(1.0, skybox_tint, &texture),
             measured_irradiance
         );
         // An unlit sky gives no light, however bright the image is.
-        assert_eq!(
-            sky_irradiance(
-                SkyboxComponent {
-                    exposure: 0.0,
-                    ..skybox
-                },
-                &texture
-            ),
-            [0.0; 3]
-        );
+        assert_eq!(sky_irradiance(0.0, skybox_tint, &texture), [0.0; 3]);
     }
 
     /// The colour fog takes from the sky is the panorama's horizon, scaled the
@@ -522,14 +737,31 @@ mod tests {
             4,
         )
         .expect("a panorama");
-        let skybox = SkyboxComponent {
-            texture: pill_engine::Handle::INVALID,
-            exposure: 0.5,
-            tint: [1.0, 1.0, 0.5],
-            rotation_degrees: 0.0,
-        };
+        let skybox_tint = [1.0, 1.0, 0.5];
 
-        assert_eq!(sky_horizon(skybox, &texture), [2.0, 0.5, 0.0]);
+        assert_eq!(sky_horizon(0.5, skybox_tint, &texture), [2.0, 0.5, 0.0]);
+    }
+
+    /// The three values a sky is drawn with come from the material's
+    /// parameters, and a material that leaves one unset gets the shader's
+    /// neutral value rather than zero.
+    #[test]
+    fn a_sky_material_gives_its_parameters_or_the_neutral_value() {
+        assert_eq!(
+            sky_parameters(&Material::builder("sky").build()),
+            (1.0, [1.0; 3], 0.0),
+            "an unset material draws the image as it was stored"
+        );
+
+        let parameterised_material = Material::builder("sky")
+            .color_parameter("skybox_tint", [0.5, 0.25, 1.0])
+            .scalar_parameter("skybox_exposure", 2.0)
+            .scalar_parameter("skybox_rotation", 90.0)
+            .build();
+        assert_eq!(
+            sky_parameters(&parameterised_material),
+            (2.0, [0.5, 0.25, 1.0], 90.0)
+        );
     }
 
     /// A scene that declares no fog draws none: the engine block reads zero
@@ -550,15 +782,16 @@ mod tests {
         };
         let skybox = SkyboxComponent::default();
         let sky_light = CachedSkyLight {
-            texture: pill_engine::Handle::INVALID,
-            exposure: 1.0,
-            tint: [1.0; 3],
+            material: skybox.material,
+            material_content_version: None,
+            panorama: Handle::INVALID,
+            panorama_content_version: None,
             irradiance: [0.0; 3],
             horizon: [0.9, 0.9, 0.9],
         };
 
         assert_eq!(
-            resolve_fog(Some(&fog), Some((&skybox, sky_light))),
+            resolve_fog(Some(&fog), Some(sky_light)),
             pill_renderer_api::FogView {
                 color: [0.2, 0.3, 0.4],
                 density: 0.02
@@ -578,15 +811,16 @@ mod tests {
         };
         let skybox = SkyboxComponent::default();
         let sky_light = CachedSkyLight {
-            texture: pill_engine::Handle::INVALID,
-            exposure: 1.0,
-            tint: [1.0; 3],
+            material: skybox.material,
+            material_content_version: None,
+            panorama: Handle::INVALID,
+            panorama_content_version: None,
             irradiance: [0.0; 3],
             horizon: [0.7, 0.8, 0.9],
         };
 
         assert_eq!(
-            resolve_fog(Some(&fog), Some((&skybox, sky_light))),
+            resolve_fog(Some(&fog), Some(sky_light)),
             pill_renderer_api::FogView {
                 color: [0.7, 0.8, 0.9],
                 density: 0.0
@@ -756,6 +990,126 @@ mod tests {
                 false
             ),
             "the reflection switch moved the shadow answer"
+        );
+    }
+
+    /// A sky pass and a sky material agree when their shaders agree, and each
+    /// way they can fail to is reported as its own reason.
+    #[test]
+    fn a_sky_is_drawn_only_when_the_pass_and_the_material_agree() {
+        let mut assets = AssetManager::new();
+        let equirect = assets
+            .add_named(
+                "equirect",
+                pill_rendering::Shader::new("equirect")
+                    .with_wgsl("vertex", "fragment")
+                    .build()
+                    .expect("the stages are in memory"),
+            )
+            .expect("a free name");
+        let cubemap = assets
+            .add_named(
+                "cubemap",
+                pill_rendering::Shader::new("cubemap")
+                    .with_wgsl("vertex", "fragment")
+                    .build()
+                    .expect("the stages are in memory"),
+            )
+            .expect("a free name");
+        let panorama = assets
+            .add_named(
+                "pano",
+                pill_rendering::Texture::from_rgba_f32(
+                    "pano",
+                    pill_rendering::TextureType::Equirect,
+                    &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                    2,
+                    1,
+                )
+                .expect("a 2x1 panorama"),
+            )
+            .expect("a free name");
+        let drawn_material = assets
+            .add_named(
+                "sky.drawn",
+                Material::builder("sky.drawn")
+                    .shader(&equirect)
+                    .texture(skybox::SKY_SLOT, &panorama)
+                    .build(),
+            )
+            .expect("a free name");
+        let panorama_less_material = assets
+            .add_named(
+                "sky.empty",
+                Material::builder("sky.empty").shader(&equirect).build(),
+            )
+            .expect("a free name");
+        let matching_pass = pill_rendering_core::frame::ChainSky::Pass {
+            pass_name: "sky".to_owned(),
+            shader: Some(equirect),
+        };
+
+        assert_eq!(
+            decide_sky(&assets, None, &matching_pass),
+            SkyDecision::Undeclared,
+            "a scene with no sky expects nothing of the chain"
+        );
+        assert_eq!(
+            decide_sky(&assets, Some(drawn_material), &matching_pass),
+            SkyDecision::Drawn {
+                material: drawn_material
+            }
+        );
+        assert_eq!(
+            decide_sky(
+                &assets,
+                Some(drawn_material),
+                &pill_rendering_core::frame::ChainSky::None
+            ),
+            SkyDecision::NoPass
+        );
+        assert_eq!(
+            decide_sky(
+                &assets,
+                Some(drawn_material),
+                &pill_rendering_core::frame::ChainSky::SwitchedOff {
+                    pass_name: "sky".to_owned()
+                }
+            ),
+            SkyDecision::PassSwitchedOff
+        );
+        assert_eq!(
+            decide_sky(
+                &assets,
+                Some(drawn_material),
+                &pill_rendering_core::frame::ChainSky::Pass {
+                    pass_name: "sky".to_owned(),
+                    shader: Some(cubemap),
+                }
+            ),
+            SkyDecision::ShaderMismatch,
+            "a cubemap pass cannot draw an equirect material"
+        );
+        assert_eq!(
+            decide_sky(
+                &assets,
+                Some(drawn_material),
+                &pill_rendering_core::frame::ChainSky::Pass {
+                    pass_name: "sky".to_owned(),
+                    shader: None,
+                }
+            ),
+            SkyDecision::ShaderMismatch,
+            "a pass that names no shader draws no sky"
+        );
+        assert_eq!(
+            decide_sky(&assets, Some(panorama_less_material), &matching_pass),
+            SkyDecision::NoPanorama
+        );
+        assert_eq!(
+            decide_sky(&assets, Some(Handle::INVALID), &matching_pass),
+            SkyDecision::MaterialUnusable,
+            "a handle the store does not hold is not a sky material"
         );
     }
 }

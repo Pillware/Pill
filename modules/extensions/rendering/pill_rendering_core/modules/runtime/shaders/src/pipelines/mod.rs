@@ -152,7 +152,7 @@ mod tests {
             .expect("the engine inserts the store");
         pbr_pipeline::install(assets).expect("the PBR chain installs");
         simple_pipeline::install(assets).expect("a free name");
-        skybox::install_shaders(assets).expect("a free name");
+        skybox::install(assets).expect("a free name");
         post_processing::install(assets).expect("a free name");
 
         let resources_directory = crate::resources_directory();

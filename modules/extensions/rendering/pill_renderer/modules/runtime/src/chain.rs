@@ -44,7 +44,10 @@ use crate::{
     render_queue::QueuedDraw,
     renderer::{SharedGpuState, OFFSCREEN_FORMAT},
     rendering_resources_manager::GpuObjectColumn,
-    resources::{RendererPass, RendererShaderHandle, RendererTexture, RendererTextureHandle},
+    resources::{
+        RendererMaterialHandle, RendererPass, RendererShaderHandle, RendererTexture,
+        RendererTextureHandle,
+    },
 };
 
 // =============================================================================
@@ -73,6 +76,13 @@ pub(crate) enum PassSlot {
     /// the pipeline its own material names, so nothing is built for the pass;
     /// this is what the built-in chain uses.
     Unshaded,
+    /// A skybox pass that names no shader. Nothing can be built for it and
+    /// nothing is reported: a chain whose sky pass names no shader draws no sky,
+    /// which is a state, not a fault.
+    ///
+    /// Whether a skybox pass that *does* name a shader draws anything is a
+    /// frame fact, not a chain fact, so it is decided in [`GpuChain::plan`].
+    NoSky,
     /// Cannot be recorded, carrying the reason the log reports.
     Unsupported(String),
 }
@@ -137,6 +147,12 @@ pub(crate) enum PassPlan<'a> {
         /// is, so it shows only where no mesh drew; a post-processing step is
         /// not.
         tests_depth: bool,
+        /// The scene's sky material, which a skybox pass binds in place of its
+        /// own values: the chain's pass names the shader, and the material
+        /// supplies the panorama and the parameters the shader reads.
+        ///
+        /// `None` for a post-processing pass, which carries its own.
+        sky_material: Option<RendererMaterialHandle>,
     },
 }
 
@@ -391,11 +407,19 @@ impl GpuChain {
     /// shader and writes only the surface also takes the instances no pass
     /// claimed. A fullscreen pass draws nothing but its triangle, and reads
     /// what earlier passes left in the targets it names.
+    ///
+    /// `sky_material` is the scene's sky as the frame carries it, already
+    /// resolved to the object the store built. A skybox pass draws only when
+    /// there is one, and then binds it; with none, the pass plans nothing and
+    /// the frame keeps the colour it starts from. That decision is made per
+    /// frame because the scene can change its sky between any two of them, and
+    /// nothing about the chain changes when it does.
     pub(crate) fn plan<'a>(
         &mut self,
         chain: &'a [ResolvedPass],
         render_queue: &'a [QueuedDraw],
         shader_handles: &GpuObjectColumn<RendererShaderHandle>,
+        sky_material: Option<RendererMaterialHandle>,
     ) -> Vec<PassPlan<'a>> {
         let mut plan = Vec::with_capacity(chain.len());
         // Step 1: Collect the shaders this chain's geometry passes claim. A pass
@@ -512,21 +536,38 @@ impl GpuChain {
                     });
                 }
                 PassKind::Fullscreen | PassKind::Skybox => {
+                    // A skybox pass draws the scene's sky, and a frame that has
+                    // none plans nothing: the frame keeps the colour it starts
+                    // from, and that is a state rather than a fault, so nothing
+                    // is reported either. Checked before the pass's own state,
+                    // because a chain nobody asked for a sky from stays quiet
+                    // whatever shape its sky pass is in.
+                    let is_sky = pass.settings.kind == PassKind::Skybox;
+                    if is_sky && sky_material.is_none() {
+                        continue;
+                    }
                     let skip_reason = match self.passes.get(index) {
                         Some(PassSlot::Drawable(_)) => None,
+                        // A chain whose sky pass names no shader is quiet: no
+                        // plan entry, no warning.
+                        Some(PassSlot::NoSky) => continue,
                         Some(PassSlot::Unsupported(reason)) => Some(reason.clone()),
                         _ => Some("it has no fullscreen pipeline".to_owned()),
                     };
-                    match skip_reason {
-                        None => plan.push(PassPlan::Fullscreen {
-                            label: pass.name.as_str(),
-                            pass_index: index,
-                            outputs,
-                            clear: plan.is_empty(),
-                            tests_depth: pass.settings.kind == PassKind::Skybox,
-                        }),
-                        Some(skip_reason) => self.report_skip(&pass.name, &skip_reason),
+                    if let Some(skip_reason) = skip_reason {
+                        self.report_skip(&pass.name, &skip_reason);
+                        continue;
                     }
+                    plan.push(PassPlan::Fullscreen {
+                        label: pass.name.as_str(),
+                        pass_index: index,
+                        outputs,
+                        clear: plan.is_empty(),
+                        tests_depth: is_sky,
+                        // A post-processing pass carries its own values; a sky
+                        // pass binds the scene's material instead.
+                        sky_material: if is_sky { sky_material } else { None },
+                    });
                 }
             }
         }
@@ -701,16 +742,18 @@ fn build_pass(
     // Step 2: Resolve the shader the pass draws with. A geometry pass with no
     // shader of its own is the only kind that needs no object built here: it
     // draws through each material's pipeline.
+    //
+    // A skybox pass needs one too: it owns the pipeline its sky draws through,
+    // and the scene's material supplies the values. Whether a sky is there to
+    // draw is a frame fact, so a pass that names a shader is always built and
+    // the plan decides whether it runs.
     let Some(shader_key) = pass.shader else {
         return match pass.settings.kind {
             PassKind::Geometry => PassSlot::Unshaded,
             PassKind::Fullscreen => {
                 PassSlot::Unsupported("it names no shader the renderer loaded".to_owned())
             }
-            // A sky comes from a material; with none, there is nothing to draw.
-            PassKind::Skybox => PassSlot::Unsupported(
-                "it names no material (or shader) the renderer loaded".to_owned(),
-            ),
+            PassKind::Skybox => PassSlot::NoSky,
         };
     };
 
@@ -957,7 +1000,7 @@ mod tests {
         let mut gpu_chain = GpuChain::new();
         gpu_chain.passes.push(PassSlot::Unshaded);
 
-        let plan = gpu_chain.plan(&chain, &queue, &no_shaders());
+        let plan = gpu_chain.plan(&chain, &queue, &no_shaders(), None);
 
         assert_eq!(plan.len(), 1);
         match &plan[0] {
@@ -984,7 +1027,7 @@ mod tests {
         let mut gpu_chain = GpuChain::new();
         gpu_chain.passes.push(PassSlot::Unshaded);
 
-        let plan = gpu_chain.plan(&chain, &queue, &no_shaders());
+        let plan = gpu_chain.plan(&chain, &queue, &no_shaders(), None);
 
         match &plan[0] {
             PassPlan::Geometry { ranges, .. } => assert!(ranges.is_empty()),
@@ -1053,7 +1096,7 @@ mod tests {
         let chain = vec![pass(PassKind::Geometry, PassTarget::Surface)];
         let mut gpu_chain = GpuChain::new();
 
-        let plan = gpu_chain.plan(&chain, &[], &no_shaders());
+        let plan = gpu_chain.plan(&chain, &[], &no_shaders(), None);
 
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].label(), "frame.clear");
@@ -1080,7 +1123,7 @@ mod tests {
         let mut gpu_chain = GpuChain::new();
         gpu_chain.passes.push(PassSlot::Unshaded);
 
-        let plan = gpu_chain.plan(&chain, &queue, &no_shaders());
+        let plan = gpu_chain.plan(&chain, &queue, &no_shaders(), None);
 
         assert_eq!(plan.len(), 1);
         match &plan[0] {
@@ -1259,6 +1302,54 @@ mod tests {
         assert!(
             shaderless_target_refusal_reason(&shaded).is_none(),
             "a pass with a shader of its own gets a pipeline for its targets"
+        );
+    }
+
+    /// A skybox pass draws the sky the frame carries. With none it plans no
+    /// pass at all and says nothing: the frame keeps the colour it starts
+    /// from, and that is a state, not a fault.
+    ///
+    /// Whether a sky is there is a frame fact, so a chain whose sky pass is
+    /// sound and a chain whose sky pass names no shader are both quiet until a
+    /// scene declares a sky.
+    #[test]
+    fn a_skybox_pass_draws_the_frame_s_sky_or_plans_nothing_quietly() {
+        let mut sky = pass(PassKind::Skybox, PassTarget::Offscreen("hdr".to_owned()));
+        sky.shader = Some(AssetKey(1));
+        let sky_material = RendererMaterialHandle::new(0, std::num::NonZeroU32::new(1).unwrap());
+
+        for slot in [PassSlot::Unshaded, PassSlot::NoSky] {
+            let mut gpu_chain = GpuChain::new();
+            gpu_chain.passes.push(slot);
+            let chain = [sky.clone()];
+            let plan = gpu_chain.plan(&chain, &[], &no_shaders(), None);
+            assert!(
+                matches!(
+                    plan.as_slice(),
+                    [PassPlan::Geometry {
+                        label: "frame.clear",
+                        ..
+                    }]
+                ),
+                "no sky leaves the frame's own clear"
+            );
+            assert!(
+                gpu_chain.skipped_pass_names.is_empty(),
+                "a chain with no sky reports nothing"
+            );
+        }
+
+        // A post-processing pass is unaffected: it carries its own values and
+        // never reads the frame's sky.
+        let post = pass(PassKind::Fullscreen, PassTarget::Surface);
+        let chain = [post];
+        let mut gpu_chain = GpuChain::new();
+        gpu_chain.passes.push(PassSlot::Unshaded);
+        let plan = gpu_chain.plan(&chain, &[], &no_shaders(), Some(sky_material));
+        assert_eq!(plan.len(), 1);
+        assert!(
+            gpu_chain.skipped_pass_names.contains("p"),
+            "a fullscreen pass with no pipeline is still reported"
         );
     }
 }

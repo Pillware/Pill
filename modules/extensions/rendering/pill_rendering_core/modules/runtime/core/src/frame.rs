@@ -27,7 +27,6 @@
 //! and the draw order each instance carries.
 
 // Standard library
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 // External crates
@@ -35,10 +34,10 @@ use pill_core::telemetry::telemetry_target;
 use pill_core::{info, warn};
 use pill_engine::{AssetManager, Component, Entity, Handle};
 use pill_renderer_api::editor::SelectionOutlines;
-use pill_renderer_api::frame::{PassTarget, RenderFrame, RenderInstance, ResolvedPass};
+use pill_renderer_api::frame::{PassKind, PassTarget, RenderFrame, RenderInstance, ResolvedPass};
 use pill_renderer_api::lights::DirectionalLightBlock;
 use pill_renderer_api::{AppendPass, AssetKey, ChainSource, SurfaceCameras};
-use pill_rendering::assets::{asset_key, Material, Mesh, RenderingPipeline};
+use pill_rendering::assets::{asset_key, Material, Mesh, RenderPass, RenderingPipeline, Shader};
 use pill_rendering::components::{
     AmbientLightComponent, CameraComponent, DirectionalLightComponent, FogComponent,
     MeshRendererComponent, SkyboxComponent, TransformComponent,
@@ -113,19 +112,15 @@ pub struct FrameInput<'a> {
     /// The ambient lights the world declares. Their colours and intensities
     /// are summed into one term.
     pub ambient_lights: &'a [AmbientLightComponent],
-    /// The light the scene's sky gives it, already scaled by the sky's exposure
-    /// and tint: the panorama's average radiance, which is what a surface facing
-    /// the whole sky receives.
+    /// The panorama the scene's sky draws, with the light it casts, already
+    /// scaled by its exposure and tint: the panorama's average radiance is what
+    /// a surface facing the whole sky receives, and it is kept beside the image
+    /// so the two cannot disagree.
     ///
-    /// It is added to the same ambient term the ambient lights feed, so a lit
-    /// shader reads one value whether the scene stands in a sky named by a
-    /// [`Skybox`](crate::SkyboxComponent), in ambient lights, or in both. A scene
-    /// with no sky passes zero and the frame is what it always was.
-    pub sky_irradiance: [f32; 3],
-    /// The panorama that light comes from, with the appearance its pass draws
-    /// it with, so a renderer can keep the image on the GPU and sample it by
-    /// direction. `None` when the scene stands in no sky, alongside a zero
-    /// irradiance.
+    /// Its irradiance joins the same ambient term the ambient lights feed, so a
+    /// lit shader reads one value whether the scene stands in a sky named by a
+    /// [`Skybox`](crate::SkyboxComponent), in ambient lights, or in both. `None`
+    /// is a scene with no sky, and then the frame is what it always was.
     pub sky: Option<pill_renderer_api::SkyView>,
     /// The fog the scene declares, its colour already resolved from the colour
     /// the scene asked for or from the sky's horizon. A zero density draws no
@@ -134,6 +129,33 @@ pub struct FrameInput<'a> {
     /// The colour the frame starts from, which is what a scene with no sky
     /// shows behind its geometry. A scene's sky draws over it.
     pub background: [f32; 4],
+}
+
+impl<'a> FrameInput<'a> {
+    /// The input a world with nothing to say hands over: every optional value
+    /// empty and every collection empty, for the store the frame reads.
+    ///
+    /// A caller fills the fields it has values for with struct-update syntax,
+    /// so a field added here is one line below rather than one line at every
+    /// caller.
+    pub fn new(assets: &'a AssetManager) -> Self {
+        Self {
+            assets,
+            pipeline: None,
+            append_pipelines: &[],
+            delta_seconds: None,
+            debug: pill_renderer_api::DebugFrame::default(),
+            outlines: SelectionOutlines::default(),
+            snapshot_requests: Vec::new(),
+            surface_cameras: None,
+            ui: None,
+            directional_lights: &[],
+            ambient_lights: &[],
+            sky: None,
+            fog: pill_renderer_api::FogView::default(),
+            background: pill_renderer_api::DEFAULT_BACKGROUND,
+        }
+    }
 }
 
 // =============================================================================
@@ -198,40 +220,16 @@ pub fn resolve_passes(
             continue;
         }
 
-        // A pass that names a material draws with that material's shader,
-        // parameters and textures. Values the pass sets itself win over the
-        // material's. They are merged here, while the chain is resolved, so the
-        // renderer only ever sees one plain pass. Editing the material moves
-        // the asset revision, which resolves the chain again.
-        let mut shader = (pass.shader != Handle::INVALID).then(|| frame_asset_key(pass.shader));
-        let mut parameters = BTreeMap::new();
-        let mut textures = BTreeMap::new();
-        if pass.material != Handle::INVALID {
-            match assets.get(pass.material) {
-                Some(material) => {
-                    if shader.is_none() && material.shader != Handle::INVALID {
-                        shader = Some(frame_asset_key(material.shader));
-                    }
-                    parameters.extend(material.parameters.clone());
-                    textures.extend(
-                        material.textures.iter().map(|(slot, binding)| {
-                            (slot.clone(), frame_asset_key(binding.texture))
-                        }),
-                    );
-                }
-                None => warn!(
-                    target: telemetry_target::RENDERING,
-                    pass = pass.name.as_str(),
-                    "pass names a material that is not loaded"
-                ),
-            }
-        }
-        parameters.extend(pass.parameters.clone());
-        textures.extend(
-            pass.textures
-                .iter()
-                .map(|(slot, texture_handle)| (slot.clone(), frame_asset_key(*texture_handle))),
-        );
+        // A pass with no shader of its own leaves `ResolvedPass::shader` empty,
+        // and the renderer draws each instance through its own material
+        // pipeline.
+        let shader = (pass.shader != Handle::INVALID).then(|| frame_asset_key(pass.shader));
+        let parameters = pass.parameters.clone();
+        let textures = pass
+            .textures
+            .iter()
+            .map(|(slot, texture_handle)| (slot.clone(), frame_asset_key(*texture_handle)))
+            .collect();
 
         passes.push(ResolvedPass {
             name: pass.name.clone(),
@@ -276,6 +274,76 @@ pub fn resolve_passes(
         );
     }
     passes
+}
+
+/// The sky a chain runs, as its authored pass declares it.
+///
+/// The chain's sky pass names the shader of the kind of sky the chain accepts;
+/// the scene names the material. Comparing the two is what decides whether the
+/// pass draws, and this is the half the renderer can read without resolving the
+/// chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChainSky {
+    /// The chain runs no skybox pass at all.
+    None,
+    /// The chain holds a skybox pass, and it is switched off.
+    SwitchedOff { pass_name: String },
+    /// The chain runs this skybox pass.
+    Pass {
+        /// The pass's name, for the log.
+        pass_name: String,
+        /// The shader the pass draws with, or `None` when it names none.
+        shader: Option<Handle<Shader>>,
+    },
+}
+
+/// Returns the skybox pass a chain runs first, or why it runs none.
+///
+/// The rule is the one [`resolve_passes`] applies: a switched-off pipeline entry
+/// or a switched-off pass is left out, and the rest run in `order`, with equal
+/// orders keeping the pipeline's order. Only the first skybox pass counts - one
+/// sky per frame - and the others are ignored.
+///
+/// A pipeline that no longer resolves runs the built-in pass, which has no sky.
+pub fn chain_sky(assets: &AssetManager, pipeline: Option<Handle<RenderingPipeline>>) -> ChainSky {
+    let Some(pipeline) = pipeline.and_then(|handle| assets.get(handle)) else {
+        return ChainSky::None;
+    };
+    let mut first_running: Option<(&RenderPass, usize)> = None;
+    let mut switched_off_pass_name: Option<String> = None;
+    for (entry_index, entry) in pipeline.passes.iter().enumerate() {
+        let Some(pass) = assets.get(entry.pass) else {
+            continue;
+        };
+        if pass.settings.kind != PassKind::Skybox {
+            continue;
+        }
+        if !entry.enabled || !pass.enabled {
+            switched_off_pass_name.get_or_insert_with(|| pass.name.clone());
+            continue;
+        }
+        // The first by `order`, and the earlier entry among equal orders, which
+        // is the order the sort in `resolve_passes` leaves them in.
+        let is_earlier = match first_running {
+            None => true,
+            Some((earlier, earlier_index)) => {
+                (pass.settings.order, entry_index) < (earlier.settings.order, earlier_index)
+            }
+        };
+        if is_earlier {
+            first_running = Some((pass, entry_index));
+        }
+    }
+    if let Some((pass, _)) = first_running {
+        return ChainSky::Pass {
+            pass_name: pass.name.clone(),
+            shader: (pass.shader != Handle::INVALID).then_some(pass.shader),
+        };
+    }
+    match switched_off_pass_name {
+        Some(pass_name) => ChainSky::SwitchedOff { pass_name },
+        None => ChainSky::None,
+    }
 }
 
 /// Returns the passes the frame runs after each surface's chain.
@@ -492,6 +560,9 @@ pub fn update_frame(
     // moved, because resolving copies every pass's strings and maps. Each
     // re-resolve adds one to `chain_generation`, which tells the renderer
     // whether the chain it built is still this chain.
+    //
+    // The scene's sky is not part of that key: it is carried by the frame and
+    // bound by the renderer, so a scene that swaps it changes no chain.
     let chain_source = ChainSource {
         revision: assets.revision(),
         pipeline: frame_input.pipeline.map(frame_asset_key),
@@ -537,10 +608,13 @@ pub fn update_frame(
     {
         report_ignored_directional_lights();
     }
-    // The sky's own radiance joins that ambient term, so a scene lit by a sky
-    // needs no ambient light to keep its shadows from going black.
-    if frame_input.sky_irradiance != [0.0; 3] {
-        frame.lights.add_ambient(frame_input.sky_irradiance, 1.0);
+    // The sky's own radiance, carried beside its image, joins that ambient term,
+    // so a scene lit by a sky needs no ambient light to keep its shadows from
+    // going black.
+    if let Some(sky) = frame_input.sky {
+        if sky.irradiance != [0.0; 3] {
+            frame.lights.add_ambient(sky.irradiance, 1.0);
+        }
     }
     // The same sky's image, which the ray tracing path samples by direction.
     frame.sky = frame_input.sky;
@@ -659,6 +733,7 @@ mod tests {
     use super::*;
 
     use pill_renderer_api::frame::PassKind;
+    use pill_renderer_api::SkyView;
     use pill_rendering::assets::{
         MaterialParameter, Mesh, PipelinePass, RenderPass, Shader, Texture, TextureType,
     };
@@ -798,44 +873,14 @@ mod tests {
         );
     }
 
-    /// A pass that names a material takes that material's shader, parameters
-    /// and textures. Values the pass sets itself win over the material's.
     #[test]
-    fn a_pass_that_names_a_material_draws_with_it() {
+    fn a_pass_that_sets_a_parameter_carries_it() {
         let mut assets = AssetManager::new();
-        let shader = assets
-            .add_named(
-                "sky_shader",
-                Shader::new("sky")
-                    .with_wgsl("vertex", "fragment")
-                    .build()
-                    .expect("the stages are in memory"),
-            )
-            .expect("a free name");
-        let texture = assets
-            .add_named(
-                "sky_texture",
-                Texture::from_rgba("sky", TextureType::Color, vec![0, 0, 0, 255], 1, 1)
-                    .expect("a 1x1 RGBA tile"),
-            )
-            .expect("a free name");
-        let material = assets
-            .add_named(
-                "sky_material",
-                Material::builder("sky")
-                    .shader(&shader)
-                    .texture("sky", &texture)
-                    .scalar_parameter("skybox_exposure", 2.0)
-                    .scalar_parameter("skybox_rotation", 10.0)
-                    .build(),
-            )
-            .expect("a free name");
         let pass = assets
             .add_named(
-                "sky",
-                RenderPass::new("sky")
-                    .with_kind(PassKind::Skybox)
-                    .with_material(material)
+                "lit",
+                RenderPass::new("lit")
+                    .with_kind(PassKind::Geometry)
                     .with_parameter("skybox_rotation", MaterialParameter::Scalar(90.0)),
             )
             .expect("a free name");
@@ -845,19 +890,10 @@ mod tests {
 
         let passes = resolve_passes(&assets, Some(pipeline));
 
-        assert_eq!(passes[0].shader, Some(frame_asset_key(shader)));
-        assert_eq!(
-            passes[0].textures.get("sky"),
-            Some(&frame_asset_key(texture))
-        );
-        assert_eq!(
-            passes[0].parameters.get("skybox_exposure"),
-            Some(&MaterialParameter::Scalar(2.0))
-        );
+        assert_eq!(passes.len(), 1);
         assert_eq!(
             passes[0].parameters.get("skybox_rotation"),
-            Some(&MaterialParameter::Scalar(90.0)),
-            "the pass's own value wins"
+            Some(&MaterialParameter::Scalar(90.0))
         );
     }
 
@@ -1058,20 +1094,9 @@ mod tests {
             &mut frame,
             FrameInput {
                 assets: &assets,
-                pipeline: None,
-                append_pipelines: &[],
-                delta_seconds: None,
-                debug: Default::default(),
-                outlines: Default::default(),
-                snapshot_requests: Vec::new(),
-                surface_cameras: None,
-                ui: None,
-                directional_lights: &[],
-                ambient_lights: &[],
-                sky_irradiance: [0.0; 3],
-                sky: None,
                 fog,
                 background,
+                ..FrameInput::new(&assets)
             },
             [],
             [],
@@ -1090,20 +1115,8 @@ mod tests {
             &mut frame,
             FrameInput {
                 assets: &assets,
-                pipeline: None,
-                append_pipelines: &[],
                 delta_seconds: Some(0.25),
-                debug: Default::default(),
-                outlines: Default::default(),
-                snapshot_requests: Vec::new(),
-                surface_cameras: None,
-                ui: None,
-                directional_lights: &[],
-                ambient_lights: &[],
-                sky_irradiance: [0.0; 3],
-                sky: None,
-                fog: pill_renderer_api::FogView::default(),
-                background: pill_renderer_api::DEFAULT_BACKGROUND,
+                ..FrameInput::new(&assets)
             },
             [],
             [],
@@ -1117,20 +1130,8 @@ mod tests {
             &mut frame,
             FrameInput {
                 assets: &assets,
-                pipeline: None,
-                append_pipelines: &[],
                 delta_seconds: Some(0.5),
-                debug: Default::default(),
-                outlines: Default::default(),
-                snapshot_requests: Vec::new(),
-                surface_cameras: None,
-                ui: None,
-                directional_lights: &[],
-                ambient_lights: &[],
-                sky_irradiance: [0.0; 3],
-                sky: None,
-                fog: pill_renderer_api::FogView::default(),
-                background: pill_renderer_api::DEFAULT_BACKGROUND,
+                ..FrameInput::new(&assets)
             },
             [],
             [],
@@ -1151,20 +1152,7 @@ mod tests {
         fn frame_input(assets: &AssetManager) -> FrameInput<'_> {
             FrameInput {
                 assets,
-                pipeline: None,
-                append_pipelines: &[],
-                delta_seconds: None,
-                debug: Default::default(),
-                outlines: Default::default(),
-                snapshot_requests: Vec::new(),
-                surface_cameras: None,
-                ui: None,
-                directional_lights: &[],
-                ambient_lights: &[],
-                sky_irradiance: [0.0; 3],
-                sky: None,
-                fog: pill_renderer_api::FogView::default(),
-                background: pill_renderer_api::DEFAULT_BACKGROUND,
+                ..FrameInput::new(assets)
             }
         }
 
@@ -1193,20 +1181,7 @@ mod tests {
             &mut frame,
             FrameInput {
                 assets: &assets,
-                pipeline: None,
-                append_pipelines: &[],
-                delta_seconds: None,
-                debug: Default::default(),
-                outlines: Default::default(),
-                snapshot_requests: Vec::new(),
-                surface_cameras: None,
-                ui: None,
-                directional_lights: &[],
-                ambient_lights: &[],
-                sky_irradiance: [0.0; 3],
-                sky: None,
-                fog: pill_renderer_api::FogView::default(),
-                background: pill_renderer_api::DEFAULT_BACKGROUND,
+                ..FrameInput::new(&assets)
             },
             [(entity, camera(0, true, 42.0), transform)],
             [],
@@ -1236,20 +1211,7 @@ mod tests {
             &mut frame,
             FrameInput {
                 assets: &assets,
-                pipeline: None,
-                append_pipelines: &[],
-                delta_seconds: None,
-                debug: Default::default(),
-                outlines: Default::default(),
-                snapshot_requests: Vec::new(),
-                surface_cameras: None,
-                ui: None,
-                directional_lights: &[],
-                ambient_lights: &[],
-                sky_irradiance: [0.0; 3],
-                sky: None,
-                fog: pill_renderer_api::FogView::default(),
-                background: pill_renderer_api::DEFAULT_BACKGROUND,
+                ..FrameInput::new(&assets)
             },
             [],
             [],
@@ -1280,20 +1242,8 @@ mod tests {
         ) -> FrameInput<'_> {
             FrameInput {
                 assets,
-                pipeline: None,
-                append_pipelines: &[],
-                delta_seconds: None,
-                debug: Default::default(),
-                outlines: Default::default(),
-                snapshot_requests: Vec::new(),
-                surface_cameras: None,
                 ui,
-                directional_lights: &[],
-                ambient_lights: &[],
-                sky_irradiance: [0.0; 3],
-                sky: None,
-                fog: pill_renderer_api::FogView::default(),
-                background: pill_renderer_api::DEFAULT_BACKGROUND,
+                ..FrameInput::new(assets)
             }
         }
 
@@ -1397,5 +1347,213 @@ mod tests {
         );
 
         assert_eq!(light_block.ambient, [1.3, 0.5, 0.6, 5.0]);
+    }
+
+    /// A store holding a sky pass that names `sky_shader`, and the chain that
+    /// runs it.
+    fn sky_chain(
+        assets: &mut AssetManager,
+        name: &str,
+        sky_shader: Handle<Shader>,
+        sky_pass_enabled: bool,
+    ) -> Handle<RenderingPipeline> {
+        let sky_pass = assets
+            .add_named(
+                name,
+                RenderPass::new(name)
+                    .with_kind(PassKind::Skybox)
+                    .with_shader(sky_shader)
+                    .with_target(PassTarget::Offscreen("hdr".to_owned()))
+                    .with_enabled(sky_pass_enabled),
+            )
+            .expect("a free name");
+        assets
+            .add_named(
+                format!("{name}.chain"),
+                RenderingPipeline::new().with_pass(sky_pass),
+            )
+            .expect("a free name")
+    }
+
+    fn sky_shader(assets: &mut AssetManager, name: &str) -> Handle<Shader> {
+        assets
+            .add_named(
+                name,
+                Shader::new(name)
+                    .with_wgsl("vertex", "fragment")
+                    .build()
+                    .expect("the stages are in memory"),
+            )
+            .expect("a free name")
+    }
+
+    fn panorama(assets: &mut AssetManager, name: &str) -> Handle<Texture> {
+        assets
+            .add_named(
+                name,
+                Texture::from_rgba(name, TextureType::Color, vec![10, 20, 30, 255], 1, 1)
+                    .expect("a 1x1 RGBA tile"),
+            )
+            .expect("a free name")
+    }
+
+    fn sky_material(
+        assets: &mut AssetManager,
+        name: &str,
+        shader: Handle<Shader>,
+        panorama: Handle<Texture>,
+    ) -> Handle<Material> {
+        assets
+            .add_named(
+                name,
+                Material::builder(name)
+                    .shader(&shader)
+                    .texture("sky", &panorama)
+                    .build(),
+            )
+            .expect("a free name")
+    }
+
+    /// The chain's sky, as the authored pass declares it: none, switched off, or
+    /// the pass and the shader it draws with.
+    #[test]
+    fn the_chain_reports_its_sky_and_the_order_it_runs_in() {
+        let mut assets = AssetManager::new();
+        let equirect = sky_shader(&mut assets, "equirect");
+        let cubemap = sky_shader(&mut assets, "cubemap");
+
+        assert_eq!(
+            chain_sky(&assets, None),
+            ChainSky::None,
+            "the built-in pass has no sky"
+        );
+
+        let off_chain = sky_chain(&mut assets, "sky.off", equirect, false);
+        assert_eq!(
+            chain_sky(&assets, Some(off_chain)),
+            ChainSky::SwitchedOff {
+                pass_name: "sky.off".to_owned()
+            }
+        );
+
+        let on_chain = sky_chain(&mut assets, "sky.on", equirect, true);
+        assert_eq!(
+            chain_sky(&assets, Some(on_chain)),
+            ChainSky::Pass {
+                pass_name: "sky.on".to_owned(),
+                shader: Some(equirect),
+            }
+        );
+
+        // Two sky passes: the lower order runs, which is the one the resolved
+        // chain draws its sky from.
+        let later = assets
+            .add_named(
+                "sky.later",
+                RenderPass::new("sky.later")
+                    .with_kind(PassKind::Skybox)
+                    .with_shader(cubemap)
+                    .with_order(5),
+            )
+            .expect("a free name");
+        let earlier = assets
+            .add_named(
+                "sky.earlier",
+                RenderPass::new("sky.earlier")
+                    .with_kind(PassKind::Skybox)
+                    .with_shader(equirect)
+                    .with_order(1),
+            )
+            .expect("a free name");
+        let two_sky_chain = assets
+            .add_named(
+                "chain.two",
+                RenderingPipeline::new().with_pass(later).with_pass(earlier),
+            )
+            .expect("a free name");
+
+        let first_resolved_sky = resolve_passes(&assets, Some(two_sky_chain))
+            .into_iter()
+            .find(|pass| pass.settings.kind == PassKind::Skybox)
+            .expect("the chain runs a sky");
+        assert_eq!(
+            chain_sky(&assets, Some(two_sky_chain)),
+            ChainSky::Pass {
+                pass_name: first_resolved_sky.name.clone(),
+                shader: Some(equirect),
+            },
+            "the report and the resolved chain agree on which sky pass runs"
+        );
+    }
+
+    /// The sky reaches the frame as one value - the material the scene names,
+    /// with the panorama it draws - and swapping it costs the chain nothing:
+    /// the renderer binds that material for the pass, so no pass is rebuilt when
+    /// a scene changes its sky.
+    #[test]
+    fn the_frames_sky_is_carried_without_resolving_the_chain_again() {
+        let mut assets = AssetManager::new();
+        let shader = sky_shader(&mut assets, "equirect");
+        let first_panorama = panorama(&mut assets, "pano.a");
+        let second_panorama = panorama(&mut assets, "pano.b");
+        let pipeline = sky_chain(&mut assets, "sky.chain", shader, true);
+        let first_material = sky_material(&mut assets, "sky.a", shader, first_panorama);
+        let second_material = sky_material(&mut assets, "sky.b", shader, second_panorama);
+        let mut frame = RenderFrame::default();
+
+        let input = |material: Handle<Material>, panorama: Handle<Texture>| FrameInput {
+            assets: &assets,
+            pipeline: Some(pipeline),
+            sky: Some(SkyView {
+                material: frame_asset_key(material),
+                texture: frame_asset_key(panorama),
+                exposure: 1.0,
+                tint: [1.0; 3],
+                rotation_degrees: 0.0,
+                irradiance: [0.5; 3],
+            }),
+            ..FrameInput::new(&assets)
+        };
+        update_frame(&mut frame, input(first_material, first_panorama), [], []);
+        let chain_generation = frame.chain_generation;
+        assert_eq!(
+            frame.sky.map(|sky| sky.material),
+            Some(frame_asset_key(first_material))
+        );
+        assert!(
+            frame.passes[0].textures.is_empty(),
+            "the pass holds no sky of its own: the material is bound beside it"
+        );
+
+        update_frame(&mut frame, input(second_material, second_panorama), [], []);
+        assert_eq!(
+            frame.chain_generation, chain_generation,
+            "a new sky leaves the chain alone"
+        );
+        assert_eq!(
+            frame.sky,
+            Some(SkyView {
+                material: frame_asset_key(second_material),
+                texture: frame_asset_key(second_panorama),
+                exposure: 1.0,
+                tint: [1.0; 3],
+                rotation_degrees: 0.0,
+                irradiance: [0.5; 3],
+            }),
+            "the frame carries the sky the renderer draws"
+        );
+
+        update_frame(
+            &mut frame,
+            FrameInput {
+                assets: &assets,
+                pipeline: Some(pipeline),
+                ..FrameInput::new(&assets)
+            },
+            [],
+            [],
+        );
+        assert_eq!(frame.sky, None, "a scene with no sky says so");
+        assert_eq!(frame.chain_generation, chain_generation);
     }
 }

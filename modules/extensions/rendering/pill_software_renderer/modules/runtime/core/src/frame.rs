@@ -203,7 +203,6 @@ pub fn rendering_system(
             // The software renderer has no sky of its own: the sky light is a
             // GPU renderer's, and a processor renderer that never draws one
             // contributes none.
-            sky_irradiance: [0.0; 3],
             sky: None,
             fog,
             background,

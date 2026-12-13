@@ -8,9 +8,9 @@
 //!   writes, and the neutral material the chain imports as a file
 //!   ([`DEFAULT_MATERIAL_PATH`]).
 //! - Compose that pass with the post-processing half
-//!   ([`super::post_processing`]) into one pipeline asset. Between them sits a
-//!   skybox pass, which a project turns on by giving it a sky material
-//!   ([`set_skybox`]).
+//!   ([`super::post_processing`]) into one pipeline asset. Between them sits an
+//!   enabled skybox pass that names the kind of sky the chain draws; the scene
+//!   supplies the material, and the frame decides whether the pass draws it.
 //!
 //! # Design
 //!
@@ -22,9 +22,14 @@
 //!
 //! ```text
 //! pill.pbr.pass.opaque   geometry → hdr    the lit surface, in the range lighting produces
-//! pill.pbr.pass.skybox   skybox   → hdr    the sky, where the lit pass drew nothing (off until set)
+//! pill.pbr.pass.skybox   skybox   → hdr    the sky, where the lit pass drew nothing
 //! ─── the four post-processing passes, declared in `super::post_processing` ───
 //! ```
+//!
+//! The sky pass is installed on and names only the equirect sky shader: the
+//! frame hands the renderer the scene's material when the two name the same
+//! shader, and a scene that declares no sky draws none. Nothing writes the
+//! chain at runtime.
 //!
 //! The shaders are cooked from HLSL to WGSL when `pill_rendering_shaders` is
 //! built and embedded. Installing the chain still imports each one from its
@@ -85,7 +90,7 @@ pub const SHADER_GUID: AssetGuid = AssetGuid::from_name(SHADER_GUID_NAME);
 /// draw it.
 pub const DEFAULT_MATERIAL_PATH: &str = pill_rendering::DEFAULT_MATERIAL_PATH;
 
-/// Asset name of the skybox pass, which [`set_skybox`] gives a material.
+/// Asset name of the skybox pass, which the scene's sky is drawn by.
 pub const SKYBOX_PASS: &str = "pill.pbr.pass.skybox";
 
 /// The name the PBR shader's guid is derived from.
@@ -96,7 +101,7 @@ pub const SKYBOX_PASS: &str = "pill.pbr.pass.skybox";
 const SHADER_GUID_NAME: &str = "pill.pbr.shader";
 
 /// Asset name of the lit pass.
-const OPAQUE_PASS: &str = "pill.pbr.pass.opaque";
+pub(crate) const OPAQUE_PASS: &str = "pill.pbr.pass.opaque";
 
 // =============================================================================
 // Free Functions
@@ -116,21 +121,6 @@ const OPAQUE_PASS: &str = "pill.pbr.pass.opaque";
 /// gives off white light.
 pub fn neutral_parameters() -> BTreeMap<String, MaterialParameter> {
     pill_rendering::identity_material_parameters()
-}
-
-/// Builds the sky pass: a fullscreen triangle at the far plane, into the lit
-/// target, with no material.
-///
-/// It draws into the same target as the lit pass so it can read the depth that
-/// pass left behind. A pass with no material cannot be drawn, so this one starts
-/// disabled until [`set_skybox`] gives it a material.
-fn default_sky_pass() -> RenderPass {
-    skybox::skybox_pass(
-        SKYBOX_PASS,
-        Handle::INVALID,
-        PassTarget::Offscreen(HDR_TARGET.to_owned()),
-        0,
-    )
 }
 
 /// Imports the chain's shader from its source, or returns the one the store
@@ -183,10 +173,12 @@ pub fn install_pbr_shader(
 pub fn install(
     assets: &mut AssetManager,
 ) -> Result<Handle<RenderingPipeline>, Box<dyn std::error::Error>> {
-    // Step 1: Install the sky shaders, then hand back the chain when the store
-    // already holds it. The shaders come first because a sky material file names
-    // them by guid and can load before this call.
-    skybox::install_shaders(assets)?;
+    // Step 1: Install the sky shaders and the sky material this crate ships,
+    // then hand back the chain when the store already holds it. The shaders come
+    // first because a sky material file names them by guid and can load before
+    // this call.
+    let (equirect_sky_shader, _cubemap_sky_shader, _shipped_sky_material) =
+        skybox::install(assets)?;
     if let Some(pipeline) = assets.handle_by_name::<RenderingPipeline>(PIPELINE_NAME) {
         return Ok(pipeline);
     }
@@ -225,9 +217,16 @@ pub fn install(
     )?;
 
     // The sky draws behind the lit surface and into the same target, so it reads
-    // the depth the lit pass left. It stays off until a project gives it a
-    // material.
-    let sky_pass_handle = assets.add_named(SKYBOX_PASS, default_sky_pass())?;
+    // the depth the lit pass left. It is installed on: whether it draws is the
+    // scene's decision, made from the material the scene names. It carries a
+    // guid derived from its name, so a chain file a project authors can name it
+    // the way it names the lit pass.
+    let sky_pass_handle = assets.add_named_with_guid(
+        SKYBOX_PASS,
+        pill_engine::AssetGuid::from_name(SKYBOX_PASS),
+        skybox::skybox_pass(SKYBOX_PASS, PassTarget::Offscreen(HDR_TARGET.to_owned()), 0)
+            .with_shader(equirect_sky_shader),
+    )?;
 
     // The other half of the frame reads the target this one just wrote.
     let post_processing_pass_handles = post_processing::install(assets)?;
@@ -241,75 +240,6 @@ pub fn install(
     let pipeline_handle = assets.add_named(PIPELINE_NAME, pipeline)?;
 
     Ok(pipeline_handle)
-}
-
-/// Sets `material` as the sky drawn behind the PBR chain's lit surface, or turns
-/// the sky off with `None`, and returns the skybox pass.
-///
-/// The material is a sky material, which means one of the [`skybox`] shaders
-/// with its `sky` slot bound. This installs the chain when the store does not
-/// hold it, and adds the skybox pass right after the lit pass when the chain
-/// does not hold it.
-/// Only what differs is written, so calling this on every reload does not make
-/// the renderer rebuild an unchanged chain.
-///
-/// # Errors
-///
-/// Returns an error when the chain does not install, or when the pass's name is
-/// taken by an asset of another type.
-///
-/// # Panics
-///
-/// Panics when one of the chain's shaders does not carry the guid its module
-/// declares; see [`install`].
-#[pill_engine::pill_mirror_fn]
-pub fn set_skybox(
-    assets: &mut AssetManager,
-    material: Option<Handle<Material>>,
-) -> Result<Handle<RenderPass>, Box<dyn std::error::Error>> {
-    let pipeline_handle = install(assets)?;
-    let sky_material = material.unwrap_or(Handle::INVALID);
-    let sky_pass_handle = match assets.handle_by_name::<RenderPass>(SKYBOX_PASS) {
-        Some(sky_pass_handle) => sky_pass_handle,
-        None => assets.add_named(SKYBOX_PASS, default_sky_pass())?,
-    };
-    // A chain that does not hold the pass yet gets it right after the lit pass,
-    // whose depth it tests against.
-    let is_in_chain = assets.get(pipeline_handle).is_some_and(|chain| {
-        chain
-            .passes
-            .iter()
-            .any(|pass_entry| pass_entry.pass == sky_pass_handle)
-    });
-    if !is_in_chain {
-        let opaque_pass_handle = assets.handle_by_name::<RenderPass>(OPAQUE_PASS);
-        if let Some(chain) = assets.get_mut(pipeline_handle) {
-            let sky_pass_index = opaque_pass_handle
-                .and_then(|opaque_pass_handle| {
-                    chain
-                        .passes
-                        .iter()
-                        .position(|pass_entry| pass_entry.pass == opaque_pass_handle)
-                })
-                .map_or(0, |position| position + 1);
-            chain.passes.insert(
-                sky_pass_index,
-                pill_rendering::PipelinePass::new(sky_pass_handle),
-            );
-        }
-    }
-
-    let enabled = sky_material != Handle::INVALID;
-    let unchanged = assets
-        .get(sky_pass_handle)
-        .is_some_and(|sky| sky.material == sky_material && sky.enabled == enabled);
-    if !unchanged {
-        if let Some(sky) = assets.get_mut(sky_pass_handle) {
-            sky.material = sky_material;
-            sky.enabled = enabled;
-        }
-    }
-    Ok(sky_pass_handle)
 }
 
 // =============================================================================
@@ -381,9 +311,14 @@ mod tests {
             pipeline.passes[1].pass, sky_pass_handle,
             "the sky draws behind it"
         );
-        assert!(
-            !assets.get(sky_pass_handle).unwrap().enabled,
-            "no sky until a project sets one"
+        let sky_pass = assets.get(sky_pass_handle).expect("the skybox pass");
+        assert!(sky_pass.enabled, "the pass is installed on");
+        assert_eq!(
+            sky_pass.shader,
+            assets
+                .handle_by_guid::<Shader>(skybox::EQUIRECT_SHADER_GUID)
+                .expect("the equirect sky shader"),
+            "the pass names the kind of sky the chain accepts"
         );
     }
 
@@ -407,50 +342,6 @@ mod tests {
             Some(<Shader as pill_engine::ImportedAsset>::metadata_type_name()),
             "the meta must describe a shader"
         );
-    }
-
-    #[test]
-    fn setting_a_skybox_enables_the_pass_and_clearing_it_disables_it() {
-        let mut assets = AssetManager::new();
-        crate::declare_crate_roots();
-        install(&mut assets).expect("a free name");
-        let material = assets
-            .add_named("sky", Material::builder("sky").build())
-            .expect("a free name");
-
-        let sky_pass_handle =
-            set_skybox(&mut assets, Some(material)).expect("the chain is installed");
-        let sky_pass = assets.get(sky_pass_handle).unwrap();
-        assert_eq!(sky_pass.material, material);
-        assert!(sky_pass.enabled);
-
-        set_skybox(&mut assets, None).expect("the chain is installed");
-        assert!(!assets.get(sky_pass_handle).unwrap().enabled);
-    }
-
-    /// A chain that holds no skybox pass gains one right after the lit pass when
-    /// a sky is set.
-    #[test]
-    fn setting_a_skybox_on_an_older_chain_inserts_the_pass() {
-        let mut assets = AssetManager::new();
-        crate::declare_crate_roots();
-        let pipeline_handle = install(&mut assets).expect("a free name");
-        let sky_pass_handle = assets.handle_by_name::<RenderPass>(SKYBOX_PASS).unwrap();
-        assets
-            .get_mut(pipeline_handle)
-            .unwrap()
-            .passes
-            .retain(|pass_entry| pass_entry.pass != sky_pass_handle);
-        let material = assets
-            .add_named("sky", Material::builder("sky").build())
-            .expect("a free name");
-
-        let sky_pass_handle =
-            set_skybox(&mut assets, Some(material)).expect("the chain is installed");
-
-        let chain_passes = &assets.get(pipeline_handle).unwrap().passes;
-        assert_eq!(chain_passes.len(), 6);
-        assert_eq!(chain_passes[1].pass, sky_pass_handle);
     }
 
     /// The cooked fragment keeps the shading as a function of its own and its

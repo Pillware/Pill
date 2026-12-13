@@ -244,9 +244,17 @@ pub struct AssetKey(pub u64);
 /// sky by direction - the reflection of a polished surface, for instance - has
 /// to apply the same exposure and tint the pass applies, rather than sampling
 /// the image as it was stored.
+///
+/// The material is here rather than beside the sky because it is the whole sky:
+/// the panorama and the appearance are what that material's own values say, so
+/// a frame whose sky is drawn always names one material, and one value decides
+/// whether a renderer draws a sky at all.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkyView {
-    /// The equirectangular panorama.
+    /// The material the sky draws with, which is the object a renderer binds
+    /// for the sky pass.
+    pub material: AssetKey,
+    /// The equirectangular panorama, as the material's sky slot names it.
     pub texture: AssetKey,
     /// Multiplies the panorama's radiance. 1 is the image as it was stored.
     pub exposure: f32,
@@ -520,13 +528,16 @@ pub struct RenderFrame {
     /// light components once per frame. A frame with no light in it shades
     /// every surface black.
     pub lights: crate::lights::LightBlock,
-    /// The panorama the scene's sky draws, when the scene stands in one: the
-    /// equirectangular texture the skybox pass samples.
+    /// The sky the scene draws, when the scene stands in one the chain can
+    /// draw: the material it stands in, with the panorama and the appearance
+    /// that material gives.
     ///
-    /// A renderer keeps that image where its own shaders can sample it by
-    /// direction, which is how a reflected ray that leaves the scene sees the
-    /// sky instead of a flat colour. `None` means the scene stands in no sky,
-    /// and the shaders keep the flat ambient term.
+    /// A renderer binds that material for the chain's sky pass and keeps the
+    /// panorama where its own shaders can sample it by direction, which is how a
+    /// reflected ray that leaves the scene sees the sky instead of a flat
+    /// colour. `None` means the frame draws no sky - no scene declared one, or
+    /// the one it declared cannot be drawn through this chain - and then the
+    /// sky pass plans nothing and the shaders keep the flat ambient term.
     pub sky: Option<SkyView>,
     /// The fog the scene draws, with its colour already chosen. A density of
     /// zero draws none and leaves every lit surface unchanged.
