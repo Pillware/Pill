@@ -1,0 +1,11 @@
+format_version: 1
+asset_type: pill_rendering::Material
+guid: c2b5d8f3e0a12b3c4d5e6f7081920314
+asset:
+  shader: 2855ec78709cbdb01cd7bbdc3685687b
+  textures: {}
+  parameters:
+    # How much of the bloom is added back over the lit image.
+    strength:
+      Scalar: 0.6
+  rendering_order: 255

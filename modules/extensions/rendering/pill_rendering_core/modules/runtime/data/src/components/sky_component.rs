@@ -40,6 +40,8 @@ use crate::Material;
 #[component(
     shared = "pill_rendering::SkyComponent",
     former = "pill_master_renderer::SkyComponent",
+    former = "pill_rendering::SkyboxComponent",
+    former = "pill_master_renderer::SkyboxComponent",
     persistable
 )]
 #[repr(C)]

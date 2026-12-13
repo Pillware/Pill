@@ -28,19 +28,24 @@
 
 // Standard library
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Mutex;
 
 // External crates
 use pill_core::telemetry::telemetry_target;
 use pill_core::{info, warn};
 use pill_engine::{AssetManager, Component, Entity, Handle};
 use pill_renderer_api::editor::SelectionOutlines;
-use pill_renderer_api::frame::{PassKind, PassTarget, RenderFrame, RenderInstance, ResolvedPass};
+use pill_renderer_api::frame::{
+    PassKind, PassTarget, PostProcessMaterial, RenderFrame, RenderInstance, ResolvedPass,
+};
 use pill_renderer_api::lights::DirectionalLightBlock;
 use pill_renderer_api::{AppendPass, AssetKey, ChainSource, SurfaceCameras};
-use pill_rendering::assets::{asset_key, Material, Mesh, RenderPass, RenderingPipeline, Shader};
+use pill_rendering::assets::{
+    asset_key, Material, Mesh, PostProcessProfile, RenderPass, RenderingPipeline, Shader,
+};
 use pill_rendering::components::{
     AmbientLightComponent, CameraComponent, DirectionalLightComponent, FogComponent,
-    MeshRendererComponent, SkyComponent, TransformComponent,
+    MeshRendererComponent, PostProcessingComponent, SkyComponent, TransformComponent,
 };
 use pill_rendering::AppendPipeline;
 
@@ -70,6 +75,12 @@ const UI_PRODUCER_UNSET: u8 = 0;
 const UI_PRODUCER_GAME: u8 = 1;
 /// No producer: the frame carries no UI.
 const UI_PRODUCER_NONE: u8 = 2;
+
+/// The warnings this renderer image last reported about the scene's
+/// post-processing, joined, so an unchanged profile reports once instead of
+/// every frame. A reload gives the image fresh statics, so the next image says
+/// it again.
+static REPORTED_POST_PROCESSING: Mutex<Option<String>> = Mutex::new(None);
 
 // =============================================================================
 // Types
@@ -122,6 +133,12 @@ pub struct FrameInput<'a> {
     /// [`Sky`](crate::SkyComponent), in ambient lights, or in both. `None`
     /// is a scene with no sky, and then the frame is what it always was.
     pub sky: Option<pill_renderer_api::SkyView>,
+    /// The post-processing profile the scene names, when it names one.
+    ///
+    /// [`update_frame`] resolves it to the materials that match a running
+    /// fullscreen pass's shader and carries those on the frame. `None` leaves
+    /// every pass drawing with the values its chain gives it.
+    pub post_processing: Option<Handle<PostProcessProfile>>,
     /// The fog the scene declares, its colour already resolved from the colour
     /// the scene asked for or from the sky's horizon. A zero density draws no
     /// fog and leaves the picture as it was.
@@ -152,6 +169,7 @@ impl<'a> FrameInput<'a> {
             directional_lights: &[],
             ambient_lights: &[],
             sky: None,
+            post_processing: None,
             fog: pill_renderer_api::FogView::default(),
             background: pill_renderer_api::DEFAULT_BACKGROUND,
         }
@@ -346,6 +364,122 @@ pub fn chain_sky(assets: &AssetManager, pipeline: Option<Handle<RenderingPipelin
     }
 }
 
+/// Returns the scene's post-processing materials, each matched to a running
+/// fullscreen pass by the shader both name.
+///
+/// The material is the value and the pass is the structure, so a material only
+/// counts when a pass actually runs its shader: its bind groups are built from
+/// that shader's layout and fit no other pipeline. A material that names no
+/// loaded shader, one no running pass uses, and a second material for a shader
+/// the profile already supplied are each reported once and left out. A material
+/// that leaves a declared slot unset is still drawn, because an unset slot packs
+/// as zero, and the report says so.
+fn resolve_post_processing(
+    assets: &AssetManager,
+    profile: Option<Handle<PostProcessProfile>>,
+    passes: &[ResolvedPass],
+) -> Vec<PostProcessMaterial> {
+    let Some(profile_handle) = profile else {
+        report_post_processing_warnings(Vec::new());
+        return Vec::new();
+    };
+    let Some(profile) = assets.get(profile_handle) else {
+        report_post_processing_warnings(vec![
+            "the scene's post-processing is not drawn: the profile does not resolve".to_owned(),
+        ]);
+        return Vec::new();
+    };
+
+    let mut materials = Vec::with_capacity(profile.materials.len());
+    let mut warnings = Vec::new();
+    let mut supplied_shaders: Vec<AssetKey> = Vec::with_capacity(profile.materials.len());
+    for entry in &profile.materials {
+        let Some(material) = assets.get(entry.material) else {
+            warnings.push(
+                "a post-processing material in the profile does not resolve; its pass keeps its own values"
+                    .to_owned(),
+            );
+            continue;
+        };
+        if material.shader == Handle::INVALID {
+            warnings.push(format!(
+                "post-processing material `{}` names no shader, so no pass draws with it",
+                material.name
+            ));
+            continue;
+        }
+        let shader_key = frame_asset_key(material.shader);
+        match assets.get(material.shader) {
+            Some(shader) => {
+                let unset_slots: Vec<&str> = shader
+                    .parameter_slots
+                    .keys()
+                    .filter(|slot| !material.parameters.contains_key(*slot))
+                    .map(String::as_str)
+                    .collect();
+                if !unset_slots.is_empty() {
+                    warnings.push(format!(
+                        "post-processing material `{}` leaves `{}` unset; they draw as zero",
+                        material.name,
+                        unset_slots.join(", ")
+                    ));
+                }
+            }
+            None => warnings.push(format!(
+                "post-processing material `{}` names a shader that is not loaded; nothing draws with it",
+                material.name
+            )),
+        }
+        if !passes.iter().any(|pass| {
+            pass.settings.kind == PassKind::Fullscreen && pass.shader == Some(shader_key)
+        }) {
+            warnings.push(format!(
+                "post-processing material `{}` names no running pass's shader; nothing draws with it",
+                material.name
+            ));
+            continue;
+        }
+        if supplied_shaders.contains(&shader_key) {
+            warnings.push(format!(
+                "post-processing material `{}` names a shader another material already supplies; the first one is used",
+                material.name
+            ));
+            continue;
+        }
+        supplied_shaders.push(shader_key);
+        materials.push(PostProcessMaterial {
+            shader: shader_key,
+            material: frame_asset_key(entry.material),
+            name: material.name.clone(),
+        });
+    }
+    report_post_processing_warnings(warnings);
+    materials
+}
+
+/// Reports the post-processing warnings once per distinct set.
+///
+/// The set is a fact about the scene and the chain, not about one frame, so it
+/// is stated once and stated again only when it changes. An empty set clears
+/// the record, so a profile that is fixed and then breaks again is reported.
+fn report_post_processing_warnings(warnings: Vec<String>) {
+    let signature = warnings.join("\n");
+    let Ok(mut reported) = REPORTED_POST_PROCESSING.lock() else {
+        return;
+    };
+    if reported.as_deref() == Some(signature.as_str()) {
+        return;
+    }
+    for warning in &warnings {
+        warn!(
+            target: telemetry_target::RENDERING,
+            problem = warning.as_str(),
+            "the scene's post-processing is not fully applied"
+        );
+    }
+    *reported = Some(signature);
+}
+
 /// Returns the passes the frame runs after each surface's chain.
 ///
 /// Each owner's pipeline is resolved the same way the chain is, and every pass
@@ -525,6 +659,7 @@ pub fn consumed_component_names() -> Vec<String> {
         DirectionalLightComponent::shared_name(),
         AmbientLightComponent::shared_name(),
         SkyComponent::shared_name(),
+        PostProcessingComponent::shared_name(),
         FogComponent::shared_name(),
     ]
     .into_iter()
@@ -618,6 +753,12 @@ pub fn update_frame(
     }
     // The same sky's image, which the ray tracing path samples by direction.
     frame.sky = frame_input.sky;
+    // The scene's post-processing materials, each matched to a running pass by
+    // the shader both name. Resolved every frame like the sky: a scene can swap
+    // its profile between any two frames, and nothing about the chain moves
+    // when it does.
+    frame.post_processing =
+        resolve_post_processing(assets, frame_input.post_processing, &frame.passes);
     frame.fog = frame_input.fog;
     frame.background = frame_input.background;
 
@@ -1555,5 +1696,195 @@ mod tests {
         );
         assert_eq!(frame.sky, None, "a scene with no sky says so");
         assert_eq!(frame.chain_generation, chain_generation);
+    }
+
+    // =========================================================================
+    // Filling the post-processing look
+    // =========================================================================
+
+    /// A fullscreen pass that draws `shader` and runs at `order`.
+    fn fullscreen_pass(
+        assets: &mut AssetManager,
+        name: &str,
+        shader: Handle<Shader>,
+        order: u8,
+    ) -> Handle<RenderPass> {
+        assets
+            .add_named(
+                name,
+                RenderPass::new(name)
+                    .with_kind(PassKind::Fullscreen)
+                    .with_shader(shader)
+                    .with_target(PassTarget::Surface)
+                    .with_order(order),
+            )
+            .expect("a free name")
+    }
+
+    /// A profile that lists `materials`, stored under `name`.
+    fn profile(
+        assets: &mut AssetManager,
+        name: &str,
+        materials: &[Handle<Material>],
+    ) -> Handle<PostProcessProfile> {
+        let mut profile = PostProcessProfile::new();
+        for material in materials {
+            profile = profile.with_material(*material);
+        }
+        assets.add_named(name, profile).expect("a free name")
+    }
+
+    /// A material that draws through `shader`, stored under `name`.
+    fn post_material(
+        assets: &mut AssetManager,
+        name: &str,
+        shader: Handle<Shader>,
+    ) -> Handle<Material> {
+        assets
+            .add_named(name, Material::builder(name).shader(&shader).build())
+            .expect("a free name")
+    }
+
+    /// The scene's profile reaches the frame as one material per running pass,
+    /// matched by the shader both name, and it costs the chain nothing: the
+    /// pass keeps its own values and the renderer binds the material beside it.
+    #[test]
+    fn a_scenes_profile_reaches_the_frame_matched_by_shader() {
+        let mut assets = AssetManager::new();
+        let bloom_shader = sky_shader(&mut assets, "bloom");
+        let lens_shader = sky_shader(&mut assets, "lens");
+        let bloom_material = post_material(&mut assets, "bloom.material", bloom_shader);
+        let bloom_pass = fullscreen_pass(&mut assets, "bloom.pass", bloom_shader, 1);
+        let lens_pass = fullscreen_pass(&mut assets, "lens.pass", lens_shader, 2);
+        let pipeline = assets
+            .add_named(
+                "chain",
+                RenderingPipeline::new()
+                    .with_pass(bloom_pass)
+                    .with_pass(lens_pass),
+            )
+            .expect("a free name");
+        let look = profile(&mut assets, "look", &[bloom_material]);
+        // The second look exists before the first frame, so swapping it moves
+        // nothing in the store and the chain has no reason to resolve again.
+        let lens_material = post_material(&mut assets, "lens.material", lens_shader);
+        let other_look = profile(&mut assets, "look.other", &[lens_material]);
+        let mut frame = RenderFrame::default();
+
+        update_frame(
+            &mut frame,
+            FrameInput {
+                assets: &assets,
+                pipeline: Some(pipeline),
+                post_processing: Some(look),
+                ..FrameInput::new(&assets)
+            },
+            [],
+            [],
+        );
+
+        assert_eq!(
+            frame.post_processing,
+            vec![PostProcessMaterial {
+                shader: frame_asset_key(bloom_shader),
+                material: frame_asset_key(bloom_material),
+                name: "bloom.material".to_owned(),
+            }],
+            "the material matched the pass that runs its shader"
+        );
+        assert!(
+            frame.passes[0].parameters.is_empty() && frame.passes[0].textures.is_empty(),
+            "the pass keeps its own values: the material is bound beside it"
+        );
+        let chain_generation = frame.chain_generation;
+
+        // A profile swap changes no chain.
+        update_frame(
+            &mut frame,
+            FrameInput {
+                assets: &assets,
+                pipeline: Some(pipeline),
+                post_processing: Some(other_look),
+                ..FrameInput::new(&assets)
+            },
+            [],
+            [],
+        );
+        assert_eq!(
+            frame.chain_generation, chain_generation,
+            "a new look leaves the chain alone"
+        );
+        assert_eq!(
+            frame.post_processing,
+            vec![PostProcessMaterial {
+                shader: frame_asset_key(lens_shader),
+                material: frame_asset_key(lens_material),
+                name: "lens.material".to_owned(),
+            }]
+        );
+    }
+
+    /// One material per shader: the profile's first one wins. A material whose
+    /// shader no running pass uses is left out, and an unresolved profile
+    /// leaves every pass with its own values.
+    #[test]
+    fn a_profile_supplies_one_material_per_shader() {
+        let mut assets = AssetManager::new();
+        let bloom_shader = sky_shader(&mut assets, "bloom");
+        let unused_shader = sky_shader(&mut assets, "unused");
+        let first = post_material(&mut assets, "first.material", bloom_shader);
+        let second = post_material(&mut assets, "second.material", bloom_shader);
+        let unused = post_material(&mut assets, "unused.material", unused_shader);
+        let bloom_pass = fullscreen_pass(&mut assets, "bloom.pass", bloom_shader, 1);
+        let pipeline = assets
+            .add_named("chain", RenderingPipeline::new().with_pass(bloom_pass))
+            .expect("a free name");
+        let look = profile(&mut assets, "look", &[first, second, unused]);
+        let mut frame = RenderFrame::default();
+
+        update_frame(
+            &mut frame,
+            FrameInput {
+                assets: &assets,
+                pipeline: Some(pipeline),
+                post_processing: Some(look),
+                ..FrameInput::new(&assets)
+            },
+            [],
+            [],
+        );
+
+        assert_eq!(
+            frame
+                .post_processing
+                .iter()
+                .map(|material| material.material)
+                .collect::<Vec<_>>(),
+            vec![frame_asset_key(first)],
+            "the first material for a shader wins and the unused one is left out"
+        );
+
+        // A profile whose handle no longer resolves leaves every pass as the
+        // chain declares it.
+        let removed_look = {
+            let look = profile(&mut assets, "look.removed", &[]);
+            assets.remove(look);
+            look
+        };
+        update_frame(
+            &mut frame,
+            FrameInput {
+                assets: &assets,
+                pipeline: Some(pipeline),
+                post_processing: Some(removed_look),
+                ..FrameInput::new(&assets)
+            },
+            [],
+            [],
+        );
+        assert!(
+            frame.post_processing.is_empty(),
+            "an unresolved profile supplies nothing"
+        );
     }
 }

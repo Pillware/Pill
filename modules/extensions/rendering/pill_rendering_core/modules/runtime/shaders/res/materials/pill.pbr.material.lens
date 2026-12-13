@@ -1,0 +1,41 @@
+format_version: 1
+asset_type: pill_rendering::Material
+guid: e4d7fab5a2c34d5e6f70819203142536
+asset:
+  shader: b8bbefccee6c141e5d42ee2a9cb79377
+  textures: {}
+  parameters:
+    # A negative value bows the sides outward; a positive one pinches them in.
+    barrel_k1:
+      Scalar: -0.06
+    # How far the vignette pulls the corners down.
+    vignette_strength:
+      Scalar: 0.5
+    # How far red and blue split at the edge, as a scale of the radius squared.
+    chromatic_aberration:
+      Scalar: 0.004
+    # Per-channel exponent applied before the grade's ramp.
+    gamma_red:
+      Scalar: 1.0
+    gamma_green:
+      Scalar: 1.0
+    gamma_blue:
+      Scalar: 1.0
+    # The grade's ramp: where it starts, where it ends, and how much of the
+    # graded image is mixed in. A descending ramp inverts the grade.
+    grade_edge0:
+      Scalar: 1.0
+    grade_edge1:
+      Scalar: 0.0
+    grade_mix:
+      Scalar: 0.0
+    # Grain amplitude. At zero the tile is sampled and ignored.
+    grain_amplitude:
+      Scalar: 0.0
+    # Screen pixels per grain texel.
+    grain_pixels_per_texel:
+      Scalar: 1.0
+    # The edge of the generated grain tile, in texels.
+    grain_tile_size:
+      Scalar: 256.0
+  rendering_order: 255

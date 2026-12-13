@@ -1,0 +1,23 @@
+format_version: 1
+asset_type: pill_rendering::Material
+guid: d3c6e9a4f1b23c4d5e6f708192031425
+asset:
+  shader: 24e12b2b8b69f414616e6b7b35ed2b2b
+  textures: {}
+  parameters:
+    # The curve's contrast exponent.
+    contrast:
+      Scalar: 1.6
+    # The exponent that shapes how the curve bends its highlights down.
+    shoulder:
+      Scalar: 0.977
+    # The range the display has to fit, in scene units.
+    hdr_max:
+      Scalar: 8.0
+    # Where mid grey enters the curve, in scene units.
+    mid_grey_in:
+      Scalar: 0.18
+    # The display value mid grey is mapped to.
+    mid_grey_out:
+      Scalar: 0.267
+  rendering_order: 255

@@ -100,7 +100,7 @@ pub const DIRECTIONAL_LIGHT_TYPE: &str = "pill_rendering::DirectionalLightCompon
 /// [`editor_icons::IconRegistry`] gives the viewport mark to the first badge an
 /// entity carries, so the order here is the badge priority: the camera first,
 /// then the light.
-pub const DECLARED_ICONS: [(&str, Icon, bool); 8] = [
+pub const DECLARED_ICONS: [(&str, Icon, bool); 9] = [
     (CAMERA_TYPE, Icon::MonitorPlay, true),
     (DIRECTIONAL_LIGHT_TYPE, Icon::Sun, true),
     (MESH_RENDERER_TYPE, Icon::Cube, false),
@@ -109,6 +109,7 @@ pub const DECLARED_ICONS: [(&str, Icon, bool); 8] = [
     ("pill_rendering::Texture", Icon::Image, false),
     ("pill_rendering::Shader", Icon::Code, false),
     ("pill_rendering::RenderPass", Icon::Faders, false),
+    ("pill_rendering::PostProcessProfile", Icon::Faders, false),
 ];
 
 // =============================================================================

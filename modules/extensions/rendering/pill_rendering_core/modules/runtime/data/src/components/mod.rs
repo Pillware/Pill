@@ -3,7 +3,8 @@
 //! # Responsibilities
 //!
 //! - Declare this renderer's own components, one per submodule: the mesh
-//!   renderer, the two lights, the sky and the fog.
+//!   renderer, the two lights, the sky, the post-processing profile and the
+//!   fog.
 //! - Re-export the scene types every renderer shares - the camera component and
 //!   the viewport rectangle from the renderer contract, the transform component
 //!   from the engine - so a game imports them all from here.
@@ -30,6 +31,7 @@ mod ambient_light;
 mod directional_light;
 mod fog;
 mod mesh_renderer;
+mod post_processing_component;
 mod sky_component;
 
 // External crates
@@ -42,6 +44,7 @@ pub use ambient_light::AmbientLightComponent;
 pub use directional_light::DirectionalLightComponent;
 pub use fog::{FogColor, FogColorSource, FogComponent};
 pub use mesh_renderer::{MeshRendererComponent, MeshRendererComponentBuilder};
+pub use post_processing_component::PostProcessingComponent;
 pub use sky_component::SkyComponent;
 
 // =============================================================================
@@ -63,6 +66,7 @@ pub fn register_components(world: &mut World) {
     directional_light::register(world);
     ambient_light::register(world);
     sky_component::register(world);
+    post_processing_component::register(world);
     fog::register(world);
 }
 
@@ -102,6 +106,10 @@ mod tests {
                 ComponentId::of::<AmbientLightComponent>(),
             ),
             ("FogComponent", ComponentId::of::<FogComponent>()),
+            (
+                "PostProcessingComponent",
+                ComponentId::of::<PostProcessingComponent>(),
+            ),
         ];
         for (name, component_id) in named_component_ids {
             let fields = world
@@ -220,6 +228,10 @@ mod tests {
             Some("pill_rendering::SkyComponent")
         );
         assert_eq!(
+            PostProcessingComponent::shared_name(),
+            Some("pill_rendering::PostProcessingComponent")
+        );
+        assert_eq!(
             FogComponent::shared_name(),
             Some("pill_rendering::FogComponent")
         );
@@ -252,9 +264,16 @@ mod tests {
         );
         assert_eq!(
             SkyComponent::former_shared_names(),
-            ["pill_master_renderer::SkyComponent"]
+            [
+                "pill_master_renderer::SkyComponent",
+                "pill_rendering::SkyboxComponent",
+                "pill_master_renderer::SkyboxComponent",
+            ],
+            "a scene saved under either old name still loads"
         );
         // Fog is new under this name: no stored scene names it anything else.
         assert!(FogComponent::former_shared_names().is_empty());
+        // The post-processing component is new too.
+        assert!(PostProcessingComponent::former_shared_names().is_empty());
     }
 }

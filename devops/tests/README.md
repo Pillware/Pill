@@ -46,17 +46,29 @@ manual ones set aside - and that is the order they run in.
 
 ## Contents
 
-- [Run only what your change needs](#run-only-what-your-change-needs)
-- [The suites themselves](#the-suites-themselves)
-- [Where they run in CI](#where-they-run-in-ci)
-- [How an end-to-end suite works](#how-an-end-to-end-suite-works)
-- [Files the suites edit](#files-the-suites-edit)
-- [Suite reference](#suite-reference)
-- [Writing a new end-to-end suite](#writing-a-new-end-to-end-suite)
-- [Gate matrix](#gate-matrix)
-- [Generated C# mirrors](#generated-c-mirrors)
-- [Known quirks](#known-quirks)
-- [Performance measurement](#performance-measurement)
+- [devops/tests](#devopstests)
+  - [Summary](#summary)
+  - [Contents](#contents)
+  - [Running](#running)
+    - [Run only what your change needs](#run-only-what-your-change-needs)
+    - [The suites themselves](#the-suites-themselves)
+    - [Where they run in CI](#where-they-run-in-ci)
+  - [How an end-to-end suite works](#how-an-end-to-end-suite-works)
+    - [The host's log is the contract](#the-hosts-log-is-the-contract)
+  - [Files the suites edit](#files-the-suites-edit)
+    - [Edits and restores](#edits-and-restores)
+    - [Rules while a suite is running](#rules-while-a-suite-is-running)
+  - [Suite reference](#suite-reference)
+    - [Catalogue](#catalogue)
+    - [Static checks (no host)](#static-checks-no-host)
+    - [End-to-end suites (start a host, edit files)](#end-to-end-suites-start-a-host-edit-files)
+    - [Build and smoke checks](#build-and-smoke-checks)
+    - [Manual scripts (not in `run_all.py`)](#manual-scripts-not-in-run_allpy)
+  - [Writing a new end-to-end suite](#writing-a-new-end-to-end-suite)
+  - [Gate matrix](#gate-matrix)
+  - [Generated C# mirrors](#generated-c-mirrors)
+  - [Known quirks](#known-quirks)
+  - [Performance measurement](#performance-measurement)
 
 ## Running
 
@@ -149,9 +161,6 @@ Common flags on the end-to-end suites:
   The binary is never taken on trust: the suite checks it was built from the
   same posture (`HostPosture`) and from sources no newer than it, and refuses
   to run otherwise.
-
-When an agent runs a suite, it goes through `.agents/site/agent_run.py`
-(see `AGENTS.md`), which records the output under `.construction_site/runs/`.
 
 ### Where they run in CI
 

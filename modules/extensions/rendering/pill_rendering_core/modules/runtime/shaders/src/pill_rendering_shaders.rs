@@ -80,6 +80,11 @@ const REQUIRED_RESOURCE_FILES: &[&str] = &[
     "materials/pill.unlit.material",
     "materials/pill.lambert.material",
     "materials/pill.toon.material",
+    "materials/pill.pbr.material.bloom.prefilter",
+    "materials/pill.pbr.material.bloom.composite",
+    "materials/pill.pbr.material.tonemap",
+    "materials/pill.pbr.material.lens",
+    "profiles/pill.pbr.post_profile.default",
 ];
 
 /// The extension of this crate's build products, hidden from the editor's tree

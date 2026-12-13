@@ -270,6 +270,30 @@ pub struct SkyView {
 }
 
 // =============================================================================
+// PostProcessMaterial
+// =============================================================================
+
+/// One material the scene supplies for a post-processing pass, matched to the
+/// pass by the shader both name.
+///
+/// The material is here rather than in the pass because it is the scene's, not
+/// the chain's: a scene swaps its whole look by naming another profile, and the
+/// chain it runs stays the same. A renderer binds the material's parameter group
+/// in place of the pass's own; the pass keeps the textures its earlier passes
+/// wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostProcessMaterial {
+    /// The shader the material draws through, which is also the shader of the
+    /// pass it matches.
+    pub shader: AssetKey,
+    /// The material asset the scene's profile lists.
+    pub material: AssetKey,
+    /// The material's own name, carried so the chain log can say which material
+    /// a pass drew with.
+    pub name: String,
+}
+
+// =============================================================================
 // FogView
 // =============================================================================
 
@@ -539,6 +563,14 @@ pub struct RenderFrame {
     /// the one it declared cannot be drawn through this chain - and then the
     /// sky pass plans nothing and the shaders keep the flat ambient term.
     pub sky: Option<SkyView>,
+    /// The post-processing materials the scene supplies, each matched to a pass
+    /// by the shader both name.
+    ///
+    /// A renderer that runs a fullscreen pass whose shader is one of these draws
+    /// the pass with the material's values. A pass with no material here draws
+    /// with its own, and an empty list leaves every pass as the chain declares
+    /// it.
+    pub post_processing: Vec<PostProcessMaterial>,
     /// The fog the scene draws, with its colour already chosen. A density of
     /// zero draws none and leaves every lit surface unchanged.
     pub fog: FogView,
@@ -573,6 +605,7 @@ impl Default for RenderFrame {
             sequence: 0,
             lights: crate::lights::LightBlock::new(),
             sky: None,
+            post_processing: Vec::new(),
             fog: FogView::default(),
             background: DEFAULT_BACKGROUND,
             ui: pill_ui_frame::UiFrame::default(),

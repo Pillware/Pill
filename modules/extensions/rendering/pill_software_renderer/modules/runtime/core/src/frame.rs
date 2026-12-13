@@ -204,6 +204,9 @@ pub fn rendering_system(
             // GPU renderer's, and a processor renderer that never draws one
             // contributes none.
             sky: None,
+            // The software renderer runs no post-processing pass either, so it
+            // has no profile to apply.
+            post_processing: None,
             fog,
             background,
         },

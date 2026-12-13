@@ -12,8 +12,10 @@
 
 struct MaterialParams
 {
-    // x = cut-off, y = knee. z and w are unused.
+    // x = cut-off: brightness a pixel has to exceed before it blooms.
     float4 threshold;
+    // x = knee: how softly the bloom ramps in above the cut-off.
+    float4 knee;
 };
 
 [[vk::binding(0, 2)]]
@@ -73,7 +75,7 @@ PixelOutput fs_main(PixelInput input)
     // a bright surface fades into the bloom instead of switching it on.
     float brightness = max(max(colour.r, colour.g), colour.b);
     float contribution = max(brightness - material.threshold.x, 0.0);
-    contribution /= max(contribution + material.threshold.y, 1e-5);
+    contribution /= max(contribution + material.knee.x, 1e-5);
 
     result.output = float4(colour * contribution, 1.0);
     return result;

@@ -4,8 +4,8 @@ guid: 2855ec78709cbdb01cd7bbdc3685687b
 settings:
   vertex: shaders/post_processing/fullscreen_vertex.wgsl
   parameters:
-  - name: bloom
-    type: Color
+  - name: strength
+    type: Scalar
   textures:
   - name: hdr
     type: Color

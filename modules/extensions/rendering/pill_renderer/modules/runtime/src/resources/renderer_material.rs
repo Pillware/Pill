@@ -27,12 +27,13 @@
 use std::collections::BTreeMap;
 
 // External crates
+use indexmap::IndexMap;
 use pill_core::debug;
 use pill_core::telemetry::telemetry_target;
 
 // Current crate
 use crate::{
-    assets::MaterialParameter,
+    assets::{MaterialParameter, ShaderParameterSlot},
     error::{RendererError, Result},
     resources::{
         shader_bindings, RendererResourceStorage, RendererShaderHandle, RendererTextureHandle,
@@ -85,6 +86,19 @@ pub struct RendererMaterial {
     pub metallic: f32,
     /// The material's roughness, from `pbr_roughness`.
     pub roughness: f32,
+    /// The uniform buffer behind [`Self::parameters_bind_group`], when the
+    /// shader declares parameter slots.
+    ///
+    /// The bind group keeps the buffer alive but gives no way to write it, so
+    /// it is kept here too: a change to the values alone rewrites these bytes
+    /// instead of building a new buffer and a new group.
+    parameters_buffer: Option<wgpu::Buffer>,
+    /// The textures the groups were built from, by slot name.
+    ///
+    /// Kept so the sync can tell a change of values from a change of bindings:
+    /// both handles and textures equal means the material only needs its
+    /// buffer rewritten.
+    bound_textures: Vec<(String, RendererTextureHandle)>,
 }
 
 impl RendererMaterial {
@@ -123,7 +137,11 @@ impl RendererMaterial {
 
         // A material has no texture source beyond the store, so the resolver
         // passed to the shared builder always answers `None`.
-        let (parameters_bind_group, textures_bind_group) = shader_bindings::shader_bind_groups(
+        let shader_bindings::ShaderBindGroups {
+            parameters: parameters_bind_group,
+            textures: textures_bind_group,
+            parameters_buffer,
+        } = shader_bindings::shader_bind_groups(
             device,
             queue,
             rendering_resource_storage,
@@ -142,6 +160,8 @@ impl RendererMaterial {
             base_color: pbr_color(parameters, "pbr_base", [1.0, 1.0, 1.0, 1.0]),
             metallic: pbr_scalar(parameters, "pbr_metallic", 0.0),
             roughness: pbr_scalar(parameters, "pbr_roughness", 1.0),
+            parameters_buffer,
+            bound_textures: textures.to_vec(),
         };
 
         // One line per material built, visible only when the `engine::rendering`
@@ -166,6 +186,38 @@ impl RendererMaterial {
         );
 
         Ok(renderer_material)
+    }
+
+    /// Rewrites the values the shader reads, without touching the bind groups.
+    ///
+    /// Use this when only the asset's parameter values changed: the shader and
+    /// the textures are the ones the groups were built for, so the same buffer
+    /// carries the new numbers and every draw that binds the material sees them
+    /// from the next submission. The three values the ray tracing path reads
+    /// without the bind groups are refreshed here too, so appearance and
+    /// tracing cannot disagree.
+    pub fn update_parameters(
+        &mut self,
+        queue: &wgpu::Queue,
+        parameter_slots: &IndexMap<String, ShaderParameterSlot>,
+        parameters: &BTreeMap<String, MaterialParameter>,
+    ) {
+        if let Some(parameters_buffer) = self.parameters_buffer.as_ref() {
+            shader_bindings::write_parameters(
+                queue,
+                parameters_buffer,
+                parameter_slots,
+                parameters,
+            );
+        }
+        self.base_color = pbr_color(parameters, "pbr_base", [1.0, 1.0, 1.0, 1.0]);
+        self.metallic = pbr_scalar(parameters, "pbr_metallic", 0.0);
+        self.roughness = pbr_scalar(parameters, "pbr_roughness", 1.0);
+    }
+
+    /// The textures the bind groups were built from, by slot name.
+    pub fn bound_textures(&self) -> &[(String, RendererTextureHandle)] {
+        &self.bound_textures
     }
 }
 

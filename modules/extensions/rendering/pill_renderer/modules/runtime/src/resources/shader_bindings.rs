@@ -113,6 +113,22 @@ pub(crate) fn write_parameters(
     }
 }
 
+/// The bind groups one material or pass reads, and the buffer a value-only
+/// update can rewrite.
+///
+/// The buffer is here beside the group because the group keeps it alive but
+/// gives no way to write it. A caller that expects its values to change keeps
+/// the buffer too, so an edit rewrites the same bytes instead of building a new
+/// buffer and a new group.
+pub(crate) struct ShaderBindGroups {
+    /// The values group, `None` when the shader declares no parameter slots.
+    pub(crate) parameters: Option<wgpu::BindGroup>,
+    /// The textures group, `None` when the shader declares no texture slots.
+    pub(crate) textures: Option<wgpu::BindGroup>,
+    /// The uniform buffer behind [`Self::parameters`], when there is one.
+    pub(crate) parameters_buffer: Option<wgpu::Buffer>,
+}
+
 /// Builds the parameters and textures bind groups a shader reads, for one
 /// material or pass.
 ///
@@ -149,8 +165,9 @@ pub(crate) fn shader_bind_groups<'views>(
         &ShaderTextureSlot,
     )
         -> Result<Option<(&'views wgpu::TextureView, &'views wgpu::Sampler)>>,
-) -> Result<(Option<wgpu::BindGroup>, Option<wgpu::BindGroup>)> {
+) -> Result<ShaderBindGroups> {
     // Step 1: The parameters group, when the shader declares parameter slots.
+    let mut parameters_buffer = None;
     let parameters_bind_group = if shader.parameter_slots.is_empty() {
         None
     } else {
@@ -184,6 +201,7 @@ pub(crate) fn shader_bind_groups<'views>(
             })
         })
         .map_err(|detail| RendererError::Other { detail })?;
+        parameters_buffer = Some(parameters_uniform_buffer);
         Some(created_parameters_bind_group)
     };
 
@@ -259,5 +277,9 @@ pub(crate) fn shader_bind_groups<'views>(
         Some(created_textures_bind_group)
     };
 
-    Ok((parameters_bind_group, textures_bind_group))
+    Ok(ShaderBindGroups {
+        parameters: parameters_bind_group,
+        textures: textures_bind_group,
+        parameters_buffer,
+    })
 }

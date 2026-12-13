@@ -5,7 +5,9 @@ settings:
   vertex: shaders/post_processing/fullscreen_vertex.wgsl
   parameters:
   - name: threshold
-    type: Color
+    type: Scalar
+  - name: knee
+    type: Scalar
   textures:
   - name: hdr
     type: Color

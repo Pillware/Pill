@@ -12,8 +12,8 @@
 
 struct MaterialParams
 {
-    // x = strength. y, z and w are unused.
-    float4 bloom;
+    // x = how much of the bloom is added back over the lit image.
+    float4 strength;
 };
 
 [[vk::binding(0, 2)]]
@@ -49,6 +49,6 @@ PixelOutput fs_main(PixelInput input)
     float3 hdr = hdr_texture.Sample(hdr_sampler, input.texture_coords).rgb;
     float3 bloom = bloom_texture.Sample(bloom_sampler, input.texture_coords).rgb;
 
-    result.output = float4(hdr + bloom * material.bloom.x, 1.0);
+    result.output = float4(hdr + bloom * material.strength.x, 1.0);
     return result;
 }

@@ -368,9 +368,7 @@ pub struct SystemOptions {
     ///
     /// The engine keeps its systems sorted by `(phase, order)` across every
     /// artifact, so this number orders a system against every other one in its
-    /// phase, not only against its own artifact's. Equal values keep
-    /// registration order. `AGENTS.md` documents the number range each area
-    /// uses.
+    /// phase, not only against its own artifact's.
     pub order: i32,
     /// The phase of the frame the system runs in. Defaults to
     /// [`RunPhase::Project`].

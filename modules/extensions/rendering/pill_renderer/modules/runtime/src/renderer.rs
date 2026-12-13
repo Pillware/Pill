@@ -64,7 +64,10 @@ use crate::{
     profiler::GpuProfiler,
     render_queue::QueuedDraw,
     rendering_resources_manager::RenderingResourcesManager,
-    resources::{RendererCamera, RendererCameraHandle, RendererResourceStorage, RendererTexture},
+    resources::{
+        RendererCamera, RendererCameraHandle, RendererMaterialHandle, RendererResourceStorage,
+        RendererTexture,
+    },
     surface::Surface,
     ui::UiRenderer,
     Instance,
@@ -623,6 +626,21 @@ impl PillRenderer for Renderer {
             self.rendering_resources_manager
                 .material_of_key(sky.material.0)
         });
+        // The scene's post-processing materials, resolved to the objects the
+        // store built, each beside the shader that names the pass it draws. A
+        // material that never built is left out, and its pass then draws with
+        // its own values. Resolved once per frame for the same reason the sky
+        // is: a scene can swap its profile between any two frames.
+        let frame_post_materials: Vec<(pill_renderer_api::AssetKey, RendererMaterialHandle)> =
+            frame
+                .post_processing
+                .iter()
+                .filter_map(|post| {
+                    self.rendering_resources_manager
+                        .material_of_key(post.material.0)
+                        .map(|handle| (post.shader, handle))
+                })
+                .collect();
 
         // Step 4: Plan the primary surface's chain.
         //
@@ -660,9 +678,12 @@ impl PillRenderer for Renderer {
                 &frame.passes,
                 &render_queue,
                 self.rendering_resources_manager.shader_handles(),
+                &frame_post_materials,
                 frame_sky_material,
             );
-            primary_target.chain.log(&chain_plan);
+            primary_target
+                .chain
+                .log(&chain_plan, &self.state.renderer_resource_storage);
             chain_plan
         };
         self.metrics.passes_with_draws = primary_plan
@@ -704,6 +725,7 @@ impl PillRenderer for Renderer {
                     &frame.passes,
                     &render_queue,
                     self.rendering_resources_manager.shader_handles(),
+                    &frame_post_materials,
                     frame_sky_material,
                 );
                 extra_plan.as_slice()
@@ -733,6 +755,7 @@ impl PillRenderer for Renderer {
                     &appended_passes,
                     &render_queue,
                     self.rendering_resources_manager.shader_handles(),
+                    &[],
                     None,
                 )
             };
@@ -2090,7 +2113,7 @@ impl SharedGpuState {
             label,
             pass_index,
             tests_depth,
-            sky_material,
+            material,
             ..
         } = entry
         else {
@@ -2164,17 +2187,24 @@ impl SharedGpuState {
                 &[],
             );
         }
-        // Groups 2 and 3 hold a pass's own values, or - for a sky pass - the
-        // scene's sky material, which the chain's pass does not carry. The
-        // frame resolved that material and the plan handed it over, so a sky
-        // pass binds the object the store built, exactly as a mesh's draw binds
-        // its material.
-        let sky =
-            sky_material.and_then(|handle| self.renderer_resource_storage.materials.get(handle));
-        let (parameters_bind_group, textures_bind_group) = match sky {
-            Some(material) => (
+        // Groups 2 and 3 hold a pass's own values, or the scene's material: a
+        // sky's material supplies the panorama it draws, so it takes both
+        // groups, while a post-processing material takes only the parameter
+        // group and leaves the pass reading the pictures earlier passes wrote.
+        let bound_material = material.and_then(|binding| {
+            self.renderer_resource_storage
+                .materials
+                .get(binding.handle)
+                .map(|material| (material, binding.owns_textures))
+        });
+        let (parameters_bind_group, textures_bind_group) = match bound_material {
+            Some((material, owns_textures)) => (
                 material.parameters_bind_group.as_ref(),
-                material.textures_bind_group.as_ref(),
+                if owns_textures {
+                    material.textures_bind_group.as_ref()
+                } else {
+                    pass.textures_bind_group.as_ref()
+                },
             ),
             None => (
                 pass.parameters_bind_group.as_ref(),

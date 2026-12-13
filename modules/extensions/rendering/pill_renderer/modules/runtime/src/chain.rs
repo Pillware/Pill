@@ -36,6 +36,7 @@ use std::{
 use pill_core::telemetry::telemetry_target;
 use pill_core::{debug, info, warn};
 use pill_engine::AssetManager;
+use pill_renderer_api::AssetKey;
 
 // Current crate
 use crate::{
@@ -45,8 +46,8 @@ use crate::{
     renderer::{SharedGpuState, OFFSCREEN_FORMAT},
     rendering_resources_manager::GpuObjectColumn,
     resources::{
-        RendererMaterialHandle, RendererPass, RendererShaderHandle, RendererTexture,
-        RendererTextureHandle,
+        RendererMaterialHandle, RendererPass, RendererResourceStorage, RendererShaderHandle,
+        RendererTexture, RendererTextureHandle,
     },
 };
 
@@ -106,6 +107,30 @@ pub(crate) struct DrawRange {
 }
 
 // =============================================================================
+// Pass Material
+// =============================================================================
+
+/// The material a fullscreen pass draws with, and which of the pass's groups
+/// the material supplies.
+///
+/// One binding for both kinds of fullscreen pass: a sky pass takes its material
+/// from the scene's sky, and a post-processing pass takes its own from the
+/// profile the scene names. What differs is only which groups the material
+/// owns.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PassMaterial {
+    /// The GPU object the store built for the material.
+    pub(crate) handle: RendererMaterialHandle,
+    /// Whether the material also supplies the texture group.
+    ///
+    /// A sky's material does: its textures are the panorama the sky draws. A
+    /// post-processing material does not: the pass's texture group is what
+    /// earlier passes wrote, and the material could only put its own stand-ins
+    /// there.
+    pub(crate) owns_textures: bool,
+}
+
+// =============================================================================
 // Pass Plan
 // =============================================================================
 
@@ -147,12 +172,12 @@ pub(crate) enum PassPlan<'a> {
         /// is, so it shows only where no mesh drew; a post-processing step is
         /// not.
         tests_depth: bool,
-        /// The scene's sky material, which a sky pass binds in place of its
-        /// own values: the chain's pass names the shader, and the material
-        /// supplies the panorama and the parameters the shader reads.
+        /// The scene's material this pass draws with, if any.
         ///
-        /// `None` for a post-processing pass, which carries its own.
-        sky_material: Option<RendererMaterialHandle>,
+        /// A sky pass takes the scene's sky; a post-processing pass takes the
+        /// material whose shader equals its own. `None` leaves the pass drawing
+        /// with its own values.
+        material: Option<PassMaterial>,
     },
 }
 
@@ -175,6 +200,14 @@ impl PassPlan<'_> {
     pub(crate) fn clears(&self) -> bool {
         match self {
             PassPlan::Geometry { clear, .. } | PassPlan::Fullscreen { clear, .. } => *clear,
+        }
+    }
+
+    /// The scene's material this pass draws with, when it draws with one.
+    pub(crate) fn material(&self) -> Option<PassMaterial> {
+        match self {
+            PassPlan::Geometry { .. } => None,
+            PassPlan::Fullscreen { material, .. } => *material,
         }
     }
 
@@ -408,6 +441,11 @@ impl GpuChain {
     /// claimed. A fullscreen pass draws nothing but its triangle, and reads
     /// what earlier passes left in the targets it names.
     ///
+    /// `materials` lists the scene's post-processing materials, each already
+    /// resolved to the object the store built, beside the shader that names the
+    /// pass it draws. A fullscreen pass that is not the sky takes the material
+    /// whose shader equals its own, so nothing else has to agree.
+    ///
     /// `sky_material` is the scene's sky as the frame carries it, already
     /// resolved to the object the store built. A sky pass draws only when
     /// there is one, and then binds it; with none, the pass plans nothing and
@@ -419,6 +457,7 @@ impl GpuChain {
         chain: &'a [ResolvedPass],
         render_queue: &'a [QueuedDraw],
         shader_handles: &GpuObjectColumn<RendererShaderHandle>,
+        materials: &[(AssetKey, RendererMaterialHandle)],
         sky_material: Option<RendererMaterialHandle>,
     ) -> Vec<PassPlan<'a>> {
         let mut plan = Vec::with_capacity(chain.len());
@@ -564,9 +603,25 @@ impl GpuChain {
                         outputs,
                         clear: plan.is_empty(),
                         tests_depth: is_sky,
-                        // A post-processing pass carries its own values; a sky
-                        // pass binds the scene's material instead.
-                        sky_material: if is_sky { sky_material } else { None },
+                        // A sky pass draws the scene's sky material; any other
+                        // fullscreen pass takes the material whose shader it
+                        // runs, and that material supplies the values only.
+                        material: if is_sky {
+                            sky_material.map(|handle| PassMaterial {
+                                handle,
+                                owns_textures: true,
+                            })
+                        } else {
+                            pass.shader.and_then(|shader| {
+                                materials
+                                    .iter()
+                                    .find(|(material_shader, _)| *material_shader == shader)
+                                    .map(|(_, handle)| PassMaterial {
+                                        handle: *handle,
+                                        owns_textures: false,
+                                    })
+                            })
+                        },
                     });
                 }
             }
@@ -625,11 +680,12 @@ impl GpuChain {
 
     /// Write the chain to the log, once per change.
     ///
-    /// Each pass is named with the number of draws it was handed. That number
-    /// shows whether the chain runs the passes the game asked for, or quietly
-    /// falls back to the built-in pass. A line per frame would hide everything
-    /// else, and an unchanged chain is the normal case.
-    pub(crate) fn log(&mut self, plan: &[PassPlan]) {
+    /// Each pass is named with the number of draws it was handed, and the
+    /// material it draws with when it draws with one. That number shows whether
+    /// the chain runs the passes the game asked for, or quietly falls back to
+    /// the built-in pass. A line per frame would hide everything else, and an
+    /// unchanged chain is the normal case.
+    pub(crate) fn log(&mut self, plan: &[PassPlan], storage: &RendererResourceStorage) {
         let mut chain_signature = String::new();
         for pass_plan in plan {
             if !chain_signature.is_empty() {
@@ -639,6 +695,13 @@ impl GpuChain {
             chain_signature.push('(');
             chain_signature.push_str(&pass_plan.draw_count().to_string());
             chain_signature.push(')');
+            if let Some(material) = pass_plan
+                .material()
+                .and_then(|binding| storage.materials.get(binding.handle))
+            {
+                chain_signature.push('/');
+                chain_signature.push_str(&material.name);
+            }
         }
         if self.logged_chain_signature.as_deref() == Some(chain_signature.as_str()) {
             return;
@@ -985,6 +1048,54 @@ mod tests {
         }
     }
 
+    /// A fullscreen plan carries the material it draws with, and the binding
+    /// says whether the material also supplies the textures: a sky's material
+    /// does, a post-processing material only supplies the parameters. A
+    /// geometry plan never carries one.
+    #[test]
+    fn a_fullscreen_plan_carries_the_material_it_draws_with() {
+        let handle = RendererMaterialHandle::new(0, std::num::NonZeroU32::new(1).unwrap());
+        let mut fullscreen = PassPlan::Fullscreen {
+            label: "post",
+            pass_index: 0,
+            outputs: vec![PassOutput::Surface],
+            clear: true,
+            tests_depth: false,
+            material: Some(PassMaterial {
+                handle,
+                owns_textures: false,
+            }),
+        };
+
+        let binding = fullscreen
+            .material()
+            .expect("the plan carries its material");
+        assert_eq!(binding.handle, handle);
+        assert!(
+            !binding.owns_textures,
+            "a post-processing material leaves the pass's textures alone"
+        );
+
+        fullscreen.keep_existing_contents();
+        assert!(
+            fullscreen.material().is_some(),
+            "an appended pass keeps the material it was planned with"
+        );
+
+        let geometry = PassPlan::Geometry {
+            label: "opaque",
+            render_queue: &[],
+            ranges: Vec::new(),
+            outputs: vec![PassOutput::Surface],
+            clear: true,
+            pass_index: None,
+        };
+        assert!(
+            geometry.material().is_none(),
+            "a geometry pass draws with each instance's material"
+        );
+    }
+
     /// A pass that names a shader takes the runs no pass in the chain claims,
     /// and draws them through their own materials rather than its pipeline.
     ///
@@ -1000,7 +1111,7 @@ mod tests {
         let mut gpu_chain = GpuChain::new();
         gpu_chain.passes.push(PassSlot::Unshaded);
 
-        let plan = gpu_chain.plan(&chain, &queue, &no_shaders(), None);
+        let plan = gpu_chain.plan(&chain, &queue, &no_shaders(), &[], None);
 
         assert_eq!(plan.len(), 1);
         match &plan[0] {
@@ -1027,7 +1138,7 @@ mod tests {
         let mut gpu_chain = GpuChain::new();
         gpu_chain.passes.push(PassSlot::Unshaded);
 
-        let plan = gpu_chain.plan(&chain, &queue, &no_shaders(), None);
+        let plan = gpu_chain.plan(&chain, &queue, &no_shaders(), &[], None);
 
         match &plan[0] {
             PassPlan::Geometry { ranges, .. } => assert!(ranges.is_empty()),
@@ -1096,7 +1207,7 @@ mod tests {
         let chain = vec![pass(PassKind::Geometry, PassTarget::Surface)];
         let mut gpu_chain = GpuChain::new();
 
-        let plan = gpu_chain.plan(&chain, &[], &no_shaders(), None);
+        let plan = gpu_chain.plan(&chain, &[], &no_shaders(), &[], None);
 
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].label(), "frame.clear");
@@ -1123,7 +1234,7 @@ mod tests {
         let mut gpu_chain = GpuChain::new();
         gpu_chain.passes.push(PassSlot::Unshaded);
 
-        let plan = gpu_chain.plan(&chain, &queue, &no_shaders(), None);
+        let plan = gpu_chain.plan(&chain, &queue, &no_shaders(), &[], None);
 
         assert_eq!(plan.len(), 1);
         match &plan[0] {
@@ -1322,7 +1433,7 @@ mod tests {
             let mut gpu_chain = GpuChain::new();
             gpu_chain.passes.push(slot);
             let chain = [sky.clone()];
-            let plan = gpu_chain.plan(&chain, &[], &no_shaders(), None);
+            let plan = gpu_chain.plan(&chain, &[], &no_shaders(), &[], None);
             assert!(
                 matches!(
                     plan.as_slice(),
@@ -1345,7 +1456,7 @@ mod tests {
         let chain = [post];
         let mut gpu_chain = GpuChain::new();
         gpu_chain.passes.push(PassSlot::Unshaded);
-        let plan = gpu_chain.plan(&chain, &[], &no_shaders(), Some(sky_material));
+        let plan = gpu_chain.plan(&chain, &[], &no_shaders(), &[], Some(sky_material));
         assert_eq!(plan.len(), 1);
         assert!(
             gpu_chain.skipped_pass_names.contains("p"),

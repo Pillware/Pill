@@ -232,12 +232,12 @@ pub fn install(
     )?;
 
     // The other half of the frame reads the target this one just wrote.
-    let post_processing_pass_handles = post_processing::install(assets)?;
+    let installed_post_processing = post_processing::install(assets)?;
 
     let mut pipeline = RenderingPipeline::new()
         .with_pass(opaque_pass_handle)
         .with_pass(sky_pass_handle);
-    for post_processing_pass_handle in post_processing_pass_handles {
+    for post_processing_pass_handle in installed_post_processing.passes {
         pipeline.add_pass(post_processing_pass_handle);
     }
     let pipeline_handle = assets.add_named(PIPELINE_NAME, pipeline)?;

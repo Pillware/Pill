@@ -2491,8 +2491,7 @@ pub fn pill_hot(attribute: TokenStream, item: TokenStream) -> TokenStream {
 /// - `order = <integer>` - the sort key within the phase. The engine orders
 ///   every system of a phase by this value across every artifact, and equal
 ///   values keep registration order, so this is how a declaration states that
-///   one system must precede another. `AGENTS.md` documents the range each
-///   area uses.
+///   one system must precede another.
 /// - `run_phase = "pre_project" | "project" | "post_project"` - which phase of
 ///   the frame the system runs in: before the first command flush, after it
 ///   (the game's own frame work, the default), or after the second flush.

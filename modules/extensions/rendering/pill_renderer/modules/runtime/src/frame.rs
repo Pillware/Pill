@@ -31,14 +31,14 @@ use pill_engine::{system, AssetManager, Entity, Handle, Query, Res, ResMut, Syst
 pub use pill_renderer_api::frame::{
     CullMode, PassKind, PassTarget, RenderFrame, RenderInstance, ResolvedPass,
 };
-use pill_rendering::{Material, MaterialParameter, Texture};
+use pill_rendering::{Material, MaterialParameter, PostProcessProfile, Texture};
 use pill_rendering_shaders::pipelines::sky;
 
 // Current crate
 use crate::{
     components::{
         AmbientLightComponent, CameraComponent, DirectionalLightComponent, FogColor, FogComponent,
-        MeshRendererComponent, SkyComponent, TransformComponent,
+        MeshRendererComponent, PostProcessingComponent, SkyComponent, TransformComponent,
     },
     resources::RenderingManager,
 };
@@ -66,6 +66,10 @@ static REPORTED_SKY_DECISION: std::sync::Mutex<Option<SkyDecision>> = std::sync:
 /// Whether this image has already said that a scene declares more than one sky.
 static SEVERAL_SKIES_REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Whether this image has already said that a scene declares more than one
+/// post-processing profile.
+static SEVERAL_POST_PROCESSING_REPORTED: AtomicBool = AtomicBool::new(false);
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -92,6 +96,23 @@ enum SkyDecision {
     MaterialUnusable,
     /// The material binds no panorama the store holds.
     NoPanorama,
+}
+
+/// Returns the post-processing profile the scene declares, and how many
+/// components declared one.
+///
+/// The profile on the lowest entity id wins, so which look a scene draws does
+/// not depend on storage order. The count lets the caller report a scene that
+/// declares more than one.
+fn declared_profile(
+    components: impl Iterator<Item = (u64, PostProcessingComponent)>,
+) -> (Option<Handle<PostProcessProfile>>, usize) {
+    let mut declared: Vec<(u64, Handle<PostProcessProfile>)> = components
+        .map(|(entity_id, post_processing)| (entity_id, post_processing.profile))
+        .collect();
+    declared.sort_unstable_by_key(|(entity_id, _)| *entity_id);
+    let count = declared.len();
+    (declared.first().map(|(_, profile)| *profile), count)
 }
 
 /// Decides what the frame does with the sky the scene declares.
@@ -403,7 +424,8 @@ fn resolve_fog(
     }
 }
 
-/// The world's lights, its sky and its fog, which the frame is built from.
+/// The world's lights, its sky, its post-processing profile and its fog, which
+/// the frame is built from.
 ///
 /// They share one parameter for the reason [`RenderingSystemExtraResources`] gives: a system
 /// function can take at most seven parameters, and this system already has six
@@ -420,6 +442,7 @@ type SceneEnvironment<'w> = (
     Query<'w, &'w AmbientLightComponent>,
     Query<'w, (Entity, &'w SkyComponent)>,
     Query<'w, &'w FogComponent>,
+    Query<'w, (Entity, &'w PostProcessingComponent)>,
 );
 
 /// Fills the frame from the current world, once per update.
@@ -547,6 +570,24 @@ pub fn rendering_system(
     let declared_sky_material = declared_sky_materials
         .first()
         .map(|(_, sky_material)| *sky_material);
+    // One post-processing profile per frame: a scene that declares several uses
+    // the one on the lowest entity id, and the others are named once. The
+    // profile itself is resolved against the chain in `update_frame`, which is
+    // where the passes are known.
+    let (declared_profile, declared_profile_count) = declared_profile(
+        lights
+            .4
+            .iter_mut()
+            .map(|(entity, post_processing)| (entity.id(), *post_processing)),
+    );
+    if declared_profile_count > 1 && !SEVERAL_POST_PROCESSING_REPORTED.swap(true, Ordering::Relaxed)
+    {
+        warn!(
+            target: telemetry_target::RENDERING,
+            profiles = declared_profile_count,
+            "the scene declares more than one post-processing profile; the entity with the lowest id is used"
+        );
+    }
     // The chain's sky pass and the scene's material have to agree, and only the
     // frame holds both: the pass says which shader the chain is willing to draw,
     // the material names its own. A sky the chain cannot draw is skipped here,
@@ -620,6 +661,7 @@ pub fn rendering_system(
             // scene that swaps or edits its sky rebuilds no chain.
             fog,
             background,
+            post_processing: declared_profile,
         },
         cameras
             .iter_mut()
@@ -1108,5 +1150,33 @@ mod tests {
             SkyDecision::MaterialUnusable,
             "a handle the store does not hold is not a sky material"
         );
+    }
+
+    /// One profile per scene: the component on the lowest entity id supplies
+    /// it, whatever order the query yielded the components in, and the count
+    /// is what the system reports several times with.
+    #[test]
+    fn the_profile_on_the_lowest_entity_id_is_the_one_used() {
+        let higher_id_profile = Handle::<PostProcessProfile>::from_raw(3, 1);
+        let lower_id_profile = Handle::<PostProcessProfile>::from_raw(1, 1);
+        let component = |profile| PostProcessingComponent { profile };
+
+        let (profile, count) = declared_profile(
+            [
+                (42, component(higher_id_profile)),
+                (7, component(lower_id_profile)),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(count, 2, "both components declared a profile");
+        assert_eq!(
+            profile,
+            Some(lower_id_profile),
+            "the entity with the lowest id wins"
+        );
+
+        let (none, count) = declared_profile(std::iter::empty());
+        assert_eq!(none, None, "a scene with no component declares no profile");
+        assert_eq!(count, 0);
     }
 }

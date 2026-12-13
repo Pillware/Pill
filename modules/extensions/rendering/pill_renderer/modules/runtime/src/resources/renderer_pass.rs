@@ -46,8 +46,10 @@ use crate::{
     error::{try_run_gpu_work_capturing_errors, ErrorContext, RendererError, Result},
     frame::{CullMode, PassKind, ResolvedPass},
     resources::{
-        check_slot_shape, shader_bindings::shader_bind_groups, RendererMesh,
-        RendererResourceStorage, RendererShader, RendererTexture, RendererTextureHandle, Vertex,
+        check_slot_shape,
+        shader_bindings::{shader_bind_groups, ShaderBindGroups},
+        RendererMesh, RendererResourceStorage, RendererShader, RendererTexture,
+        RendererTextureHandle, Vertex,
     },
     Instance,
 };
@@ -271,7 +273,11 @@ impl RendererPass {
         // produces means the chain cannot draw. Failing here names the pass and
         // the missing target, instead of binding the default texture and
         // quietly showing a flat frame.
-        let (parameters_bind_group, textures_bind_group) = shader_bind_groups(
+        let ShaderBindGroups {
+            parameters: parameters_bind_group,
+            textures: textures_bind_group,
+            ..
+        } = shader_bind_groups(
             device,
             queue,
             rendering_resource_storage,

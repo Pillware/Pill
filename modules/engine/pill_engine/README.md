@@ -245,8 +245,7 @@ person presses Play; while editing, only the systems declared
 `Engine::enter_play()` copies the world - entity storage, component rows and the
 game-state resources - into a held slot, and `Engine::exit_play()` puts it back,
 bumps `World::restore_epoch()` and drops everything the game did. A resource
-says which side of that it is on with `Resource::play_state()`, and `AGENTS.md`
-("Play mode") documents the three classes.
+says which side of that it is on with `Resource::play_state()`.
 
 ## Running
 

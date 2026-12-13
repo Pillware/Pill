@@ -3,8 +3,9 @@
 //! # Responsibilities
 //!
 //! - Own the asset types a project draws from - [`Mesh`], [`Texture`],
-//!   [`Shader`], [`Material`], [`RenderPass`], [`RenderingPipeline`] - and
-//!   re-export them flat, so a game names them without their submodule.
+//!   [`Shader`], [`Material`], [`RenderPass`], [`RenderingPipeline`],
+//!   [`PostProcessProfile`] - and re-export them flat, so a game names them
+//!   without their submodule.
 //! - Carry each type's builder and binding declarations: [`MaterialBuilder`],
 //!   [`ShaderBuilder`], the parameter and texture slot types, and
 //!   [`slots_by_name`], which keys a list of slots by the name each one
@@ -27,6 +28,7 @@
 mod image_decode;
 mod material;
 mod mesh;
+mod post_process_profile;
 mod render_pass;
 mod rendering_pipeline;
 mod shader;
@@ -47,6 +49,9 @@ pub use material::{
     MaterialDocument, MaterialTexture, DEFAULT_MATERIAL_PATH,
 };
 pub use mesh::{Mesh, MeshImportSettings, MeshVertex};
+pub use post_process_profile::{
+    PostProcessProfile, PostProcessProfileDocument, ProfileMaterial, ProfileMaterialDocument,
+};
 pub use render_pass::RenderPass;
 pub use render_pass::RenderPassDocument;
 pub use rendering_pipeline::{
@@ -95,6 +100,7 @@ mod tests {
             Material::shared_name(),
             RenderPass::shared_name(),
             RenderingPipeline::shared_name(),
+            PostProcessProfile::shared_name(),
         ];
         assert_eq!(
             shared_asset_type_names,
@@ -105,6 +111,7 @@ mod tests {
                 Some("pill_rendering::Material"),
                 Some("pill_rendering::RenderPass"),
                 Some("pill_rendering::RenderingPipeline"),
+                Some("pill_rendering::PostProcessProfile"),
             ]
         );
     }
@@ -139,6 +146,11 @@ mod tests {
         ] {
             assert_eq!(declared_former_names, [expected_former_name]);
         }
+        // A type introduced under its own name has none it was stored under.
+        assert!(
+            PostProcessProfile::former_shared_names().is_empty(),
+            "a new asset type declares no former name"
+        );
     }
 
     /// An asset type's identity is the hash of its pinned name, not the
@@ -159,6 +171,10 @@ mod tests {
             (
                 RenderingPipeline::shared_identity(),
                 RenderingPipeline::shared_name(),
+            ),
+            (
+                PostProcessProfile::shared_identity(),
+                PostProcessProfile::shared_name(),
             ),
         ] {
             let pinned_name = name.expect("every renderer asset pins a name");

@@ -10,7 +10,9 @@
 
 struct MaterialParams
 {
-    // Art-side shape, then the two constants `lottes_bc` resolves them to.
+    // The art-facing shape of the curve. The two constants the curve itself
+    // needs are derived from these in `lottes_bc`, so an artist tunes values
+    // that mean something and never a coupled pair.
     //
     // One `float4` per slot, the engine's packing: every parameter is written
     // as its own 16-byte slot, so a scalar lives at `.x` and its slot's other
@@ -19,8 +21,12 @@ struct MaterialParams
     // and the curve would read three zeros and divide by a zero denominator.
     float4 contrast;
     float4 shoulder;
-    float4 b;
-    float4 c;
+    // x = the range the display has to fit, in scene units.
+    float4 hdr_max;
+    // x = where mid grey enters the curve, in scene units.
+    float4 mid_grey_in;
+    // x = the display value mid grey is mapped to.
+    float4 mid_grey_out;
 };
 
 [[vk::binding(0, 2)]]
@@ -54,6 +60,22 @@ float lottes(float x, float contrast, float shoulder, float b, float c)
     return powered / (pow(powered, shoulder) * b + c);
 }
 
+// Solves the two constants `lottes` needs from the curve's art-facing shape:
+// the contrast, the shoulder, the range the display has to fit, and where mid
+// grey enters and leaves. See Tim Lottes' GDC 2016 talk on HDR color pipelines.
+float2 lottes_bc(float contrast, float shoulder, float hdr_max, float mid_grey_in, float mid_grey_out)
+{
+    float hdr_contrast_power = pow(hdr_max, contrast);
+    float mid_grey_contrast_power = pow(max(mid_grey_in, 1e-5), contrast);
+    float hdr_contrast_shoulder_power = pow(hdr_contrast_power, shoulder);
+    float mid_grey_contrast_shoulder_power = pow(mid_grey_contrast_power, shoulder);
+    float denominator = (hdr_contrast_shoulder_power - mid_grey_contrast_shoulder_power) * max(mid_grey_out, 1e-5);
+    float b = (-mid_grey_contrast_power + hdr_contrast_power * mid_grey_out) / denominator;
+    float c = (hdr_contrast_shoulder_power * mid_grey_contrast_power
+        - hdr_contrast_power * mid_grey_contrast_shoulder_power * mid_grey_out) / denominator;
+    return float2(b, c);
+}
+
 [shader("fragment")]
 PixelOutput fs_main(PixelInput input)
 {
@@ -63,8 +85,15 @@ PixelOutput fs_main(PixelInput input)
 
     float contrast = material.contrast.x;
     float shoulder = material.shoulder.x;
-    float b = material.b.x;
-    float c = material.c.x;
+    float2 bc = lottes_bc(
+        contrast,
+        shoulder,
+        material.hdr_max.x,
+        material.mid_grey_in.x,
+        material.mid_grey_out.x
+    );
+    float b = bc.x;
+    float c = bc.y;
 
     // Per channel, not per pixel: the three curves are independent, and a pixel
     // that misses one channel still has to keep the other two.

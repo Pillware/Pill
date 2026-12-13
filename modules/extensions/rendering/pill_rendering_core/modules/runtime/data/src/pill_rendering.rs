@@ -4,8 +4,9 @@
 //! # Responsibilities
 //!
 //! - Define the assets a project draws from ([`Mesh`], [`Texture`], [`Shader`],
-//!   [`Material`], [`RenderPass`], [`RenderingPipeline`]) and the [`components`]
-//!   that place them in the world.
+//!   [`Material`], [`RenderPass`], [`RenderingPipeline`],
+//!   [`PostProcessProfile`]) and the [`components`] that place them in the
+//!   world.
 //! - Define the resource a game selects its pipeline in ([`RenderingManager`]).
 //! - Register all of it with an engine through [`register`], which installs no
 //!   pipeline of its own.
@@ -68,6 +69,7 @@ pub use assets::{
     decode_image, decode_rgba8, identity_material_parameters, load_shipped_texture,
     new_material_parameters, DecodedImage, Material, MaterialBuilder, MaterialDocument,
     MaterialTexture, Mesh, MeshImportSettings, MeshVertex, PipelinePass, PipelinePassDocument,
+    PostProcessProfile, PostProcessProfileDocument, ProfileMaterial, ProfileMaterialDocument,
     RenderPass, RenderPassDocument, RenderingPipeline, RenderingPipelineDocument, Shader,
     ShaderBuilder, ShaderImportSettings, ShaderParameterSlot, ShaderParameterType,
     ShaderTextureKind, ShaderTextureSlot, Texture, TextureImportSettings, TexturePlacement,
@@ -97,7 +99,7 @@ pub const MODULE_NAME: &str = "pill_rendering";
 /// It registers no system and installs no pipeline. Filling the frame, drawing
 /// it and shipping a default chain belong to a renderer (`pill_renderer`).
 ///
-/// The components go in through [`register_components`]. The six asset types
+/// The components go in through [`register_components`]. The seven asset types
 /// declare themselves, so their tables point at code in the mapped image
 /// without a call here. The [`RenderFrame`] and [`RenderingManager`] values are
 /// only inserted when they are missing. Declaring a type or a resource twice
@@ -140,6 +142,13 @@ pub fn register(engine: &mut Engine) -> u32 {
             &[(
                 "passes.*",
                 <RenderPass as pill_engine::StandaloneAsset>::metadata_type_name(),
+            )],
+        );
+        import_registry.declare_references(
+            <PostProcessProfile as pill_engine::StandaloneAsset>::metadata_type_name(),
+            &[(
+                "materials.*",
+                <Material as pill_engine::StandaloneAsset>::metadata_type_name(),
             )],
         );
     }

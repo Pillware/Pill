@@ -663,7 +663,11 @@ impl RenderingResourcesManager {
         }
     }
 
-    /// Drops and rebuilds the materials whose asset changed.
+    /// Brings the materials up to date with their assets.
+    ///
+    /// A changed material whose shader and textures are the ones its GPU object
+    /// was built from has only its values rewritten into the buffer it already
+    /// owns; every other change drops the object and builds a new one.
     fn sync_materials(&mut self, assets: &AssetManager, state: &mut SharedGpuState) {
         self.live_asset_keys.clear();
         // A material that names no shader draws through the chain's shader, so
@@ -676,9 +680,6 @@ impl RenderingResourcesManager {
             let content_version = assets.content_version(handle).unwrap_or(0);
             if self.materials.is_current(key, content_version) {
                 continue;
-            }
-            if let Some(old_handle) = self.materials.remove(key) {
-                state.renderer_resource_storage.materials.remove(old_handle);
             }
             let shader_key = asset_key(material.shader);
             let shader_handle = if material.shader == Handle::INVALID {
@@ -705,6 +706,24 @@ impl RenderingResourcesManager {
                         .map(|gpu_handle| (slot_name.clone(), gpu_handle))
                 })
                 .collect::<Vec<_>>();
+
+            // A material whose bindings did not change needs no new object: its
+            // bind groups already point at the right layouts and views, so the
+            // new values go into the buffer the shader reads.
+            if self.update_material_in_place(
+                state,
+                key,
+                content_version,
+                shader_handle,
+                &textures,
+                &material.parameters,
+            ) {
+                continue;
+            }
+
+            if let Some(old_handle) = self.materials.remove(key) {
+                state.renderer_resource_storage.materials.remove(old_handle);
+            }
             match RendererMaterial::new(
                 &state.device,
                 &state.queue,
@@ -741,6 +760,44 @@ impl RenderingResourcesManager {
         }
     }
 
+    /// Rewrites `key`'s material values in place when its bindings did not
+    /// change, and returns whether it did.
+    ///
+    /// The object keeps its handle, its bind groups and the buffer the shader
+    /// reads, so nothing else in the frame has to learn about the edit: the
+    /// next submission reads the new numbers.
+    fn update_material_in_place(
+        &mut self,
+        state: &mut SharedGpuState,
+        key: u64,
+        content_version: u64,
+        shader_handle: RendererShaderHandle,
+        textures: &[(String, RendererTextureHandle)],
+        parameters: &std::collections::BTreeMap<String, MaterialParameter>,
+    ) -> bool {
+        let Some(old_handle) = self.materials.object_handle(key) else {
+            return false;
+        };
+        let storage = &mut state.renderer_resource_storage;
+        let Some(material) = storage.materials.get_mut(old_handle) else {
+            return false;
+        };
+        if !material_can_be_updated_in_place(
+            material.shader_handle,
+            material.bound_textures(),
+            shader_handle,
+            textures,
+        ) {
+            return false;
+        }
+        let Some(shader) = storage.shaders.get(shader_handle) else {
+            return false;
+        };
+        material.update_parameters(&state.queue, &shader.parameter_slots, parameters);
+        self.materials.insert(key, old_handle, content_version);
+        true
+    }
+
     /// Returns the asset key of the shader the installed chain's geometry pass
     /// names, or `None` when the store does not hold that shader.
     fn chain_shader_key(&self, assets: &AssetManager) -> Option<u64> {
@@ -759,7 +816,21 @@ impl RenderingResourcesManager {
 
 // =============================================================================
 // Free Functions
-// =============================================================================/// The asset key of the shader a material draws with.
+// =============================================================================/// Whether a material whose asset changed can keep its GPU object.
+///
+/// It can when the shader and every texture binding are the ones the object was
+/// built from: its bind groups already point at the right layouts and views, so
+/// only the values in its uniform buffer differ.
+fn material_can_be_updated_in_place(
+    built_with_shader: RendererShaderHandle,
+    built_textures: &[(String, RendererTextureHandle)],
+    shader_handle: RendererShaderHandle,
+    textures: &[(String, RendererTextureHandle)],
+) -> bool {
+    built_with_shader == shader_handle && built_textures == textures
+}
+
+/// The asset key of the shader a material draws with.
 ///
 /// A material that names no shader draws with the chain's, so that is the key
 /// its GPU object depends on. `None` when neither names one.
@@ -922,6 +993,39 @@ mod tests {
             drawn_shader_key(&material_with_shader, Some(42)),
             Some(asset_key(named_shader)),
             "the shader it names wins over the chain's"
+        );
+    }
+
+    /// A material keeps its GPU object when only its values changed: the shader
+    /// and every texture binding are the ones it was built from. A new shader,
+    /// another texture or a dropped texture means a new object.
+    #[test]
+    fn a_values_only_change_keeps_the_materials_gpu_object() {
+        let shader = RendererShaderHandle::new(0, std::num::NonZeroU32::new(1).unwrap());
+        let other_shader = RendererShaderHandle::new(1, std::num::NonZeroU32::new(1).unwrap());
+        let texture = RendererTextureHandle::new(0, std::num::NonZeroU32::new(1).unwrap());
+        let other_texture = RendererTextureHandle::new(1, std::num::NonZeroU32::new(1).unwrap());
+        let built_textures = vec![("albedo".to_owned(), texture)];
+
+        assert!(
+            material_can_be_updated_in_place(shader, &built_textures, shader, &built_textures),
+            "the same shader and textures only need the values rewritten"
+        );
+        assert!(!material_can_be_updated_in_place(
+            shader,
+            &built_textures,
+            other_shader,
+            &built_textures
+        ));
+        assert!(!material_can_be_updated_in_place(
+            shader,
+            &built_textures,
+            shader,
+            &[("albedo".to_owned(), other_texture)]
+        ));
+        assert!(
+            !material_can_be_updated_in_place(shader, &built_textures, shader, &[]),
+            "a dropped texture rebuilds the material"
         );
     }
 }
