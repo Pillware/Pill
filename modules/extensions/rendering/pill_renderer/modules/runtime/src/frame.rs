@@ -215,6 +215,7 @@ type RenderingSystemExtraResources<'w> = (
     (
         Res<'w, pill_renderer_api::RayTracedShadows>,
         Res<'w, pill_renderer_api::RayTracedReflections>,
+        Res<'w, pill_renderer_api::IndirectLighting>,
         Res<'w, pill_renderer_api::editor::icons::EditorIcons>,
         ResMut<'w, pill_renderer_api::editor::SnapshotRequests>,
     ),
@@ -465,7 +466,13 @@ pub fn rendering_system(
         mut debug_draw,
         selection_outlines,
         mut ui_slot,
-        (ray_traced_shadows, ray_traced_reflections, editor_icons, mut snapshot_requests),
+        (
+            ray_traced_shadows,
+            ray_traced_reflections,
+            indirect_lighting,
+            editor_icons,
+            mut snapshot_requests,
+        ),
     ): RenderingSystemExtraResources<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
     mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
@@ -483,6 +490,9 @@ pub fn rendering_system(
     // Step 2: Gather this frame's inputs from the world's resources into
     // plain values before the builder runs.
     let frame_inputs_zone = pill_core::profile_scope!("frame: gather inputs");
+    // Which of the two indirect light terms the game asks for. A world that
+    // never inserted the resource keeps both of them on.
+    let indirect_lighting = indirect_lighting.get().copied().unwrap_or_default();
 
     // The debug geometry the systems drew. Items with a timed lifetime are aged
     // by this frame's step, so a world with no clock keeps the step the frame
@@ -551,6 +561,15 @@ pub fn rendering_system(
             .map(|(_, transform, light)| (transform, light))
             .collect();
     let ambient_lights: Vec<AmbientLightComponent> = lights.1.iter_mut().copied().collect();
+    // The declared ambient fill reaches the frame only while the indirect
+    // lighting resource's `ambient` flag asks for it. The sky's average
+    // radiance still joins the light block in the builder, so a scene standing
+    // in a sky keeps its sky fill when the declared fill is off.
+    let declared_ambient_lights: &[AmbientLightComponent] = if indirect_lighting.ambient {
+        &ambient_lights
+    } else {
+        &[]
+    };
     // One sky per frame: a scene that declares several draws the one on the
     // lowest entity id, so which sky a scene shows does not depend on storage
     // order, and the others are named once.
@@ -654,7 +673,7 @@ pub fn rendering_system(
             surface_cameras: surface_cameras.get(),
             ui,
             directional_lights: &directional_lights,
-            ambient_lights: &ambient_lights,
+            ambient_lights: declared_ambient_lights,
             sky,
             // The frame carries the material, not its values: the renderer
             // binds the store's object for it when the sky pass runs, so a
@@ -688,6 +707,16 @@ pub fn rendering_system(
             || pill_renderer_api::RayTracedReflections::default().enabled,
             |switch| switch.enabled,
         ),
+    );
+    // The two roles the traced indirect pass fills answer to one switch: the
+    // game asks for traced indirect light or it does not.
+    frame.provider_toggles.set(
+        pill_renderer_api::providers::Role::AmbientOcclusion.name(),
+        indirect_lighting.traced,
+    );
+    frame.provider_toggles.set(
+        pill_renderer_api::providers::Role::IndirectDiffuse.name(),
+        indirect_lighting.traced,
     );
     // The scene icons an editor published, which are the sheet every icon
     // samples and one quad per entity per surface. A world without the resource
@@ -1030,6 +1059,110 @@ mod tests {
             ),
             "the reflection switch moved the shadow answer"
         );
+    }
+
+    /// The indirect lighting resource drives both new role toggles from its
+    /// single `traced` flag, and its `ambient` flag drops the declared ambient
+    /// lights from the frame's light block.
+    #[test]
+    fn the_indirect_lighting_switch_reaches_the_frame_and_drops_the_declared_ambient() {
+        let mut engine = renderable_engine();
+        pill_rendering::register_components(engine.world_mut());
+        engine
+            .world_mut()
+            .create_entity()
+            .with(AmbientLightComponent {
+                color: [1.0, 0.5, 0.25],
+                intensity: 4.0,
+            })
+            .build()
+            .expect("the ambient light entity builds");
+
+        // A world that never inserted the resource keeps both indirect terms
+        // on and the declared fill in the light block.
+        engine.process_frame().expect("the frame runs");
+        let frame = engine
+            .world()
+            .get_resource::<RenderFrame>()
+            .expect("inserted above");
+        assert!(
+            frame.provider_toggles.resolves(
+                pill_renderer_api::providers::Role::IndirectDiffuse.name(),
+                false
+            ),
+            "indirect diffuse defaults to traced on the frame"
+        );
+        assert!(
+            frame.provider_toggles.resolves(
+                pill_renderer_api::providers::Role::AmbientOcclusion.name(),
+                false
+            ),
+            "ambient occlusion defaults to traced on the frame"
+        );
+        assert_eq!(
+            frame.lights.ambient,
+            [4.0, 2.0, 1.0, 4.0],
+            "the declared ambient light reaches the frame while the ambient flag is on"
+        );
+
+        // Turning the traced light off reaches both new roles and leaves the
+        // shadow and reflection answers alone.
+        engine
+            .world_mut()
+            .insert_resource(pill_renderer_api::IndirectLighting {
+                ambient: true,
+                traced: false,
+            });
+        engine.process_frame().expect("the frame runs");
+        let frame = engine
+            .world()
+            .get_resource::<RenderFrame>()
+            .expect("inserted above");
+        assert!(
+            !frame.provider_toggles.resolves(
+                pill_renderer_api::providers::Role::IndirectDiffuse.name(),
+                true
+            ),
+            "the traced switch did not reach the indirect diffuse role"
+        );
+        assert!(
+            !frame.provider_toggles.resolves(
+                pill_renderer_api::providers::Role::AmbientOcclusion.name(),
+                true
+            ),
+            "the traced switch did not reach the occlusion role"
+        );
+        assert!(frame.provider_toggles.resolves(
+            pill_renderer_api::providers::Role::ReflectionColour.name(),
+            false
+        ));
+        assert!(frame.provider_toggles.resolves(
+            pill_renderer_api::providers::Role::ShadowVisibility.name(),
+            false
+        ));
+
+        // Turning the declared fill off leaves a scene with no sky with no
+        // ambient light in the block at all.
+        engine
+            .world_mut()
+            .insert_resource(pill_renderer_api::IndirectLighting {
+                ambient: false,
+                traced: true,
+            });
+        engine.process_frame().expect("the frame runs");
+        let frame = engine
+            .world()
+            .get_resource::<RenderFrame>()
+            .expect("inserted above");
+        assert_eq!(
+            frame.lights.ambient,
+            [0.0, 0.0, 0.0, 0.0],
+            "the declared ambient light was dropped"
+        );
+        assert!(frame.provider_toggles.resolves(
+            pill_renderer_api::providers::Role::IndirectDiffuse.name(),
+            false
+        ));
     }
 
     /// A sky pass and a sky material agree when their shaders agree, and each

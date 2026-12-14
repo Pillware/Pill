@@ -42,6 +42,7 @@ use crate::{
     instance::Instance,
     ray_tracing::{
         device::RawDevice,
+        indirect_pass::{self, IndirectDispatch},
         memory::{MemoryUse, RawBuffer},
         reflection_pass::{
             self, ReflectionDispatch, ReflectionInstance, ReflectionSky, SkyAppearance,
@@ -377,6 +378,8 @@ pub(crate) struct RayTracingScene {
     shadow_pass: Option<shadow_pass::ShadowPass>,
     /// The reflection pass, built the same way and for the same reason.
     reflection_pass: Option<reflection_pass::ReflectionPass>,
+    /// The indirect lighting pass, built the same way and for the same reason.
+    indirect_pass: Option<indirect_pass::IndirectPass>,
     /// The reflection tables: the pools a mesh's vertices and indices live in,
     /// and one entry per frame draw naming its slice and its material. Built by
     /// the first frame that traces reflections.
@@ -421,6 +424,7 @@ impl RayTracingScene {
             retired_structures: Vec::new(),
             shadow_pass: None,
             reflection_pass: None,
+            indirect_pass: None,
             reflection_tables: None,
             current_slot: None,
             current_top_level: None,
@@ -769,10 +773,155 @@ impl RayTracingScene {
                     return;
                 }
                 // SAFETY: the command buffer is recording.
-                record_reflection_barrier(raw, command_buffer);
+                record_traced_output_barrier(raw, command_buffer);
             });
         }
         self.reflection_pass = Some(reflection_pass);
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Records one surface's indirect lighting dispatch into `encoder`.
+    ///
+    /// The pass binds this frame's top-level structure, the two buffers the ray
+    /// generation stage writes and the two tables the closest hit reads, then
+    /// traces the hemisphere rays from each primary hit. It runs before the
+    /// surface's raster passes, because the lit shaders read what it writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the pipeline cannot be built, when this frame has
+    /// no structure, or when a buffer or a table has no Vulkan handle.
+    // Every argument is one value the dispatch needs and no smaller group of
+    // them travels together, the same reason the reflection pass names them one
+    // by one.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn trace_indirect(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        surface: u32,
+        diffuse: &wgpu::Buffer,
+        occlusion: &wgpu::Buffer,
+        size: (u32, u32),
+        inverse_view_projection: [[f32; 4]; 4],
+        lights: shadow_pass::RayTracingLights,
+        sky: Option<SkySample<'_>>,
+    ) -> Result<(), String> {
+        let slot = self
+            .current_slot
+            .ok_or_else(|| "this frame built no top-level structure".to_string())?;
+        let top_level = self
+            .current_top_level
+            .ok_or_else(|| "this frame built no top-level structure".to_string())?;
+        let Some(reflection_tables) = self.reflection_tables.as_ref() else {
+            return Err("this frame uploaded no reflection tables".to_string());
+        };
+        // SAFETY: every buffer is alive for the submission this encoder
+        // becomes, and all of them were built on the Vulkan backend.
+        let raw_diffuse = unsafe {
+            diffuse
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .map(|hal_buffer| hal_buffer.raw_handle())
+        }
+        .ok_or_else(|| "the indirect diffuse buffer has no Vulkan handle".to_string())?;
+        // SAFETY: as above.
+        let raw_occlusion = unsafe {
+            occlusion
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .map(|hal_buffer| hal_buffer.raw_handle())
+        }
+        .ok_or_else(|| "the occlusion buffer has no Vulkan handle".to_string())?;
+        // SAFETY: as above.
+        let raw_instances = unsafe {
+            reflection_tables
+                .instances
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .map(|hal_buffer| hal_buffer.raw_handle())
+        }
+        .ok_or_else(|| "the reflection instance table has no Vulkan handle".to_string())?;
+        // SAFETY: as above.
+        let raw_vertex_pool = unsafe {
+            reflection_tables
+                .vertices
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .map(|hal_buffer| hal_buffer.raw_handle())
+        }
+        .ok_or_else(|| "the reflection vertex pool has no Vulkan handle".to_string())?;
+        // SAFETY: as above.
+        let raw_indices = unsafe {
+            reflection_tables
+                .indices
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .map(|hal_buffer| hal_buffer.raw_handle())
+        }
+        .ok_or_else(|| "the reflection index pool has no Vulkan handle".to_string())?;
+        let raw_sky = match &sky {
+            Some(sky) => Some(
+                // SAFETY: the buffer is alive for the submission this encoder
+                // becomes, and it was built on the Vulkan backend.
+                unsafe {
+                    sky.panorama
+                        .texel_buffer()
+                        .as_hal::<wgpu::hal::api::Vulkan>()
+                        .map(|hal_buffer| hal_buffer.raw_handle())
+                }
+                .ok_or_else(|| "the sky panorama has no Vulkan handle".to_string())?,
+            ),
+            None => None,
+        };
+        let indirect_sky = ReflectionSky {
+            texels: raw_sky,
+            appearance: sky
+                .map(|sky| SkyAppearance {
+                    size: sky.panorama.texel_size(),
+                    exposure: sky.exposure,
+                    tint: sky.tint,
+                    rotation_degrees: sky.rotation_degrees,
+                    irradiance: sky.irradiance,
+                })
+                .unwrap_or_default(),
+        };
+
+        let mut indirect_pass = match self.indirect_pass.take() {
+            Some(indirect_pass) => indirect_pass,
+            None => indirect_pass::IndirectPass::new(&self.raw)?,
+        };
+        let raw = &self.raw;
+        let mut failure: Option<String> = None;
+        // SAFETY: wgpu hands the raw encoder of a recording command encoder,
+        // and every buffer and structure bound here is alive for it.
+        unsafe {
+            encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, ()>(|hal_encoder| {
+                let Some(hal_encoder) = hal_encoder else {
+                    failure = Some("the ray tracing path needs the Vulkan backend".to_string());
+                    return;
+                };
+                let command_buffer = hal_encoder.raw_handle();
+                let dispatch = IndirectDispatch {
+                    diffuse: raw_diffuse,
+                    occlusion: raw_occlusion,
+                    instances: raw_instances,
+                    pool: raw_vertex_pool,
+                    pool_indices: raw_indices,
+                    top_level,
+                    size,
+                    inverse_view_projection,
+                    surface,
+                    slot,
+                    lights,
+                    sky: indirect_sky,
+                };
+                if let Err(error) = indirect_pass.record(raw, command_buffer, dispatch) {
+                    failure = Some(error);
+                    return;
+                }
+                // SAFETY: the command buffer is recording.
+                record_traced_output_barrier(raw, command_buffer);
+            });
+        }
+        self.indirect_pass = Some(indirect_pass);
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -1141,7 +1290,7 @@ impl RayTracingScene {
 }
 
 impl Drop for RayTracingScene {
-    /// Releases both traced passes with the scene.
+    /// Releases the traced passes with the scene.
     ///
     /// The scene is dropped before the wgpu device it was made on, which is
     /// what makes destroying a raw pipeline here safe. The structures a frame
@@ -1150,6 +1299,7 @@ impl Drop for RayTracingScene {
     fn drop(&mut self) {
         let shadow_pass = self.shadow_pass.take();
         let reflection_pass = self.reflection_pass.take();
+        let indirect_pass = self.indirect_pass.take();
         // SAFETY: the scene is dropped before the device it was built on.
         unsafe {
             if let Some(shadow_pass) = shadow_pass {
@@ -1157,6 +1307,9 @@ impl Drop for RayTracingScene {
             }
             if let Some(reflection_pass) = reflection_pass {
                 reflection_pass.destroy(&self.raw);
+            }
+            if let Some(indirect_pass) = indirect_pass {
+                indirect_pass.destroy(&self.raw);
             }
         }
     }
@@ -1365,19 +1518,20 @@ unsafe fn record_visibility_barrier(raw: &RawDevice, command_buffer: vk::Command
     }
 }
 
-/// Orders the reflection dispatch's colour writes before the fragment shaders
-/// that read them and before the copy that reads them back.
+/// Orders a traced dispatch's buffer writes before the fragment shaders that
+/// read them and before the copy that reads them back.
 ///
-/// The lit pass reads the colours as a storage buffer, which the shadow pass's
-/// barrier already covers. The evidence line, however, copies the buffer to a
-/// staging one (a transfer, which needs its own destination stage and access).
-/// Without this barrier the copy may read the buffer's cleared contents instead
-/// of what the dispatch wrote.
+/// The reflection and indirect dispatches both write buffers the lit shader
+/// reads as a storage buffer, which the shadow pass's barrier already covers.
+/// The evidence lines, however, copy those buffers to staging ones (a transfer,
+/// which needs its own destination stage and access). Without this barrier the
+/// copy may read the buffer's cleared contents instead of what the dispatch
+/// wrote.
 ///
 /// # Safety
 ///
 /// `command_buffer` must be recording.
-unsafe fn record_reflection_barrier(raw: &RawDevice, command_buffer: vk::CommandBuffer) {
+unsafe fn record_traced_output_barrier(raw: &RawDevice, command_buffer: vk::CommandBuffer) {
     let after_trace = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
         .dst_access_mask(

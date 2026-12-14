@@ -2,7 +2,7 @@
 """
 The ray tracing path runs clean under the Vulkan validation layers.
 
-PROTECTS: With `WGPU_VALIDATION=1` the Demo 1 scene traces its shadows, and the log carries no GPU error, no lost device and no crash.
+PROTECTS: With `WGPU_VALIDATION=1` the Demo 1 scene traces its shadows and its indirect light, and the log carries no GPU error, no lost device and no crash.
 TIER: host
 
 REQUIREMENTS
@@ -17,19 +17,21 @@ REQUIREMENTS
 
 DESCRIPTION
     `examples/cube/cube_rt_rust` is Demo 1: a cube over a ground plane, with the
-    key light's shadows traced. The suite launches the windowed development
-    host on it with `WGPU_VALIDATION=1`, and reads the lines the renderer
-    writes. The project turns the renderer's ray tracing build option on, which
-    is what makes the path exist at all:
+    key light's shadows traced and the indirect light traced by default. The
+    suite launches the windowed development host on it with `WGPU_VALIDATION=1`,
+    and reads the lines the renderer writes. The project turns the renderer's
+    ray tracing build option on, which is what makes the path exist at all:
 
         ray tracing | state="on" ...
         ray traced shadows | shadowed=<n> pixels=<m> surface=<s>
+        ray traced indirect lighting | traced=<n> occluded=<n> pixels=<m> surface=<s>
 
-    A run passes when the path reported itself on, the shadow pass counted its
-    pixels, and the whole log holds no `GPU error;` line (the renderer's
-    handler for errors no scope captured), no lost device and no crash token.
-    The validation layer reports a mistake in the ray tracing code as one of
-    those, so their absence is the evidence the layer was clean.
+    A run passes when the path reported itself on, the shadow pass and the
+    indirect lighting pass each counted their pixels, and the whole log holds no
+    `GPU error;` line (the renderer's handler for errors no scope captured), no
+    lost device and no crash token. The validation layer reports a mistake in
+    the ray tracing code as one of those, so their absence is the evidence the
+    layer was clean.
 
     Nothing is edited; the host is terminated on every path.
 
@@ -46,6 +48,7 @@ import argparse
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 # Standalone-runnable: `devops/` holds `core`, and the suites sit beside it.
@@ -55,6 +58,7 @@ from core.projects import OFFICIAL_EXAMPLE_PROJECTS, host_project_path  # noqa: 
 from core.suite_common import (  # noqa: E402
     HOST_DEV_RENDERING,
     MODULES_ROOT,
+    OutputMonitor,
     add_common_suite_arguments,
     ensure_host_lock,
     has_crash_signals,
@@ -81,6 +85,7 @@ LAYER_PATH_VARIABLES = ("VK_LAYER_PATH", "VK_ADD_LAYER_PATH")
 
 RAY_TRACING_TOKEN = "ray tracing"
 SHADOW_TOKEN = "ray traced shadows"
+INDIRECT_TOKEN = "ray traced indirect lighting"
 
 # What the validation layer turns into a log line when the code made a mistake.
 GPU_ERROR_TOKEN = "GPU error;"
@@ -147,6 +152,33 @@ def evidence_lines(text: str) -> list:
     ]
 
 
+def indirect_evidence_lines(text: str) -> list:
+    """Every `ray traced indirect lighting` line that carries its counts."""
+    return [
+        line
+        for line in text.splitlines()
+        if INDIRECT_TOKEN in line and "traced=" in line and "occluded=" in line
+    ]
+
+
+def wait_for_indirect_evidence(monitor: OutputMonitor, timeout: float) -> bool:
+    """Waits until the indirect lighting pass has logged its evidence line.
+
+    `INDIRECT_TOKEN` also names the pass's switch line, which is logged before
+    its evidence line, so the wait is on the evidence line's own counts rather
+    than on the token alone. The shadow and reflection evidence lines of the
+    same frame are logged before this one, so waiting for it covers both.
+    """
+    for _ in range(int(timeout * 10)):
+        if indirect_evidence_lines(monitor.output_since(0)):
+            return True
+        if not monitor.process_alive():
+            return False
+        # Poll until the pass's evidence line shows up.
+        time.sleep(0.1)
+    return False
+
+
 def check(text: str) -> list:
     """Returns one `(ok, description)` pair per assertion over the log."""
     checks = [
@@ -157,6 +189,10 @@ def check(text: str) -> list:
         (
             bool(evidence_lines(text)),
             "the shadow pass counted its pixels",
+        ),
+        (
+            bool(indirect_evidence_lines(text)),
+            "the indirect lighting pass counted its pixels",
         ),
         (
             GPU_ERROR_TOKEN not in text,
@@ -215,6 +251,7 @@ def main() -> int:
             print("  [SKIP] the ray tracing path is off here: {}".format(reason))
             return 0
         monitor.wait_for(SHADOW_TOKEN, 120 * scale)
+        wait_for_indirect_evidence(monitor, 120 * scale)
 
         for ok, description in check(monitor.output_since(0)):
             print("  [{}] {}".format("OK" if ok else "FAIL", description))

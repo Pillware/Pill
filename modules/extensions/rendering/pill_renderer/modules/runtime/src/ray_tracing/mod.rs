@@ -44,6 +44,10 @@ pub(crate) mod acceleration;
 /// them.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
 pub(crate) mod device;
+/// The indirect lighting pass: the raw pipeline that fills each surface's
+/// bounced radiance and its ambient occlusion.
+#[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+pub(crate) mod indirect_pass;
 /// Buffers with an allocation of their own, for the uses wgpu's usage flags do
 /// not cover.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
@@ -148,7 +152,12 @@ pub(crate) fn declaration() -> ProviderDeclaration {
             "experimental_ray_query".to_owned(),
             "experimental_ray_tracing_pipelines".to_owned(),
         ],
-        provides: vec![Role::ShadowVisibility, Role::ReflectionColour],
+        provides: vec![
+            Role::ShadowVisibility,
+            Role::ReflectionColour,
+            Role::AmbientOcclusion,
+            Role::IndirectDiffuse,
+        ],
         reads: Vec::new(),
         granularity: ProviderGranularity::PerView,
     }
@@ -220,7 +229,7 @@ mod tests {
     }
 
     /// The provider states the names the renderer's host maps back to device
-    /// features, and the roles it fills are the two the shaders read.
+    /// features, and the roles it fills are the four the shaders read.
     #[test]
     fn the_declaration_names_the_features_and_the_roles_it_fills() {
         let declaration = declaration();
@@ -235,7 +244,12 @@ mod tests {
         );
         assert_eq!(
             declaration.provides,
-            vec![Role::ShadowVisibility, Role::ReflectionColour]
+            vec![
+                Role::ShadowVisibility,
+                Role::ReflectionColour,
+                Role::AmbientOcclusion,
+                Role::IndirectDiffuse,
+            ]
         );
         assert!(declaration.reads.is_empty());
         assert_eq!(declaration.granularity, ProviderGranularity::PerView);

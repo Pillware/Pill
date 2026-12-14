@@ -181,8 +181,12 @@ float3 sky_radiance(float3 direction)
 // reflection itself is for.
 float3 lit_colour(ReflectionPayload hit)
 {
+    // The shadow ray starts off the surface it is shadowing, along that
+    // surface's own normal: starting at the hit point itself lets the ray
+    // re-hit the triangle it came from, which shadows the point at random and
+    // speckles the whole picture.
     RayDesc shadow_ray;
-    shadow_ray.Origin = hit.position;
+    shadow_ray.Origin = hit.position + normalize(hit.normal) * SHADOW_RAY_BACK_OFF;
     shadow_ray.Direction = normalize(push.key_direction);
     shadow_ray.TMin = SHADOW_RAY_MINIMUM_DISTANCE;
     shadow_ray.TMax = MAXIMUM_RAY_DISTANCE;

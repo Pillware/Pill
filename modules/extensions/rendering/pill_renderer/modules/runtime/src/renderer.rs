@@ -109,6 +109,11 @@ const SHADOW_BYTES_PER_PIXEL: u64 = 4;
 /// How many bytes one pixel of the reflection colours takes: one `float4`, the
 /// reflected colour and whether the ray reached geometry.
 const REFLECTION_BYTES_PER_PIXEL: u64 = 16;
+/// How many bytes each pixel takes in the indirect lighting buffers: the
+/// diffuse buffer is four `f32`s (radiance and the primary hit's distance), the
+/// occlusion buffer two (occlusion and the same distance).
+const INDIRECT_DIFFUSE_BYTES_PER_PIXEL: u64 = 16;
+const OCCLUSION_BYTES_PER_PIXEL: u64 = 8;
 
 // =============================================================================
 // Renderer
@@ -207,6 +212,21 @@ pub(crate) struct SurfaceTarget {
     /// Whether the reflection pass's own line - its count, or why it is off -
     /// was already logged for the current state of the switch.
     reflection_reported: bool,
+    /// Whether the last frame traced this surface's indirect light, so a change
+    /// of that switch is reported once.
+    indirect_traced: bool,
+    /// The bounced radiance the indirect dispatch writes, four values per
+    /// pixel, while the pass runs. `None` while it does not.
+    indirect_diffuse: Option<SurfaceBuffer>,
+    /// The occlusion the indirect dispatch writes, two values per pixel, while
+    /// the pass runs. `None` while it does not.
+    ambient_occlusion: Option<SurfaceBuffer>,
+    /// How many frames this surface traced indirect light, so the evidence line
+    /// reads back values a dispatch actually filled.
+    indirect_frame_count: u32,
+    /// Whether the indirect pass's own line - its count, or why it is off - was
+    /// already logged for the current state of the switch.
+    indirect_reported: bool,
 }
 
 /// One surface's buffer of one value per pixel: the mask a shadow dispatch
@@ -893,6 +913,11 @@ impl PillRenderer for Renderer {
             reflection_colour: None,
             reflection_frame_count: 0,
             reflection_reported: false,
+            indirect_traced: false,
+            indirect_diffuse: None,
+            ambient_occlusion: None,
+            indirect_frame_count: 0,
+            indirect_reported: false,
         };
         if let Some(replaced_target) = self.surface_targets.insert(id.0, target) {
             self.state
@@ -1198,6 +1223,53 @@ impl SharedGpuState {
                         },
                         count: None,
                     },
+                    // The ray traced occlusion state of the surface: whether
+                    // the pass ran and the size of the buffer that holds one
+                    // value per pixel.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 8,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    // The ray traced indirect diffuse state, read by the same
+                    // lit shaders that read the shadow and reflection state.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 9,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    // The radiance each pixel's hemisphere bounced back, one
+                    // value per pixel.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 10,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             })
         })
@@ -1260,6 +1332,11 @@ impl SharedGpuState {
             reflection_colour: None,
             reflection_frame_count: 0,
             reflection_reported: false,
+            indirect_traced: false,
+            indirect_diffuse: None,
+            ambient_occlusion: None,
+            indirect_frame_count: 0,
+            indirect_reported: false,
         };
         let state = Self {
             renderer_resource_storage,
@@ -1381,6 +1458,11 @@ impl SharedGpuState {
         // reflections, before the passes whose shaders read what it writes.
         self.report_reflection_switch(target, &draw);
         self.trace_surface_reflections(target, &draw);
+        // Step 2c: Report the indirect lighting switch, then trace this
+        // surface's bounced light and occlusion, before the passes whose
+        // shaders read what it writes.
+        self.report_indirect_switch(target, &draw);
+        self.trace_surface_indirect(target, &draw);
         // Step 3: Record one wgpu render pass per pass of the chain, into the
         // same encoder. The first pass clears the targets it writes. The rest
         // add to what is there.
@@ -1757,6 +1839,311 @@ impl SharedGpuState {
         // describes whole dispatches rather than the one in flight.
         target.reflection_frame_count = target.reflection_frame_count.saturating_add(1);
         self.report_reflection_evidence(target);
+    }
+
+    /// Reports the frame's indirect lighting switch, once per change, and says
+    /// why the pass cannot run when the frame asked for it.
+    ///
+    /// The change is logged before anything is traced, so an automated run that
+    /// switches the pass off gets a line proving the toggle took effect even
+    /// when the machine cannot trace. The count itself comes from
+    /// [`Self::report_indirect_evidence`].
+    fn report_indirect_switch(&mut self, target: &mut SurfaceTarget, draw: &SurfaceDraw<'_>) {
+        let wanted = draw.frame.provider_toggles.resolves(
+            pill_renderer_api::providers::Role::IndirectDiffuse.name(),
+            true,
+        );
+        let running = self.provider_host.runs(crate::ray_tracing::PROVIDER_NAME);
+        let requested = wanted && running;
+        if requested != target.indirect_traced {
+            target.indirect_traced = requested;
+            target.indirect_reported = false;
+            let surface = target.id.0;
+            info!(
+                target: telemetry_target::RENDERING,
+                enabled = requested,
+                surface,
+                "ray traced indirect lighting switch"
+            );
+        }
+        if !wanted || running || target.indirect_reported {
+            return;
+        }
+        // The game asked for traced indirect light and the provider is not
+        // running: say why once, so a scene left on the analytic ambient is not
+        // a mystery. A pass that fails after the provider started reports that
+        // itself, in `trace_surface_indirect`.
+        target.indirect_reported = true;
+        let reason = self
+            .provider_host
+            .startup_decision(crate::ray_tracing::PROVIDER_NAME)
+            .and_then(|decision| decision.reason())
+            .unwrap_or("the ray tracing provider did not run")
+            .to_owned();
+        pill_core::warn!(
+            target: telemetry_target::RENDERING,
+            "ray traced indirect lighting is off: {reason}"
+        );
+    }
+
+    /// Makes this surface's indirect lighting buffers match the frame: the
+    /// bounced radiance and the occlusion at one value per surface pixel while
+    /// the pass runs, and none while it does not.
+    ///
+    /// Returns the two buffers to trace into, or `None` when the frame asked
+    /// for no traced indirect light.
+    fn prepare_indirect_buffers(
+        &self,
+        target: &mut SurfaceTarget,
+        draw: &SurfaceDraw<'_>,
+    ) -> Option<(wgpu::Buffer, wgpu::Buffer)> {
+        if !draw.frame.provider_toggles.resolves(
+            pill_renderer_api::providers::Role::IndirectDiffuse.name(),
+            true,
+        ) || !self.provider_host.runs(crate::ray_tracing::PROVIDER_NAME)
+        {
+            target.indirect_diffuse = None;
+            target.ambient_occlusion = None;
+            target.indirect_frame_count = 0;
+            return None;
+        }
+        let size = (draw.size.0.max(1), draw.size.1.max(1));
+        let (diffuse, diffuse_rebuilt) = SurfaceBuffer::prepare(
+            &self.device,
+            &self.queue,
+            &mut target.indirect_diffuse,
+            size,
+            INDIRECT_DIFFUSE_BYTES_PER_PIXEL,
+            "indirect_diffuse",
+        );
+        let (occlusion, occlusion_rebuilt) = SurfaceBuffer::prepare(
+            &self.device,
+            &self.queue,
+            &mut target.ambient_occlusion,
+            size,
+            OCCLUSION_BYTES_PER_PIXEL,
+            "ambient_occlusion",
+        );
+        if diffuse_rebuilt || occlusion_rebuilt {
+            target.indirect_reported = false;
+            target.indirect_frame_count = 0;
+        }
+        Some((diffuse, occlusion))
+    }
+
+    /// Reports how many pixels the indirect pass traced and how many it found
+    /// occluded, once per state of the switch.
+    fn report_indirect_evidence(&mut self, target: &mut SurfaceTarget) {
+        if target.indirect_reported || target.indirect_frame_count < 4 {
+            return;
+        }
+        let surface = target.id.0;
+        let (Some(diffuse), Some(occlusion)) = (
+            target.indirect_diffuse.as_ref(),
+            target.ambient_occlusion.as_ref(),
+        ) else {
+            return;
+        };
+        target.indirect_reported = true;
+        let diffuse_byte_count = diffuse.byte_count(INDIRECT_DIFFUSE_BYTES_PER_PIXEL);
+        let occlusion_byte_count = occlusion.byte_count(OCCLUSION_BYTES_PER_PIXEL);
+        let diffuse_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("indirect_diffuse_evidence"),
+            size: diffuse_byte_count,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let occlusion_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("occlusion_evidence"),
+            size: occlusion_byte_count,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("indirect evidence"),
+            });
+        encoder.copy_buffer_to_buffer(&diffuse.buffer, 0, &diffuse_staging, 0, diffuse_byte_count);
+        encoder.copy_buffer_to_buffer(
+            &occlusion.buffer,
+            0,
+            &occlusion_staging,
+            0,
+            occlusion_byte_count,
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+        let diffuse_slice = diffuse_staging.slice(..);
+        let occlusion_slice = occlusion_staging.slice(..);
+        diffuse_slice.map_async(wgpu::MapMode::Read, |_| {});
+        occlusion_slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let (Ok(diffuse_readback), Ok(occlusion_readback)) = (
+            diffuse_slice.get_mapped_range(),
+            occlusion_slice.get_mapped_range(),
+        ) else {
+            return;
+        };
+        // The fourth value of each diffuse pixel and the second of each
+        // occlusion pixel are the primary hit's distance, so a pixel the pass
+        // reached counts as traced when that distance is not negative. The
+        // first value of an occlusion pixel is how much of the light reached
+        // it, and anything below one was occluded by geometry.
+        let diffuse_values: &[[f32; 4]] = bytemuck::cast_slice(&diffuse_readback);
+        let occlusion_values: &[[f32; 2]] = bytemuck::cast_slice(&occlusion_readback);
+        let traced = diffuse_values
+            .iter()
+            .filter(|pixel| pixel[3] >= 0.0)
+            .count();
+        let occluded = occlusion_values
+            .iter()
+            .filter(|pixel| pixel[0] < 0.999)
+            .count();
+        info!(
+            target: telemetry_target::RENDERING,
+            traced,
+            occluded,
+            pixels = diffuse_values.len(),
+            surface,
+            "ray traced indirect lighting"
+        );
+    }
+
+    /// Records one surface's indirect lighting dispatch, when the frame asked
+    /// for traced indirect light and this build can trace it.
+    ///
+    /// A frame that did not ask, a build without the feature, or a device that
+    /// cannot trace leaves the surface's lit shaders on the stand-ins, the
+    /// analytic shading the renderer draws when it traces no rays.
+    fn trace_surface_indirect(&mut self, target: &mut SurfaceTarget, draw: &SurfaceDraw<'_>) {
+        let Some((diffuse, occlusion)) = self.prepare_indirect_buffers(target, draw) else {
+            // The switch is off: the lit shaders read the stand-ins, so the
+            // surface keeps its analytic ambient.
+            let SharedGpuState {
+                device,
+                queue,
+                renderer_resource_storage,
+                ..
+            } = self;
+            if let Some(camera) = renderer_resource_storage
+                .cameras
+                .get_mut(draw.camera_handle)
+            {
+                camera.bind_role(device, queue, Role::IndirectDiffuse, None, (0, 0));
+                camera.bind_role(device, queue, Role::AmbientOcclusion, None, (0, 0));
+            }
+            return;
+        };
+        #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+        {
+            let SharedGpuState {
+                ray_tracing,
+                device,
+                queue,
+                renderer_resource_storage,
+                provider_host,
+                texel_buffers,
+                ..
+            } = self;
+            let Some(scene) = ray_tracing.as_mut() else {
+                target.indirect_diffuse = None;
+                target.ambient_occlusion = None;
+                return;
+            };
+            let Some(camera) = renderer_resource_storage.cameras.get(draw.camera_handle) else {
+                return;
+            };
+            let inverse_view_projection = camera
+                .parameters_data
+                .inverse_view_projection_matrix
+                .to_cols_array_2d();
+            let size = (draw.size.0.max(1), draw.size.1.max(1));
+            let surface = target.id.0;
+            // The same rule as the shadow and reflection passes: wgpu refuses
+            // to mix its own recording with raw recording in one encoder, so
+            // the dispatch records into an encoder of its own and the host
+            // submits it with the frame.
+            let mut indirect_encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("indirect pass"),
+                });
+            let lights = crate::ray_tracing::shadow_pass::RayTracingLights::from_light_block(
+                &draw.frame.lights,
+            );
+            let sky = draw.frame.sky.and_then(|view| {
+                texel_buffers.get(&view.texture.0).map(|panorama| {
+                    crate::ray_tracing::acceleration::SkySample {
+                        panorama,
+                        exposure: view.exposure,
+                        tint: view.tint,
+                        rotation_degrees: view.rotation_degrees,
+                        irradiance: view.irradiance,
+                    }
+                })
+            });
+            let indirect_trace_outcome = scene.trace_indirect(
+                &mut indirect_encoder,
+                surface,
+                &diffuse,
+                &occlusion,
+                size,
+                inverse_view_projection,
+                lights,
+                sky,
+            );
+            match indirect_trace_outcome {
+                Ok(()) => {
+                    provider_host.record_provider_commands(indirect_encoder);
+                }
+                Err(error) => {
+                    if !target.indirect_reported {
+                        target.indirect_reported = true;
+                        pill_core::warn!(
+                            target: telemetry_target::RENDERING,
+                            "ray traced indirect lighting is off: {error}"
+                        );
+                    }
+                    target.indirect_diffuse = None;
+                    target.ambient_occlusion = None;
+                    if let Some(camera) = renderer_resource_storage
+                        .cameras
+                        .get_mut(draw.camera_handle)
+                    {
+                        camera.bind_role(device, queue, Role::IndirectDiffuse, None, (0, 0));
+                        camera.bind_role(device, queue, Role::AmbientOcclusion, None, (0, 0));
+                    }
+                    return;
+                }
+            }
+            // The lit pass reads the two buffers the dispatch just wrote, so
+            // the camera's set points at them for the rest of this surface's
+            // frame.
+            if let Some(camera) = renderer_resource_storage
+                .cameras
+                .get_mut(draw.camera_handle)
+            {
+                camera.bind_role(device, queue, Role::IndirectDiffuse, Some(&diffuse), size);
+                camera.bind_role(
+                    device,
+                    queue,
+                    Role::AmbientOcclusion,
+                    Some(&occlusion),
+                    size,
+                );
+            }
+        }
+        #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
+        {
+            let _ = (&diffuse, &occlusion);
+        }
+        // The evidence line is read back from buffers the GPU has finished
+        // writing: a few frames have to pass after the switch before the count
+        // describes whole dispatches rather than the one in flight.
+        target.indirect_frame_count = target.indirect_frame_count.saturating_add(1);
+        self.report_indirect_evidence(target);
     }
 
     /// Records one surface's shadow dispatch and points its lit shaders at the

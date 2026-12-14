@@ -7,8 +7,9 @@
 //!   shaders' `EngineParams` reads.
 //! - Hold the fog block ([`FogBlock`]): the colour and density `FogParams`
 //!   reads, apart from the engine values so fog can grow a model of its own.
-//! - Hold the group 1 blocks the PBR shader reads for its traced shadows and
-//!   reflections ([`ShadowBlock`], [`ReflectionBlock`]) and their off values.
+//! - Hold the group 1 blocks the PBR shader reads for its traced shadows,
+//!   reflections and indirect light ([`ShadowBlock`], [`ReflectionBlock`],
+//!   [`OcclusionBlock`], [`IndirectDiffuseBlock`]) and their off values.
 //! - Pin each block's size and field offsets to the values its HLSL declaration
 //!   implies, so the two cannot drift apart.
 //!
@@ -220,6 +221,92 @@ impl ReflectionBlock {
 }
 
 // =============================================================================
+// OcclusionBlock
+// =============================================================================
+
+/// The ambient-occlusion values the lit shaders read, laid out as
+/// `pbr_surface.hlsl`'s `OcclusionParams` declares them: four 32-bit words.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct OcclusionBlock {
+    /// Whether the occlusion rays ran for this surface.
+    pub enabled: u32,
+    /// How many pixels wide the occlusion buffer is.
+    pub width: u32,
+    /// How many pixels tall the occlusion buffer is.
+    pub height: u32,
+    /// Unused, so the structure fills a whole uniform slot.
+    pub reserved: u32,
+}
+
+impl OcclusionBlock {
+    /// The values of a surface whose occlusion is not traced: a disabled block
+    /// over a single open pixel, which leaves the surface's indirect light
+    /// undarkened.
+    pub fn off() -> Self {
+        Self {
+            enabled: 0,
+            width: 1,
+            height: 1,
+            reserved: 0,
+        }
+    }
+
+    /// The values of a surface whose occlusion was traced into a buffer.
+    pub fn with_traced_buffer(width: u32, height: u32) -> Self {
+        Self {
+            enabled: 1,
+            width,
+            height,
+            reserved: 0,
+        }
+    }
+}
+
+// =============================================================================
+// IndirectDiffuseBlock
+// =============================================================================
+
+/// The indirect-diffuse values the lit shaders read, laid out as
+/// `pbr_surface.hlsl`'s `IndirectDiffuseParams` declares them: four 32-bit
+/// words.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct IndirectDiffuseBlock {
+    /// Whether the indirect rays ran for this surface.
+    pub enabled: u32,
+    /// How many pixels wide the indirect-diffuse buffer is.
+    pub width: u32,
+    /// How many pixels tall the indirect-diffuse buffer is.
+    pub height: u32,
+    /// Unused, so the structure fills a whole uniform slot.
+    pub reserved: u32,
+}
+
+impl IndirectDiffuseBlock {
+    /// The values of a surface whose indirect light is not traced: a disabled
+    /// block over a single black pixel, which adds no light to the surface.
+    pub fn off() -> Self {
+        Self {
+            enabled: 0,
+            width: 1,
+            height: 1,
+            reserved: 0,
+        }
+    }
+
+    /// The values of a surface whose indirect light was traced into a buffer.
+    pub fn with_traced_buffer(width: u32, height: u32) -> Self {
+        Self {
+            enabled: 1,
+            width,
+            height,
+            reserved: 0,
+        }
+    }
+}
+
+// =============================================================================
 // SkyBlock
 // =============================================================================
 
@@ -322,8 +409,12 @@ mod tests {
     fn the_traced_blocks_are_four_words() {
         assert_eq!(size_of::<ShadowBlock>(), 16);
         assert_eq!(size_of::<ReflectionBlock>(), 16);
+        assert_eq!(size_of::<OcclusionBlock>(), 16);
+        assert_eq!(size_of::<IndirectDiffuseBlock>(), 16);
         assert_eq!(offset_of!(ShadowBlock, mask_width), 4);
         assert_eq!(offset_of!(ReflectionBlock, width), 4);
+        assert_eq!(offset_of!(OcclusionBlock, width), 4);
+        assert_eq!(offset_of!(IndirectDiffuseBlock, width), 4);
     }
 
     /// The sky block is three 16-byte vectors, in the order both shaders
@@ -364,8 +455,14 @@ mod tests {
         assert_eq!(ShadowBlock::off().mask_width, 1);
         assert_eq!(ReflectionBlock::off().enabled, 0);
         assert_eq!(ReflectionBlock::off().width, 1);
+        assert_eq!(OcclusionBlock::off().enabled, 0);
+        assert_eq!(OcclusionBlock::off().width, 1);
+        assert_eq!(IndirectDiffuseBlock::off().enabled, 0);
+        assert_eq!(IndirectDiffuseBlock::off().width, 1);
         assert_eq!(ShadowBlock::with_traced_mask(4, 2).enabled, 1);
         assert_eq!(ReflectionBlock::with_traced_buffer(4, 2).width, 4);
+        assert_eq!(OcclusionBlock::with_traced_buffer(4, 2).width, 4);
+        assert_eq!(IndirectDiffuseBlock::with_traced_buffer(4, 2).height, 2);
     }
 
     /// A frame's values reach the blocks in the form the shaders read: the

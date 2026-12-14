@@ -133,6 +133,11 @@ struct PbrSurface
 
 static const float PI = 3.14159265359;
 
+// How far the shadow mask is filtered, in texels: the half-width of the window
+// the penumbra is averaged over, and how many taps each side samples it with.
+static const float SHADOW_FILTER_RADIUS = 7.0;
+static const uint SHADOW_FILTER_TAPS = 4u;
+
 // Ray traced shadow state of the surface being shaded.
 struct ShadowParams
 {
@@ -152,17 +157,61 @@ ConstantBuffer<ShadowParams> shadow;
 [[vk::binding(2, 1)]]
 StructuredBuffer<float> shadow_mask;
 
+// One texel of the shadow mask, clamped at the surface's edges.
+float shadow_texel(uint x, uint y)
+{
+    x = min(x, shadow.mask_width - 1u);
+    y = min(y, shadow.mask_height - 1u);
+    return saturate(shadow_mask[y * shadow.mask_width + x]);
+}
+
+// The mask blended between four texels, so a filtered lookup samples a
+// continuous value rather than jumping from one pixel's answer to the next.
+float shadow_bilinear(float2 texel_position)
+{
+    float2 clamped = clamp(
+        texel_position,
+        float2(0.0, 0.0),
+        float2(shadow.mask_width - 1.0, shadow.mask_height - 1.0));
+    float2 base = floor(clamped);
+    float2 fraction = clamped - base;
+    uint x0 = (uint)base.x;
+    uint y0 = (uint)base.y;
+    uint x1 = min(x0 + 1u, shadow.mask_width - 1u);
+    uint y1 = min(y0 + 1u, shadow.mask_height - 1u);
+    float upper = lerp(shadow_texel(x0, y0), shadow_texel(x1, y0), fraction.x);
+    float lower = lerp(shadow_texel(x0, y1), shadow_texel(x1, y1), fraction.x);
+    return lerp(upper, lower, fraction.y);
+}
+
 // How much of the first directional light reaches this pixel: 1 when nothing
 // blocks it and when the pass did not run for this surface.
+//
+// The mask holds one binary answer per pixel, so a shadow edge read straight
+// off it is a staircase. The tap grid filters it over a window of texels,
+// which is what gives the sun over the courtyard a penumbra: the sun is a disc
+// and not a point, so the edge of a beam's shadow is a gradient a few pixels
+// wide and not a line. The window is square on the surface, which is the
+// cheapest shape that reads as soft here.
 float key_light_visibility(float4 sv_position)
 {
     if (shadow.enabled == 0u)
     {
         return 1.0;
     }
-    uint x = min((uint)sv_position.x, shadow.mask_width - 1u);
-    uint y = min((uint)sv_position.y, shadow.mask_height - 1u);
-    return saturate(shadow_mask[y * shadow.mask_width + x]);
+    // `sv_position` gives the centre of a pixel, and the mask's texel centres
+    // sit at whole texel coordinates, so the lookup is shifted by half a texel.
+    float2 centre = sv_position.xy - 0.5;
+    float total = 0.0;
+    for (uint row = 0u; row < SHADOW_FILTER_TAPS; ++row)
+    {
+        for (uint column = 0u; column < SHADOW_FILTER_TAPS; ++column)
+        {
+            float2 offset = (float2(column, row) + 0.5) / float(SHADOW_FILTER_TAPS) * 2.0 - 1.0;
+            total += shadow_bilinear(centre + offset * SHADOW_FILTER_RADIUS);
+        }
+    }
+    return total / float(SHADOW_FILTER_TAPS * SHADOW_FILTER_TAPS);
 }
 
 // Ray traced reflection state of the surface being shaded.
@@ -196,6 +245,152 @@ float3 reflected_colour(float4 sv_position)
     uint x = min((uint)sv_position.x, reflection.width - 1u);
     uint y = min((uint)sv_position.y, reflection.height - 1u);
     return reflection_colour[y * reflection.width + x].rgb;
+}
+
+// Ray traced occlusion state of the surface being shaded.
+struct OcclusionParams
+{
+    // 1 when the occlusion rays ran for this surface, 0 when they did not.
+    uint enabled;
+    uint width;
+    uint height;
+    uint reserved;
+};
+
+[[vk::binding(7, 1)]]
+ConstantBuffer<OcclusionParams> occlusion;
+
+// Two values per pixel: how much indirect light reaches the pixel (1 open, 0
+// blocked) and the primary hit's distance in metres. When the pass does not
+// run the renderer binds a single open pixel and `occlusion.enabled` is 0.
+[[vk::binding(8, 1)]]
+StructuredBuffer<float2> occlusion_values;
+
+// Ray traced indirect diffuse state of the surface being shaded.
+struct IndirectDiffuseParams
+{
+    // 1 when the indirect rays ran for this surface, 0 when they did not.
+    uint enabled;
+    uint width;
+    uint height;
+    uint reserved;
+};
+
+[[vk::binding(9, 1)]]
+ConstantBuffer<IndirectDiffuseParams> indirect_diffuse;
+
+// Four values per pixel: the radiance the hemisphere around the pixel bounced
+// back, and the primary hit's distance in metres. When the pass does not run
+// the renderer binds a single black pixel and `indirect_diffuse.enabled` is 0.
+[[vk::binding(10, 1)]]
+StructuredBuffer<float4> indirect_diffuse_values;
+
+// How far the spatial filter reaches, in texels, and how quickly a tap's
+// weight falls off as its distance from the camera departs from the centre
+// pixel's. The traced rays are few, so the buffer is averaged over a small
+// neighbourhood; the depth falloff is what keeps a silhouette from bleeding
+// across it.
+static const int INDIRECT_FILTER_RADIUS = 1;
+static const float INDIRECT_FILTER_DEPTH_FALLOFF = 8.0;
+
+// How much one tap contributes to the filter: full weight when the tap's
+// primary hit sits at the same distance as the centre's, falling off as the
+// two distances diverge.
+float indirect_filter_weight(float tap_distance, float centre_distance)
+{
+    float relative_difference =
+        abs(tap_distance - centre_distance) / max(centre_distance, 0.001);
+    return 1.0 / (1.0 + INDIRECT_FILTER_DEPTH_FALLOFF * relative_difference);
+}
+
+// How much indirect light reaches this pixel: 1 when the occlusion pass did
+// not run for this surface, so nothing is darkened. A running pass is
+// averaged over a small neighbourhood, weighted by how close each tap's
+// primary hit sits to this pixel's.
+float ambient_occlusion_value(float4 sv_position)
+{
+    if (occlusion.enabled == 0u)
+    {
+        return 1.0;
+    }
+    int width = (int)occlusion.width;
+    int height = (int)occlusion.height;
+    int2 centre = int2(sv_position.xy);
+    int2 last = int2(width - 1, height - 1);
+    int2 clamped_centre = clamp(centre, int2(0, 0), last);
+    float2 centre_value = occlusion_values[clamped_centre.y * width + clamped_centre.x];
+    if (centre_value.y < 0.0)
+    {
+        return saturate(centre_value.x);
+    }
+    float total_weight = 0.0;
+    float total_occlusion = 0.0;
+    for (int row = -INDIRECT_FILTER_RADIUS; row <= INDIRECT_FILTER_RADIUS; ++row)
+    {
+        for (int column = -INDIRECT_FILTER_RADIUS; column <= INDIRECT_FILTER_RADIUS; ++column)
+        {
+            int2 sample_position = clamp(centre + int2(column, row), int2(0, 0), last);
+            float2 sample_value = occlusion_values[sample_position.y * width + sample_position.x];
+            if (sample_value.y < 0.0)
+            {
+                continue;
+            }
+            float weight = indirect_filter_weight(sample_value.y, centre_value.y);
+            total_weight += weight;
+            total_occlusion += sample_value.x * weight;
+        }
+    }
+    if (total_weight <= 0.0)
+    {
+        return saturate(centre_value.x);
+    }
+    return saturate(total_occlusion / total_weight);
+}
+
+// The radiance the hemisphere around this pixel bounced back, or black when
+// the pass did not run, which leaves the surface's shading as it was. A
+// running pass is averaged over the same depth-weighted neighbourhood as the
+// occlusion.
+float3 indirect_diffuse_value(float4 sv_position)
+{
+    if (indirect_diffuse.enabled == 0u)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    int width = (int)indirect_diffuse.width;
+    int height = (int)indirect_diffuse.height;
+    int2 centre = int2(sv_position.xy);
+    int2 last = int2(width - 1, height - 1);
+    int2 clamped_centre = clamp(centre, int2(0, 0), last);
+    float4 centre_value =
+        indirect_diffuse_values[clamped_centre.y * width + clamped_centre.x];
+    if (centre_value.a < 0.0)
+    {
+        return centre_value.rgb;
+    }
+    float total_weight = 0.0;
+    float3 total_radiance = float3(0.0, 0.0, 0.0);
+    for (int row = -INDIRECT_FILTER_RADIUS; row <= INDIRECT_FILTER_RADIUS; ++row)
+    {
+        for (int column = -INDIRECT_FILTER_RADIUS; column <= INDIRECT_FILTER_RADIUS; ++column)
+        {
+            int2 sample_position = clamp(centre + int2(column, row), int2(0, 0), last);
+            float4 sample_value =
+                indirect_diffuse_values[sample_position.y * width + sample_position.x];
+            if (sample_value.a < 0.0)
+            {
+                continue;
+            }
+            float weight = indirect_filter_weight(sample_value.a, centre_value.a);
+            total_weight += weight;
+            total_radiance += sample_value.rgb * weight;
+        }
+    }
+    if (total_weight <= 0.0)
+    {
+        return centre_value.rgb;
+    }
+    return total_radiance / total_weight;
 }
 
 float distribution_ggx(float3 N, float3 H, float roughness)
@@ -304,11 +499,6 @@ float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
     // and the panorama along the normal - divided by pi, as the average was -
     // stands in its place. A surface facing the studio's lamp is lit by it, and
     // one facing the dark corner is not.
-    // Ambient: the scene's declared fill, and the sky when it stands in one.
-    // The sky's average is already part of that fill, so it is taken back out
-    // and the panorama along the normal - divided by pi, as the average was -
-    // stands in its place. A surface facing the studio's lamp is lit by it, and
-    // one facing the dark corner is not.
     float3 ambient_light = lights.ambient.rgb * lights.ambient.a;
     if (sky.size_and_rotation.w >= 0.5)
     {
@@ -322,7 +512,17 @@ float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
     float3 ambient = surface.albedo * ambient_light * (1.0 - surface.metallic)
         + F0 * ambient_light;
 
-    float3 color = ambient + direct + surface.emissive;
+    // Indirect light: the analytic ambient and the traced diffuse radiance,
+    // darkened by how much of the indirect light the traced rays found
+    // reaching the pixel. An unfilled role leaves both where the analytic
+    // ambient put them: the occlusion reads 1 and the radiance reads black.
+    float occlusion_reaching_surface = ambient_occlusion_value(input.sv_position);
+    float3 traced_diffuse = indirect_diffuse_value(input.sv_position);
+    float3 indirect = ambient
+        + surface.albedo * traced_diffuse * (1.0 - surface.metallic);
+    indirect *= occlusion_reaching_surface;
+
+    float3 color = indirect + direct + surface.emissive;
 
     // The ray traced reflection stands in for the specular the rig cannot
     // gather: how much of it a surface shows depends on how smooth it is -

@@ -62,6 +62,10 @@ pub mod frame;
 /// drawn, the registry an editor reads, and the pass that runs them.
 pub mod gizmos;
 
+/// Whether the game asks for the frame's indirect light to come from the
+/// declared ambient lights, from traced rays, or from both.
+pub mod indirect_lighting;
+
 /// The lights a frame is drawn with, in the layout every lit shader reads.
 pub mod lights;
 
@@ -108,6 +112,7 @@ pub use gizmos::{
     GizmoFrame, GizmoOverrideDeclaration, GizmoOverrideEntry, GizmoOverrideMode, GizmoRegistry,
     GizmoSelection, GizmoVisibility, GizmoWhen,
 };
+pub use indirect_lighting::IndirectLighting;
 pub use lights::{DirectionalLightBlock, LightBlock, DIRECTIONAL_LIGHT_CAPACITY};
 pub use providers::{
     ProviderBackend, ProviderDecision, ProviderDeclaration, ProviderGate, ProviderGranularity,

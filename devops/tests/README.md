@@ -351,7 +351,7 @@ edit the suite, not this table. `run_all.py --catalogue` prints the same table.
 | `test_patch_bookkeeping.py` | host |  | A failed reload keeps the live patch records, so rolling the patch back still works. |
 | `test_pbr_native.py` | host (manual) |  | The windowed frontend presents frames and shuts down cleanly. |
 | `test_project_editor_crate.py` | host |  | `<project>/<package>_editor/` is built and loaded only by an editor |
-| `test_ray_tracing_validation.py` | host |  | With `WGPU_VALIDATION=1` the Demo 1 scene traces its shadows, and the log carries no GPU error, no lost device and no crash. |
+| `test_ray_tracing_validation.py` | host |  | With `WGPU_VALIDATION=1` the Demo 1 scene traces its shadows and its indirect light, and the log carries no GPU error, no lost device and no crash. |
 | `test_reload_edit_during_build.py` | host | hot-reload | A save made during a build wins: the newer edit is the one built and loaded. |
 | `test_render_chains.py` | host |  | The example's .pipeline loads by path and the renderer records its pass in the frame chain with a positive draw count. |
 | `test_resource_layout_fingerprint.py` | host |  | A declared resource survives an unrelated edit, and is dropped through the retiring image and rebuilt when the file its layout lives in changes. |

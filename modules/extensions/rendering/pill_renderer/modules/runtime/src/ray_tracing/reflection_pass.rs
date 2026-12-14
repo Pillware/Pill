@@ -35,7 +35,6 @@ use std::mem;
 use ash::vk;
 // Only for the handle trait: two buffers are the same when their raw handles
 // are, which is how a set learns that its sky changed.
-use ash::vk::Handle as _;
 // The sky's uniform block, shared with the lit shader's binding.
 use pill_rendering_shaders::layouts::SkyBlock;
 
@@ -99,7 +98,7 @@ pub(crate) struct SkyAppearance {
 
 impl SkyAppearance {
     /// The block the ray generation stage reads for this sky.
-    fn sky_block(self) -> SkyBlock {
+    pub(crate) fn sky_block(self) -> SkyBlock {
         SkyBlock::with_sky_panorama(
             self.size,
             self.exposure,
@@ -209,9 +208,14 @@ pub(crate) struct ReflectionPass {
     descriptor_set_layout: vk::DescriptorSetLayout,
     /// Where the sets above are allocated from.
     descriptor_pool: vk::DescriptorPool,
-    /// One set per (frame slot, surface, panorama buffer), because a set points
-    /// at one sky's texels for as long as that sky is the scene's.
-    descriptor_sets: HashMap<(usize, u32, u64), vk::DescriptorSet>,
+    /// One set per (frame slot, surface).
+    ///
+    /// Every dispatch rewrites the whole set, so a frame whose panorama or
+    /// tables changed reuses the set it already has. Keying the cache on a
+    /// buffer address instead made each new address take a fresh set out of a
+    /// pool that never gets one back, and the pass stopped tracing
+    /// (`ERROR_OUT_OF_POOL_MEMORY`) once the pool ran dry.
+    descriptor_sets: HashMap<(usize, u32), vk::DescriptorSet>,
     /// The modules the pipeline was built from, kept until it is destroyed.
     shader_modules: Vec<vk::ShaderModule>,
     /// The shader binding table: one record per group.
@@ -463,7 +467,7 @@ impl ReflectionPass {
         let descriptor_pool = unsafe {
             raw.device().create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(8)
+                    .max_sets(16)
                     .pool_sizes(&pool_sizes),
                 None,
             )
@@ -579,8 +583,7 @@ impl ReflectionPass {
         raw: &RawDevice,
         dispatch: &ReflectionDispatch,
     ) -> Result<vk::DescriptorSet, String> {
-        let sky_texel_buffer = dispatch.sky.texels.unwrap_or(self.sky_stand_in.handle());
-        let descriptor_set_key = (dispatch.slot, dispatch.surface, sky_texel_buffer.as_raw());
+        let descriptor_set_key = (dispatch.slot, dispatch.surface);
         let descriptor_set = match self.descriptor_sets.get(&descriptor_set_key) {
             Some(descriptor_set) => *descriptor_set,
             None => {

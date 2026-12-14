@@ -18,8 +18,8 @@
 //!
 //! A role's parameters say whether the provider ran and at what size; its value is
 //! the buffer the shader reads, or the provider's stand-in when it did not run.
-//! Both roles bound today follow that pair, which is what lets a renderer build
-//! the group from this table instead of from one hard-coded entry per feature.
+//! Every bound role follows that pair, which is what lets a renderer build the
+//! group from this table instead of from one hard-coded entry per feature.
 
 // External crates
 use pill_renderer_api::Role;
@@ -47,9 +47,9 @@ pub const SKY_PARAMETERS_BINDING: u32 = 6;
 /// The roles this contract binds in the camera group, each with the two
 /// bindings it occupies, in binding order.
 ///
-/// A role that no renderer fills yet has no row: a row is a promise that the
+/// A role that no shader reads yet has no row: a row is a promise that the
 /// shader sources read those bindings.
-pub const BOUND_ROLES: [(Role, RoleSlot); 2] = [
+pub const BOUND_ROLES: [(Role, RoleSlot); 4] = [
     (
         Role::ShadowVisibility,
         RoleSlot {
@@ -62,6 +62,20 @@ pub const BOUND_ROLES: [(Role, RoleSlot); 2] = [
         RoleSlot {
             parameters_binding: 3,
             value_binding: 4,
+        },
+    ),
+    (
+        Role::AmbientOcclusion,
+        RoleSlot {
+            parameters_binding: 7,
+            value_binding: 8,
+        },
+    ),
+    (
+        Role::IndirectDiffuse,
+        RoleSlot {
+            parameters_binding: 9,
+            value_binding: 10,
         },
     ),
 ];
@@ -170,6 +184,20 @@ mod tests {
                 value_binding: 4
             })
         );
+        assert_eq!(
+            slot(Role::AmbientOcclusion),
+            Some(RoleSlot {
+                parameters_binding: 7,
+                value_binding: 8
+            })
+        );
+        assert_eq!(
+            slot(Role::IndirectDiffuse),
+            Some(RoleSlot {
+                parameters_binding: 9,
+                value_binding: 10
+            })
+        );
 
         let mut claimed_bindings: Vec<u32> = vec![CAMERA_VALUES_BINDING];
         for (_, slot) in bound_roles() {
@@ -192,9 +220,9 @@ mod tests {
     /// rather than inventing an index.
     #[test]
     fn a_role_no_shader_reads_has_no_slot() {
-        assert_eq!(slot(Role::AmbientOcclusion), None);
         assert_eq!(slot(Role::UpscaledColour), None);
-        assert_eq!(bound_roles().count(), 2);
+        assert_eq!(slot(Role::IndirectSpecular), None);
+        assert_eq!(bound_roles().count(), 4);
     }
 
     /// A role nobody filled is off and reads its stand-in; a filled one reports

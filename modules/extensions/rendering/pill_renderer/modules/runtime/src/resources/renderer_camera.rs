@@ -4,11 +4,12 @@
 //!
 //! - Own the buffers and the bind group every shader reading the camera binds
 //!   ([`RendererCamera`]): the camera values, the shadow block, the shadow
-//!   mask, the reflection block and the reflected colours.
+//!   mask, the reflection block and the reflected colours, the occlusion block
+//!   and its values, and the indirect-diffuse block and its values.
 //! - Refill the camera values from the camera and transform components once per
 //!   frame, and report an unusable projection input once per change.
-//! - Point the shadow and reflection bindings at the buffers a pass wrote, or
-//!   at a stand-in when the pass did not run.
+//! - Point the shadow, reflection and indirect bindings at the buffers a pass
+//!   wrote, or at a stand-in when the pass did not run.
 //!
 //! # Design
 //!
@@ -24,11 +25,13 @@
 
 // External crates
 use pill_core::telemetry::telemetry_target;
-// The traced-shadow and reflection blocks, and their off values, are shared:
-// both renderers read the same bytes, so the layout and the code that fills it
-// live next to the HLSL header that declares them.
+// The traced-shadow, reflection and indirect blocks, and their off values, are
+// shared: both renderers read the same bytes, so the layout and the code that
+// fills it live next to the HLSL header that declares them.
 use pill_rendering_shaders::layouts::{
-    ReflectionBlock as ReflectionParametersData, ShadowBlock as ShadowParametersData, SkyBlock,
+    IndirectDiffuseBlock as IndirectDiffuseParametersData,
+    OcclusionBlock as OcclusionParametersData, ReflectionBlock as ReflectionParametersData,
+    ShadowBlock as ShadowParametersData, SkyBlock,
 };
 use wgpu::util::DeviceExt;
 
@@ -54,8 +57,8 @@ pill_core::define_slot_key!(RendererCameraHandle);
 // =============================================================================
 
 /// The GPU-side resources of one camera: the camera values and their buffer,
-/// the shadow and reflection blocks the lit shaders read, and the bind group
-/// that binds all of them.
+/// the shadow, reflection and indirect blocks the lit shaders read, and the
+/// bind group that binds all of them.
 ///
 /// It is built once and then only updated in place. [`RendererCamera::update`]
 /// rewrites the camera values on every frame, so moving the camera costs one
@@ -96,6 +99,30 @@ pub struct RendererCamera {
     /// One zero value, bound in the reflection buffer's place while the pass
     /// does not run.
     reflection_colour_stand_in: wgpu::Buffer,
+    /// The occlusion block the shaders read: whether the occlusion rays ran
+    /// for this surface, and the buffer's size.
+    occlusion_parameters_uniform_buffer: wgpu::Buffer,
+    /// The target the occlusion binding points at: the buffer's size while the
+    /// pass runs, and `None` while it does not.
+    occlusion_binding_size: Option<(u32, u32)>,
+    /// The occlusion values the bind group currently points at, kept so the
+    /// group can be rebuilt when the other binding changes.
+    occlusion_buffer: Option<wgpu::Buffer>,
+    /// One open pixel, bound in the occlusion buffer's place while the pass
+    /// does not run.
+    occlusion_stand_in: wgpu::Buffer,
+    /// The indirect-diffuse block the shaders read: whether the indirect rays
+    /// ran for this surface, and the buffer's size.
+    indirect_diffuse_parameters_uniform_buffer: wgpu::Buffer,
+    /// The target the indirect-diffuse binding points at: the buffer's size
+    /// while the pass runs, and `None` while it does not.
+    indirect_diffuse_binding_size: Option<(u32, u32)>,
+    /// The indirect-diffuse values the bind group currently points at, kept
+    /// for the same reason as `occlusion_buffer`.
+    indirect_diffuse_buffer: Option<wgpu::Buffer>,
+    /// One black pixel, bound in the indirect-diffuse buffer's place while the
+    /// pass does not run.
+    indirect_diffuse_stand_in: wgpu::Buffer,
     /// The sky block the lit shaders read: whether the scene stands in a sky,
     /// how its pass draws the panorama, and the average radiance the ambient
     /// term already carries.
@@ -165,6 +192,39 @@ impl RendererCamera {
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
+        // The occlusion values start with the pass off, for the same reason.
+        let occlusion_parameters = OcclusionParametersData::off();
+        let occlusion_parameters_uniform_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("occlusion_parameters_buffer"),
+                contents: bytemuck::bytes_of(&occlusion_parameters),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        // One open pixel: occlusion 1, and a negative distance that reads as no
+        // primary hit, which is the shape a pixel carries when the pass runs.
+        let occlusion_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("occlusion_stand_in"),
+            contents: bytemuck::cast_slice(&[[1.0_f32, -1.0_f32]]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        // The indirect-diffuse values start with the pass off too.
+        let indirect_diffuse_parameters = IndirectDiffuseParametersData::off();
+        let indirect_diffuse_parameters_uniform_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("indirect_diffuse_parameters_buffer"),
+                contents: bytemuck::bytes_of(&indirect_diffuse_parameters),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        // One black pixel with no primary hit, so a shader that reads it adds
+        // no light.
+        let indirect_diffuse_stand_in =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("indirect_diffuse_stand_in"),
+                contents: bytemuck::cast_slice(&[[0.0_f32, 0.0_f32, 0.0_f32, -1.0_f32]]),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+
         // The sky starts off: a block with no panorama and no average light, and
         // one zeroed texel for the binding to point at.
         let sky_parameters_uniform_buffer =
@@ -194,6 +254,16 @@ impl RendererCamera {
                     &reflection_parameters_uniform_buffer,
                     &reflection_colour_stand_in,
                 ),
+                (
+                    Role::AmbientOcclusion,
+                    &occlusion_parameters_uniform_buffer,
+                    &occlusion_stand_in,
+                ),
+                (
+                    Role::IndirectDiffuse,
+                    &indirect_diffuse_parameters_uniform_buffer,
+                    &indirect_diffuse_stand_in,
+                ),
             ],
             &sky_parameters_uniform_buffer,
             &sky_texels_stand_in,
@@ -212,6 +282,14 @@ impl RendererCamera {
             reflection_binding_size: None,
             reflection_colour_buffer: None,
             reflection_colour_stand_in,
+            occlusion_parameters_uniform_buffer,
+            occlusion_binding_size: None,
+            occlusion_buffer: None,
+            occlusion_stand_in,
+            indirect_diffuse_parameters_uniform_buffer,
+            indirect_diffuse_binding_size: None,
+            indirect_diffuse_buffer: None,
+            indirect_diffuse_stand_in,
             sky_parameters_uniform_buffer,
             sky_panorama_key: 0,
             sky_texels_buffer: None,
@@ -320,6 +398,75 @@ impl RendererCamera {
         self.rebuild_bind_group(device);
     }
 
+    /// Points the shaders at `values` for `occlusion_size`, or back at the
+    /// stand-in.
+    ///
+    /// `None` turns the pass off, the same way [`Self::bind_shadow_mask`] does
+    /// for the mask. The bind group is rebuilt only when what it points at
+    /// changed. Reached through [`Self::bind_role`].
+    fn bind_occlusion(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        values: Option<&wgpu::Buffer>,
+        occlusion_size: (u32, u32),
+    ) {
+        let wanted_binding_size = values.map(|_| occlusion_size);
+        if wanted_binding_size == self.occlusion_binding_size {
+            return;
+        }
+        let role_fill = roles::RoleFill::from_size(wanted_binding_size);
+        let occlusion_parameters = if role_fill.is_filled() {
+            OcclusionParametersData::with_traced_buffer(role_fill.size().0, role_fill.size().1)
+        } else {
+            OcclusionParametersData::off()
+        };
+        queue.write_buffer(
+            &self.occlusion_parameters_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&occlusion_parameters),
+        );
+        self.occlusion_buffer = values.cloned();
+        self.occlusion_binding_size = wanted_binding_size;
+        self.rebuild_bind_group(device);
+    }
+
+    /// Points the shaders at `values` for `indirect_size`, or back at the
+    /// stand-in.
+    ///
+    /// `None` turns the pass off, the same way [`Self::bind_shadow_mask`] does
+    /// for the mask. The bind group is rebuilt only when what it points at
+    /// changed. Reached through [`Self::bind_role`].
+    fn bind_indirect_diffuse(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        values: Option<&wgpu::Buffer>,
+        indirect_size: (u32, u32),
+    ) {
+        let wanted_binding_size = values.map(|_| indirect_size);
+        if wanted_binding_size == self.indirect_diffuse_binding_size {
+            return;
+        }
+        let role_fill = roles::RoleFill::from_size(wanted_binding_size);
+        let indirect_diffuse_parameters = if role_fill.is_filled() {
+            IndirectDiffuseParametersData::with_traced_buffer(
+                role_fill.size().0,
+                role_fill.size().1,
+            )
+        } else {
+            IndirectDiffuseParametersData::off()
+        };
+        queue.write_buffer(
+            &self.indirect_diffuse_parameters_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&indirect_diffuse_parameters),
+        );
+        self.indirect_diffuse_buffer = values.cloned();
+        self.indirect_diffuse_binding_size = wanted_binding_size;
+        self.rebuild_bind_group(device);
+    }
+
     /// Points a role at `value` for `size`, or back at its stand-in.
     ///
     /// This is the seam every layer goes through: a provider hands the role its
@@ -338,6 +485,8 @@ impl RendererCamera {
         match role {
             Role::ShadowVisibility => self.bind_shadow_mask(device, queue, value, size),
             Role::ReflectionColour => self.bind_reflection_colour(device, queue, value, size),
+            Role::AmbientOcclusion => self.bind_occlusion(device, queue, value, size),
+            Role::IndirectDiffuse => self.bind_indirect_diffuse(device, queue, value, size),
             // A role this renderer does not carry has no binding to point at;
             // the contract's table is what decides that, not this match.
             _ => debug_assert!(
@@ -347,7 +496,7 @@ impl RendererCamera {
         }
     }
 
-    /// Rebuilds the bind group from whatever the two ray tracing bindings
+    /// Rebuilds the bind group from whatever the ray tracing bindings
     /// currently point at, falling back to their stand-ins.
     fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
         let shadow_mask = self
@@ -358,6 +507,14 @@ impl RendererCamera {
             .reflection_colour_buffer
             .as_ref()
             .unwrap_or(&self.reflection_colour_stand_in);
+        let occlusion = self
+            .occlusion_buffer
+            .as_ref()
+            .unwrap_or(&self.occlusion_stand_in);
+        let indirect_diffuse = self
+            .indirect_diffuse_buffer
+            .as_ref()
+            .unwrap_or(&self.indirect_diffuse_stand_in);
         let sky_texels = self
             .sky_texels_buffer
             .as_ref()
@@ -377,6 +534,16 @@ impl RendererCamera {
                     &self.reflection_parameters_uniform_buffer,
                     reflection_colour,
                 ),
+                (
+                    Role::AmbientOcclusion,
+                    &self.occlusion_parameters_uniform_buffer,
+                    occlusion,
+                ),
+                (
+                    Role::IndirectDiffuse,
+                    &self.indirect_diffuse_parameters_uniform_buffer,
+                    indirect_diffuse,
+                ),
             ],
             &self.sky_parameters_uniform_buffer,
             sky_texels,
@@ -390,7 +557,7 @@ impl RendererCamera {
         device: &wgpu::Device,
         bind_group_layout: &wgpu::BindGroupLayout,
         parameters_uniform_buffer: &wgpu::Buffer,
-        role_bindings: [(Role, &wgpu::Buffer, &wgpu::Buffer); 2],
+        role_bindings: [(Role, &wgpu::Buffer, &wgpu::Buffer); 4],
         sky_parameters: &wgpu::Buffer,
         sky_texels: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
