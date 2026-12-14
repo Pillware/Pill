@@ -69,6 +69,9 @@ TEST_PROJECT_NAMES = (
 # measurement. Each group holds one Rust and one C# project running the same
 # scene, and each project is named after its own directory, so its package name
 # is unique and the host never shares its staged DLL with another project.
+# The table names the projects a benchmark asks for by role; the build sweep
+# walks the folder (`benchmark_project_roots`), so a project added here is built
+# without an edit.
 BENCHMARK_PROJECTS_ROOT = DEVOPS_ROOT / "benchmarks" / "projects"
 BENCHMARK_PROJECTS = {
     "minimal_scene_rust": BENCHMARK_PROJECTS_ROOT / "minimal_scene" / "minimal_scene_rust",
@@ -80,10 +83,9 @@ BENCHMARK_PROJECTS = {
 # The official examples, the tracked counterpart of the local checkout above:
 # each group holds one Rust project and one C# project running the same demo,
 # and both are read from disk the same way. This is a CURATED set, not the
-# discovery rule: it names the projects a suite can ask for by role, and it
-# deliberately omits groups that are on disk but not built in CI
-# (`pills_awakens`). A new example is discovered by the walk in
-# `example_project_roots`, never by an edit here.
+# discovery rule: it names the projects a suite can ask for by role. The build
+# sweep walks the whole `examples/` folder (`example_project_roots`), so a new
+# example is built without an edit here.
 OFFICIAL_EXAMPLES_ROOT = REPOSITORY_ROOT / "examples"
 OFFICIAL_EXAMPLE_PROJECTS = {
     "cube_rust": OFFICIAL_EXAMPLES_ROOT / "cube" / "cube_rust",
@@ -185,36 +187,43 @@ def project_settings_yaml(project_root: Path) -> Path:
     return project_root / PROJECT_SETTINGS_FILENAME
 
 
-def example_project_roots() -> list[Path]:
-    """Returns every example project directory: local, official and extension.
+def project_directories(root: Path, group_depth: int) -> list[Path]:
+    """Returns every project directory under `root`, in path order.
 
-    The local checkout is walked, because its projects are a developer's own
-    and nothing names them here; the official examples come from the curated
-    catalog above, so a suite and the build sweep agree on what the official
-    set is; and the extension examples are walked, so a module that ships one
-    is discovered without an edit here.
-
-    The local checkout uses the same two layouts the official examples do: a
-    project directory (its `project_settings.yaml`) or a group directory
-    holding one Rust and one C# project. A directory with no manifest of its
-    own is read as a group.
+    A directory holding a `project_settings.yaml` is a project, and the walk
+    never looks inside it, so a project's own `target/`, `build/` or `bin/`
+    output is never mistaken for another project. Any other directory is a
+    group, searched the same way up to `group_depth` levels below `root`.
+    Bookkeeping folders (`_...`, `.…`) are skipped at every level.
     """
     roots: list[Path] = []
-    if EXAMPLES_ROOT.is_dir():
-        for path in sorted(EXAMPLES_ROOT.iterdir()):
-            if not path.is_dir():
-                continue
-            if project_settings_yaml(path).is_file():
-                roots.append(path)
-                continue
-            roots.extend(
-                sorted(
-                    child
-                    for child in path.iterdir()
-                    if child.is_dir() and project_settings_yaml(child).is_file()
-                )
-            )
-    roots.extend(sorted(OFFICIAL_EXAMPLE_PROJECTS.values()))
+    if not root.is_dir():
+        return roots
+    for path in sorted(root.iterdir()):
+        # A folder that is neither a project nor a group is skipped.
+        if not path.is_dir() or path.name.startswith(("_", ".")):
+            continue
+        if project_settings_yaml(path).is_file():
+            roots.append(path)
+        elif group_depth > 0:
+            roots.extend(project_directories(path, group_depth - 1))
+    return roots
+
+
+def example_project_roots() -> list[Path]:
+    """Returns every example project directory: everything under `examples/`, then the extension examples.
+
+    The whole `examples/` folder is walked, so the tracked examples, a group a
+    developer keeps beside them and the gitignored local checkout are all
+    found without being named here. Two group levels cover every layout in
+    use: `examples/<group>/<project>` and `examples/local/<group>/<project>`.
+    The extension examples are walked too, so a module that ships one is
+    discovered without an edit here.
+
+    The curated catalogue (`OFFICIAL_EXAMPLE_PROJECTS`) names projects by role
+    and is not a second source: every entry is a project the walk finds.
+    """
+    roots = project_directories(OFFICIAL_EXAMPLES_ROOT, group_depth=2)
     roots.extend(extension_example_roots())
     return roots
 
@@ -225,8 +234,12 @@ def test_project_roots() -> list[Path]:
 
 
 def benchmark_project_roots() -> list[Path]:
-    """Returns the benchmark projects the Pill Lab benchmarks drive, in path order."""
-    return sorted(BENCHMARK_PROJECTS.values())
+    """Returns every benchmark project under `devops/benchmarks/projects/`, in path order.
+
+    The folder is walked, one group level deep, so a benchmark project is
+    built and checked without an edit to `BENCHMARK_PROJECTS`.
+    """
+    return project_directories(BENCHMARK_PROJECTS_ROOT, group_depth=1)
 
 
 def project_roots() -> list[Path]:

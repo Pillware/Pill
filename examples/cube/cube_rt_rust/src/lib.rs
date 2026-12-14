@@ -56,7 +56,7 @@ use std::path::{Path, PathBuf};
 use pill_engine::{pill_project, AssetLoader, AssetManager, Engine, Handle, Query, World};
 use pill_rendering::{
     AmbientLightComponent, CameraComponent, DirectionalLightComponent, Material, Mesh,
-    MeshRendererComponent, RayTracedReflections, RayTracedShadows, SkyboxComponent, Texture,
+    MeshRendererComponent, RayTracedReflections, RayTracedShadows, Shader, SkyComponent, Texture,
     TransformComponent,
 };
 
@@ -88,6 +88,17 @@ const SKY_TEXTURE_PATH: &str = "textures/ferndale_studio_12_2k.hdr";
 /// own values run well above 1; this keeps the sky behind the cubes readable and
 /// the light it gives the scene close to the fill light it replaces.
 const SKY_EXPOSURE: f32 = 0.35;
+
+/// The renderer's sky shader for an equirectangular panorama, by the asset name
+/// it is installed under.
+const SKY_SHADER_NAME: &str = "shaders/sky/sky_equirect_fragment.hlsl";
+
+/// The texture slot the sky shaders read the panorama from.
+const SKY_SLOT: &str = "sky";
+
+/// The name the scene's sky material is stored under, so a reload finds the one
+/// the previous generation built instead of building a second.
+const SKY_MATERIAL_NAME: &str = "cube_rt_rust.sky";
 
 /// Where the camera stands: above and in front of the cube, looking at it.
 const CAMERA_TRANSLATION: [f32; 3] = [0.0, 1.6, 6.5];
@@ -164,10 +175,11 @@ pub fn init(engine: &mut Engine) -> u32 {
         }
     };
 
-    // Step 2b: Load the panorama. A scene whose sky is missing still draws, so a
-    // failure here is logged and the light and the cubes are built anyway.
-    let sky_texture = match load_sky(engine.world_mut()) {
-        Ok(texture) => Some(texture),
+    // Step 2b: Build the sky material from the panorama. A scene whose sky is
+    // missing still draws, so a failure here is logged and the light and the
+    // cubes are built anyway.
+    let sky_material = match load_sky(engine.world_mut()) {
+        Ok(material) => Some(material),
         Err(error) => {
             pill_engine::tracing::error!("sky loading failed: {error}");
             None
@@ -188,19 +200,16 @@ pub fn init(engine: &mut Engine) -> u32 {
     // Step 3b: Stand the scene in that sky, unless it already stands in one. The
     // renderer turns this component into the chain's sky pass, and the sky's own
     // radiance becomes the fill light the shaders read.
-    if let Some(sky_texture) = sky_texture {
+    if let Some(sky_material) = sky_material {
         let world = engine.world_mut();
-        if Query::<&SkyboxComponent>::new(world)
+        if Query::<&SkyComponent>::new(world)
             .iter_mut()
             .next()
             .is_none()
         {
             world
                 .create_entity()
-                .with(SkyboxComponent {
-                    exposure: SKY_EXPOSURE,
-                    ..SkyboxComponent::new(sky_texture)
-                })
+                .with(SkyComponent::new(sky_material))
                 .build()
                 .map_err(|error| error.to_string())
                 .map(|_| ())
@@ -238,12 +247,40 @@ fn res_directory() -> PathBuf {
         .join("res")
 }
 
-/// Imports the panorama the scene stands in.
+/// Builds the material the scene's sky draws through, or finds the one an
+/// earlier generation built.
 ///
-/// Returns the texture, or the engine's message when the file cannot be read or
-/// its `.meta` does not declare it an `Equirect`.
-fn load_sky(world: &mut World) -> Result<Handle<Texture>, String> {
-    world.load_asset::<Texture>(SKY_TEXTURE_PATH)
+/// The material samples the panorama through the renderer's equirect sky shader
+/// at [`SKY_EXPOSURE`], with a neutral tint and no rotation.
+///
+/// # Errors
+///
+/// Returns the engine's message when the panorama cannot be read or its `.meta`
+/// does not declare it an `Equirect`, and its own message when the world has no
+/// `AssetManager` resource or no renderer installed the sky shader.
+fn load_sky(world: &mut World) -> Result<Handle<Material>, String> {
+    let panorama = world.load_asset::<Texture>(SKY_TEXTURE_PATH)?;
+    let asset_manager = world
+        .get_resource_mut::<AssetManager>()
+        .ok_or("the engine AssetManager resource is missing")?;
+    // `init` runs again on every reload: the store already holds the material
+    // the previous generation built, and a second one under the name is refused.
+    if let Some(existing_material) = asset_manager.handle_by_name::<Material>(SKY_MATERIAL_NAME) {
+        return Ok(existing_material);
+    }
+    let sky_shader = asset_manager
+        .handle_by_name::<Shader>(SKY_SHADER_NAME)
+        .ok_or("no renderer installed the equirect sky shader")?;
+    let material = Material::builder(SKY_MATERIAL_NAME)
+        .shader(&sky_shader)
+        .texture(SKY_SLOT, &panorama)
+        .color_parameter("sky_tint", [1.0, 1.0, 1.0])
+        .scalar_parameter("sky_exposure", SKY_EXPOSURE)
+        .scalar_parameter("sky_rotation", 0.0)
+        .build();
+    asset_manager
+        .add_named(SKY_MATERIAL_NAME, material)
+        .map_err(|error| error.to_string())
 }
 
 /// Imports the model and the two materials, in that order.
@@ -264,11 +301,11 @@ fn load_assets(world: &mut World) -> Result<SceneAssets, String> {
         .get_resource_mut::<AssetManager>()
         .ok_or("the engine AssetManager resource is missing")?;
     let ground_material = asset_manager
-        .import_standalone::<Material>(Path::new(GROUND_MATERIAL_PATH))
+        .import_standalone_asset::<Material>(Path::new(GROUND_MATERIAL_PATH))
         .map_err(|error| error.to_string())?
         .handle;
     let mirror_material = asset_manager
-        .import_standalone::<Material>(Path::new(MIRROR_MATERIAL_PATH))
+        .import_standalone_asset::<Material>(Path::new(MIRROR_MATERIAL_PATH))
         .map_err(|error| error.to_string())?
         .handle;
     Ok((mesh_handle, ground_material, mirror_material))

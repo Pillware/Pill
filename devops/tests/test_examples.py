@@ -1,36 +1,36 @@
 #!/usr/bin/env python3
 """
-Build every example project with the release profile and report artifact sizes.
+Build every example and benchmark project with the release profile and report artifact sizes.
 
-PROTECTS: Every example project builds in the release profile.
+PROTECTS: Every example project and every benchmark project builds in the release profile.
 TIER: build
 
 REQUIREMENTS: Python 3.8+, Rust toolchain (cargo) on PATH, .NET SDK for any
-              C# example (a missing SDK skips those rather than failing).
+              C# project (a missing SDK skips those rather than failing).
 
 DESCRIPTION
-    Builds each example in the release profile, reports a per-file artifact size
-    breakdown, and finishes with a pass/fail/skip summary whose exit code is
-    non-zero when anything failed.
+    Builds each project in the release profile, reports a per-file artifact
+    size breakdown, and finishes with a pass/fail/skip summary whose exit code
+    is non-zero when anything failed.
 
-    DISCOVERY, NOT A HARDCODED LIST. The shell version enumerated eight
-    example paths (`examples/cube`, `examples/city`, ...) that no longer exist
-    in this repository, so it had nothing left to build. This script finds
-    examples by convention instead - any directory carrying a build manifest
-    under one of the two example roots - so adding an example needs no edit
-    here:
+    DISCOVERY, NOT A HARDCODED LIST. Projects are found by walking three
+    folders (`core.projects`), so adding one needs no edit here:
+
+      * `examples/` - every project in it, two group levels deep: the tracked
+        `examples/<group>/<project>` pairs, a group a developer keeps beside
+        them, and the gitignored `examples/local/` checkout;
+      * `modules/extensions/**/examples/` - the examples an extension ships;
+      * `devops/benchmarks/projects/` - the projects the Pill Lab benchmarks
+        drive, which nothing else builds until a benchmark runs.
+
+    A project directory is one holding a `project_settings.yaml`, and its
+    build manifest decides how it is built:
 
       * `Cargo.toml`  -> built with `cargo build --release`
       * `*.csproj`    -> built with `dotnet build -c Release`
 
-    The two roots have different shapes. `examples/local/` is a flat checkout of
-    one directory per project; `examples/<group>/` holds the official examples,
-    one Rust project and one C# project per group. Both are walked one level
-    below the root they belong to, so a group folder is never mistaken for a
-    project.
-
-    A subdirectory with neither manifest is skipped with that reason, not
-    silently ignored.
+    A project with neither manifest is skipped with that reason, not silently
+    ignored.
 
 USAGE
   python devops/tests/test_examples.py [all | <example-path>] [--list]
@@ -58,7 +58,12 @@ from typing import List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.paths import REPOSITORY_ROOT, find_executable  # noqa: E402
-from core.projects import EXAMPLES_ROOT, example_project_roots  # noqa: E402
+from core.projects import (  # noqa: E402
+    BENCHMARK_PROJECTS_ROOT,
+    OFFICIAL_EXAMPLES_ROOT,
+    benchmark_project_roots,
+    example_project_roots,
+)
 from core.suite_common import run_suite_with_timing  # noqa: E402
 from core.test_report import (  # noqa: E402
     ANSI_BOLD,
@@ -112,13 +117,13 @@ class Example:
 
 
 def discover_examples() -> List[Tuple[Path, Optional[Example]]]:
-    """Finds every example project under the configured example roots.
+    """Finds every example and benchmark project the walks in `core.projects` reach.
 
     Returns `(directory, Example or None)` pairs so a directory without a
     recognised manifest can be reported as skipped rather than dropped.
     """
     discovered: List[Tuple[Path, Optional[Example]]] = []
-    for directory in example_project_roots():
+    for directory in example_project_roots() + benchmark_project_roots():
         discovered.append((directory, classify_example(directory)))
     return discovered
 
@@ -216,9 +221,15 @@ def build_example(example: Example, tally: ResultTally) -> None:
 def build_all_examples(tally: ResultTally) -> None:
     """Builds every discovered example, numbering the progress lines."""
     discovered = discover_examples()
-    section("Building all example projects (release)")
+    section("Building all example and benchmark projects (release)")
+    # An empty walk is a broken rule, not a clean run: the tracked examples
+    # alone guarantee projects to build.
     if not discovered:
-        print(f"No example directories found under {EXAMPLES_ROOT} or the official catalog")
+        tally.report_fail(
+            "discovery",
+            f"no project found under {OFFICIAL_EXAMPLES_ROOT}, {BENCHMARK_PROJECTS_ROOT} "
+            "or the extension examples",
+        )
         return
 
     for index, (directory, example) in enumerate(discovered, start=1):
@@ -256,8 +267,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="test_examples.py",
         description=(
-            "Builds every example project with the release profile and reports artifact "
-            "sizes. Exit 0 when all built, 1 on any failure, 2 on a usage error."
+            "Builds every example and benchmark project with the release profile and reports "
+            "artifact sizes. Exit 0 when all built, 1 on any failure, 2 on a usage error."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -291,9 +302,9 @@ def main() -> int:
         for directory, example in discovered:
             display = directory.relative_to(REPOSITORY_ROOT).as_posix()
             kind = example.kind if example else "unrecognised (no manifest)"
-            print(f"  {display:<40} {kind}")
+            print(f"  {display:<72} {kind}")
         print()
-        print(f"Total: {len(discovered)} example directory/ies, local and official")
+        print(f"Total: {len(discovered)} project directory/ies: examples, extension examples and benchmarks")
         return 0
 
     print(colorize("Example project builds", ANSI_BOLD + ANSI_CYAN))

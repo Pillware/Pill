@@ -1,15 +1,10 @@
-format_version: 1
-asset_type: pill_rendering::Material
-guid: 0000000000000000000000000000c002
 asset:
-  shader: 8cedb4197c9f26a86708b1cd14399eab
-  textures: {}
   parameters:
     pbr_base:
       Color:
-      - 0.8
-      - 0.8
-      - 0.82
+      - 0.0
+      - 0.0
+      - 0.0
     pbr_emissive:
       Color:
       - 0.0
@@ -18,5 +13,11 @@ asset:
     pbr_metallic:
       Scalar: 0.0
     pbr_roughness:
-      Scalar: 0.35
+      Scalar: 0.3499999940395355
   rendering_order: 255
+  shader:
+    guid: 8cedb4197c9f26a86708b1cd14399eab
+  textures: {}
+asset_type: pill_rendering::Material
+format_version: 1
+guid: 0000000000000000000000000000c002

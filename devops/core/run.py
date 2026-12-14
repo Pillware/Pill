@@ -37,7 +37,7 @@ from .command_steps import CommandStep, print_steps
 WORKSPACE_DIRECTORY = Path("modules")
 GENERATOR_SCRIPT = Path("devops") / "tools" / "generate_shipping_bundle.py"
 # The frontend crates a run starts.
-GAME_PACKAGE = "pill_standalone"
+PROJECT_PACKAGE = "pill_standalone"
 EDITOR_PACKAGE = "pill_editor"
 # The cargo feature a window needs: the loop, the input and the renderer
 # attach live behind it.
@@ -136,12 +136,17 @@ def build_host_command(generator, project_root: Path, flags) -> list:
     project that enables none is headless by construction. The module features
     are the host's business - its generated wrappers carry them - so they never
     appear here.
+
+    The editor needs no such feature: it links `pill_player` with `rendering`
+    unconditionally, because it is always a window, and it has no feature of
+    that name to pass.
     """
-    package = EDITOR_PACKAGE if flags["editor"] else GAME_PACKAGE
+    if flags["editor"]:
+        return ["cargo", "run", "-p", EDITOR_PACKAGE]
     draws = False
     if not flags["headless"]:
         draws = generator.load_renderer(project_root) is not None
-    command = ["cargo", "run", "-p", package]
+    command = ["cargo", "run", "-p", PROJECT_PACKAGE]
     if draws:
         command += ["--features", RENDERING_FEATURE]
     return command

@@ -39,9 +39,14 @@ cargo run --package pill_standalone --features rendering
 
 ## Every project builds on its own
 
-`python devops/tests/test_examples.py` builds every example in Release and
-reports artifact sizes; `--list` names what it found. The suite finds projects
-by convention, so a folder added here is picked up without an edit.
+`python devops/tests/test_examples.py` builds every project under this folder in
+Release and reports artifact sizes; `--list` names what it found. It is the
+`examples` step of `devops/ci_cd/verify.py`, so a change that breaks an example
+fails the gate. The suite finds projects by convention - a folder holding a
+`project_settings.yaml`, directly here or one group folder down (two for
+`examples/local/`) - so a folder added here is built without an edit. The same
+sweep builds the extension examples and the benchmark projects under
+`devops/benchmarks/projects/`.
 
 ## Extension examples
 
@@ -57,9 +62,9 @@ waits for a line carrying the example's folder name in brackets
 (`[audio_scene] ready`), so an example states its own name once and needs no
 entry anywhere else.
 
-The difference from the folders above is curation: these are the `examples/`
-projects chosen to be built in CI, while an extension example exists for the
-module that ships it and is always run.
+The difference from the folders above is that an extension example is also
+run: the projects here are built by the release sweep, while an extension
+example exists for the module that ships it and is started headless too.
 
 ## Logging from a project
 

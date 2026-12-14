@@ -432,12 +432,12 @@ def area_checks(paths: Sequence[str]) -> List[Check]:
             reasons=["benchmarks changed"],
         ))
 
-    # Examples are projects, not library code: their suites need release
-    # builds, so they are suggested rather than run.
-    examples = has("examples/**")
+    # Example and benchmark projects are projects, not library code: their
+    # sweep needs release builds, so it is suggested rather than run.
+    examples = has("examples/**", "devops/benchmarks/projects/**")
     if examples:
-        print(f"  note: {len(examples)} file(s) under examples/ changed; "
-              "run `python devops/tests/run_all.py --only test_examples.py` when shipping matters")
+        print(f"  note: {len(examples)} file(s) under examples/ or devops/benchmarks/projects/ changed; "
+              "run `python devops/ci_cd/verify.py --only examples` to build every project")
 
     # A code change outside every rule above still needs a home: fall back to
     # the quick gate so no area silently skips its checks.

@@ -328,7 +328,7 @@ edit the suite, not this table. `run_all.py --catalogue` prints the same table.
 | `test_coding_standards.py` | static |  | Every .rs file follows the Pill comment and layout rules. |
 | `test_engine_feature_drift.py` | static |  | Every build the host spawns resolves the same engine features as the host itself. |
 | `test_engine_layout.py` | static |  | The engine core never links the facade or reads a registry; shared dylibs stay UI-free. |
-| `test_example_discovery.py` | static |  | The rule that finds example projects, so an extension's example is discovered without an edit and never silently skipped. |
+| `test_example_discovery.py` | static |  | The rules that find example and benchmark projects, so a project added to `examples/`, `devops/benchmarks/projects/` or an extension's `examples/` is built without an edit and never silently skipped. |
 | `test_harness_parsing.py` | static | hot-reload | The parsing the end-to-end suites decide pass or fail with, on real host output. |
 | `test_keycode_mirror.py` | static |  | The C# KeyCode mirror names the same keys in the same order as the engine table. |
 | `test_log_contract.py` | static | hot-reload | Every host log token a suite waits for still exists in the Rust sources. |
@@ -365,7 +365,7 @@ edit the suite, not this table. `run_all.py --catalogue` prints the same table.
 | `test_csharp_analyzer.py` | build |  | The PILL Roslyn analyzer rules: the C# project builds clean and a rule-breaking probe fails. |
 | `test_embedded_device_build.py` | build |  | The shipping binary still compiles, links and fits its size budget |
 | `test_engine_exports.py` | build |  | Each engine dylib stays below the Windows limit of 65,535 exported symbols. |
-| `test_examples.py` | build |  | Every example project builds in the release profile. |
+| `test_examples.py` | build |  | Every example project and every benchmark project builds in the release profile. |
 | `test_extension_examples.py` | build |  | An extension's example still builds and runs, and a new example cannot be added without being run. |
 | `test_shader_conformance.py` | build |  | every entry of the software renderer's conformance corpus - a built-in shader rewritten to mean the same maths - draws the same picture through the generated stage and through the interpreter, within one RGB565 step per channel. |
 | `test_shipping_smoke.py` | build |  | The shipping binary has no reload machinery, runs the project and never starts cargo. |
@@ -405,7 +405,7 @@ edit the suite, not this table. `run_all.py --catalogue` prints the same table.
 
 | Script                   | Checks                                                                                                                                                                                                                                                                                                           |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `test_examples.py`       | Builds every example - the official pairs under `examples/<group>/` and the local checkout under `examples/local/` - with the release profile (found by `Cargo.toml` or `*.csproj`) and reports artifact sizes.                                                                                                  |
+| `test_examples.py`       | Builds every project the walks find - everything under `examples/` (two group levels deep, so `examples/local/` too), every extension example and every benchmark project under `devops/benchmarks/projects/` - with the release profile (found by `Cargo.toml` or `*.csproj`) and reports artifact sizes. The `examples` step of `verify.py`. |
 | `test_shipping_smoke.py` | Builds the statically linked shipping binary for `devops/tests/projects/native`, checks the binary contains no reload-only strings, then that it reaches the project loop, initializes its extensions, and never starts cargo or any reload machinery.                                                           |
 | `test_web_smoke.py`      | Builds `devops/tests/projects/scene` for the browser, serves it, and opens it in headless Chrome or Edge with WebGPU. Checks the asset pack mounts, frames are presented with a camera, and no engine, WebGPU or page error occurs. Needs the wasm target and `wasm-pack`; `PILL_WEB_BROWSER` picks the browser. |
 

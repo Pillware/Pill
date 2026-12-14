@@ -465,6 +465,16 @@ STEPS: List[Step] = [
         working_directory=REPOSITORY_ROOT,
     ),
     Step(
+        "examples",
+        "Example and benchmark projects (every one builds in release)",
+        # The sweep walks `examples/`, the extension examples and
+        # `devops/benchmarks/projects/`, so an engine change that breaks a
+        # project nothing else compiles - a benchmark's, before anyone runs
+        # that benchmark - fails the gate instead of the next measurement.
+        [[PYTHON, "devops/tests/test_examples.py"]],
+        working_directory=REPOSITORY_ROOT,
+    ),
+    Step(
         "wrapper-entry-points",
         "Wrapper entry points (the wrapper exports the full entry-point set)",
         # Builds the fixture extension both ways and compares PE export names.

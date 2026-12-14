@@ -75,8 +75,9 @@ default material, `pill_rendering`'s
 show.
 
 `test_coding_standards.py` lints every `.rs` file against the Pill comment and
-layout rules, and `test_examples.py` builds each example with the release
-profile and reports artifact sizes. Formatting, clippy and the
+layout rules, and `test_examples.py` (the gate's `examples` step) builds every
+project under `examples/`, every extension example and every benchmark project
+with the release profile and reports artifact sizes. Formatting, clippy and the
 cargo test lanes are `verify.py`
 steps; those two lanes run through `cargo-nextest` (`modules/.config/nextest.toml`)
 when it is installed and through `cargo test` when it is not, and always run

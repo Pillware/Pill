@@ -164,8 +164,8 @@ def check_flags_choose_the_posture(failures: list) -> None:
     )
     editor = print_command(RENDERING_PROJECT, "--editor")
     check(
-        "cargo run -p pill_editor" in editor,
-        f"--editor starts the editor crate: {editor}",
+        "cargo run -p pill_editor" in editor and "--features" not in editor,
+        f"--editor starts the editor crate, which needs no window feature: {editor}",
         failures,
     )
     page = cli("run", str(RENDERING_PROJECT), "--web", "--print-command")

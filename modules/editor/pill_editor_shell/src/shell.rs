@@ -641,7 +641,8 @@ pub fn run_frame(
     // The row heartbeat. The editor suite reads this line to prove the shell
     // sees the project's data, that the frame counter survives a reload or a
     // patch (which shows the session resource did too), and which entity the
-    // snapshot's detail describes.
+    // snapshot's detail describes. It logs at debug, so a run sees it only
+    // when `engine::editor` is at debug, as the suite projects set it.
     if frame_index.is_multiple_of(212) {
         let detail_entity = snapshot
             .detail
@@ -651,7 +652,7 @@ pub fn run_frame(
             .detail
             .as_ref()
             .map_or(0, |detail| detail.components.len());
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             frames = frame_index,
             entities = snapshot.entities.len(),

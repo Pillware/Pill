@@ -14,6 +14,12 @@ No benchmark spells a path to one. `devops/core/projects.py` names them
 (`BENCHMARK_PROJECTS`, and the roles `MINIMAL_SCENE_*` and `ECS_PERFORMANCE_*`),
 and each benchmark takes its default `--project` from there.
 
+Every project in this folder is built in release by the `examples` step of
+`devops/ci_cd/verify.py` (`devops/tests/test_examples.py`), which walks the
+folder rather than reading the table, so an engine change that breaks one fails
+the gate instead of the next measurement, and a new project is built without an
+edit.
+
 | Group | What it is | Benchmarks |
 | --- | --- | --- |
 | [`minimal_scene/`](minimal_scene/README.md) | One cube, one camera, one light, spinning. | `host_startup`, `editor_startup`, `editor_scene_startup`, `development_clean_build_and_launch`, `shipping_release_build`, `hot_reload` |
