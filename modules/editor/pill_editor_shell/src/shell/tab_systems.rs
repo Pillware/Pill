@@ -58,11 +58,14 @@ pub fn systems_tab(
                 &row_label,
                 Some(row_label.as_str()),
                 &mut |ui| {
+                    let is_editor_shell = system.module == "pill_editor_shell"
+                        || system.name == "editor_shell_update";
+                    let button = icons::IconButton::new(
+                        icons::Icon::Power,
+                        systems::system_state_label(system.enabled),
+                    );
                     if ui
-                        .add(icons::IconButton::new(
-                            icons::Icon::Power,
-                            systems::system_state_label(system.enabled),
-                        ))
+                        .add_enabled(!is_editor_shell || !system.enabled, button)
                         .clicked()
                     {
                         let (command, label) =
