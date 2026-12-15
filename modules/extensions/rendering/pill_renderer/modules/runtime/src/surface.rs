@@ -187,11 +187,16 @@ impl Surface {
         // One generic line per provider, beside the line above: the report a run
         // reads when it expected a provider and did not get it.
         provider_host.log();
+        let mut required_limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        // The temporal accumulation dispatch binds eleven storage buffers in
+        // its indirect stage; the default limit of eight would refuse it.
+        required_limits.max_storage_buffers_per_shader_stage =
+            required_limits.max_storage_buffers_per_shader_stage.max(16);
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("pill renderer device"),
                 required_features: wanted_features & adapter.features(),
-                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                required_limits,
                 memory_hints: wgpu::MemoryHints::default(),
                 trace: wgpu::Trace::default(),
                 // The ray tracing features are experimental in wgpu 31, so the

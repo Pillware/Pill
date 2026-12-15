@@ -1262,6 +1262,7 @@ mod tests {
             shader: shader_handle(shader_index),
             material: RendererMaterialHandle::new(0, std::num::NonZeroU32::new(1).unwrap()),
             mesh: RendererMeshHandle::new(0, std::num::NonZeroU32::new(1).unwrap()),
+            cull_disabled: false,
         }
     }
 

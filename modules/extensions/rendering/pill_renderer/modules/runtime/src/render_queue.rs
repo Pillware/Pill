@@ -56,6 +56,9 @@ pub struct QueuedDraw {
     pub material: RendererMaterialHandle,
     /// The mesh this draw binds.
     pub mesh: RendererMeshHandle,
+    /// Whether the chain draws this instance through a pass that culls no
+    /// faces, so the traced primary rays must not cull it either.
+    pub cull_disabled: bool,
 }
 
 impl PartialEq for QueuedDraw {
@@ -142,6 +145,7 @@ mod tests {
             shader,
             material,
             mesh,
+            cull_disabled: false,
         };
 
         assert_eq!(queued_draw.material.data().version.get(), 256);
@@ -176,6 +180,7 @@ mod tests {
             shader,
             material,
             mesh,
+            cull_disabled: false,
         };
 
         assert!(

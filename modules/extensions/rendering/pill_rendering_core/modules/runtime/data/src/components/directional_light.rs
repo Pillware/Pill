@@ -44,11 +44,10 @@ pub struct DirectionalLightComponent {
     pub intensity: f32,
     /// Whether the light is meant to cast traced shadows.
     ///
-    /// The value travels into the light block as `casts_shadows`, so a shader
-    /// can read it. The traced mask still follows only the first directional
-    /// light in the scene: it holds one value per pixel, built from that light's
-    /// direction, and the PBR shader applies it to that light whatever this field
-    /// says. A renderer that traces no rays builds no mask.
+    /// The value travels into the light block as `casts_shadows`; the traced
+    /// shadow pass gives every casting directional light its own channel in the
+    /// mask, and a light with this off is not traced and reads as fully lit. A
+    /// renderer that traces no rays builds no mask.
     pub casts_shadows: bool,
 }
 

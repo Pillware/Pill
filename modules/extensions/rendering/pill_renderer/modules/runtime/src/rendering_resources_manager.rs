@@ -274,6 +274,13 @@ impl RenderingResourcesManager {
     ) -> Vec<QueuedDraw> {
         let resolve_zone = pill_core::profile_scope!("build queue: resolve instances");
         let mut queue = Vec::with_capacity(frame.instances.len());
+        // An instance drawn by any pass that culls no faces must not be culled
+        // by the traced primary rays either, so the instance's acceleration
+        // structure record turns culling off for it.
+        let cull_disabled = frame.passes.iter().any(|pass| {
+            pass.settings.kind == pill_renderer_api::PassKind::Geometry
+                && pass.settings.cull == pill_renderer_api::CullMode::None
+        });
         // The mesh and material keys resolved last time round, with the handles
         // they resolved to. Instances that use the same mesh and material are
         // usually many and close together (one archetype's worth), so keeping
@@ -312,6 +319,7 @@ impl RenderingResourcesManager {
                 shader: shader_handle,
                 material: material_handle,
                 mesh: mesh_handle,
+                cull_disabled,
             });
         }
         drop(resolve_zone);

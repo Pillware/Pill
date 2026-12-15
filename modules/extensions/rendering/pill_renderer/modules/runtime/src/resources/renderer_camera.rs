@@ -169,10 +169,11 @@ impl RendererCamera {
                 contents: bytemuck::bytes_of(&shadow_parameters),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
-        // A stand-in the shader can always read: one value, fully lit.
+        // A stand-in the shader can always read: one pixel of four 16-bit
+        // values, all of them fully lit.
         let shadow_mask_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shadow_mask_stand_in"),
-            contents: bytemuck::cast_slice(&[1.0_f32]),
+            contents: bytemuck::cast_slice(&[0x3C00_3C00_u32, 0x3C00_3C00_u32]),
             usage: wgpu::BufferUsages::STORAGE,
         });
 
@@ -184,11 +185,11 @@ impl RendererCamera {
                 contents: bytemuck::bytes_of(&reflection_parameters),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
-        // One black pixel, so a shader that reads it blends in nothing.
+        // One black packed pixel, so a shader that reads it blends in nothing.
         let reflection_colour_stand_in =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("reflection_colour_stand_in"),
-                contents: bytemuck::cast_slice(&[[0.0_f32; 4]]),
+                contents: bytemuck::cast_slice(&[[0u32; 2]]),
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
@@ -200,11 +201,10 @@ impl RendererCamera {
                 contents: bytemuck::bytes_of(&occlusion_parameters),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
-        // One open pixel: occlusion 1, and a negative distance that reads as no
-        // primary hit, which is the shape a pixel carries when the pass runs.
+        // One open packed pixel: black radiance and sky visibility 1.
         let occlusion_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("occlusion_stand_in"),
-            contents: bytemuck::cast_slice(&[[1.0_f32, -1.0_f32]]),
+            contents: bytemuck::cast_slice(&[[0u32, 0x3C00_0000u32]]),
             usage: wgpu::BufferUsages::STORAGE,
         });
 
@@ -216,12 +216,11 @@ impl RendererCamera {
                 contents: bytemuck::bytes_of(&indirect_diffuse_parameters),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
-        // One black pixel with no primary hit, so a shader that reads it adds
-        // no light.
+        // One open packed pixel, so a shader that reads it adds no light.
         let indirect_diffuse_stand_in =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("indirect_diffuse_stand_in"),
-                contents: bytemuck::cast_slice(&[[0.0_f32, 0.0_f32, 0.0_f32, -1.0_f32]]),
+                contents: bytemuck::cast_slice(&[[0u32, 0x3C00_0000u32]]),
                 usage: wgpu::BufferUsages::STORAGE,
             });
 

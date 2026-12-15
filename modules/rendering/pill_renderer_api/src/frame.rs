@@ -548,10 +548,17 @@ pub struct RenderFrame {
     /// The number of this frame, counting from one. It is packed into the
     /// engine parameters beside the clocks.
     pub sequence: u64,
+    /// The world's restore epoch this frame was built under, copied from the
+    /// engine's `RestoreEpoch` resource so a renderer can reset its history
+    /// when Stop put the edit world back.
+    pub restore_epoch: u64,
     /// The lights every lit surface is shaded with, filled from the world's
     /// light components once per frame. A frame with no light in it shades
     /// every surface black.
     pub lights: crate::lights::LightBlock,
+    /// The knobs the ray-traced lighting passes read this frame, filled from
+    /// the world's [`crate::RayTracingSettings`] or the default.
+    pub ray_tracing_settings: crate::RayTracingSettings,
     /// The sky the scene draws, when the scene stands in one the chain can
     /// draw: the material it stands in, with the panorama and the appearance
     /// that material gives.
@@ -603,7 +610,9 @@ impl Default for RenderFrame {
             icon_sheet: None,
             icon_quads: BTreeMap::new(),
             sequence: 0,
+            restore_epoch: 0,
             lights: crate::lights::LightBlock::new(),
+            ray_tracing_settings: crate::RayTracingSettings::default(),
             sky: None,
             post_processing: Vec::new(),
             fog: FogView::default(),

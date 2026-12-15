@@ -57,8 +57,8 @@ pub struct DirectionalLightBlock {
     pub colour: [f32; 3],
     /// 1 when the light is meant to cast traced shadows, 0 when it is not.
     ///
-    /// The traced shadow mask follows the first directional light and ignores
-    /// this value. A shader can still read it.
+    /// The traced shadow pass builds one visibility channel per directional
+    /// light and traces a shadow ray only for a light whose value is set.
     pub casts_shadows: f32,
 }
 

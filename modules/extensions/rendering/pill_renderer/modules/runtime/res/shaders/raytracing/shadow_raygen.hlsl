@@ -1,125 +1,95 @@
-// Shadow ray generation: one pixel per dispatch, a primary ray from the
-// surface camera, and a shadow ray from whatever it hits toward the first
-// directional light.
+// Shadow ray generation: one pixel per dispatch, the primary hit rebuilt from
+// the G-buffer the prepass wrote, and one shadow ray per casting directional
+// light from that hit.
 //
-// The mask this stage writes has one value per pixel of the surface: 1 where
-// that light reaches the pixel and 0 where the scene blocks it. The PBR
-// fragment multiplies only its first light's term by that value, so the shadow
-// lands under the cube without the raster passes having to know about it.
-//
-// Primary rays rather than reconstructed depth: the pass runs before the
-// surface's geometry passes and reads nothing they produce. A ray that misses
-// the scene is sky, which the light always reaches.
-//
-// The stages beside it are `shadow_miss.hlsl` and `shadow_closesthit.hlsl`;
-// `slangc` cooks each to its own `.spv` because a ray tracing pipeline has one
-// module per stage and no entry point that covers all three. The payload is
-// declared in each stage because Slang compiles each on its own.
-//
-// The light to follow arrives in the dispatch's push constants rather than in
-// the light block the raster shaders read: this pass's descriptor set is built
-// by hand, and a push range needs no buffer to be kept alive across frames.
+// The mask this stage writes is one `uint2` per pixel: four 16-bit
+// visibilities, channel `i` being directional light `i`, and 1 for a light
+// that does not cast or does not exist.
 
-struct ShadowPayload
-{
-    float hit_distance;
-};
+#define TRACE_NO_SKY 1
+#include "traced_common.hlsl"
 
-// The scene's top-level structure, and the mask this dispatch fills.
-[[vk::binding(0, 0)]]
-RaytracingAccelerationStructure scene;
-
+// The packed mask this dispatch fills.
 [[vk::binding(1, 0)]]
-RWStructuredBuffer<float> shadow_mask;
-
-// The surface's camera in the frame the pixels belong to, and how many pixels
-// there are.
-struct ShadowPush
-{
-    column_major float4x4 inverse_view_projection;
-    uint mask_width;
-    uint mask_height;
-    // Fills the block to its std140 size, which a push constant range has to
-    // cover exactly.
-    uint2 reserved;
-
-    // The unit vector from a surface toward the first directional light, and
-    // that light's brightness. The shadow rays travel along `key_direction`.
-    float3 key_direction;
-    float  key_intensity;
-    // The light's colour, and the scene's ambient light. Neither reaches this
-    // stage's output; they are here so both traced stages read one block.
-    float3 key_colour;
-    float  key_reserved;
-    float3 ambient;
-    float  ambient_reserved;
-};
-
-[[vk::push_constant]]
-ConstantBuffer<ShadowPush> push;
-
-static const float MAXIMUM_RAY_DISTANCE = 10000.0;
-// A shadow ray starts this far behind the hit, along the primary ray, so the
-// surface it came from cannot block itself.
-static const float SHADOW_RAY_BACK_OFF = 0.002;
-static const float SHADOW_RAY_MINIMUM_DISTANCE = 0.001;
+RWStructuredBuffer<uint2> shadow_mask;
 
 [shader("raygeneration")]
 void raygen_main()
 {
     uint2 pixel = DispatchRaysIndex().xy;
+    RayDesc primary_ray_desc;
+    HitPayload primary_payload = load_primary_hit(pixel, primary_ray_desc);
 
-    // Pixel centre to the world-space near and far points of that pixel.
-    float2 ndc = (float2(pixel) + 0.5) / float2(push.mask_width, push.mask_height) * 2.0 - 1.0;
-    ndc.y = -ndc.y;
-    float4 near_point = mul(push.inverse_view_projection, float4(ndc, 0.0, 1.0));
-    float4 far_point = mul(push.inverse_view_projection, float4(ndc, 1.0, 1.0));
-    float3 origin = near_point.xyz / near_point.w;
-    float3 direction = normalize(far_point.xyz / far_point.w - origin);
-
-    RayDesc primary_ray;
-    primary_ray.Origin = origin;
-    primary_ray.Direction = direction;
-    primary_ray.TMin = 0.0;
-    primary_ray.TMax = MAXIMUM_RAY_DISTANCE;
-
-    ShadowPayload primary_payload;
-    primary_payload.hit_distance = -1.0;
-    TraceRay(
-        scene,
-        RAY_FLAG_FORCE_OPAQUE,
-        0xFF,
-        0,  // first shader binding table record
-        1,  // record stride
-        0,  // miss shader index
-        primary_ray,
-        primary_payload
-    );
-
-    float visibility = 1.0;
-    if (primary_payload.hit_distance >= 0.0)
+    uint2 packed = uint2(0u, 0u);
+    uint light_count = frame_lights.counts.x;
+    float rotation = interleaved_gradient_rotation(pixel, frame_lights.frame_sequence);
+    float cos_theta_max = sun_disc_cos_theta_max();
+    uint ray_count = max(frame_lights.settings.shadow_rays_per_light, 1u);
+    for (uint light_index = 0u; light_index < 4u; ++light_index)
     {
-        float3 hit_position = origin + direction * primary_payload.hit_distance;
-        RayDesc shadow_ray;
-        shadow_ray.Origin = hit_position - direction * SHADOW_RAY_BACK_OFF;
-        shadow_ray.Direction = normalize(push.key_direction);
-        shadow_ray.TMin = SHADOW_RAY_MINIMUM_DISTANCE;
-        shadow_ray.TMax = MAXIMUM_RAY_DISTANCE;
+        float visibility = 1.0;
+        bool casting = light_index < light_count
+            && (frame_lights.casting_mask & (1u << light_index)) != 0u;
+        bool traced = (frame_lights.traced_mask & (1u << light_index)) != 0u;
+        if (primary_payload.hit_distance >= 0.0 && casting && traced)
+        {
+            float3 light_direction = normalize(frame_lights.directional[light_index].direction);
+            float visibility_sum = 0.0;
+            for (uint ray_index = 0u; ray_index < ray_count; ++ray_index)
+            {
+                float2 sequence = r2_sequence(
+                    frame_lights.frame_sequence * 16u + light_index * 4u + ray_index
+                );
+                RayDesc shadow_ray;
+                shadow_ray.Origin = offset_ray_origin(
+                    primary_payload.position,
+                    primary_payload.geometric_normal
+                );
+                shadow_ray.Direction = cone_direction(
+                    light_direction,
+                    cos_theta_max,
+                    sequence.x,
+                    sequence.y,
+                    rotation
+                );
+                shadow_ray.TMin = 0.0;
+                shadow_ray.TMax = MAXIMUM_RAY_DISTANCE;
 
-        ShadowPayload shadow_payload;
-        shadow_payload.hit_distance = -1.0;
-        TraceRay(
-            scene,
-            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE,
-            0xFF,
-            0,
-            1,
-            0,
-            shadow_ray,
-            shadow_payload
-        );
-        visibility = shadow_payload.hit_distance >= 0.0 ? 0.0 : 1.0;
+                HitPayload shadow_payload;
+                shadow_payload.position = float3(0.0, 0.0, 0.0);
+                shadow_payload.normal = float3(0.0, 1.0, 0.0);
+                shadow_payload.geometric_normal = float3(0.0, 1.0, 0.0);
+                shadow_payload.albedo = float3(0.0, 0.0, 0.0);
+                shadow_payload.emissive = float3(0.0, 0.0, 0.0);
+                shadow_payload.metallic = 0.0;
+                shadow_payload.roughness = 1.0;
+                shadow_payload.hit_distance = 1.0;
+                TraceRay(
+                    scene,
+                    RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH
+                        | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER
+                        | RAY_FLAG_FORCE_OPAQUE,
+                    0xFF,
+                    0,
+                    1,
+                    0,
+                    shadow_ray,
+                    shadow_payload
+                );
+                visibility_sum += shadow_payload.hit_distance >= 0.0 ? 0.0 : 1.0;
+            }
+            visibility = visibility_sum / float(ray_count);
+        }
+        uint half_bits = f32tof16(visibility) & 0xFFFFu;
+        if (light_index < 2u)
+        {
+            packed.x |= half_bits << (light_index * 16u);
+        }
+        else
+        {
+            packed.y |= half_bits << ((light_index - 2u) * 16u);
+        }
     }
 
-    shadow_mask[pixel.y * push.mask_width + pixel.x] = visibility;
+    shadow_mask[pixel.y * push.width + pixel.x] = packed;
 }

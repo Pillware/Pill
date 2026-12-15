@@ -104,16 +104,96 @@ const CLEAR_TRANSPARENT: wgpu::Color = wgpu::Color {
 
 /// How many bytes one pixel of the shadow mask takes: one `f32`, the key
 /// light's visibility.
-const SHADOW_BYTES_PER_PIXEL: u64 = 4;
+const SHADOW_BYTES_PER_PIXEL: u64 = 8;
 
-/// How many bytes one pixel of the reflection colours takes: one `float4`, the
-/// reflected colour and whether the ray reached geometry.
-const REFLECTION_BYTES_PER_PIXEL: u64 = 16;
-/// How many bytes each pixel takes in the indirect lighting buffers: the
-/// diffuse buffer is four `f32`s (radiance and the primary hit's distance), the
-/// occlusion buffer two (occlusion and the same distance).
-const INDIRECT_DIFFUSE_BYTES_PER_PIXEL: u64 = 16;
-const OCCLUSION_BYTES_PER_PIXEL: u64 = 8;
+/// Encodes one 32-bit float as the 16-bit half-precision value the shadow mask
+/// packs, rounded to nearest.
+#[cfg_attr(
+    not(all(feature = "ray_tracing", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+pub(crate) fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xFF) as i32;
+    let mantissa = bits & 0x007F_FFFF;
+    if exponent == 0xFF {
+        return sign | 0x7C00 | if mantissa != 0 { 0x0200 } else { 0 };
+    }
+    let half_exponent = exponent - 127 + 15;
+    if half_exponent >= 0x1F {
+        return sign | 0x7C00;
+    }
+    if half_exponent <= 0 {
+        if half_exponent < -10 {
+            return sign;
+        }
+        let mantissa_with_hidden = mantissa | 0x0080_0000;
+        let shift = 14 - half_exponent;
+        let rounded = (mantissa_with_hidden + (1 << (shift - 1))) >> shift;
+        return sign | rounded as u16;
+    }
+    let mut exponent_bits = half_exponent as u16;
+    let mut mantissa_bits = (mantissa + 0x0000_1000) >> 13;
+    if mantissa_bits >= 0x0400 {
+        mantissa_bits = 0;
+        exponent_bits += 1;
+    }
+    if exponent_bits >= 0x1F {
+        return sign | 0x7C00;
+    }
+    sign | (exponent_bits << 10) | mantissa_bits as u16
+}
+
+/// Decodes one 16-bit half-precision value to a 32-bit float.
+pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = (bits as u32 & 0x8000) << 16;
+    let exponent = (bits >> 10) & 0x1F;
+    let mantissa = (bits & 0x03FF) as u32;
+    if exponent == 0 {
+        if mantissa == 0 {
+            return f32::from_bits(sign);
+        }
+        let value = mantissa as f32 * 2.0_f32.powi(-24);
+        return if sign != 0 { -value } else { value };
+    }
+    if exponent == 0x1F {
+        return f32::from_bits(sign | 0x7F80_0000 | (mantissa << 13));
+    }
+    f32::from_bits(sign | (((exponent as u32) + 127 - 15) << 23) | (mantissa << 13))
+}
+
+/// Packs four visibilities as the two 32-bit words the shadow mask stores.
+#[cfg(test)]
+pub(crate) fn pack_shadow_visibility(visibilities: [f32; 4]) -> [u32; 2] {
+    let mut words = [0u32; 2];
+    for (index, value) in visibilities.iter().enumerate() {
+        let half = f32_to_f16_bits(*value) as u32;
+        words[index / 2] |= (half & 0xFFFF) << ((index % 2) * 16);
+    }
+    words
+}
+
+/// Unpacks the shadow mask's two words back into four visibilities.
+pub(crate) fn unpack_shadow_visibility(words: [u32; 2]) -> [f32; 4] {
+    let mut visibilities = [0.0f32; 4];
+    for (index, visibility) in visibilities.iter_mut().enumerate() {
+        let half = ((words[index / 2] >> ((index % 2) * 16)) & 0xFFFF) as u16;
+        *visibility = f16_bits_to_f32(half);
+    }
+    visibilities
+}
+
+/// How many bytes one pixel of the reflection buffer takes: one packed
+/// `uint2`, reflected radiance and reached flag as four 16-bit halves.
+const REFLECTION_BYTES_PER_PIXEL: u64 = 8;
+/// How many bytes each pixel takes in the packed indirect role buffer: bounced
+/// radiance and sky visibility as four 16-bit halves.
+const INDIRECT_DIFFUSE_BYTES_PER_PIXEL: u64 = 8;
+/// Bytes per pixel of the G-buffer surface record, used to read back the traced
+/// pixels for the indirect evidence line in a build without the ray tracing
+/// feature.
+const GBUFFER_SURFACE_BYTES_FOR_EVIDENCE: u64 = 16;
 
 // =============================================================================
 // Renderer
@@ -155,6 +235,10 @@ pub struct Renderer {
 /// held in one map. Each owns its swapchain, a depth buffer sized to it, the
 /// offscreen targets its chain declares, the chain's own pass objects, the
 /// camera it is drawn through, and the overlay's targets.
+#[cfg_attr(
+    not(all(feature = "ray_tracing", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
 pub(crate) struct SurfaceTarget {
     /// Which surface this is, as the frame's views, picks and UI name it.
     id: SurfaceId,
@@ -197,6 +281,12 @@ pub(crate) struct SurfaceTarget {
     /// How many frames this surface traced, so the evidence line reads back a
     /// mask a dispatch actually filled.
     shadow_frame_count: u32,
+    /// How many directional lights the frame carried.
+    shadow_light_count: u32,
+    /// How many of those directional lights cast traced shadows.
+    shadow_casting_count: u32,
+    /// Which directional lights cast traced shadows, one bit per light.
+    shadow_casting_mask: u32,
     /// Whether the last frame traced this surface's shadows, so a change of the
     /// switch is reported once.
     shadow_traced: bool,
@@ -215,18 +305,65 @@ pub(crate) struct SurfaceTarget {
     /// Whether the last frame traced this surface's indirect light, so a change
     /// of that switch is reported once.
     indirect_traced: bool,
-    /// The bounced radiance the indirect dispatch writes, four values per
-    /// pixel, while the pass runs. `None` while it does not.
+    /// The packed indirect role buffer, one `uint2` per pixel, written by the
+    /// indirect dispatch and then by the spatial filter. Bound to both the
+    /// indirect and occlusion roles while the pass runs. `None` while it does
+    /// not.
     indirect_diffuse: Option<SurfaceBuffer>,
-    /// The occlusion the indirect dispatch writes, two values per pixel, while
-    /// the pass runs. `None` while it does not.
-    ambient_occlusion: Option<SurfaceBuffer>,
     /// How many frames this surface traced indirect light, so the evidence line
     /// reads back values a dispatch actually filled.
     indirect_frame_count: u32,
     /// Whether the indirect pass's own line - its count, or why it is off - was
     /// already logged for the current state of the switch.
     indirect_reported: bool,
+    /// The packed primary G-buffer geometry record, while the prepass runs.
+    gbuffer_geometry: Option<SurfaceBuffer>,
+    /// The packed primary G-buffer surface record, while the prepass runs.
+    gbuffer_surface: Option<SurfaceBuffer>,
+    /// The ping-pong pair of compact previous G-buffer records.
+    gbuffer_previous: [Option<SurfaceBuffer>; 2],
+    /// Which of the two previous records the next prepass writes.
+    gbuffer_previous_index: usize,
+    /// Last frame's world-to-clip matrix, for the motion vectors.
+    previous_view_projection: [[f32; 4]; 4],
+    /// Last frame's camera position in world space.
+    previous_camera_position: [f32; 4],
+    /// Whether the surface has drawn a frame to take a previous view from.
+    has_previous_view: bool,
+    /// How many frames this surface traced its primary G-buffer.
+    primary_frame_count: u32,
+    /// The last primary evidence line logged, so a change is logged once.
+    primary_last_line: Option<String>,
+    /// The last `traced buffers` line logged, so a change is logged once.
+    traced_buffers_line: Option<String>,
+    /// The per-surface temporal parameters uniform buffer.
+    temporal_params: Option<wgpu::Buffer>,
+    /// The ping-pong shadow histories, packed `uint2` per pixel.
+    shadow_history: [Option<SurfaceBuffer>; 2],
+    /// The ping-pong indirect histories, packed `uint2` per pixel.
+    indirect_history: [Option<SurfaceBuffer>; 2],
+    /// The ping-pong reflection histories, packed `uint2` per pixel.
+    reflection_history: [Option<SurfaceBuffer>; 2],
+    /// The ping-pong history lengths: one packed `u32` per pixel, holding the
+    /// shadow, indirect and reflection lengths as 8-bit fields.
+    history_lengths: [Option<SurfaceBuffer>; 2],
+    /// Which history buffer holds the previous frame's values.
+    history_index: usize,
+    /// The size the temporal buffers were last allocated for.
+    temporal_size: Option<(u32, u32)>,
+    /// Whether the next temporal frame starts with a full reset.
+    history_start_pending: bool,
+    /// Whether the next temporal frame resets because the size changed.
+    history_resize_pending: bool,
+    /// Whether the next temporal frame resets because a role came back.
+    history_switch_pending: bool,
+    /// Last frame's light block, for the relight test.
+    previous_light_block: Option<pill_renderer_api::LightBlock>,
+    /// Last frame's restore epoch, for the Stop reset.
+    previous_restore_epoch: Option<u64>,
+    /// Last frame's camera state, for the camera-cut test.
+    #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+    previous_camera_cut: Option<crate::ray_tracing::temporal::CameraCutState>,
 }
 
 /// One surface's buffer of one value per pixel: the mask a shadow dispatch
@@ -236,6 +373,15 @@ struct SurfaceBuffer {
     buffer: wgpu::Buffer,
     /// How many pixels it holds, as (width, height).
     size: (u32, u32),
+}
+
+/// Returns the surface's primary G-buffer geometry and surface buffers, when
+/// the prepass has prepared them.
+#[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+fn primary_gbuffer_buffers(target: &SurfaceTarget) -> Option<(wgpu::Buffer, wgpu::Buffer)> {
+    let geometry = target.gbuffer_geometry.as_ref()?.buffer.clone();
+    let surface = target.gbuffer_surface.as_ref()?.buffer.clone();
+    Some((geometry, surface))
 }
 
 impl SurfaceBuffer {
@@ -328,6 +474,42 @@ impl SurfaceTarget {
         self.chain.invalidate_targets();
         Ok(())
     }
+
+    /// Builds the view block this surface's traced passes bind, from the
+    /// current camera and the view the previous frame drew with.
+    #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+    fn trace_view(
+        &self,
+        camera: &RendererCamera,
+        size: (u32, u32),
+    ) -> crate::ray_tracing::trace_pipeline::TraceViewBlock {
+        let parameters = &camera.parameters_data;
+        let inverse_view_projection = parameters.inverse_view_projection_matrix.to_cols_array_2d();
+        let current_view_projection = parameters.view_projection_matrix.to_cols_array_2d();
+        let current_camera_position = parameters.camera_position.to_array();
+        let (previous_view_projection, previous_camera_position) = if self.has_previous_view {
+            (self.previous_view_projection, self.previous_camera_position)
+        } else {
+            (current_view_projection, current_camera_position)
+        };
+        crate::ray_tracing::trace_pipeline::TraceViewBlock {
+            inverse_view_projection,
+            previous_view_projection,
+            previous_camera_position,
+            size: [size.0, size.1],
+            reserved: [0, 0],
+        }
+    }
+
+    /// Remembers the camera this frame drew with, so the next frame can
+    /// reproject its hits.
+    #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+    fn remember_view(&mut self, camera: &RendererCamera) {
+        let parameters = &camera.parameters_data;
+        self.previous_view_projection = parameters.view_projection_matrix.to_cols_array_2d();
+        self.previous_camera_position = parameters.camera_position.to_array();
+        self.has_previous_view = true;
+    }
 }
 
 // =============================================================================
@@ -354,6 +536,12 @@ struct SurfaceDraw<'a> {
     viewport: RenderViewport,
     /// The camera this surface is drawn through.
     camera_handle: RendererCameraHandle,
+    /// The camera component this surface draws through.
+    #[cfg_attr(
+        not(all(feature = "ray_tracing", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    camera_component: &'a CameraComponent,
     /// The frame being drawn.
     frame: &'a RenderFrame,
     /// The frame's queue: in it, a queue position is an instance index.
@@ -473,7 +661,14 @@ impl Renderer {
     /// A frame with ray tracing off does nothing here, and so does a frame
     /// whose structures could not be built: without structures the frame loses
     /// its ray-traced effects but still draws.
-    fn build_acceleration_structures(&mut self, render_queue: &[QueuedDraw]) {
+    fn build_acceleration_structures(
+        &mut self,
+        render_queue: &[QueuedDraw],
+        frame_instances: &[pill_renderer_api::RenderInstance],
+        lights: &pill_renderer_api::LightBlock,
+        settings: &pill_renderer_api::RayTracingSettings,
+        frame_sequence: u32,
+    ) {
         #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
         {
             let Self {
@@ -484,12 +679,20 @@ impl Renderer {
             let Some(scene) = state.ray_tracing.as_mut() else {
                 return;
             };
+            let entities: Vec<pill_engine::Entity> = render_queue
+                .iter()
+                .map(|item| frame_instances[item.frame_instance_index as usize].entity)
+                .collect();
             match scene.build_frame(
                 &state.device,
                 &state.queue,
                 &state.renderer_resource_storage,
                 render_queue,
                 queued_instances,
+                &entities,
+                lights,
+                settings,
+                frame_sequence,
             ) {
                 Ok(report) if report.mesh_count > 0 => {
                     pill_core::debug!(
@@ -507,7 +710,13 @@ impl Renderer {
             }
         }
         #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
-        let _ = render_queue;
+        let _ = (
+            render_queue,
+            frame_instances,
+            lights,
+            settings,
+            frame_sequence,
+        );
     }
 }
 
@@ -634,7 +843,13 @@ impl PillRenderer for Renderer {
         // Step 3b: While ray tracing is on, refresh the acceleration structures
         // it reads: the meshes that appeared or changed, then the frame's
         // instance list over them.
-        self.build_acceleration_structures(&render_queue);
+        self.build_acceleration_structures(
+            &render_queue,
+            &frame.instances,
+            &frame.lights,
+            &frame.ray_tracing_settings,
+            frame.sequence as u32,
+        );
         self.metrics.prepare_micros = prepare_started_at.elapsed().as_micros() as u64;
         self.metrics.instance_bytes = (render_queue.len() * std::mem::size_of::<Instance>()) as u64;
 
@@ -908,6 +1123,9 @@ impl PillRenderer for Renderer {
             shadow_mask: None,
             shadow_reported: false,
             shadow_frame_count: 0,
+            shadow_light_count: 0,
+            shadow_casting_count: 0,
+            shadow_casting_mask: 0,
             shadow_traced: false,
             reflection_traced: false,
             reflection_colour: None,
@@ -915,9 +1133,32 @@ impl PillRenderer for Renderer {
             reflection_reported: false,
             indirect_traced: false,
             indirect_diffuse: None,
-            ambient_occlusion: None,
             indirect_frame_count: 0,
             indirect_reported: false,
+            gbuffer_geometry: None,
+            gbuffer_surface: None,
+            gbuffer_previous: [None, None],
+            gbuffer_previous_index: 0,
+            previous_view_projection: [[0.0; 4]; 4],
+            previous_camera_position: [0.0; 4],
+            has_previous_view: false,
+            primary_frame_count: 0,
+            primary_last_line: None,
+            traced_buffers_line: None,
+            temporal_params: None,
+            shadow_history: [None, None],
+            indirect_history: [None, None],
+            reflection_history: [None, None],
+            history_lengths: [None, None],
+            history_index: 0,
+            temporal_size: None,
+            history_start_pending: false,
+            history_resize_pending: false,
+            history_switch_pending: false,
+            previous_light_block: None,
+            previous_restore_epoch: None,
+            #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+            previous_camera_cut: None,
         };
         if let Some(replaced_target) = self.surface_targets.insert(id.0, target) {
             self.state
@@ -957,6 +1198,12 @@ impl PillRenderer for Renderer {
             .cameras
             .remove(target.camera_handle);
         drop(target);
+        #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+        if let Some(scene) = self.state.ray_tracing.as_mut() {
+            // SAFETY: the poll above waits for the GPU, so no submitted command
+            // still reads the detached surface's sets.
+            unsafe { scene.release_surface(id.0) };
+        }
         info!(
             target: telemetry_target::RENDERING,
             "surface {} detached", id.0
@@ -1040,6 +1287,9 @@ pub struct SharedGpuState {
     /// struct's fields drop in declaration order.
     #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
     pub(crate) ray_tracing: Option<crate::ray_tracing::RayTracingScene>,
+    /// The temporal accumulation compute pipelines, built on first use.
+    #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+    temporal_pipelines: Option<crate::ray_tracing::temporal_pass::TemporalPipelines>,
     /// The providers the renderer hosts and what each of their gates decided.
     ///
     /// It sits beside the structures a provider owns, because the frame path reads
@@ -1327,6 +1577,9 @@ impl SharedGpuState {
             shadow_mask: None,
             shadow_reported: false,
             shadow_frame_count: 0,
+            shadow_light_count: 0,
+            shadow_casting_count: 0,
+            shadow_casting_mask: 0,
             shadow_traced: false,
             reflection_traced: false,
             reflection_colour: None,
@@ -1334,9 +1587,32 @@ impl SharedGpuState {
             reflection_reported: false,
             indirect_traced: false,
             indirect_diffuse: None,
-            ambient_occlusion: None,
             indirect_frame_count: 0,
             indirect_reported: false,
+            gbuffer_geometry: None,
+            gbuffer_surface: None,
+            gbuffer_previous: [None, None],
+            gbuffer_previous_index: 0,
+            previous_view_projection: [[0.0; 4]; 4],
+            previous_camera_position: [0.0; 4],
+            has_previous_view: false,
+            primary_frame_count: 0,
+            primary_last_line: None,
+            traced_buffers_line: None,
+            temporal_params: None,
+            shadow_history: [None, None],
+            indirect_history: [None, None],
+            reflection_history: [None, None],
+            history_lengths: [None, None],
+            history_index: 0,
+            temporal_size: None,
+            history_start_pending: false,
+            history_resize_pending: false,
+            history_switch_pending: false,
+            previous_light_block: None,
+            previous_restore_epoch: None,
+            #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+            previous_camera_cut: None,
         };
         let state = Self {
             renderer_resource_storage,
@@ -1359,6 +1635,8 @@ impl SharedGpuState {
             snapshot_camera,
             ui_renderer,
             frames_since_ui_report: 0,
+            #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+            temporal_pipelines: None,
         };
         Ok((state, primary))
     }
@@ -1451,7 +1729,10 @@ impl SharedGpuState {
         // role it provides is wanted.
         self.provider_host
             .ask_update_gate(crate::ray_tracing::PROVIDER_NAME, &frame.provider_toggles);
-        // Step 2: Trace this surface's shadows when the frame asked for them,
+        // Step 2: Trace this surface's primary G-buffer when any traced role
+        // runs, before the passes that read what it wrote.
+        self.trace_surface_primary(target, &draw);
+        // Step 2a: Trace this surface's shadows when the frame asked for them,
         // before the passes that read the mask the dispatch writes.
         self.trace_surface_shadows(target, &draw);
         // Step 2b: Report the reflection switch, then trace this surface's
@@ -1463,6 +1744,10 @@ impl SharedGpuState {
         // shaders read what it writes.
         self.report_indirect_switch(target, &draw);
         self.trace_surface_indirect(target, &draw);
+        // Step 2d: Accumulate the shadows and indirect light over frames into
+        // their histories, after the raw dispatches and before the raster
+        // passes that read the result.
+        self.record_temporal_pass(&mut encoder, target, &draw);
         // Step 3: Record one wgpu render pass per pass of the chain, into the
         // same encoder. The first pass clears the targets it writes. The rest
         // add to what is there.
@@ -1502,6 +1787,9 @@ impl SharedGpuState {
         // effect: the pass logs that it stopped, and logs its count again the
         // next time it starts.
         if traced != target.shadow_traced {
+            if traced {
+                target.history_switch_pending = true;
+            }
             target.shadow_traced = traced;
             let surface = target.id.0;
             info!(
@@ -1543,6 +1831,7 @@ impl SharedGpuState {
             target.shadow_reported = false;
             target.shadow_frame_count = 0;
         }
+        self.report_traced_buffers(target, size);
         Some((buffer, size))
     }
 
@@ -1580,11 +1869,31 @@ impl SharedGpuState {
         let Ok(readback_bytes) = slice.get_mapped_range() else {
             return;
         };
-        let visibility: &[f32] = bytemuck::cast_slice(&readback_bytes);
-        let shadowed = visibility.iter().filter(|value| **value < 0.5).count();
+        let packed_words: &[u32] = bytemuck::cast_slice(&readback_bytes);
+        let mut shadowed_per_light = [0usize; 4];
+        for pair in packed_words.as_chunks::<2>().0 {
+            let visibilities = unpack_shadow_visibility([pair[0], pair[1]]);
+            for (index, visibility) in visibilities.iter().enumerate() {
+                if *visibility < 0.5 {
+                    shadowed_per_light[index] += 1;
+                }
+            }
+        }
+        let shadowed_text = format!(
+            "[{}, {}, {}, {}]",
+            shadowed_per_light[0],
+            shadowed_per_light[1],
+            shadowed_per_light[2],
+            shadowed_per_light[3]
+        );
         info!(
             target: telemetry_target::RENDERING,
-            shadowed, pixels = visibility.len(), surface, "ray traced shadows"
+            lights = target.shadow_light_count,
+            casting = target.shadow_casting_count,
+            shadowed = %shadowed_text,
+            pixels = packed_words.len() / 2,
+            surface,
+            "ray traced shadows"
         );
     }
 
@@ -1634,8 +1943,10 @@ impl SharedGpuState {
         }
     }
 
-    /// Makes this surface's reflection colours match the frame: four values per
-    /// surface pixel while the pass runs, and none while it does not.
+    /// Makes this surface's reflection raw buffer match the frame: one packed
+    /// `uint2` per surface pixel while the pass runs, and none while it does
+    /// not. The reflection history accumulates it into the role buffer the lit
+    /// shaders read.
     ///
     /// Returns the buffer to trace into, or `None` when the frame asked for no
     /// ray-traced reflections.
@@ -1660,12 +1971,13 @@ impl SharedGpuState {
             &mut target.reflection_colour,
             size,
             REFLECTION_BYTES_PER_PIXEL,
-            "reflection_colour",
+            "reflection_raw",
         );
         if rebuilt {
             target.reflection_reported = false;
             target.reflection_frame_count = 0;
         }
+        self.report_traced_buffers(target, size);
         Some(buffer)
     }
 
@@ -1703,13 +2015,13 @@ impl SharedGpuState {
         let Ok(readback_bytes) = slice.get_mapped_range() else {
             return;
         };
-        // The fourth value of each pixel says whether its ray reached geometry,
+        // The second word's high half says whether the ray reached geometry,
         // so a picture with no reflections in it is distinguishable from one
         // whose rays all left the scene.
-        let reflection_values: &[[f32; 4]] = bytemuck::cast_slice(&readback_bytes);
+        let reflection_values: &[[u32; 2]] = bytemuck::cast_slice(&readback_bytes);
         let lit = reflection_values
             .iter()
-            .filter(|value| value[3] >= 0.5)
+            .filter(|value| f16_bits_to_f32((value[1] >> 16) as u16) >= 0.5)
             .count();
         info!(
             target: telemetry_target::RENDERING,
@@ -1758,11 +2070,12 @@ impl SharedGpuState {
             let Some(camera) = renderer_resource_storage.cameras.get(draw.camera_handle) else {
                 return;
             };
-            let inverse_view_projection = camera
-                .parameters_data
-                .inverse_view_projection_matrix
-                .to_cols_array_2d();
             let size = (draw.size.0.max(1), draw.size.1.max(1));
+            let Some((gbuffer_geometry, gbuffer_surface)) = primary_gbuffer_buffers(target) else {
+                target.reflection_colour = None;
+                return;
+            };
+            let view = target.trace_view(camera, size);
             let surface = target.id.0;
             // The same rule as the shadow pass: wgpu refuses to mix its own
             // recording with raw recording in one encoder, so the dispatch
@@ -1772,9 +2085,6 @@ impl SharedGpuState {
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("reflection pass"),
                 });
-            let lights = crate::ray_tracing::shadow_pass::RayTracingLights::from_light_block(
-                &draw.frame.lights,
-            );
             // The sky the reflected rays see when they leave the scene: the
             // panorama the frame names, with the appearance the sky pass draws
             // it with. A frame with no sky leaves the dispatch on its flat
@@ -1795,8 +2105,9 @@ impl SharedGpuState {
                 surface,
                 &buffer,
                 size,
-                inverse_view_projection,
-                lights,
+                &gbuffer_geometry,
+                &gbuffer_surface,
+                &view,
                 sky,
             );
             match reflection_trace_outcome {
@@ -1821,14 +2132,8 @@ impl SharedGpuState {
                     return;
                 }
             }
-            // The lit pass reads the colours the dispatch just wrote, so the
-            // camera's set points at them for the rest of this surface's frame.
-            if let Some(camera) = renderer_resource_storage
-                .cameras
-                .get_mut(draw.camera_handle)
-            {
-                camera.bind_role(device, queue, Role::ReflectionColour, Some(&buffer), size);
-            }
+            // The lit pass reads the accumulated history buffer, which the
+            // temporal pass writes after the raw dispatch and binds.
         }
         #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
         {
@@ -1856,6 +2161,9 @@ impl SharedGpuState {
         let running = self.provider_host.runs(crate::ray_tracing::PROVIDER_NAME);
         let requested = wanted && running;
         if requested != target.indirect_traced {
+            if requested {
+                target.history_switch_pending = true;
+            }
             target.indirect_traced = requested;
             target.indirect_reported = false;
             let surface = target.id.0;
@@ -1886,29 +2194,30 @@ impl SharedGpuState {
         );
     }
 
-    /// Makes this surface's indirect lighting buffers match the frame: the
-    /// bounced radiance and the occlusion at one value per surface pixel while
-    /// the pass runs, and none while it does not.
+    /// Makes this surface's packed indirect role buffer match the frame: one
+    /// `uint2` per surface pixel while the pass runs, and none while it does
+    /// not. The direct dispatch writes the raw packed value into it, the
+    /// temporal pass reads it, and the spatial filter writes the denoised value
+    /// back; both the indirect and occlusion roles bind it.
     ///
-    /// Returns the two buffers to trace into, or `None` when the frame asked
-    /// for no traced indirect light.
+    /// Returns the buffer to trace into, or `None` when the frame asked for no
+    /// traced indirect light.
     fn prepare_indirect_buffers(
         &self,
         target: &mut SurfaceTarget,
         draw: &SurfaceDraw<'_>,
-    ) -> Option<(wgpu::Buffer, wgpu::Buffer)> {
+    ) -> Option<wgpu::Buffer> {
         if !draw.frame.provider_toggles.resolves(
             pill_renderer_api::providers::Role::IndirectDiffuse.name(),
             true,
         ) || !self.provider_host.runs(crate::ray_tracing::PROVIDER_NAME)
         {
             target.indirect_diffuse = None;
-            target.ambient_occlusion = None;
             target.indirect_frame_count = 0;
             return None;
         }
         let size = (draw.size.0.max(1), draw.size.1.max(1));
-        let (diffuse, diffuse_rebuilt) = SurfaceBuffer::prepare(
+        let (buffer, rebuilt) = SurfaceBuffer::prepare(
             &self.device,
             &self.queue,
             &mut target.indirect_diffuse,
@@ -1916,19 +2225,12 @@ impl SharedGpuState {
             INDIRECT_DIFFUSE_BYTES_PER_PIXEL,
             "indirect_diffuse",
         );
-        let (occlusion, occlusion_rebuilt) = SurfaceBuffer::prepare(
-            &self.device,
-            &self.queue,
-            &mut target.ambient_occlusion,
-            size,
-            OCCLUSION_BYTES_PER_PIXEL,
-            "ambient_occlusion",
-        );
-        if diffuse_rebuilt || occlusion_rebuilt {
+        if rebuilt {
             target.indirect_reported = false;
             target.indirect_frame_count = 0;
         }
-        Some((diffuse, occlusion))
+        self.report_traced_buffers(target, size);
+        Some(buffer)
     }
 
     /// Reports how many pixels the indirect pass traced and how many it found
@@ -1938,24 +2240,24 @@ impl SharedGpuState {
             return;
         }
         let surface = target.id.0;
-        let (Some(diffuse), Some(occlusion)) = (
-            target.indirect_diffuse.as_ref(),
-            target.ambient_occlusion.as_ref(),
-        ) else {
+        let Some(indirect) = target.indirect_diffuse.as_ref() else {
+            return;
+        };
+        let Some(gbuffer) = target.gbuffer_surface.as_ref() else {
             return;
         };
         target.indirect_reported = true;
-        let diffuse_byte_count = diffuse.byte_count(INDIRECT_DIFFUSE_BYTES_PER_PIXEL);
-        let occlusion_byte_count = occlusion.byte_count(OCCLUSION_BYTES_PER_PIXEL);
-        let diffuse_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("indirect_diffuse_evidence"),
-            size: diffuse_byte_count,
+        let indirect_byte_count = indirect.byte_count(INDIRECT_DIFFUSE_BYTES_PER_PIXEL);
+        let gbuffer_byte_count = gbuffer.byte_count(GBUFFER_SURFACE_BYTES_FOR_EVIDENCE);
+        let indirect_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("indirect_evidence"),
+            size: indirect_byte_count,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let occlusion_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("occlusion_evidence"),
-            size: occlusion_byte_count,
+        let gbuffer_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("indirect_gbuffer_evidence"),
+            size: gbuffer_byte_count,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1964,49 +2266,47 @@ impl SharedGpuState {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("indirect evidence"),
             });
-        encoder.copy_buffer_to_buffer(&diffuse.buffer, 0, &diffuse_staging, 0, diffuse_byte_count);
         encoder.copy_buffer_to_buffer(
-            &occlusion.buffer,
+            &indirect.buffer,
             0,
-            &occlusion_staging,
+            &indirect_staging,
             0,
-            occlusion_byte_count,
+            indirect_byte_count,
         );
+        encoder.copy_buffer_to_buffer(&gbuffer.buffer, 0, &gbuffer_staging, 0, gbuffer_byte_count);
         self.queue.submit(std::iter::once(encoder.finish()));
-        let diffuse_slice = diffuse_staging.slice(..);
-        let occlusion_slice = occlusion_staging.slice(..);
-        diffuse_slice.map_async(wgpu::MapMode::Read, |_| {});
-        occlusion_slice.map_async(wgpu::MapMode::Read, |_| {});
+        let indirect_slice = indirect_staging.slice(..);
+        let gbuffer_slice = gbuffer_staging.slice(..);
+        indirect_slice.map_async(wgpu::MapMode::Read, |_| {});
+        gbuffer_slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = self.device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
         });
-        let (Ok(diffuse_readback), Ok(occlusion_readback)) = (
-            diffuse_slice.get_mapped_range(),
-            occlusion_slice.get_mapped_range(),
+        let (Ok(indirect_readback), Ok(gbuffer_readback)) = (
+            indirect_slice.get_mapped_range(),
+            gbuffer_slice.get_mapped_range(),
         ) else {
             return;
         };
-        // The fourth value of each diffuse pixel and the second of each
-        // occlusion pixel are the primary hit's distance, so a pixel the pass
-        // reached counts as traced when that distance is not negative. The
-        // first value of an occlusion pixel is how much of the light reached
-        // it, and anything below one was occluded by geometry.
-        let diffuse_values: &[[f32; 4]] = bytemuck::cast_slice(&diffuse_readback);
-        let occlusion_values: &[[f32; 2]] = bytemuck::cast_slice(&occlusion_readback);
-        let traced = diffuse_values
+        // A pixel is traced when its primary G-buffer distance is not negative.
+        // The packed visibility (the high half of the second word) below one
+        // was occluded by geometry.
+        let indirect_values: &[[u32; 2]] = bytemuck::cast_slice(&indirect_readback);
+        let surface_values: &[[u32; 4]] = bytemuck::cast_slice(&gbuffer_readback);
+        let traced = surface_values
             .iter()
-            .filter(|pixel| pixel[3] >= 0.0)
+            .filter(|pixel| f32::from_bits(pixel[0]) >= 0.0)
             .count();
-        let occluded = occlusion_values
+        let occluded = indirect_values
             .iter()
-            .filter(|pixel| pixel[0] < 0.999)
+            .filter(|pixel| f16_bits_to_f32((pixel[1] >> 16) as u16) < 0.999)
             .count();
         info!(
             target: telemetry_target::RENDERING,
             traced,
             occluded,
-            pixels = diffuse_values.len(),
+            pixels = indirect_values.len(),
             surface,
             "ray traced indirect lighting"
         );
@@ -2019,7 +2319,7 @@ impl SharedGpuState {
     /// cannot trace leaves the surface's lit shaders on the stand-ins, the
     /// analytic shading the renderer draws when it traces no rays.
     fn trace_surface_indirect(&mut self, target: &mut SurfaceTarget, draw: &SurfaceDraw<'_>) {
-        let Some((diffuse, occlusion)) = self.prepare_indirect_buffers(target, draw) else {
+        let Some(indirect) = self.prepare_indirect_buffers(target, draw) else {
             // The switch is off: the lit shaders read the stand-ins, so the
             // surface keeps its analytic ambient.
             let SharedGpuState {
@@ -2050,17 +2350,17 @@ impl SharedGpuState {
             } = self;
             let Some(scene) = ray_tracing.as_mut() else {
                 target.indirect_diffuse = None;
-                target.ambient_occlusion = None;
                 return;
             };
             let Some(camera) = renderer_resource_storage.cameras.get(draw.camera_handle) else {
                 return;
             };
-            let inverse_view_projection = camera
-                .parameters_data
-                .inverse_view_projection_matrix
-                .to_cols_array_2d();
             let size = (draw.size.0.max(1), draw.size.1.max(1));
+            let Some((gbuffer_geometry, gbuffer_surface)) = primary_gbuffer_buffers(target) else {
+                target.indirect_diffuse = None;
+                return;
+            };
+            let view = target.trace_view(camera, size);
             let surface = target.id.0;
             // The same rule as the shadow and reflection passes: wgpu refuses
             // to mix its own recording with raw recording in one encoder, so
@@ -2070,9 +2370,6 @@ impl SharedGpuState {
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("indirect pass"),
                 });
-            let lights = crate::ray_tracing::shadow_pass::RayTracingLights::from_light_block(
-                &draw.frame.lights,
-            );
             let sky = draw.frame.sky.and_then(|view| {
                 texel_buffers.get(&view.texture.0).map(|panorama| {
                     crate::ray_tracing::acceleration::SkySample {
@@ -2087,11 +2384,12 @@ impl SharedGpuState {
             let indirect_trace_outcome = scene.trace_indirect(
                 &mut indirect_encoder,
                 surface,
-                &diffuse,
-                &occlusion,
+                &indirect,
+                &indirect,
                 size,
-                inverse_view_projection,
-                lights,
+                &gbuffer_geometry,
+                &gbuffer_surface,
+                &view,
                 sky,
             );
             match indirect_trace_outcome {
@@ -2107,7 +2405,6 @@ impl SharedGpuState {
                         );
                     }
                     target.indirect_diffuse = None;
-                    target.ambient_occlusion = None;
                     if let Some(camera) = renderer_resource_storage
                         .cameras
                         .get_mut(draw.camera_handle)
@@ -2118,32 +2415,713 @@ impl SharedGpuState {
                     return;
                 }
             }
-            // The lit pass reads the two buffers the dispatch just wrote, so
-            // the camera's set points at them for the rest of this surface's
-            // frame.
-            if let Some(camera) = renderer_resource_storage
-                .cameras
-                .get_mut(draw.camera_handle)
-            {
-                camera.bind_role(device, queue, Role::IndirectDiffuse, Some(&diffuse), size);
-                camera.bind_role(
-                    device,
-                    queue,
-                    Role::AmbientOcclusion,
-                    Some(&occlusion),
-                    size,
-                );
+            // Both roles read the same packed buffer: the indirect dispatch
+            // writes it raw, the temporal pass reads it, and the spatial filter
+            // writes the denoised value back before the lit pass.
+            if let Some(role_indirect) = target.indirect_diffuse.as_ref() {
+                if let Some(camera) = renderer_resource_storage
+                    .cameras
+                    .get_mut(draw.camera_handle)
+                {
+                    camera.bind_role(
+                        device,
+                        queue,
+                        Role::IndirectDiffuse,
+                        Some(&role_indirect.buffer),
+                        size,
+                    );
+                    camera.bind_role(
+                        device,
+                        queue,
+                        Role::AmbientOcclusion,
+                        Some(&role_indirect.buffer),
+                        size,
+                    );
+                }
             }
         }
         #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
         {
-            let _ = (&diffuse, &occlusion);
+            let _ = &indirect;
         }
         // The evidence line is read back from buffers the GPU has finished
         // writing: a few frames have to pass after the switch before the count
         // describes whole dispatches rather than the one in flight.
         target.indirect_frame_count = target.indirect_frame_count.saturating_add(1);
         self.report_indirect_evidence(target);
+    }
+
+    /// Prepares the surface's G-buffer buffers when any traced role runs, and
+    /// reports the surface's total traced-buffer allocation.
+    fn prepare_primary_buffers(
+        &mut self,
+        target: &mut SurfaceTarget,
+        draw: &SurfaceDraw<'_>,
+    ) -> Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, (u32, u32))> {
+        let any_role = draw.frame.provider_toggles.resolves(
+            pill_renderer_api::providers::Role::ShadowVisibility.name(),
+            true,
+        ) || draw.frame.provider_toggles.resolves(
+            pill_renderer_api::providers::Role::ReflectionColour.name(),
+            true,
+        ) || draw.frame.provider_toggles.resolves(
+            pill_renderer_api::providers::Role::IndirectDiffuse.name(),
+            true,
+        ) || draw.frame.provider_toggles.resolves(
+            pill_renderer_api::providers::Role::AmbientOcclusion.name(),
+            true,
+        );
+        if !any_role || !self.provider_host.runs(crate::ray_tracing::PROVIDER_NAME) {
+            target.gbuffer_geometry = None;
+            target.gbuffer_surface = None;
+            target.gbuffer_previous = [None, None];
+            target.primary_frame_count = 0;
+            target.primary_last_line = None;
+            target.traced_buffers_line = None;
+            return None;
+        }
+        let size = (draw.size.0.max(1), draw.size.1.max(1));
+        #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+        let (
+            geometry,
+            surface_buffer,
+            previous_0,
+            previous_1,
+            geometry_rebuilt,
+            surface_rebuilt,
+            previous_0_rebuilt,
+            previous_1_rebuilt,
+        ) = {
+            use crate::ray_tracing::gbuffer::{
+                GBUFFER_GEOMETRY_BYTES_PER_PIXEL, GBUFFER_PREVIOUS_BYTES_PER_PIXEL,
+                GBUFFER_SURFACE_BYTES_PER_PIXEL,
+            };
+            let (geometry, geometry_rebuilt) = SurfaceBuffer::prepare(
+                &self.device,
+                &self.queue,
+                &mut target.gbuffer_geometry,
+                size,
+                GBUFFER_GEOMETRY_BYTES_PER_PIXEL,
+                "gbuffer_geometry",
+            );
+            let (surface_buffer, surface_rebuilt) = SurfaceBuffer::prepare(
+                &self.device,
+                &self.queue,
+                &mut target.gbuffer_surface,
+                size,
+                GBUFFER_SURFACE_BYTES_PER_PIXEL,
+                "gbuffer_surface",
+            );
+            let (previous_0, previous_0_rebuilt) = SurfaceBuffer::prepare(
+                &self.device,
+                &self.queue,
+                &mut target.gbuffer_previous[0],
+                size,
+                GBUFFER_PREVIOUS_BYTES_PER_PIXEL,
+                "gbuffer_previous_0",
+            );
+            let (previous_1, previous_1_rebuilt) = SurfaceBuffer::prepare(
+                &self.device,
+                &self.queue,
+                &mut target.gbuffer_previous[1],
+                size,
+                GBUFFER_PREVIOUS_BYTES_PER_PIXEL,
+                "gbuffer_previous_1",
+            );
+            (
+                geometry,
+                surface_buffer,
+                previous_0,
+                previous_1,
+                geometry_rebuilt,
+                surface_rebuilt,
+                previous_0_rebuilt,
+                previous_1_rebuilt,
+            )
+        };
+        #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
+        let _ = (&size, &self.device, &self.queue);
+        #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+        {
+            if geometry_rebuilt || surface_rebuilt || previous_0_rebuilt || previous_1_rebuilt {
+                target.primary_frame_count = 0;
+                target.primary_last_line = None;
+                target.has_previous_view = false;
+            }
+            self.report_traced_buffers(target, size);
+            let previous = if target.gbuffer_previous_index == 0 {
+                previous_0
+            } else {
+                previous_1
+            };
+            return Some((geometry, surface_buffer, previous, size));
+        }
+        #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
+        {
+            let _ = target;
+            None
+        }
+    }
+
+    /// Logs the surface's traced-buffer total when it changes, against the
+    /// named budget.
+    fn report_traced_buffers(&self, target: &mut SurfaceTarget, size: (u32, u32)) {
+        #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+        {
+            use crate::ray_tracing::gbuffer::{
+                GBUFFER_GEOMETRY_BYTES_PER_PIXEL, GBUFFER_PREVIOUS_BYTES_PER_PIXEL,
+                GBUFFER_SURFACE_BYTES_PER_PIXEL, TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL,
+            };
+            use crate::ray_tracing::temporal::HISTORY_BYTES_PER_PIXEL;
+            let mut bytes_per_pixel = GBUFFER_GEOMETRY_BYTES_PER_PIXEL
+                + GBUFFER_SURFACE_BYTES_PER_PIXEL
+                + GBUFFER_PREVIOUS_BYTES_PER_PIXEL * 2;
+            if target.shadow_mask.is_some() {
+                bytes_per_pixel += SHADOW_BYTES_PER_PIXEL;
+            }
+            if target.reflection_colour.is_some() {
+                bytes_per_pixel += REFLECTION_BYTES_PER_PIXEL;
+            }
+            if target.indirect_diffuse.is_some() {
+                bytes_per_pixel += INDIRECT_DIFFUSE_BYTES_PER_PIXEL;
+            }
+            if target.temporal_size.is_some() {
+                bytes_per_pixel += HISTORY_BYTES_PER_PIXEL;
+            }
+            let bytes = u64::from(size.0) * u64::from(size.1) * bytes_per_pixel;
+            let signature = format!("{bytes_per_pixel}:{bytes}");
+            if target.traced_buffers_line.as_deref() == Some(signature.as_str()) {
+                return;
+            }
+            target.traced_buffers_line = Some(signature);
+            let surface = target.id.0;
+            pill_core::info!(
+                target: telemetry_target::RENDERING,
+                surface,
+                bytes_per_pixel,
+                bytes,
+                budget = TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL,
+                "traced buffers"
+            );
+        }
+        #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
+        let _ = (target, size, &self.device);
+    }
+
+    /// Reads the G-buffer back and logs how many pixels hit, moved and are
+    /// fresh, on the first frame and then on a cadence, whenever the counts
+    /// change.
+    #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+    fn report_primary_evidence(&self, target: &mut SurfaceTarget) {
+        // The readback sees the buffer the previously submitted frame filled:
+        // frame 1 is read on frame 2, and the rest on a cadence.
+        let frame_count = target.primary_frame_count;
+        if frame_count != 2 && frame_count % 30 != 0 {
+            return;
+        }
+        let Some(surface) = target.gbuffer_surface.as_ref() else {
+            return;
+        };
+        let byte_count =
+            surface.byte_count(crate::ray_tracing::gbuffer::GBUFFER_SURFACE_BYTES_PER_PIXEL);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gbuffer evidence"),
+            size: byte_count,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gbuffer evidence"),
+            });
+        encoder.copy_buffer_to_buffer(&surface.buffer, 0, &staging, 0, byte_count);
+        self.queue.submit(std::iter::once(encoder.finish()));
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let Ok(readback_bytes) = slice.get_mapped_range() else {
+            return;
+        };
+        let words: &[u32] = bytemuck::cast_slice(&readback_bytes);
+        let mut hits = 0usize;
+        let mut moving = 0usize;
+        let mut fresh = 0usize;
+        for pixel in words.chunks_exact(4) {
+            let distance = f32::from_bits(pixel[0]);
+            if distance >= 0.0 {
+                hits += 1;
+            }
+            let motion = pixel[3];
+            if motion == crate::ray_tracing::gbuffer::NO_HISTORY_MOTION_BITS {
+                fresh += 1;
+            } else {
+                let (motion_x, motion_y) = crate::ray_tracing::gbuffer::unpack_half_pair(motion);
+                if (motion_x.abs() >= 0.05 || motion_y.abs() >= 0.05)
+                    && motion_x.is_finite()
+                    && motion_y.is_finite()
+                {
+                    moving += 1;
+                }
+            }
+        }
+        let line = format!("hits={hits} moving={moving} fresh={fresh}");
+        if target.primary_last_line.as_deref() == Some(line.as_str()) {
+            return;
+        }
+        target.primary_last_line = Some(line);
+        let surface_id = target.id.0;
+        pill_core::info!(
+            target: telemetry_target::RENDERING,
+            surface = surface_id,
+            hits,
+            moving,
+            fresh,
+            "traced primary"
+        );
+    }
+
+    /// Records the temporal accumulation for this surface's shadows and
+    /// indirect light, and logs any history reset.
+    #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+    fn record_temporal_pass(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &mut SurfaceTarget,
+        draw: &SurfaceDraw<'_>,
+    ) {
+        use crate::ray_tracing::temporal::{
+            is_camera_cut, light_block_changed, winning_reset, CameraCutState, CameraProjection,
+            ResetFlags,
+        };
+        use crate::ray_tracing::temporal_pass::{
+            TemporalParams, TemporalPipelines, RESET_MODE_FULL, RESET_MODE_NONE, RESET_MODE_RELIGHT,
+        };
+
+        if !target.shadow_traced && !target.indirect_traced && !target.reflection_traced {
+            return;
+        }
+        let size = (draw.size.0.max(1), draw.size.1.max(1));
+        if target.temporal_size != Some(size) {
+            if target.temporal_size.is_some() {
+                target.history_resize_pending = true;
+            } else {
+                target.history_start_pending = true;
+            }
+            let device = &self.device;
+            let queue = &self.queue;
+            if target.temporal_params.is_none() {
+                target.temporal_params = Some(TemporalPipelines::create_params_buffer(device));
+            }
+            let mut prepare_pair = |pair: &mut [Option<SurfaceBuffer>; 2],
+                                    bytes_per_pixel: u64,
+                                    first_label: &'static str,
+                                    second_label: &'static str| {
+                SurfaceBuffer::prepare(
+                    device,
+                    queue,
+                    &mut pair[0],
+                    size,
+                    bytes_per_pixel,
+                    first_label,
+                );
+                SurfaceBuffer::prepare(
+                    device,
+                    queue,
+                    &mut pair[1],
+                    size,
+                    bytes_per_pixel,
+                    second_label,
+                );
+            };
+            prepare_pair(
+                &mut target.shadow_history,
+                8,
+                "shadow_history_0",
+                "shadow_history_1",
+            );
+            prepare_pair(
+                &mut target.indirect_history,
+                8,
+                "indirect_history_0",
+                "indirect_history_1",
+            );
+            prepare_pair(
+                &mut target.reflection_history,
+                8,
+                "reflection_history_0",
+                "reflection_history_1",
+            );
+            prepare_pair(
+                &mut target.history_lengths,
+                4,
+                "history_lengths_0",
+                "history_lengths_1",
+            );
+            self.report_traced_buffers(target, size);
+            target.history_index = 0;
+            target.temporal_size = Some(size);
+        }
+
+        // Step 1: Which reset conditions apply this frame, and which one wins.
+        let mut flags = ResetFlags {
+            start: target.history_start_pending,
+            resize: target.history_resize_pending,
+            switch: target.history_switch_pending,
+            ..Default::default()
+        };
+        target.history_start_pending = false;
+        target.history_resize_pending = false;
+        target.history_switch_pending = false;
+        if let Some(previous_epoch) = target.previous_restore_epoch {
+            if previous_epoch != draw.frame.restore_epoch {
+                flags.restore = true;
+            }
+        }
+        target.previous_restore_epoch = Some(draw.frame.restore_epoch);
+        if let Some(previous_lights) = target.previous_light_block {
+            if light_block_changed(&previous_lights, &draw.frame.lights) {
+                flags.relight = true;
+            }
+        }
+        target.previous_light_block = Some(draw.frame.lights);
+        let camera_state = self
+            .renderer_resource_storage
+            .cameras
+            .get(draw.camera_handle)
+            .map(|camera| {
+                let inverse = camera
+                    .parameters_data
+                    .inverse_view_projection_matrix
+                    .to_cols_array_2d();
+                let transform_point = |point: [f32; 4]| -> [f32; 4] {
+                    let mut out = [0.0f32; 4];
+                    for row in 0..4 {
+                        for column in 0..4 {
+                            out[row] += inverse[column][row] * point[column];
+                        }
+                    }
+                    out
+                };
+                let near = transform_point([0.0, 0.0, 0.0, 1.0]);
+                let far = transform_point([0.0, 0.0, 1.0, 1.0]);
+                let near_w = if near[3].abs() < 1e-6 { 1.0 } else { near[3] };
+                let far_w = if far[3].abs() < 1e-6 { 1.0 } else { far[3] };
+                let direction = [
+                    far[0] / far_w - near[0] / near_w,
+                    far[1] / far_w - near[1] / near_w,
+                    far[2] / far_w - near[2] / near_w,
+                ];
+                let length = (direction[0] * direction[0]
+                    + direction[1] * direction[1]
+                    + direction[2] * direction[2])
+                    .sqrt()
+                    .max(1e-6);
+                let position = camera.parameters_data.camera_position.to_array();
+                CameraCutState {
+                    position: [position[0], position[1], position[2]],
+                    forward: [
+                        direction[0] / length,
+                        direction[1] / length,
+                        direction[2] / length,
+                    ],
+                    projection: if draw.camera_component.orthographic {
+                        CameraProjection::Orthographic
+                    } else {
+                        CameraProjection::Perspective
+                    },
+                    vertical_fov_degrees: draw.camera_component.vertical_fov,
+                    view_distance: draw.camera_component.far,
+                }
+            });
+        if let Some(current_camera) = camera_state {
+            if let Some(previous_camera) = target.previous_camera_cut {
+                if is_camera_cut(&previous_camera, &current_camera) {
+                    flags.cut = true;
+                }
+            }
+            target.previous_camera_cut = Some(current_camera);
+        }
+        let reason = winning_reset(flags);
+        if let Some(reason) = reason {
+            let surface = target.id.0;
+            pill_core::info!(
+                target: telemetry_target::RENDERING,
+                surface,
+                reset = reason.as_str(),
+                "traced history"
+            );
+        }
+        let reset_mode = match reason.map(|reason| reason.is_partial()) {
+            Some(true) => RESET_MODE_RELIGHT,
+            Some(false) => RESET_MODE_FULL,
+            None => RESET_MODE_NONE,
+        };
+        let Some(params_buffer) = target.temporal_params.as_ref() else {
+            return;
+        };
+        let casting = crate::ray_tracing::trace_pipeline::casting_lights(&draw.frame.lights);
+        let traced_mask = crate::ray_tracing::trace_pipeline::lights_traced_this_frame(
+            casting.mask,
+            draw.frame.ray_tracing_settings.shadow_lights_per_frame,
+            draw.frame.sequence as u32,
+        );
+        let params = TemporalParams::new(
+            size,
+            draw.frame.ray_tracing_settings.temporal_feedback,
+            reset_mode,
+        )
+        .with_shadow_lights(traced_mask, casting.mask)
+        .with_denoise_radius(draw.frame.ray_tracing_settings.denoise_radius);
+        self.queue
+            .write_buffer(params_buffer, 0, bytemuck::bytes_of(&params));
+
+        let previous_index = target.history_index;
+        let next_index = 1 - previous_index;
+        let Some((gbuffer_geometry, gbuffer_surface)) = primary_gbuffer_buffers(target) else {
+            return;
+        };
+        let previous_gbuffer = target.gbuffer_previous[target.gbuffer_previous_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let Some(previous_gbuffer) = previous_gbuffer else {
+            return;
+        };
+        let Some(lengths_prev) = target.history_lengths[previous_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone())
+        else {
+            return;
+        };
+        let Some(lengths_out) = target.history_lengths[next_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone())
+        else {
+            return;
+        };
+        let shadow_current = target
+            .shadow_mask
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let shadow_history_prev = target.shadow_history[previous_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let shadow_history_out = target.shadow_history[next_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let indirect_raw = target
+            .indirect_diffuse
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let indirect_history_prev = target.indirect_history[previous_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let indirect_history_out = target.indirect_history[next_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let reflection_raw = target
+            .reflection_colour
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let reflection_history_prev = target.reflection_history[previous_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let reflection_history_out = target.reflection_history[next_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+
+        if self.temporal_pipelines.is_none() {
+            match TemporalPipelines::new(&self.device) {
+                Ok(pipelines) => self.temporal_pipelines = Some(pipelines),
+                Err(error) => {
+                    pill_core::warn!(
+                        target: telemetry_target::RENDERING,
+                        "the temporal pass is off: {error}"
+                    );
+                    return;
+                }
+            }
+        }
+        let Some(pipelines) = self.temporal_pipelines.as_ref() else {
+            return;
+        };
+        let device = &self.device;
+        if let (Some(shadow_current), Some(shadow_history_prev), Some(shadow_history_out)) = (
+            shadow_current,
+            shadow_history_prev.clone(),
+            shadow_history_out.clone(),
+        ) {
+            let bind_group = pipelines.shadow_bind_group(
+                device,
+                params_buffer,
+                &gbuffer_geometry,
+                &gbuffer_surface,
+                &previous_gbuffer,
+                &lengths_prev,
+                &lengths_out,
+                &shadow_current,
+                &shadow_history_prev,
+                &shadow_history_out,
+            );
+            pipelines.record_shadow(encoder, &bind_group, size);
+            let spatial_bind_group = pipelines.spatial_shadow_bind_group(
+                device,
+                params_buffer,
+                &gbuffer_geometry,
+                &gbuffer_surface,
+                &shadow_history_out,
+                &shadow_current,
+                &lengths_out,
+            );
+            pipelines.record_spatial_shadow(encoder, &spatial_bind_group, size);
+        }
+        if let (Some(raw_indirect), Some(history_prev), Some(history_out)) =
+            (indirect_raw, indirect_history_prev, indirect_history_out)
+        {
+            let bind_group = pipelines.indirect_bind_group(
+                device,
+                params_buffer,
+                &gbuffer_geometry,
+                &gbuffer_surface,
+                &previous_gbuffer,
+                &lengths_prev,
+                &lengths_out,
+                &raw_indirect,
+                &history_prev,
+                &history_out,
+            );
+            pipelines.record_indirect(encoder, &bind_group, size);
+            let spatial_bind_group = pipelines.spatial_indirect_bind_group(
+                device,
+                params_buffer,
+                &gbuffer_geometry,
+                &gbuffer_surface,
+                &history_out,
+                &raw_indirect,
+                &lengths_out,
+            );
+            pipelines.record_spatial_indirect(encoder, &spatial_bind_group, size);
+        }
+        let mut role_reflection = None;
+        if let (Some(raw_reflection), Some(history_prev), Some(history_out)) = (
+            reflection_raw,
+            reflection_history_prev,
+            reflection_history_out,
+        ) {
+            let bind_group = pipelines.reflection_bind_group(
+                device,
+                params_buffer,
+                &gbuffer_geometry,
+                &gbuffer_surface,
+                &previous_gbuffer,
+                &lengths_prev,
+                &lengths_out,
+                &raw_reflection,
+                &history_prev,
+                &history_out,
+            );
+            pipelines.record_reflection(encoder, &bind_group, size);
+            role_reflection = Some(history_out);
+        }
+        if let Some(history_out) = role_reflection {
+            let SharedGpuState {
+                device,
+                queue,
+                renderer_resource_storage,
+                ..
+            } = self;
+            if let Some(camera) = renderer_resource_storage
+                .cameras
+                .get_mut(draw.camera_handle)
+            {
+                camera.bind_role(
+                    device,
+                    queue,
+                    Role::ReflectionColour,
+                    Some(&history_out),
+                    size,
+                );
+            }
+        }
+        target.history_index = next_index;
+    }
+
+    /// Does nothing in a build without the ray tracing feature.
+    #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
+    fn record_temporal_pass(
+        &mut self,
+        _encoder: &mut wgpu::CommandEncoder,
+        _target: &mut SurfaceTarget,
+        _draw: &SurfaceDraw<'_>,
+    ) {
+    }
+
+    /// Records one surface's primary G-buffer dispatch and remembers the view
+    /// it drew with.
+    fn trace_surface_primary(&mut self, target: &mut SurfaceTarget, draw: &SurfaceDraw<'_>) {
+        let Some((geometry, surface_buffer, previous, size)) =
+            self.prepare_primary_buffers(target, draw)
+        else {
+            return;
+        };
+        #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+        {
+            let SharedGpuState {
+                ray_tracing,
+                device,
+                renderer_resource_storage,
+                provider_host,
+                ..
+            } = self;
+            let Some(scene) = ray_tracing.as_mut() else {
+                target.gbuffer_geometry = None;
+                target.gbuffer_surface = None;
+                return;
+            };
+            let Some(camera) = renderer_resource_storage.cameras.get(draw.camera_handle) else {
+                return;
+            };
+            let view = target.trace_view(camera, size);
+            let mut primary_encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("primary pass"),
+                });
+            let outcome = scene.trace_primary(
+                &mut primary_encoder,
+                target.id.0,
+                &geometry,
+                &surface_buffer,
+                &previous,
+                &view,
+            );
+            match outcome {
+                Ok(()) => {
+                    provider_host.record_provider_commands(primary_encoder);
+                }
+                Err(error) => {
+                    if target.primary_frame_count == 0 {
+                        pill_core::warn!(
+                            target: telemetry_target::RENDERING,
+                            "the traced primary pass is off: {error}"
+                        );
+                    }
+                    target.gbuffer_geometry = None;
+                    target.gbuffer_surface = None;
+                    return;
+                }
+            }
+            target.remember_view(camera);
+            target.gbuffer_previous_index = 1 - target.gbuffer_previous_index;
+            target.primary_frame_count = target.primary_frame_count.saturating_add(1);
+            self.report_primary_evidence(target);
+        }
+        #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
+        {
+            let _ = (geometry, surface_buffer, previous, size, target);
+        }
     }
 
     /// Records one surface's shadow dispatch and points its lit shaders at the
@@ -2176,11 +3154,24 @@ impl SharedGpuState {
             let Some(camera) = renderer_resource_storage.cameras.get(draw.camera_handle) else {
                 return;
             };
-            let inverse_view_projection = camera
-                .parameters_data
-                .inverse_view_projection_matrix
-                .to_cols_array_2d();
+            let Some((gbuffer_geometry, gbuffer_surface)) = primary_gbuffer_buffers(target) else {
+                target.shadow_mask = None;
+                return;
+            };
+            let view = target.trace_view(camera, size);
             let surface = target.id.0;
+            let casting = crate::ray_tracing::trace_pipeline::casting_lights(&draw.frame.lights);
+            let light_count = draw.frame.lights.directional_count() as u32;
+            if target.shadow_light_count != light_count
+                || target.shadow_casting_count != casting.count
+                || target.shadow_casting_mask != casting.mask
+            {
+                target.shadow_light_count = light_count;
+                target.shadow_casting_count = casting.count;
+                target.shadow_casting_mask = casting.mask;
+                target.shadow_reported = false;
+                target.shadow_frame_count = 0;
+            }
             // wgpu refuses to mix its own recording with raw recording in one
             // encoder, so the dispatch records into an encoder of its own. The
             // frame submits it, at the one submission point the host owns,
@@ -2189,16 +3180,13 @@ impl SharedGpuState {
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("shadow pass"),
                 });
-            let lights = crate::ray_tracing::shadow_pass::RayTracingLights::from_light_block(
-                &draw.frame.lights,
-            );
             let shadow_trace_outcome = scene.trace_shadows(
                 &mut shadow_encoder,
                 surface,
                 &buffer,
-                size,
-                inverse_view_projection,
-                lights,
+                &gbuffer_geometry,
+                &gbuffer_surface,
+                &view,
             );
             match shadow_trace_outcome {
                 Ok(()) => {
@@ -2225,7 +3213,7 @@ impl SharedGpuState {
         }
         #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
         {
-            let _ = (&buffer, size);
+            let _ = (&buffer, size, target.shadow_casting_mask);
         }
         // The evidence line is read back from a mask the GPU has finished
         // writing: a few frames have to pass after the switch before the count
@@ -2248,7 +3236,7 @@ impl SharedGpuState {
         &mut self,
         target: &mut SurfaceTarget,
         frame: &'a RenderFrame,
-        camera: &CameraComponent,
+        camera: &'a CameraComponent,
         transform: &TransformComponent,
         render_queue: &'a [QueuedDraw],
     ) -> Result<Option<SurfaceDraw<'a>>> {
@@ -2332,6 +3320,7 @@ impl SharedGpuState {
             size,
             viewport,
             camera_handle,
+            camera_component: camera,
             frame,
             render_queue,
         }))
@@ -3270,6 +4259,22 @@ fn viewport_in_target(
 mod tests {
     use super::*;
     use pill_renderer_api::{AppendPass, PassSettings};
+
+    /// Four visibilities survive the shadow mask's 16-bit packing, one per
+    /// channel, and stay in their own channel.
+    #[test]
+    fn the_shadow_mask_packs_and_unpacks_four_channels() {
+        let visibilities = [1.0_f32, 0.5, 0.0, 0.25];
+        let words = pack_shadow_visibility(visibilities);
+        let unpacked = unpack_shadow_visibility(words);
+        for (index, (expected, actual)) in visibilities.iter().zip(unpacked.iter()).enumerate() {
+            assert!(
+                (expected - actual).abs() < 1e-3,
+                "channel {index}: {expected} became {actual}"
+            );
+        }
+        assert_eq!(pack_shadow_visibility([1.0; 4]), [0x3C00_3C00, 0x3C00_3C00]);
+    }
 
     #[test]
     fn a_viewport_in_a_scaled_target_is_scaled_with_it() {

@@ -1232,6 +1232,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "host_module_pill_software_renderer"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "pill_software_renderer",
+]
+
+[[package]]
 name = "host_module_pill_spline"
 version = "0.1.0"
 dependencies = [
@@ -1264,7 +1272,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_project_cube_rt_rust"
+name = "host_project_traced_lighting_rust"
 version = "0.1.0"
 dependencies = [
  "glam 0.33.7",

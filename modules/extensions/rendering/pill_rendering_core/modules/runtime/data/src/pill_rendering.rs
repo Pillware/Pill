@@ -61,7 +61,7 @@ pub use pill_renderer_api::gizmos::{
 
 pub use pill_renderer_api::{
     DisplayFrame, DisplayOutput, DisplayOutputSlot, IndirectLighting, PixelByteOrder,
-    RayTracedReflections, RayTracedShadows,
+    RayTracedReflections, RayTracedShadows, RayTracingSettings,
 };
 
 // Current crate

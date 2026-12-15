@@ -34,7 +34,16 @@ import random
 from typing import Callable, List, Tuple
 
 # Current package
-from . import comparison, host_logs, log_tokens, measurement, reporting, statistics
+from . import (
+    comparison,
+    host_logs,
+    log_tokens,
+    measurement,
+    reporting,
+    shot_controls,
+    statistics,
+    window_capture,
+)
 from .processes import TimedLine
 from .startup_timeline import module_spans
 
@@ -450,6 +459,116 @@ def check_measurements_directory_option() -> None:
     assert locations.measurements_root_is_default()
 
 
+def check_window_capture() -> None:
+    """The capture metrics and PNG codec: flat is noise-free, a pattern is not, a PNG round-trips."""
+    import tempfile
+
+    width, height = 24, 16
+    region = (0.0, 0.0, 1.0, 1.0)
+    flat = window_capture.Frame(width, height, bytes([120] * (width * height * 3)))
+    assert window_capture.noise(flat, region) == 0.0, window_capture.noise(flat, region)
+    assert abs(window_capture.mean_luma(flat, (0.25, 0.25, 0.75, 0.75)) - 120.0) < 1e-4
+    # A frame of one flat colour - black, white or any other - has no picture in it.
+    assert window_capture.is_blank(flat)
+    assert window_capture.is_blank(window_capture.Frame(width, height, bytes(width * height * 3)))
+    assert window_capture.is_blank(window_capture.Frame(width, height, bytes([255] * (width * height * 3))))
+    assert not window_capture.frames_differ(flat, flat)
+    assert window_capture.frames_differ(flat, window_capture.Frame(width, height, bytes([130] * (width * height * 3))), threshold=2)
+
+    # A 2x2 chequer of 100 and 140 has a high-pass residual at every pixel.
+    chequer = bytearray(width * height * 3)
+    for y in range(height):
+        for x in range(width):
+            value = 100 if ((x // 2) + (y // 2)) % 2 == 0 else 140
+            index = (y * width + x) * 3
+            chequer[index : index + 3] = bytes((value, value, value))
+    patterned = window_capture.Frame(width, height, bytes(chequer))
+    assert not window_capture.is_blank(patterned)
+    assert window_capture.noise(patterned, region) > 5.0, window_capture.noise(patterned, region)
+
+    # Flicker: identical frames are steady, a changing pixel flickers.
+    assert window_capture.flicker([flat, flat], region) == 0.0
+    changed = window_capture.Frame(width, height, bytes([120] * (width * height * 3 - 3) + [180, 180, 180]))
+    flicker = window_capture.flicker([flat, changed], region)
+    assert flicker > 0.0, flicker
+
+    # Region bounds clamp to the frame and always cover at least one pixel.
+    assert window_capture.region_bounds(width, height, (0.0, 0.0, 0.5, 0.5)) == (0, 0, 12, 8)
+    assert window_capture.region_bounds(width, height, (1.0, 1.0, 1.0, 1.0)) == (23, 15, 24, 16)
+
+    # A PNG round-trips the frame byte for byte.
+    with tempfile.TemporaryDirectory() as directory:
+        path = f"{directory}/capture.png"
+        window_capture.write_png(path, patterned)
+        restored = window_capture.read_png(path)
+    assert (restored.width, restored.height) == (width, height)
+    assert restored.rgb == patterned.rgb, "the PNG codec changed a pixel"
+    # A blank frame is the one thing the capture refuses to measure.
+    blank = window_capture.Frame(width, height, bytes(width * height * 3))
+    assert window_capture.is_blank(blank)
+    assert window_capture.mean_luma(blank, region) == 0.0
+
+    # A fixed edge or sparkle outlier is trimmed from the robust noise metric.
+    sample_plane = [100.0] * (width * height)
+    sample_plane[0] = 100.1
+    sample_plane[1] = 99.9
+    sample_plane[2] = 200.0
+    raw_std = window_capture.region_std(sample_plane, width, height, region)
+    trimmed = window_capture.region_trimmed_std(sample_plane, width, height, region)
+    assert raw_std > 4.0, raw_std
+    assert trimmed < 0.2, trimmed
+
+    # A dark-to-bright step has a finite 10-90% transition width; a flat plane none.
+    step_plane = [40.0 if x < width // 2 else 180.0 for y in range(height) for x in range(width)]
+    step_width = window_capture.transition_width_10_90(
+        step_plane, width, height, (0.1, 0.5), (1.0, 0.0), float(width)
+    )
+    assert step_width is not None and 0.0 < step_width < 10.0, step_width
+    assert (
+        window_capture.transition_width_10_90(
+            sample_plane, 8, 8, (0.0, 0.5), (1.0, 0.0), 7.0
+        )
+        is None
+    )
+
+
+def check_shot_controls() -> None:
+    """Setting arguments parse into Rust values and patch only the named constants."""
+    overrides = shot_controls.parse_setting_overrides(
+        ["sun_angular_radius_degrees=0", "shadow_lights_per_frame=1", "temporal_feedback=0.25"]
+    )
+    assert overrides == {
+        "sun_angular_radius_degrees": "0.0",
+        "shadow_lights_per_frame": "1",
+        "temporal_feedback": "0.25",
+    }, overrides
+    for bad in ("sun_angular_radius_degrees", "nope=1", "shadow_lights_per_frame=1.5", "ray_bias=nan"):
+        try:
+            shot_controls.parse_setting_overrides([bad])
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad!r} should have been refused")
+    source = (
+        "pub(crate) const RAY_TRACING_SETTINGS: RayTracingSettings = RayTracingSettings {\n"
+        "    sun_angular_radius_degrees: 0.5,\n"
+        "    shadow_lights_per_frame: 4,\n"
+        "    temporal_feedback: 0.1,\n"
+        "};\n"
+        "pub(crate) const SLOW_PAN_RADIANS_PER_SECOND: f32 = 0.0;\n"
+    )
+    patched = shot_controls.patch_source(source, overrides, slow_pan_speed=0.25)
+    assert "sun_angular_radius_degrees: 0.0," in patched, patched
+    assert "shadow_lights_per_frame: 1," in patched, patched
+    assert "temporal_feedback: 0.25," in patched, patched
+    assert "SLOW_PAN_RADIANS_PER_SECOND: f32 = 0.25;" in patched, patched
+    try:
+        shot_controls.patch_source(source, {"ray_bias": "1.0"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a missing control line should be refused")
+
+
 CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("exact rank test", check_exact_rank_test),
     ("tied rank test", check_tied_rank_test),
@@ -464,6 +583,8 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("cargo timings report", check_cargo_timings),
     ("cold build directories", check_cold_build_directories),
     ("measurements directory option", check_measurements_directory_option),
+    ("window capture metrics", check_window_capture),
+    ("shot controls", check_shot_controls),
 ]
 
 

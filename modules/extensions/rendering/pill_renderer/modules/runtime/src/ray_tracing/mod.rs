@@ -44,6 +44,9 @@ pub(crate) mod acceleration;
 /// them.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
 pub(crate) mod device;
+/// The packed primary G-buffer layout and its CPU-side packing helpers.
+#[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+pub(crate) mod gbuffer;
 /// The indirect lighting pass: the raw pipeline that fills each surface's
 /// bounced radiance and its ambient occlusion.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
@@ -52,6 +55,13 @@ pub(crate) mod indirect_pass;
 /// not cover.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
 pub(crate) mod memory;
+/// Last frame's model rows per entity, for the traced motion vectors.
+#[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+pub(crate) mod previous_transforms;
+/// The primary G-buffer pass: the raw pipeline that traces the camera ray once
+/// per pixel.
+#[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+pub(crate) mod primary_pass;
 /// The reflection pass: the raw pipeline its dispatch is recorded with.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
 pub(crate) mod reflection_pass;
@@ -59,6 +69,17 @@ pub(crate) mod reflection_pass;
 /// mask.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
 pub(crate) mod shadow_pass;
+/// The temporal accumulation's pure helpers: history sizes, resets, camera
+/// cuts, relights and the R2 sampling sequence.
+#[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+pub(crate) mod temporal;
+/// The temporal accumulation compute pipelines and their parameters.
+#[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+pub(crate) mod temporal_pass;
+/// The shared builder for every traced pass: pipeline, binding table, set
+/// layout, pools and per-surface sets.
+#[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+pub(crate) mod trace_pipeline;
 
 /// The acceleration structures the renderer builds alongside its meshes.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]

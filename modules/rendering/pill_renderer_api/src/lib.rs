@@ -77,6 +77,9 @@ pub mod providers;
 /// surface on a window another crate owns.
 pub mod raw_window;
 
+/// The knobs the ray-traced lighting passes read.
+pub mod ray_tracing_settings;
+
 /// Whether the game asks for the frame's reflections to be traced with
 /// hardware ray tracing.
 pub mod reflections;
@@ -119,6 +122,7 @@ pub use providers::{
     ProviderReport, ProviderReportRow, ProviderToggles, Role, RoleStandIn,
 };
 pub use raw_window::{RawWindowData, RawWindowKind};
+pub use ray_tracing_settings::RayTracingSettings;
 pub use reflections::RayTracedReflections;
 pub use shadows::RayTracedShadows;
 pub use surface::{

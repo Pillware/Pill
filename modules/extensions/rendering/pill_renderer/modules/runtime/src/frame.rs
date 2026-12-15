@@ -138,7 +138,7 @@ fn decide_sky(
     let pass_shader = match chain_sky {
         pill_rendering_core::frame::ChainSky::None => return SkyDecision::NoPass,
         pill_rendering_core::frame::ChainSky::SwitchedOff { .. } => {
-            return SkyDecision::PassSwitchedOff
+            return SkyDecision::PassSwitchedOff;
         }
         pill_rendering_core::frame::ChainSky::Pass { shader, .. } => *shader,
     };
@@ -216,6 +216,8 @@ type RenderingSystemExtraResources<'w> = (
         Res<'w, pill_renderer_api::RayTracedShadows>,
         Res<'w, pill_renderer_api::RayTracedReflections>,
         Res<'w, pill_renderer_api::IndirectLighting>,
+        Res<'w, pill_renderer_api::RayTracingSettings>,
+        Res<'w, pill_engine::RestoreEpoch>,
         Res<'w, pill_renderer_api::editor::icons::EditorIcons>,
         ResMut<'w, pill_renderer_api::editor::SnapshotRequests>,
     ),
@@ -446,6 +448,35 @@ type SceneEnvironment<'w> = (
     Query<'w, (Entity, &'w PostProcessingComponent)>,
 );
 
+/// Logs each traced setting that had to be clamped, once per change of the
+/// requested settings.
+fn log_clamped_traced_settings(
+    requested_settings: pill_renderer_api::RayTracingSettings,
+    clamped_fields: &[&'static str],
+) {
+    use std::sync::Mutex;
+
+    static LAST_CLAMPED_SETTINGS: Mutex<Option<pill_renderer_api::RayTracingSettings>> =
+        Mutex::new(None);
+
+    if clamped_fields.is_empty() {
+        return;
+    }
+    let mut last = LAST_CLAMPED_SETTINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *last == Some(requested_settings) {
+        return;
+    }
+    *last = Some(requested_settings);
+    for field in clamped_fields {
+        pill_core::warn!(
+            target: telemetry_target::RENDERING,
+            "ray tracing setting clamped | field={field}"
+        );
+    }
+}
+
 /// Fills the frame from the current world, once per update.
 ///
 /// It runs as the post-update `rendering` system, so gameplay has already
@@ -470,6 +501,8 @@ pub fn rendering_system(
             ray_traced_shadows,
             ray_traced_reflections,
             indirect_lighting,
+            ray_tracing_settings,
+            restore_epoch,
             editor_icons,
             mut snapshot_requests,
         ),
@@ -483,6 +516,7 @@ pub fn rendering_system(
     let Some(mut frame) = frame.get_mut() else {
         return Ok(());
     };
+    frame.restore_epoch = restore_epoch.get().map_or(0, |epoch| epoch.0);
     let Some(assets) = assets.get() else {
         return Ok(());
     };
@@ -718,6 +752,12 @@ pub fn rendering_system(
         pill_renderer_api::providers::Role::IndirectDiffuse.name(),
         indirect_lighting.traced,
     );
+    // The traced lighting knobs travel on the frame after clamping, and a
+    // field that had to be clamped is logged once per change.
+    let requested_settings = ray_tracing_settings.get().copied().unwrap_or_default();
+    let (sanitized_settings, clamped_fields) = requested_settings.sanitized();
+    frame.ray_tracing_settings = sanitized_settings;
+    log_clamped_traced_settings(requested_settings, &clamped_fields);
     // The scene icons an editor published, which are the sheet every icon
     // samples and one quad per entity per surface. A world without the resource
     // draws none, which is what a game's run looks like.
@@ -1059,6 +1099,37 @@ mod tests {
             ),
             "the reflection switch moved the shadow answer"
         );
+    }
+
+    /// The traced knobs reach the frame from the world resource, clamped, and
+    /// a world that never inserted them carries the defaults.
+    #[test]
+    fn the_ray_tracing_settings_reach_the_frame_clamped() {
+        let mut engine = renderable_engine();
+        engine.process_frame().expect("the frame runs");
+        let frame = engine
+            .world()
+            .get_resource::<RenderFrame>()
+            .expect("inserted above");
+        assert_eq!(
+            frame.ray_tracing_settings,
+            pill_renderer_api::RayTracingSettings::default()
+        );
+
+        engine
+            .world_mut()
+            .insert_resource(pill_renderer_api::RayTracingSettings {
+                indirect_rays_per_pixel: 64,
+                ray_bias: 0.0,
+                ..pill_renderer_api::RayTracingSettings::default()
+            });
+        engine.process_frame().expect("the frame runs");
+        let frame = engine
+            .world()
+            .get_resource::<RenderFrame>()
+            .expect("inserted above");
+        assert_eq!(frame.ray_tracing_settings.indirect_rays_per_pixel, 16);
+        assert_eq!(frame.ray_tracing_settings.ray_bias, 0.1);
     }
 
     /// The indirect lighting resource drives both new role toggles from its

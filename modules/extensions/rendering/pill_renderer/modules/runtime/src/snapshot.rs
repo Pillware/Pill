@@ -1,31 +1,22 @@
-//! Snapshots: one off-screen render a renderer draws for the editor, which is
-//! read back into an answer.
+//! Off-screen snapshots for the editor: asset previews and scene picks, drawn
+//! into a small square target and read back.
 //!
 //! # Responsibilities
 //!
-//! - Own what one snapshot at a time needs: a colour target, an instance-id
-//!   target, a depth buffer for each, and the readback slots
-//!   ([`SnapshotRenderer`]).
-//! - Draw a snapshot's texture file as a fitted quad
+//! - Owns the colour and instance-id targets ([`SnapshotRenderer`]).
+//! - Draws a texture file as a fitted quad
 //!   ([`SnapshotRenderer::record_texture`]).
-//! - Copy whichever target the request asked about into a readback buffer and
-//!   decode it once the GPU has finished ([`SnapshotRenderer::begin_readback`],
-//!   [`SnapshotRenderer::collect`]).
-//! - Answer a request this renderer will not draw, so its caller stops waiting
-//!   ([`SnapshotRenderer::refuse`]).
+//! - Reads a target back without waiting on the GPU
+//!   ([`SnapshotRenderer::take_finished_answers`]).
+//! - Answers every request exactly once ([`SnapshotRenderer::refuse`]).
 //!
 //! # Design
 //!
-//! The editor decides what a snapshot shows, and this module only draws it. A
-//! scene snapshot is drawn by the renderer's own chain, so the asset is shaded
-//! the way the game shades it. That half lives in `renderer.rs`, where the
-//! chain and the instance buffer are reachable. The instance-id output draws
-//! the same instances through `overlay/world.wgsl`'s `mesh_pick_vertex`, which
-//! writes one more than the instance's position so zero stays "nothing".
-//!
-//! Every request is answered exactly once: a refusal goes straight onto the
-//! finished list, and a readback the GPU could not deliver is answered when the
-//! failure is found.
+//! This is not a second renderer: it owns the canvas and the readback. A scene
+//! snapshot is drawn in `renderer.rs` as one geometry pass through the
+//! materials' own pipelines, without the project's chain, so a preview shows
+//! the material and not the game's post-processed look. It overwrites the
+//! frame's instance buffer, so each snapshot is submitted on its own encoder.
 
 // External crates
 use pill_core::telemetry::telemetry_target;

@@ -170,6 +170,7 @@ mod tests {
             shader: crate::resources::RendererShaderHandle::new(0, version),
             material: crate::resources::RendererMaterialHandle::new(0, version),
             mesh: crate::resources::RendererMeshHandle::new(0, version),
+            cull_disabled: false,
         }
     }
 

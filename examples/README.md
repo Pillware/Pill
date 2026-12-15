@@ -11,6 +11,7 @@ can be compared directly.
 | [`pills`](pills/README.md)                   | 200,000 pills drifting through a curl noise field, with an in-game tuning overlay.           |
 | [`headless`](headless/README.md)             | An ECS-only simulation: no module listed, no window, no GPU.                                |
 | [`cube_esp32`](cube_esp32/README.md)         | The cube on an ESP32-C6 DevKitC-1 or either XIAO: logs `hello`, and with `rendering` shows a rotating cube on an ST7789 panel. Rust only. |
+| [`rendering`](rendering/README.md)           | Renderer examples: `traced_lighting_rust` is the fixed shot the ray-tracing benchmark measures. Rust only.                       |
 
 ## Running one
 

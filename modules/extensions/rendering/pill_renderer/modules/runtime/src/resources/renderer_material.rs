@@ -86,6 +86,8 @@ pub struct RendererMaterial {
     pub metallic: f32,
     /// The material's roughness, from `pbr_roughness`.
     pub roughness: f32,
+    /// The material's emissive tint, from `pbr_emissive`.
+    pub emissive: [f32; 3],
     /// The uniform buffer behind [`Self::parameters_bind_group`], when the
     /// shader declares parameter slots.
     ///
@@ -160,6 +162,9 @@ impl RendererMaterial {
             base_color: pbr_color(parameters, "pbr_base", [1.0, 1.0, 1.0, 1.0]),
             metallic: pbr_scalar(parameters, "pbr_metallic", 0.0),
             roughness: pbr_scalar(parameters, "pbr_roughness", 1.0),
+            emissive: pbr_color(parameters, "pbr_emissive", [0.0, 0.0, 0.0, 1.0])[..3]
+                .try_into()
+                .unwrap_or([0.0; 3]),
             parameters_buffer,
             bound_textures: textures.to_vec(),
         };
@@ -213,6 +218,9 @@ impl RendererMaterial {
         self.base_color = pbr_color(parameters, "pbr_base", [1.0, 1.0, 1.0, 1.0]);
         self.metallic = pbr_scalar(parameters, "pbr_metallic", 0.0);
         self.roughness = pbr_scalar(parameters, "pbr_roughness", 1.0);
+        self.emissive = pbr_color(parameters, "pbr_emissive", [0.0, 0.0, 0.0, 1.0])[..3]
+            .try_into()
+            .unwrap_or([0.0; 3]);
     }
 
     /// The textures the bind groups were built from, by slot name.

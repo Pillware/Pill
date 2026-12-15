@@ -50,7 +50,7 @@ use wgpu::{
 };
 
 // Current crate
-use crate::ray_tracing::shadow_pass::{RayTracingLights, ShadowPushConstants};
+use crate::ray_tracing::shadow_pass::ShadowPushConstants;
 
 // =============================================================================
 // Constants
@@ -59,10 +59,10 @@ use crate::ray_tracing::shadow_pass::{RayTracingLights, ShadowPushConstants};
 /// The cooked ray generation stage, the file the raw pass embeds.
 const RAYGEN_STAGE: &[u8] = include_bytes!("../../res/shaders/raytracing/shadow_raygen.spv");
 /// The cooked miss stage.
-const MISS_STAGE: &[u8] = include_bytes!("../../res/shaders/raytracing/shadow_miss.spv");
+const MISS_STAGE: &[u8] = include_bytes!("../../res/shaders/raytracing/scene_miss.spv");
 /// The cooked closest-hit stage.
 const CLOSEST_HIT_STAGE: &[u8] =
-    include_bytes!("../../res/shaders/raytracing/shadow_closesthit.spv");
+    include_bytes!("../../res/shaders/raytracing/scene_closesthit.spv");
 
 /// The WGSL ray generation stage the tracing proof runs.
 const WGSL_RAYGEN: &str = include_str!("wgsl/spike_shadow_raygen.wgsl");
@@ -78,7 +78,7 @@ const MASK_HEIGHT_PIXELS: u32 = 8;
 
 /// The push block's size, which the pipeline layout declares and the shader
 /// reads as its immediate data.
-const IMMEDIATE_SIZE_BYTES: u32 = 128;
+const IMMEDIATE_SIZE_BYTES: u32 = 72;
 
 /// The custom data the proof gives its one instance, so the hitting stage's
 /// built-in can be checked against a value the test chose.
@@ -245,17 +245,8 @@ fn push_block() -> ShadowPushConstants {
     ];
     ShadowPushConstants {
         inverse_view_projection,
-        mask_width: MASK_WIDTH_PIXELS,
-        mask_height: MASK_HEIGHT_PIXELS,
-        reserved: [0; 2],
-        lights: RayTracingLights {
-            direction: glam::Vec3::new(0.0, 1.0, 1.0).normalize().to_array(),
-            intensity: 1.0,
-            colour: [1.0; 3],
-            reserved: 0.0,
-            ambient: [0.0; 3],
-            ambient_reserved: 0.0,
-        },
+        width: MASK_WIDTH_PIXELS,
+        height: MASK_HEIGHT_PIXELS,
     }
 }
 

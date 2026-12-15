@@ -1,47 +1,37 @@
 //! The indirect lighting pass: one ray tracing dispatch per surface that fills
-//! its indirect diffuse radiance and its ambient occlusion.
+//! its bounced radiance and its ambient occlusion.
 //!
 //! # Responsibilities
 //!
-//! - Create the ray tracing pipeline, its descriptor set layout and the shader
-//!   binding table once, from the cooked SPIR-V stages ([`IndirectPass::new`]).
-//! - Fill a descriptor set with the frame's top-level structure, the two buffers
-//!   the ray generation stage writes and the three tables the closest-hit
-//!   reads, then record the dispatch ([`IndirectPass::record`]).
+//! - Build the indirect pipeline and its bindings over the shared
+//!   [`TracePipeline`] ([`IndirectPass::new`]).
+//! - Fill a descriptor set with the frame's top-level structure, the frame
+//!   block, the two buffers the ray generation stage writes, the three tables
+//!   the closest hit reads and the sky, then record the dispatch
+//!   ([`IndirectPass::record`]).
 //! - Destroy every raw object it owns, before the device it was made on.
 //!
 //! # Design
 //!
-//! This pass is the reflection pass's sibling: the same raw Vulkan pipeline, the
-//! same per-(slot, surface) descriptor sets, the same 128-byte push block. What
-//! differs is what the ray generation stage does. The reflection pass mirrors
-//! one ray and shades one hit; this pass sends four cosine-weighted rays into
-//! the hemisphere above the primary hit, averages the radiance they come back
-//! with and counts how many of them were blocked close by.
-//!
-//! The closest-hit and miss stages are the reflection pass's own cooked
-//! modules: the payload is the same hit report and the bindings they read (0, 2,
-//! 3 and 4) sit at the same numbers in this set, so only the ray generation
-//! stage differs. Bindings 1 and 5 to 7 exist for the ray generation stage
-//! alone.
+//! The reflection pass shares the closest-hit and miss stages and the same
+//! bindings for them, so this pass declares the same binding numbers and adds
+//! its own two outputs among them. The scaffolding lives in `trace_pipeline`.
 
 // Standard library
-use std::collections::HashMap;
-use std::ffi::CStr;
 use std::mem;
 
 // External crates
 use ash::vk;
+// The sky's uniform block, shared with the lit shader's binding.
+use pill_rendering_shaders::layouts::SkyBlock;
 
 // Current crate
 use crate::ray_tracing::{
     device::RawDevice,
     memory::{MemoryUse, RawBuffer},
     reflection_pass::ReflectionSky,
-    shadow_pass::{align_up, ray_tracing_pipeline_properties, RayTracingLights, ShaderStage},
+    trace_pipeline::{TraceBinding, TraceFrameBlock, TraceHitGroup, TracePipeline, TraceStage},
 };
-// The sky's uniform block, shared with the lit shader's binding.
-use pill_rendering_shaders::layouts::SkyBlock;
 
 // =============================================================================
 // Constants
@@ -49,48 +39,123 @@ use pill_rendering_shaders::layouts::SkyBlock;
 
 /// The cooked ray generation stage.
 const RAYGEN_STAGE: &[u8] = include_bytes!("../../res/shaders/raytracing/indirect_raygen.spv");
-/// The cooked miss stage, which the reflection pass cooks too: the payload is
-/// the same hit report.
-const MISS_STAGE: &[u8] = include_bytes!("../../res/shaders/raytracing/reflection_miss.spv");
+/// The cooked miss stage, shared with the reflection pass: the payload is the
+/// same hit report.
+const MISS_STAGE: &[u8] = include_bytes!("../../res/shaders/raytracing/scene_miss.spv");
 /// The cooked closest-hit stage, shared with the reflection pass for the same
 /// reason.
 const CLOSEST_HIT_STAGE: &[u8] =
-    include_bytes!("../../res/shaders/raytracing/reflection_closesthit.spv");
+    include_bytes!("../../res/shaders/raytracing/scene_closesthit.spv");
 
-/// The entry point every stage's module carries.
-const STAGE_ENTRY_POINT_NAME: &CStr = c"main";
+/// The three stages, in the order the hit groups name them.
+const STAGES: [TraceStage; 3] = [
+    TraceStage {
+        bytes: RAYGEN_STAGE,
+        stage: vk::ShaderStageFlags::RAYGEN_KHR,
+        label: "indirect ray generation",
+    },
+    TraceStage {
+        bytes: MISS_STAGE,
+        stage: vk::ShaderStageFlags::MISS_KHR,
+        label: "indirect miss",
+    },
+    TraceStage {
+        bytes: CLOSEST_HIT_STAGE,
+        stage: vk::ShaderStageFlags::CLOSEST_HIT_KHR,
+        label: "indirect closest hit",
+    },
+];
 
-/// How many shader groups the pipeline has: one ray generation, one miss and
-/// one hit group.
-const SHADER_GROUP_COUNT: usize = 3;
+/// One general group for the ray generation stage, one for the miss stage and
+/// a triangle hit group for the closest-hit stage.
+const HIT_GROUPS: [TraceHitGroup; 3] = [
+    TraceHitGroup::General { shader_index: 0 },
+    TraceHitGroup::General { shader_index: 1 },
+    TraceHitGroup::Triangles { shader_index: 2 },
+];
 
-/// How deep a ray may recurse.
-///
-/// One: the ray generation stage traces the bounce rays and their shadow rays
-/// itself, so no closest hit ever starts another ray.
-const MAXIMUM_RECURSION_DEPTH: u32 = 1;
+/// The set's bindings: the structure, the diffuse buffer, the three tables, the
+/// sky, the frame block and the occlusion buffer.
+fn bindings() -> [TraceBinding; 12] {
+    [
+        TraceBinding {
+            binding: 0,
+            descriptor_type: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+            stage_flags: vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::CLOSEST_HIT_KHR,
+        },
+        TraceBinding {
+            binding: 1,
+            descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+            stage_flags: vk::ShaderStageFlags::RAYGEN_KHR,
+        },
+        TraceBinding {
+            binding: 2,
+            descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+            stage_flags: vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::CLOSEST_HIT_KHR,
+        },
+        TraceBinding {
+            binding: 3,
+            descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+            stage_flags: vk::ShaderStageFlags::CLOSEST_HIT_KHR,
+        },
+        TraceBinding {
+            binding: 4,
+            descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+            stage_flags: vk::ShaderStageFlags::CLOSEST_HIT_KHR,
+        },
+        TraceBinding {
+            binding: 5,
+            descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+            stage_flags: vk::ShaderStageFlags::RAYGEN_KHR,
+        },
+        TraceBinding {
+            binding: 6,
+            descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
+            stage_flags: vk::ShaderStageFlags::RAYGEN_KHR,
+        },
+        TraceBinding {
+            binding: 7,
+            descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
+            stage_flags: vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::CLOSEST_HIT_KHR,
+        },
+        TraceBinding {
+            binding: 8,
+            descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+            stage_flags: vk::ShaderStageFlags::RAYGEN_KHR,
+        },
+        TraceBinding {
+            binding: 9,
+            descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
+            stage_flags: vk::ShaderStageFlags::RAYGEN_KHR,
+        },
+        TraceBinding {
+            binding: 10,
+            descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+            stage_flags: vk::ShaderStageFlags::RAYGEN_KHR,
+        },
+        TraceBinding {
+            binding: 11,
+            descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+            stage_flags: vk::ShaderStageFlags::RAYGEN_KHR,
+        },
+    ]
+}
 
 // =============================================================================
 // Push constants
 // =============================================================================
 
 /// The values the ray generation stage reads for one dispatch, laid out as its
-/// `IndirectPush` declares them: the same 128-byte block the reflection pass
-/// carries, because both passes shade their hits with the same lights.
+/// `TracePush` declares them.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct IndirectPushConstants {
     /// Clip space back to world space, column major.
     pub(crate) inverse_view_projection: [[f32; 4]; 4],
-    /// How many pixels wide the output buffers are.
+    /// How many pixels wide the surface buffers are.
     pub(crate) width: u32,
-    /// How many pixels tall the output buffers are.
+    /// How many pixels tall the surface buffers are.
     pub(crate) height: u32,
-    /// Padding so the light vectors start at byte 80, a 16-byte boundary, as
-    /// the shader declares them.
-    pub(crate) reserved: [u32; 2],
-    /// The light the bounce hits are shaded with, and the ambient fill.
-    pub(crate) lights: RayTracingLights,
 }
 
 // =============================================================================
@@ -99,11 +164,10 @@ pub(crate) struct IndirectPushConstants {
 
 /// What one surface's dispatch traces against and where its two outputs go.
 pub(crate) struct IndirectDispatch {
-    /// The buffer the ray generation stage writes the radiance average to, as
-    /// a Vulkan handle.
+    /// The diffuse buffer the ray generation stage writes, as a Vulkan handle.
     pub(crate) diffuse: vk::Buffer,
-    /// The buffer the ray generation stage writes the occlusion to, as a
-    /// Vulkan handle.
+    /// The occlusion buffer the ray generation stage writes, as a Vulkan
+    /// handle.
     pub(crate) occlusion: vk::Buffer,
     /// The frame's instance table, as a Vulkan handle.
     pub(crate) instances: vk::Buffer,
@@ -113,7 +177,15 @@ pub(crate) struct IndirectDispatch {
     pub(crate) pool_indices: vk::Buffer,
     /// The top-level structure the frame built.
     pub(crate) top_level: vk::AccelerationStructureKHR,
-    /// The output buffers' width and height in pixels.
+    /// The frame slot's frame block, as a Vulkan handle.
+    pub(crate) frame_block: vk::Buffer,
+    /// The view block for this frame slot and surface.
+    pub(crate) view_block: vk::Buffer,
+    /// The primary G-buffer geometry record.
+    pub(crate) gbuffer_geometry: vk::Buffer,
+    /// The primary G-buffer surface record.
+    pub(crate) gbuffer_surface: vk::Buffer,
+    /// The surface buffers' width and height in pixels.
     pub(crate) size: (u32, u32),
     /// The surface camera's world-to-clip matrix, inverted.
     pub(crate) inverse_view_projection: [[f32; 4]; 4],
@@ -121,8 +193,6 @@ pub(crate) struct IndirectDispatch {
     pub(crate) surface: u32,
     /// Which slot of the frame ring the structure came from.
     pub(crate) slot: usize,
-    /// The frame's lights, which the bounce hits are shaded with.
-    pub(crate) lights: RayTracingLights,
     /// The panorama the rays that leave the scene return, as a Vulkan handle,
     /// and how the sky pass draws it.
     pub(crate) sky: ReflectionSky,
@@ -132,41 +202,14 @@ pub(crate) struct IndirectDispatch {
 // Indirect pass
 // =============================================================================
 
-/// The ray tracing pipeline, its binding table and the sets the dispatch binds.
+/// The indirect lighting pass: the shared traced pipeline with the indirect
+/// bindings and the sky buffers.
 pub(crate) struct IndirectPass {
-    /// The pipeline itself.
-    pipeline: vk::Pipeline,
-    /// The layout the dispatch binds: the set and the push constants.
-    pipeline_layout: vk::PipelineLayout,
-    /// The one set: the structure, the two outputs, the three tables and the
-    /// sky.
-    descriptor_set_layout: vk::DescriptorSetLayout,
-    /// Where the sets above are allocated from.
-    descriptor_pool: vk::DescriptorPool,
-    /// One set per (frame slot, surface).
-    ///
-    /// Every dispatch rewrites the whole set, so a frame whose buffers or tables
-    /// changed reuses the set it already has. Keying the cache on a buffer
-    /// address made each new address take a fresh set out of a pool that never
-    /// gets one back, and the pass stopped tracing once the pool ran dry.
-    descriptor_sets: HashMap<(usize, u32), vk::DescriptorSet>,
-    /// The modules the pipeline was built from, kept until it is destroyed.
-    shader_modules: Vec<vk::ShaderModule>,
-    /// The shader binding table: one record per group.
-    binding_table: RawBuffer,
-    /// The ray generation region of the table.
-    raygen_region: vk::StridedDeviceAddressRegionKHR,
-    /// The miss region of the table.
-    miss_region: vk::StridedDeviceAddressRegionKHR,
-    /// The hit region of the table.
-    hit_region: vk::StridedDeviceAddressRegionKHR,
-    /// What the sky looks like this dispatch: exposure, tint, rotation and the
-    /// panorama's size, rewritten for every frame because a game may animate
-    /// any of them.
+    /// The pipeline, its binding table and the per-(slot, surface) sets.
+    pipeline: TracePipeline,
+    /// What the sky looks like this dispatch, rewritten for every frame.
     sky_parameters: RawBuffer,
-    /// The texel binding points here when the frame has no panorama, so the
-    /// descriptor is always a live buffer. The parameter block's zero size is
-    /// what tells the shader to ignore it.
+    /// The texel binding points here when the frame has no panorama.
     sky_stand_in: RawBuffer,
 }
 
@@ -175,252 +218,19 @@ impl IndirectPass {
     ///
     /// # Errors
     ///
-    /// Returns a message when a stage module, the descriptor set layout, the
-    /// pipeline layout, the pipeline, the group handles, the binding table or
-    /// the descriptor pool cannot be built, or when the table cannot be
-    /// written. The renderer warns once for that surface and draws it without
-    /// traced indirect light; a later frame tries again.
+    /// Returns a message when a stage module, a layout, the pipeline, the group
+    /// handles, the binding table or the sky buffers cannot be built. The
+    /// renderer warns once for that surface and draws it without traced
+    /// indirect light; a later frame tries again.
     pub(crate) fn new(raw: &RawDevice) -> Result<Self, String> {
-        // Step 1: The device's shader-group handle size and alignments, which
-        // the binding table's layout follows.
-        let properties = ray_tracing_pipeline_properties(raw);
-        let handle_size = properties.shader_group_handle_size as vk::DeviceSize;
-        let handle_alignment = properties.shader_group_handle_alignment.max(1) as vk::DeviceSize;
-        let base_alignment = properties.shader_group_base_alignment.max(1) as vk::DeviceSize;
-        let record_size = align_up(handle_size, handle_alignment);
-
-        // Step 2: The three modules, two of which the reflection pass cooks too.
-        let raygen = ShaderStage::new(
+        let pipeline = TracePipeline::new(
             raw,
-            RAYGEN_STAGE,
-            vk::ShaderStageFlags::RAYGEN_KHR,
-            STAGE_ENTRY_POINT_NAME,
-            "indirect ray generation",
+            "indirect",
+            &STAGES,
+            &HIT_GROUPS,
+            &bindings(),
+            mem::size_of::<IndirectPushConstants>() as u32,
         )?;
-        let miss = ShaderStage::new(
-            raw,
-            MISS_STAGE,
-            vk::ShaderStageFlags::MISS_KHR,
-            STAGE_ENTRY_POINT_NAME,
-            "indirect miss",
-        )?;
-        let closest_hit = ShaderStage::new(
-            raw,
-            CLOSEST_HIT_STAGE,
-            vk::ShaderStageFlags::CLOSEST_HIT_KHR,
-            STAGE_ENTRY_POINT_NAME,
-            "indirect closest hit",
-        )?;
-        let shader_modules: Vec<vk::ShaderModule> = [&raygen, &miss, &closest_hit]
-            .iter()
-            .map(|stage| stage.module)
-            .collect();
-
-        // Step 3: The layout of the set the dispatch binds. The structure is
-        // visible to the ray generation and the closest-hit stage, the two
-        // outputs to the ray generation stage, the three tables to the closest
-        // hit, and the sky to the ray generation stage.
-        let descriptor_bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                .descriptor_count(1)
-                .stage_flags(
-                    vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::CLOSEST_HIT_KHR,
-                ),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::CLOSEST_HIT_KHR),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(3)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::CLOSEST_HIT_KHR),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(4)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::CLOSEST_HIT_KHR),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(5)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR),
-            // The panorama's texels, and how the sky pass draws them.
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(6)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(7)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR),
-        ];
-        // SAFETY: the bindings are valid, and the device outlives the layout.
-        let descriptor_set_layout = unsafe {
-            raw.device().create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&descriptor_bindings),
-                None,
-            )
-        }
-        .map_err(|error| format!("indirect descriptor layout: {error}"))?;
-        let push_constant_size = mem::size_of::<IndirectPushConstants>() as u32;
-        let push_constant_range = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
-            .offset(0)
-            .size(push_constant_size)];
-        let set_layouts = [descriptor_set_layout];
-        // SAFETY: the set layout was just created and the range is a constant.
-        let pipeline_layout = unsafe {
-            raw.device().create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&set_layouts)
-                    .push_constant_ranges(&push_constant_range),
-                None,
-            )
-        }
-        .map_err(|error| format!("indirect pipeline layout: {error}"))?;
-
-        // Step 4: The pipeline: one general group for the ray generation stage,
-        // one for the miss stage, and a triangle hit group for the closest-hit
-        // stage.
-        let stages = [
-            raygen.pipeline_stage(),
-            miss.pipeline_stage(),
-            closest_hit.pipeline_stage(),
-        ];
-        let unused_shader_index = vk::SHADER_UNUSED_KHR;
-        let groups = [
-            vk::RayTracingShaderGroupCreateInfoKHR::default()
-                .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
-                .general_shader(0)
-                .closest_hit_shader(unused_shader_index)
-                .any_hit_shader(unused_shader_index)
-                .intersection_shader(unused_shader_index),
-            vk::RayTracingShaderGroupCreateInfoKHR::default()
-                .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
-                .general_shader(1)
-                .closest_hit_shader(unused_shader_index)
-                .any_hit_shader(unused_shader_index)
-                .intersection_shader(unused_shader_index),
-            vk::RayTracingShaderGroupCreateInfoKHR::default()
-                .ty(vk::RayTracingShaderGroupTypeKHR::TRIANGLES_HIT_GROUP)
-                .general_shader(unused_shader_index)
-                .closest_hit_shader(2)
-                .any_hit_shader(unused_shader_index)
-                .intersection_shader(unused_shader_index),
-        ];
-        let pipeline_create_info = [vk::RayTracingPipelineCreateInfoKHR::default()
-            .stages(&stages)
-            .groups(&groups)
-            .max_pipeline_ray_recursion_depth(MAXIMUM_RECURSION_DEPTH)
-            .layout(pipeline_layout)];
-        // SAFETY: every stage, group and layout was just created on this
-        // device, and a pipeline created without a deferred operation needs
-        // none.
-        let pipelines = unsafe {
-            raw.ray_tracing_pipeline_functions()
-                .create_ray_tracing_pipelines(
-                    vk::DeferredOperationKHR::null(),
-                    vk::PipelineCache::null(),
-                    &pipeline_create_info,
-                    None,
-                )
-        }
-        .map_err(|(_, error)| format!("indirect pipeline: {error}"))?;
-        let Some(pipeline) = pipelines.first().copied() else {
-            return Err("indirect pipeline: the device created none".to_string());
-        };
-
-        // Step 5: The binding table: the three group handles, each in its own
-        // region, aligned the way the device asks for.
-        // SAFETY: the pipeline was just created with three groups, and the
-        // buffer is sized for all of their handles.
-        let handles = unsafe {
-            raw.ray_tracing_pipeline_functions()
-                .get_ray_tracing_shader_group_handles(
-                    pipeline,
-                    0,
-                    SHADER_GROUP_COUNT as u32,
-                    SHADER_GROUP_COUNT * handle_size as usize,
-                )
-        }
-        .map_err(|error| format!("indirect shader group handles: {error}"))?;
-        let raygen_offset = 0;
-        let miss_offset = align_up(record_size, base_alignment);
-        let hit_offset = miss_offset + align_up(record_size, base_alignment);
-        let table_size = hit_offset + record_size;
-        let binding_table = RawBuffer::new(
-            raw,
-            table_size,
-            vk::BufferUsageFlags::SHADER_BINDING_TABLE_KHR
-                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-                | vk::BufferUsageFlags::STORAGE_BUFFER,
-            "indirect shader binding table",
-            MemoryUse::Upload,
-        )?;
-        let mut table = vec![0u8; table_size as usize];
-        for (group, offset) in [(0usize, raygen_offset), (1, miss_offset), (2, hit_offset)] {
-            let record_start = offset as usize;
-            let group_handle =
-                &handles[group * handle_size as usize..(group + 1) * handle_size as usize];
-            table[record_start..record_start + group_handle.len()].copy_from_slice(group_handle);
-        }
-        binding_table.write(raw, &table)?;
-        // SAFETY: the table was just written and stays alive with the pass.
-        let table_address = unsafe { binding_table.address(raw) };
-        let binding_table_region = |offset: vk::DeviceSize| vk::StridedDeviceAddressRegionKHR {
-            device_address: table_address + offset,
-            stride: record_size,
-            size: record_size,
-        };
-        let raygen_region = binding_table_region(raygen_offset);
-        let miss_region = binding_table_region(miss_offset);
-        let hit_region = binding_table_region(hit_offset);
-
-        // Step 6: The pool the per-frame sets come from.
-        let pool_sizes = [
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                .descriptor_count(8),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(48),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(8),
-        ];
-        // SAFETY: the pool sizes name live descriptor types, and the pool is
-        // created on this pass's own device.
-        let descriptor_pool = unsafe {
-            raw.device().create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(16)
-                    .pool_sizes(&pool_sizes),
-                None,
-            )
-        }
-        .map_err(|error| format!("indirect descriptor pool: {error}"))?;
-
-        // Step 7: What a frame with no sky still has to bind, and the block a
-        // frame with one rewrites.
-        let sky_stand_in = RawBuffer::new(
-            raw,
-            8,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            "indirect sky stand-in",
-            MemoryUse::Upload,
-        )?;
-        sky_stand_in.write(raw, &[0u8; 8])?;
         let sky_parameters = RawBuffer::new(
             raw,
             mem::size_of::<SkyBlock>() as vk::DeviceSize,
@@ -428,25 +238,24 @@ impl IndirectPass {
             "indirect sky parameters",
             MemoryUse::Upload,
         )?;
-
+        let sky_stand_in = RawBuffer::new(
+            raw,
+            mem::size_of::<u32>() as vk::DeviceSize,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            "indirect sky stand-in texel",
+            MemoryUse::Upload,
+        )?;
+        sky_stand_in.write(raw, &[0, 0, 0, 0])?;
         Ok(Self {
             pipeline,
-            pipeline_layout,
-            descriptor_set_layout,
-            descriptor_pool,
-            descriptor_sets: HashMap::new(),
-            shader_modules,
-            binding_table,
-            raygen_region,
-            miss_region,
-            hit_region,
             sky_parameters,
             sky_stand_in,
         })
     }
 
     /// Records one surface's dispatch: bind the frame's structure, the two
-    /// output buffers and the tables, then trace the hemisphere rays.
+    /// output buffers, the tables, the sky and the frame block, then trace the
+    /// hemisphere rays from each primary hit.
     ///
     /// # Errors
     ///
@@ -461,83 +270,39 @@ impl IndirectPass {
         let sky_block = dispatch.sky.appearance.sky_block();
         self.sky_parameters
             .write(raw, bytemuck::bytes_of(&sky_block))?;
-        let descriptor_set = self.descriptor_set_for(raw, &dispatch)?;
+        let descriptor_set =
+            self.pipeline
+                .descriptor_set_for(raw, dispatch.slot, dispatch.surface)?;
+        self.write_bindings(raw, descriptor_set, &dispatch);
         let push_constants = IndirectPushConstants {
             inverse_view_projection: dispatch.inverse_view_projection,
             width: dispatch.size.0.max(1),
             height: dispatch.size.1.max(1),
-            reserved: [0, 0],
-            lights: dispatch.lights,
         };
-        let push_bytes: &[u8] = bytemuck::bytes_of(&push_constants);
-        let device = raw.device();
-        // SAFETY: every handle bound here was created by this pass on this
-        // device, and the command buffer is recording.
+        // SAFETY: every handle bound here was created on this device and stays
+        // alive for the submission this command buffer becomes, and the set is
+        // this pipeline's own.
         unsafe {
-            device.cmd_bind_pipeline(
+            self.pipeline.record(
+                raw,
                 command_buffer,
-                vk::PipelineBindPoint::RAY_TRACING_KHR,
-                self.pipeline,
-            );
-            device.cmd_bind_descriptor_sets(
-                command_buffer,
-                vk::PipelineBindPoint::RAY_TRACING_KHR,
-                self.pipeline_layout,
-                0,
-                &[descriptor_set],
-                &[],
-            );
-            device.cmd_push_constants(
-                command_buffer,
-                self.pipeline_layout,
-                vk::ShaderStageFlags::RAYGEN_KHR,
-                0,
-                push_bytes,
-            );
-            let empty_callable_region = vk::StridedDeviceAddressRegionKHR::default();
-            raw.ray_tracing_pipeline_functions().cmd_trace_rays(
-                command_buffer,
-                &self.raygen_region,
-                &self.miss_region,
-                &self.hit_region,
-                &empty_callable_region,
+                descriptor_set,
+                bytemuck::bytes_of(&push_constants),
                 push_constants.width,
                 push_constants.height,
-                1,
             );
         }
         Ok(())
     }
 
-    /// Returns the set for this dispatch, pointing it at the frame's structure,
-    /// the surface's two output buffers, the three tables and the sky.
-    fn descriptor_set_for(
-        &mut self,
+    /// Points `descriptor_set` at this dispatch's structure, buffers, tables,
+    /// sky and frame block.
+    fn write_bindings(
+        &self,
         raw: &RawDevice,
+        descriptor_set: vk::DescriptorSet,
         dispatch: &IndirectDispatch,
-    ) -> Result<vk::DescriptorSet, String> {
-        let descriptor_set_key = (dispatch.slot, dispatch.surface);
-        let descriptor_set = match self.descriptor_sets.get(&descriptor_set_key) {
-            Some(descriptor_set) => *descriptor_set,
-            None => {
-                let layouts = [self.descriptor_set_layout];
-                // SAFETY: the pool and the layout were created by this pass.
-                let allocated_descriptor_sets = unsafe {
-                    raw.device().allocate_descriptor_sets(
-                        &vk::DescriptorSetAllocateInfo::default()
-                            .descriptor_pool(self.descriptor_pool)
-                            .set_layouts(&layouts),
-                    )
-                }
-                .map_err(|error| format!("indirect descriptor set: {error}"))?;
-                let Some(descriptor_set) = allocated_descriptor_sets.first().copied() else {
-                    return Err("indirect descriptor set: the pool returned none".to_string());
-                };
-                self.descriptor_sets
-                    .insert(descriptor_set_key, descriptor_set);
-                descriptor_set
-            }
-        };
+    ) {
         let mut acceleration_structure = vk::WriteDescriptorSetAccelerationStructureKHR::default()
             .acceleration_structures(std::slice::from_ref(&dispatch.top_level));
         let structure_write = vk::WriteDescriptorSet::default()
@@ -553,21 +318,29 @@ impl IndirectPass {
                 .range(vk::WHOLE_SIZE)]
         };
         let diffuse_info = buffer_info(dispatch.diffuse);
+        let occlusion_info = buffer_info(dispatch.occlusion);
         let instance_info = buffer_info(dispatch.instances);
         let pool_info = buffer_info(dispatch.pool);
         let index_info = buffer_info(dispatch.pool_indices);
-        let occlusion_info = buffer_info(dispatch.occlusion);
-        let sky_stand_in_handle = self.sky_stand_in.handle();
-        let sky_texel_buffer = dispatch.sky.texels.unwrap_or(sky_stand_in_handle);
+        let sky_texel_buffer = dispatch.sky.texels.unwrap_or(self.sky_stand_in.handle());
         let sky_texel_buffer_info = buffer_info(sky_texel_buffer);
         let sky_parameters_info = [vk::DescriptorBufferInfo::default()
             .buffer(self.sky_parameters.handle())
             .offset(0)
             .range(mem::size_of::<SkyBlock>() as vk::DeviceSize)];
-        // Each write is spelled out instead of being built by a helper closure:
-        // a `WriteDescriptorSet` borrows the buffer info it points at, and a
-        // closure cannot tie the life of what it returns to the life of its
-        // argument.
+        let frame_block_info = [vk::DescriptorBufferInfo::default()
+            .buffer(dispatch.frame_block)
+            .offset(0)
+            .range(mem::size_of::<TraceFrameBlock>() as vk::DeviceSize)];
+        let view_block_info = [vk::DescriptorBufferInfo::default()
+            .buffer(dispatch.view_block)
+            .offset(0)
+            .range(
+                mem::size_of::<crate::ray_tracing::trace_pipeline::TraceViewBlock>()
+                    as vk::DeviceSize,
+            )];
+        let geometry_info = buffer_info(dispatch.gbuffer_geometry);
+        let surface_info = buffer_info(dispatch.gbuffer_surface);
         let diffuse_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(1)
@@ -592,40 +365,78 @@ impl IndirectPass {
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
             .buffer_info(&index_info);
-        let occlusion_write = vk::WriteDescriptorSet::default()
+        let sky_texel_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(5)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(1)
-            .buffer_info(&occlusion_info);
-        let sky_texel_buffer_write = vk::WriteDescriptorSet::default()
-            .dst_set(descriptor_set)
-            .dst_binding(6)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
             .buffer_info(&sky_texel_buffer_info);
         let sky_parameters_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
-            .dst_binding(7)
+            .dst_binding(6)
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
             .descriptor_count(1)
             .buffer_info(&sky_parameters_info);
+        let frame_block_write = vk::WriteDescriptorSet::default()
+            .dst_set(descriptor_set)
+            .dst_binding(7)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .buffer_info(&frame_block_info);
+        let occlusion_write = vk::WriteDescriptorSet::default()
+            .dst_set(descriptor_set)
+            .dst_binding(8)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .buffer_info(&occlusion_info);
+        let view_block_write = vk::WriteDescriptorSet::default()
+            .dst_set(descriptor_set)
+            .dst_binding(9)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .buffer_info(&view_block_info);
+        let geometry_write = vk::WriteDescriptorSet::default()
+            .dst_set(descriptor_set)
+            .dst_binding(10)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .buffer_info(&geometry_info);
+        let surface_write = vk::WriteDescriptorSet::default()
+            .dst_set(descriptor_set)
+            .dst_binding(11)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .buffer_info(&surface_info);
         let writes = [
             structure_write,
             diffuse_write,
             instance_write,
             pool_write,
             index_write,
-            occlusion_write,
-            sky_texel_buffer_write,
+            sky_texel_write,
             sky_parameters_write,
+            frame_block_write,
+            occlusion_write,
+            view_block_write,
+            geometry_write,
+            surface_write,
         ];
-        // SAFETY: the set belongs to this pool, and every write names a live
-        // object of this device.
+        // SAFETY: the set belongs to this pipeline's pool, and every write
+        // names a live object of this device.
         unsafe {
             raw.device().update_descriptor_sets(&writes, &[]);
         }
-        Ok(descriptor_set)
+    }
+
+    /// Gives back this pass's descriptor sets for `surface`, because the
+    /// surface went away.
+    ///
+    /// # Safety
+    ///
+    /// No submitted command still reads a set of `surface`.
+    pub(crate) unsafe fn release_surface(&mut self, raw: &RawDevice, surface: u32) {
+        // SAFETY: forwarded from this method's contract.
+        unsafe { self.pipeline.release_surface(raw, surface) };
     }
 
     /// Destroys every raw object the pass owns.
@@ -633,20 +444,10 @@ impl IndirectPass {
     /// # Safety
     ///
     /// No command still uses the pipeline, the table or the sets.
-    pub(crate) unsafe fn destroy(mut self, raw: &RawDevice) {
-        // SAFETY: forwarded from this function's contract.
+    pub(crate) unsafe fn destroy(self, raw: &RawDevice) {
+        // SAFETY: forwarded from this method's contract.
         unsafe {
-            raw.device().destroy_pipeline(self.pipeline, None);
-            raw.device()
-                .destroy_pipeline_layout(self.pipeline_layout, None);
-            raw.device()
-                .destroy_descriptor_pool(self.descriptor_pool, None);
-            raw.device()
-                .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
-            for module in self.shader_modules.drain(..) {
-                raw.device().destroy_shader_module(module, None);
-            }
-            self.binding_table.destroy(raw);
+            self.pipeline.destroy(raw);
             self.sky_parameters.destroy(raw);
             self.sky_stand_in.destroy(raw);
         }
@@ -661,11 +462,11 @@ impl IndirectPass {
 mod tests {
     use super::*;
 
-    /// The push block is the matrix, the buffer size and the lights: 128 bytes,
-    /// exactly the range every Vulkan device guarantees for push constants.
+    /// The push block is the matrix and the buffer size: 72 bytes. The lights
+    /// live in the frame block the set binds.
     #[test]
-    fn a_push_constant_block_holds_the_matrix_the_size_and_the_lights() {
-        assert_eq!(mem::size_of::<IndirectPushConstants>(), 128);
+    fn a_push_constant_block_holds_the_matrix_the_size() {
+        assert_eq!(mem::size_of::<IndirectPushConstants>(), 72);
     }
 
     /// A dispatch with no panorama says so in the block, whatever exposure it

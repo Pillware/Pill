@@ -1,4 +1,4 @@
-// Reflection closest-hit: the ray met geometry, so the payload carries what it
+// Scene closest-hit: the ray met geometry, so the payload carries what it
 // met.
 //
 // The shadow pass's closest-hit needs nothing but the distance. This one needs
@@ -13,37 +13,10 @@
 // is the triangle within the mesh, so the pool lookup is the instance's index
 // offset plus three times that.
 
-struct ReflectionPayload
-{
-    float3 position;
-    float3 normal;
-    float3 albedo;
-    float metallic;
-    float roughness;
-    float hit_distance;
-};
+#define TRACE_PAYLOAD_ONLY 1
+#include "traced_common.hlsl"
 
-// One instance's slice of the pool, laid out as `ReflectionInstance` declares it
-// in `reflection_pass.rs`.
-struct ReflectionInstance
-{
-    // Where this instance's vertices start, counted in `float4`s - two per
-    // vertex, the position then the normal.
-    uint vertex_offset;
-    // Where this instance's indices start, counted in indices.
-    uint index_offset;
-    // The colour starts at byte 16: HLSL aligns a `float4` to 16 bytes, and
-    // `ReflectionInstance` in `reflection_pass.rs` pads to the same offset.
-    uint2 padding;
-    // The material's base colour, as the PBR surface reads it.
-    float4 base_color;
-    // Metallic then roughness.
-    float2 metallic_roughness;
-    uint2 reserved;
-};
-
-[[vk::binding(2, 0)]]
-StructuredBuffer<ReflectionInstance> instances;
+// `TracedInstance` and its binding 2 are declared in `traced_common.hlsl`.
 
 // The pool: each vertex is two `float4`s, the object-space position then the
 // object-space normal, so a stage needs no struct layout to agree on.
@@ -56,14 +29,14 @@ StructuredBuffer<uint> pool_indices;
 
 [shader("closesthit")]
 void closesthit_main(
-    inout ReflectionPayload payload,
+    inout HitPayload payload,
     in BuiltInTriangleIntersectionAttributes attributes
 )
 {
     payload.hit_distance = RayTCurrent();
     payload.position = WorldRayOrigin() + WorldRayDirection() * RayTCurrent();
 
-    ReflectionInstance instance = instances[InstanceID()];
+    TracedInstance instance = instances[InstanceID()];
     uint triangle = PrimitiveIndex() * 3 + instance.index_offset;
     uint first = pool_indices[triangle + 0];
     uint second = pool_indices[triangle + 1];
@@ -90,6 +63,12 @@ void closesthit_main(
         first_position * weights.x + second_position * weights.y + third_position * weights.z;
     float3 object_normal =
         first_normal * weights.x + second_normal * weights.y + third_normal * weights.z;
+    // The triangle's flat normal, from the three pool positions. The raster
+    // culls back faces, so the shading ignores them; a secondary ray stays
+    // two-sided and flips both normals to face the ray when it lands on one.
+    float3 object_geometric_normal = normalize(
+        cross(second_position - first_position, third_position - first_position)
+    );
 
     // The pool holds object space, so the instance's transform is what puts the
     // hit into the world the light rig lives in. `ObjectToWorld3x4()` is a
@@ -110,10 +89,21 @@ void closesthit_main(
 
     // `mul(vector, matrix)` treats the vector as a row and so applies the
     // matrix's transpose: the normal takes `mul(matrix, vector)`.
-    payload.normal = normalize(mul(rotation, object_normal));
+    float3 shading_normal = normalize(mul(rotation, object_normal));
+    float3 geometric_normal = normalize(mul(rotation, object_geometric_normal));
+    if (dot(geometric_normal, WorldRayDirection()) > 0.0)
+    {
+        shading_normal = -shading_normal;
+        geometric_normal = -geometric_normal;
+    }
+    payload.normal = shading_normal;
+    payload.geometric_normal = geometric_normal;
     payload.albedo = instance.base_color.rgb;
+    payload.emissive = instance.emissive;
     payload.metallic = instance.metallic_roughness.x;
     payload.roughness = instance.metallic_roughness.y;
+    payload.object_position = object_position;
+    payload.instance_index = InstanceID();
     // The position the transform gives is more accurate than the ray's own
     // point for a triangle hit under a non-uniform scale.
     payload.position = world_position;

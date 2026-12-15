@@ -23,7 +23,7 @@ DESCRIPTION
     ray tracing build option on, which is what makes the path exist at all:
 
         ray tracing | state="on" ...
-        ray traced shadows | shadowed=<n> pixels=<m> surface=<s>
+        ray traced shadows | lights=<n> casting=<n> shadowed=[<n>, <n>, <n>, <n>] pixels=<m> surface=<s>
         ray traced indirect lighting | traced=<n> occluded=<n> pixels=<m> surface=<s>
 
     A run passes when the path reported itself on, the shadow pass and the
@@ -85,6 +85,9 @@ LAYER_PATH_VARIABLES = ("VK_LAYER_PATH", "VK_ADD_LAYER_PATH")
 
 RAY_TRACING_TOKEN = "ray tracing"
 SHADOW_TOKEN = "ray traced shadows"
+SHADOW_EVIDENCE_PATTERN = (
+    r"lights=(\d+)\s+casting=(\d+)\s+shadowed=\[(\d+), (\d+), (\d+), (\d+)\]"
+)
 INDIRECT_TOKEN = "ray traced indirect lighting"
 
 # What the validation layer turns into a log line when the code made a mistake.
@@ -144,11 +147,12 @@ def ray_tracing_lines(text: str) -> list:
 
 
 def evidence_lines(text: str) -> list:
-    """Every `ray traced shadows` line that carries a shadowed count."""
+    """Every `ray traced shadows` line that carries the per-light mask counts."""
+    evidence_pattern = re.compile(SHADOW_EVIDENCE_PATTERN)
     return [
         line
         for line in text.splitlines()
-        if SHADOW_TOKEN in line and "shadowed=" in line
+        if SHADOW_TOKEN in line and evidence_pattern.search(line)
     ]
 
 

@@ -47,7 +47,8 @@ use std::collections::BTreeMap;
 /// provider at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Role {
-    /// How much of the key light (the scene's main light) reaches each pixel.
+    /// How much of each directional light reaches each pixel, one channel per
+    /// light.
     ShadowVisibility,
     /// What a smooth, metallic pixel reflects.
     ReflectionColour,
