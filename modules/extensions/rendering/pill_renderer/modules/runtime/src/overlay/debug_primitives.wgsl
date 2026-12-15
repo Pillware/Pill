@@ -1,0 +1,211 @@
+// The debug drawer's primitives, drawn through the surface's camera: debug
+// lines at the three depth looks, gizmo triangles and points.
+//
+// Each shape is widened on screen by its feather and the fragment shaders fade
+// that band back down to the shape's true edge.
+
+// Debug lines and gizmos arrive in clip space, already widened on screen, so
+// each one covers a pixel of anti-aliasing band the fragment shaders feather
+// back down to a smooth edge.
+
+// A line vertex: the corner of the line's quad, its colour, and how many
+// pixels from the line's centre it sits.
+struct LineInput {
+    @location(0) clip: vec4<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) across: f32,
+    // Whether every other pixel of this line is dropped: the mark of the part
+    // of a drawing that scene geometry covers.
+    @location(3) hidden: f32,
+};
+
+struct LineOutput {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) @interpolate(linear) across: f32,
+    @location(2) @interpolate(flat) hidden: f32,
+};
+
+// The half width of a drawn line, in pixels; the renderer widens the quad
+// past it by half a pixel for the coverage to fade across.
+const LINE_HALF_WIDTH: f32 = 1.0;
+
+// A gizmo triangle vertex: the corner pushed out by the feather, its colour,
+// and the barycentric corner it stands for.
+struct TriangleInput {
+    @location(0) clip: vec4<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) barycentric: vec3<f32>,
+};
+
+struct TriangleOutput {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) @interpolate(linear) barycentric: vec3<f32>,
+};
+
+// How far the renderer pushes a triangle's corners out, in pixels.
+const TRIANGLE_FEATHER: f32 = 1.0;
+
+// Eight sample offsets, evenly spread inside a pixel.
+const TRIANGLE_SAMPLES: array<vec2<f32>, 8> = array<vec2<f32>, 8>(
+    vec2<f32>(-0.3333, -0.3333),
+    vec2<f32>(0.0, -0.3333),
+    vec2<f32>(0.3333, -0.3333),
+    vec2<f32>(-0.3333, 0.0),
+    vec2<f32>(0.3333, 0.0),
+    vec2<f32>(-0.3333, 0.3333),
+    vec2<f32>(0.0, 0.3333),
+    vec2<f32>(0.3333, 0.3333),
+);
+
+@vertex
+fn line_vertex(input: LineInput) -> LineOutput {
+    var output: LineOutput;
+    output.clip = input.clip;
+    output.color = input.color;
+    output.across = input.across;
+    output.hidden = input.hidden;
+    return output;
+}
+
+@fragment
+fn line_fragment(input: LineOutput) -> @location(0) vec4<f32> {
+    let coverage = clamp(LINE_HALF_WIDTH + 0.5 - abs(input.across), 0.0, 1.0);
+    if coverage <= 0.0 {
+        discard;
+    }
+    return vec4<f32>(input.color.rgb, input.color.a * coverage);
+}
+
+// The part of a drawing that scene geometry covers: it is drawn only where the
+// scene is in front of it, and every other pixel is dropped so it reads as
+// being behind the geometry rather than floating in front of it. The position
+// comes from the varyings the vertex stage already carries: a fragment entry
+// point may declare each built-in once.
+@fragment
+fn dimmed_line_fragment(input: LineOutput) -> @location(0) vec4<f32> {
+    let coverage = clamp(LINE_HALF_WIDTH + 0.5 - abs(input.across), 0.0, 1.0);
+    if coverage <= 0.0 {
+        discard;
+    }
+    if input.hidden > 0.5 {
+        let cell = vec2<i32>(floor(input.clip.xy));
+        if ((cell.x + cell.y) & 1) == 1 {
+            discard;
+        }
+    }
+    return vec4<f32>(input.color.rgb, input.color.a * coverage);
+}
+
+@vertex
+fn triangle_vertex(input: TriangleInput) -> TriangleOutput {
+    var output: TriangleOutput;
+    output.clip = input.clip;
+    output.color = input.color;
+    output.barycentric = input.barycentric;
+    return output;
+}
+
+// Coverage by sampling the triangle the shape really has: the barycentric
+// functions of the widened triangle are straight in screen space, so at any
+// sample point they can be read off directly, and the corners' widening is
+// simply how many barycentric units one feather is at each edge. Sampling
+// inside the true triangle (rather than fading whole half-planes) keeps a
+// sharp corner from sprouting a faded point past its tip.
+@fragment
+fn triangle_fragment(input: TriangleOutput) -> @location(0) vec4<f32> {
+    let barycentric = input.barycentric;
+    let gradient_x = vec3<f32>(
+        dpdx(barycentric.x),
+        dpdx(barycentric.y),
+        dpdx(barycentric.z),
+    );
+    let gradient_y = vec3<f32>(
+        dpdy(barycentric.x),
+        dpdy(barycentric.y),
+        dpdy(barycentric.z),
+    );
+    let widths = vec3<f32>(
+        length(vec2<f32>(gradient_x.x, gradient_y.x)),
+        length(vec2<f32>(gradient_x.y, gradient_y.y)),
+        length(vec2<f32>(gradient_x.z, gradient_y.z)),
+    );
+    let widened = TRIANGLE_FEATHER * widths;
+    var covered = 0.0;
+    for (var index = 0; index < 8; index += 1) {
+        let offset = TRIANGLE_SAMPLES[index];
+        let sampled = barycentric + gradient_x * offset.x + gradient_y * offset.y;
+        if all(sampled >= widened) {
+            covered += 0.125;
+        }
+    }
+    if covered <= 0.0 {
+        discard;
+    }
+    return vec4<f32>(input.color.rgb, input.color.a * covered);
+}
+
+// A gizmo point vertex: the corner of the screen-aligned quad, its colour,
+// the corner's offset from the point's centre in pixels, the point's half
+// size in pixels, and the silhouette it draws as.
+struct PointInput {
+    @location(0) clip: vec4<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) offset: vec2<f32>,
+    @location(3) half_size: f32,
+    @location(4) shape: u32,
+};
+
+struct PointOutput {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) @interpolate(linear) offset: vec2<f32>,
+    @location(2) @interpolate(flat) half_size: f32,
+    @location(3) @interpolate(flat) shape: u32,
+};
+
+// The silhouettes a gizmo point draws as; the renderer sends the number.
+const POINT_SHAPE_SQUARE: u32 = 1;
+const POINT_SHAPE_DIAMOND: u32 = 2;
+
+@vertex
+fn point_vertex(input: PointInput) -> PointOutput {
+    var output: PointOutput;
+    output.clip = input.clip;
+    output.color = input.color;
+    output.offset = input.offset;
+    output.half_size = input.half_size;
+    output.shape = input.shape;
+    return output;
+}
+
+// Whether a sample, given as an offset from the centre divided by the half
+// size, lies inside the point's silhouette.
+fn point_shape_contains(offset: vec2<f32>, shape: u32) -> bool {
+    if shape == POINT_SHAPE_SQUARE {
+        return max(abs(offset.x), abs(offset.y)) <= 1.0;
+    }
+    if shape == POINT_SHAPE_DIAMOND {
+        return abs(offset.x) + abs(offset.y) <= 1.0;
+    }
+    return dot(offset, offset) <= 1.0;
+}
+
+// Coverage by the same eight samples a triangle takes. A point's corners carry
+// offsets in pixels, so the samples need no gradients.
+@fragment
+fn point_fragment(input: PointOutput) -> @location(0) vec4<f32> {
+    let half_size = max(input.half_size, 0.5);
+    var covered = 0.0;
+    for (var index = 0; index < 8; index += 1) {
+        let sampled = (input.offset + TRIANGLE_SAMPLES[index]) / half_size;
+        if point_shape_contains(sampled, input.shape) {
+            covered += 0.125;
+        }
+    }
+    if covered <= 0.0 {
+        discard;
+    }
+    return vec4<f32>(input.color.rgb, input.color.a * covered);
+}

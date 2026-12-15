@@ -3,24 +3,24 @@
 //! # Responsibilities
 //!
 //! - Hold the passes a frame runs, in the order the game wrote them, each with
-//!   this chain's own switch for it ([`PipelinePass`]).
+//!   this rendering chain's own switch for it ([`PipelinePass`]).
 //! - Stay a list of handles rather than a copy of the passes, so one pass can
 //!   appear in several pipelines and editing a pass does not duplicate it.
 //!
 //! # Design
 //!
-//! This asset is only the declaration. The renderer builds the chain from it -
+//! This asset is only the declaration. The renderer builds the rendering chain from it -
 //! ordering the passes, resolving the targets they name, creating the GPU
 //! pipelines - because it owns the device. The game picks the pipeline by
-//! setting it on `RenderingManager`, and the renderer builds the chain again
+//! setting it on `RenderingManager`, and the renderer builds the rendering chain again
 //! whenever that pipeline or the assets change.
 //!
 //! The asset is also a file of its own (`.pipeline`), so the editor can create
 //! one and a project can load one by path. Its body names the passes it runs,
 //! in the order they run, and each entry has an optional `enabled` key. That
-//! lets one chain leave a pass out while another chain naming the same pass
+//! lets one rendering chain leave a pass out while another rendering chain naming the same pass
 //! still runs it. The pass's own `enabled` key cannot do that, because it
-//! applies to every chain.
+//! applies to every rendering chain.
 //!
 //! Nothing else belongs here. A pass already carries the shader it draws with
 //! and the values it reads, so a pipeline that also listed shaders and textures
@@ -42,17 +42,17 @@ use crate::RenderPass;
 // PipelinePass
 // =============================================================================
 
-/// One pass in a pipeline, with this chain's own on/off switch for it.
+/// One pass in a pipeline, with this rendering chain's own on/off switch for it.
 ///
 /// The switch belongs to the entry, not to the pass asset. The same
-/// `.render_pass` can appear in two chains, and a project may want bloom in one
+/// `.render_pass` can appear in two rendering chains, and a project may want bloom in one
 /// and not the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PillMirror)]
 pub struct PipelinePass {
     /// The pass this entry runs.
     pub pass: Handle<RenderPass>,
-    /// Whether this chain runs the pass. A `.pipeline` file writes the switch
-    /// for each entry; a chain built in code runs every pass it adds.
+    /// Whether this rendering chain runs the pass. A `.pipeline` file writes the switch
+    /// for each entry; a rendering chain built in code runs every pass it adds.
     pub enabled: bool,
 }
 
@@ -79,13 +79,13 @@ impl PipelinePass {
 )]
 #[derive(Clone, Debug)]
 pub struct RenderingPipeline {
-    /// The passes, in the order they run. The renderer sorts the chain by each
+    /// The passes, in the order they run. The renderer sorts the rendering chain by each
     /// pass's own `order` value; the order here breaks ties.
     pub passes: Vec<PipelinePass>,
 }
 
 impl Default for RenderingPipeline {
-    /// An empty chain, the same value `new` builds.
+    /// An empty rendering chain, the same value `new` builds.
     fn default() -> Self {
         Self { passes: Vec::new() }
     }
@@ -97,12 +97,12 @@ impl RenderingPipeline {
         Self::default()
     }
 
-    /// Appends one pass to the chain, switched on.
+    /// Appends one pass to the rendering chain, switched on.
     pub fn add_pass(&mut self, pass: Handle<RenderPass>) {
         self.passes.push(PipelinePass::new(pass));
     }
 
-    /// Appends one pass and returns the chain, so calls can be chained.
+    /// Appends one pass and returns the rendering chain, so calls can be chained.
     pub fn with_pass(mut self, pass: Handle<RenderPass>) -> Self {
         self.passes.push(PipelinePass::new(pass));
         self
@@ -113,11 +113,11 @@ impl RenderingPipeline {
 // PipelinePassDocument
 // =============================================================================
 
-/// One entry in a `.pipeline` file: the pass it names, and whether this chain
+/// One entry in a `.pipeline` file: the pass it names, and whether this rendering chain
 /// runs it.
 ///
-/// The pass is stored as a reference, so a chain survives a pass being moved or
-/// renamed, and one pass can appear in several chains. The reference's fields
+/// The pass is stored as a reference, so a rendering chain survives a pass being moved or
+/// renamed, and one pass can appear in several rendering chains. The reference's fields
 /// are written beside `enabled` instead of under a key of their own, so an
 /// entry reads `{ "guid": …, "enabled": false }`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -126,7 +126,7 @@ pub struct PipelinePassDocument {
     /// The pass this entry runs, by guid.
     #[serde(flatten)]
     pub pass: AssetReference<RenderPass>,
-    /// Whether this chain runs the pass. A file that leaves the key out runs
+    /// Whether this rendering chain runs the pass. A file that leaves the key out runs
     /// it, so a file written before the key existed still draws what it always
     /// did.
     #[serde(default = "enabled_by_default")]
@@ -168,7 +168,7 @@ impl StandaloneAsset for RenderingPipeline {
         assets: &AssetManager,
     ) -> AssetLoadResult<Self> {
         // A reference that resolves to nothing stays an invalid handle, the
-        // same as in a material. The chain the renderer builds then skips that
+        // same as in a material. The rendering chain the renderer builds then skips that
         // pass instead of refusing the whole file.
         Ok(Self {
             passes: document
@@ -224,7 +224,7 @@ mod tests {
         assert!(RenderingPipeline::new().passes.is_empty());
     }
 
-    /// A chain built in code runs every pass it adds. Only a file can switch an
+    /// A rendering chain built in code runs every pass it adds. Only a file can switch an
     /// entry off.
     #[test]
     fn an_added_pass_is_on_unless_the_file_says_otherwise() {
@@ -252,7 +252,7 @@ mod tests {
         assert!(!switched_off_entry.enabled);
     }
 
-    /// A chain's file names its passes by guid. Loading the document turns them
+    /// A rendering chain's file names its passes by guid. Loading the document turns them
     /// back into handles, in the order the file lists them.
     #[test]
     fn a_document_resolves_its_passes_in_order() {
@@ -301,7 +301,7 @@ mod tests {
         assert!(pipeline.passes[0].enabled);
         assert!(
             !pipeline.passes[1].enabled,
-            "the entry's own switch reaches the loaded chain"
+            "the entry's own switch reaches the loaded rendering chain"
         );
     }
 }

@@ -334,7 +334,7 @@ pub fn context_menu(
 }
 
 /// The badge a picker puts on a row whose asset is not one of the project's
-/// own files: a store asset built in code (a chain's built-in pass, the
+/// own files: a store asset built in code (a rendering chain's built-in pass, the
 /// renderer's default material) or a file under a module root.
 ///
 /// Public like every helper the shell re-exports, so a patch crate reaches it

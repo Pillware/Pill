@@ -10,7 +10,7 @@
 //! - Draw the frame's instances flat-shaded and textured, depth-tested, into
 //!   packed RGB565 pixels ([`rasterizer::SceneRasterizer`]).
 //! - Own the display's framebuffer and its byte view ([`framebuffer`]).
-//! - Hold the offscreen colour targets a chain renders into
+//! - Hold the offscreen colour targets a rendering chain renders into
 //!   ([`targets`]).
 //! - Project an environment texture into the cube a sky is sampled from
 //!   ([`cubemap`]).
@@ -86,7 +86,7 @@ pub mod shaded;
 /// The CPU triangle rasterizer.
 pub mod rasterizer;
 
-/// The offscreen colour targets a chain renders into.
+/// The offscreen colour targets a rendering chain renders into.
 pub mod targets;
 
 /// The software renderer itself: the contract implementation and the display's
@@ -155,7 +155,7 @@ use pill_engine::{pill_module, Engine};
 ///
 /// It registers no components or asset types, and installs no pipeline. The
 /// data crate declares them before this module loads, and the software renderer
-/// draws whatever chain the project selected, through its own rasterizer. What
+/// draws whatever rendering chain the project selected, through its own rasterizer. What
 /// this function declares is the content root the frame's materials come from.
 pub fn register(_engine: &mut Engine) -> u32 {
     // The materials a frame draws with belong to the data crate, so its root

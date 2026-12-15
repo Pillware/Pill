@@ -3,8 +3,8 @@
 //!
 //! # Responsibilities
 //!
-//! - Register the renderer's data and build the smallest chain there is: one
-//!   geometry pass drawn onto the surface, with none of the PBR chain's
+//! - Register the renderer's data and build the smallest rendering chain there is: one
+//!   geometry pass drawn onto the surface, with none of the PBR rendering chain's
 //!   post-processing.
 //! - Import `res/models/cube.obj` without writing metadata beside it, then
 //!   build the tinted material in memory.
@@ -46,10 +46,10 @@ const CUBE_MESH: &str = "models/cube.obj";
 /// a reload reuse the live material instead of adding a second one.
 const CUBE_MATERIAL: &str = "cube.material";
 
-/// The single pass the project's chain holds.
+/// The single pass the project's rendering chain holds.
 const CUBE_PASS: &str = "cube.pass";
 
-/// The chain's name in the asset store.
+/// The rendering chain's name in the asset store.
 const CUBE_PIPELINE: &str = "cube.pipeline";
 
 /// The cube's surface tint, the same colour as the `cube` example's material.
@@ -111,7 +111,7 @@ fn res_directory() -> PathBuf {
         .join("res")
 }
 
-/// Builds the one-pass chain, imports the model, finds or adds the material,
+/// Builds the one-pass rendering chain, imports the model, finds or adds the material,
 /// and sets the pipeline the renderer runs.
 ///
 /// # Errors
@@ -125,9 +125,9 @@ fn res_directory() -> PathBuf {
 fn create_assets(
     world: &mut World,
 ) -> Result<(Handle<Mesh>, Handle<Material>), Box<dyn std::error::Error>> {
-    // Step 1: Build the smallest chain the renderer runs: one geometry pass
+    // Step 1: Build the smallest rendering chain the renderer runs: one geometry pass
     // drawn onto the surface. It names no shader, so every instance draws
-    // through its own material's shader, and none of the PBR chain's
+    // through its own material's shader, and none of the PBR rendering chain's
     // post-processing runs.
     let asset_manager = world
         .get_resource_mut::<AssetManager>()
@@ -144,10 +144,7 @@ fn create_assets(
                 pill_engine::AssetGuid::from_name(CUBE_PASS),
                 pass,
             )?;
-            asset_manager.add_named(
-                CUBE_PIPELINE,
-                RenderingPipeline::new().with_pass(pass),
-            )?
+            asset_manager.add_named(CUBE_PIPELINE, RenderingPipeline::new().with_pass(pass))?
         }
     };
 
@@ -172,7 +169,7 @@ fn create_assets(
         )?,
     };
 
-    // Step 3: Make the one-pass chain the one the renderer runs.
+    // Step 3: Make the one-pass rendering chain the one the renderer runs.
     world
         .get_resource_mut::<RenderingManager>()
         .ok_or("the RenderingManager resource is missing")?

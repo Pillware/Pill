@@ -1,7 +1,7 @@
 // Probe fragment for the material preview suites.
 //
-// It is the PBR chain's own stage, kept identical so a material that names it
-// is drawn exactly as one naming the chain's shader, and it exists only to
+// It is the PBR rendering chain's own stage, kept identical so a material that names it
+// is drawn exactly as one naming the rendering chain's shader, and it exists only to
 // give the project a second loaded shader: the suites compare two materials
 // that differ in nothing but the shader they name, which is how they show a
 // tile is drawn through the material's shader rather than one of the preview's

@@ -8,11 +8,15 @@
 //!
 //! # Design
 //!
-//! One struct carries all five maps and the engine parameters, so asset sync,
-//! pass building and drawing all find the GPU resources in the same place. The
-//! stand-in textures are created at construction and their handles stay in this
-//! struct, so a slot that binds nothing falls back to the same white,
-//! flat-normal, or black environment texture.
+//! One struct carries all five slot maps, the texel-buffer mirror and the
+//! engine parameters, so asset sync, pass building and drawing all find the
+//! GPU resources in the same place. The stand-in textures are created at
+//! construction and their handles stay in this struct, so a slot that binds
+//! nothing falls back to the same white, flat-normal, or black environment
+//! texture.
+
+// Standard library
+use std::collections::HashMap;
 
 // External crates
 use pill_core::slot_map::SlotMap;
@@ -23,8 +27,8 @@ use crate::{
     assets::{ShaderTextureKind, TextureType},
     error::Result,
     resources::{
-        EngineParameters, RendererCamera, RendererCameraHandle, RendererMaterial,
-        RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
+        texel_buffer::TexelBuffer, EngineParameters, RendererCamera, RendererCameraHandle,
+        RendererMaterial, RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
         RendererShaderHandle, RendererTexture, RendererTextureHandle,
     },
 };
@@ -53,10 +57,10 @@ pub const INITIAL_CAMERA_CAPACITY: usize = 10;
 
 /// Every GPU resource the renderer holds, in one slot map per resource kind.
 ///
-/// One storage carries all five maps plus the engine parameters, so asset
-/// sync, pass building, and drawing reach any resource through the same
-/// borrow. The stand-in handles sit beside the maps that own their textures,
-/// so a slot that binds nothing still finds one.
+/// One storage carries all five slot maps, the texel-buffer mirror and the
+/// engine parameters, so asset sync, pass building, and drawing reach any
+/// resource through the same borrow. The stand-in handles sit beside the maps
+/// that own their textures, so a slot that binds nothing still finds one.
 pub struct RendererResourceStorage {
     /// Shader pipelines and their bind group layouts, one per shader handle.
     pub(crate) shaders: SlotMap<RendererShaderHandle, RendererShader>,
@@ -64,6 +68,14 @@ pub struct RendererResourceStorage {
     pub(crate) materials: SlotMap<RendererMaterialHandle, RendererMaterial>,
     /// Uploaded textures, each with its view and sampler.
     pub(crate) textures: SlotMap<RendererTextureHandle, RendererTexture>,
+    /// The texels of every texture a consumer reads by index, by asset key.
+    ///
+    /// A shader that reads an image without a sampler - the ray tracing pass,
+    /// which builds its descriptor set by hand, and the lit shaders' sky block -
+    /// reads these instead: the texels are the ones the texture upload already
+    /// holds. Which textures get an entry is
+    /// [`RenderingResourcesManager::upload_texel_buffer`]'s decision.
+    pub(crate) texel_buffers: HashMap<u64, TexelBuffer>,
     /// Mesh vertex and index buffers, ready to draw.
     pub(crate) meshes: SlotMap<RendererMeshHandle, RendererMesh>,
     /// Camera uniform buffers and the bind groups that carry them.
@@ -103,6 +115,7 @@ impl RendererResourceStorage {
             textures: SlotMap::<RendererTextureHandle, RendererTexture>::with_capacity_and_key(
                 INITIAL_TEXTURE_CAPACITY,
             ),
+            texel_buffers: HashMap::new(),
             materials: SlotMap::<RendererMaterialHandle, RendererMaterial>::with_capacity_and_key(
                 INITIAL_MATERIAL_CAPACITY,
             ),

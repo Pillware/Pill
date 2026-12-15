@@ -23,7 +23,10 @@
 
 // External crates
 use pill_renderer_api::lights::LightBlock;
-use wgpu::util::DeviceExt;
+
+// Current crate
+use crate::gpu::layout_entries::uniform_buffer_entry;
+use crate::gpu::uniform_buffer::uniform_buffer_with_data;
 
 /// The engine-wide uniform block a pass may read, in its GPU layout.
 ///
@@ -87,34 +90,26 @@ impl EngineParameters {
         let lights_data = LightBlock::new();
         let fog_data = FogParametersData::new();
 
-        let parameters_uniform_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("engine_parameters_buffer"),
-                contents: bytemuck::cast_slice(&[parameters_data]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+        let parameters_uniform_buffer = uniform_buffer_with_data(
+            device,
+            "engine_parameters_buffer",
+            bytemuck::cast_slice(&[parameters_data]),
+        );
         let mut light_block_bytes = Vec::new();
         lights_data.write_bytes(&mut light_block_bytes);
-        let lights_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("engine_lights_buffer"),
-            contents: &light_block_bytes,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let fog_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("engine_fog_buffer"),
-            contents: bytemuck::cast_slice(&[fog_data]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let lights_uniform_buffer =
+            uniform_buffer_with_data(device, "engine_lights_buffer", &light_block_bytes);
+        let fog_uniform_buffer = uniform_buffer_with_data(
+            device,
+            "engine_fog_buffer",
+            bytemuck::cast_slice(&[fog_data]),
+        );
 
-        let uniform_binding_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
+        let uniform_binding_entry = |binding: u32| {
+            uniform_buffer_entry(
+                binding,
+                wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            )
         };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("engine_parameters_bind_group_layout"),

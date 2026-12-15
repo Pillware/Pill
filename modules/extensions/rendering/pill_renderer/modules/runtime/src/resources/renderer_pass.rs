@@ -1,4 +1,4 @@
-//! The GPU side of one pass in the render chain.
+//! The GPU side of one pass in the rendering chain.
 //!
 //! # Responsibilities
 //!
@@ -11,7 +11,7 @@
 //!
 //! # Design
 //!
-//! A pass is built when the chain changes, not every frame: a game that swaps
+//! A pass is built when the rendering chain changes, not every frame: a game that swaps
 //! its pipeline rebuilds it, while a scene that moves does not. One type covers
 //! the three shapes a pass takes, told apart by [`PassKind`]:
 //!
@@ -28,7 +28,7 @@
 //!   without writing), so it draws only where no mesh did.
 //!
 //! A geometry pass reaches the frame through the mesh path like any other
-//! drawable: the chain resolves it into a [`ResolvedPass`] and the renderer
+//! drawable: the rendering chain resolves it into a [`ResolvedPass`] and the renderer
 //! records it with this pipeline. A geometry pass that names no shader has no
 //! type here: it draws through each material's own pipeline.
 
@@ -58,7 +58,7 @@ use crate::{
 // RendererPass
 // =============================================================================
 
-/// One pass of the chain, in the shape its [`PassKind`] asks for: a geometry
+/// One pass of the rendering chain, in the shape its [`PassKind`] asks for: a geometry
 /// pass drawing instances through its own shader, a fullscreen pass, or the
 /// sky.
 pub struct RendererPass {
@@ -87,7 +87,7 @@ impl RendererPass {
     /// against its group layouts. `target_formats` holds one format per output
     /// the pass writes, in the order the shader declares them.
     /// `offscreen_targets` holds the texture created for each offscreen target
-    /// name in the chain, and `depth_texture` is the renderer's own depth
+    /// name in the rendering chain, and `depth_texture` is the renderer's own depth
     /// buffer. `declared_target_names` names the targets the passes before this one
     /// declared, which are the only ones this pass may read.
     ///
@@ -210,7 +210,7 @@ impl RendererPass {
         // Step 3: Create one colour target per output the pass writes, then
         // build its pipeline.
         //
-        // Each target takes the format the chain resolved for it, blended if
+        // Each target takes the format the rendering chain resolved for it, blended if
         // the pass asked for blending.
         let color_targets: Vec<Option<wgpu::ColorTargetState>> = target_formats
             .iter()
@@ -270,7 +270,7 @@ impl RendererPass {
         // adds is where an input slot reads from.
         //
         // An input is a picture an earlier pass wrote, so a name no pass
-        // produces means the chain cannot draw. Failing here names the pass and
+        // produces means the rendering chain cannot draw. Failing here names the pass and
         // the missing target, instead of binding the default texture and
         // quietly showing a flat frame.
         let ShaderBindGroups {
@@ -296,7 +296,7 @@ impl RendererPass {
                 if target_name == DEPTH_INPUT {
                     return Ok(Some((&depth_texture.texture_view, &depth_texture.sampler)));
                 }
-                // The target map holds every offscreen target the chain
+                // The target map holds every offscreen target the rendering chain
                 // declares, so it cannot tell an earlier pass's output from
                 // this pass's own or a later pass's. `declared_target_names` holds
                 // only what the passes before this one wrote, and a target

@@ -115,7 +115,7 @@ impl Resource for PreviewRequests {
 /// The number of times a renderer has installed its preview drawing.
 ///
 /// A reloaded renderer draws with new code, so it can frame an asset
-/// differently or shade it with a different chain or shader. A picture drawn
+/// differently or shade it with a different rendering chain or shader. A picture drawn
 /// before the swap may therefore not match what the new code draws. An editor
 /// records the generation each picture was drawn by, and drops its pictures
 /// when this number changes.

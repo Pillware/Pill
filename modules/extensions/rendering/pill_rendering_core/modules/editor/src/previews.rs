@@ -52,14 +52,14 @@ pub const PREVIEW_SIZE: u32 = 128;
 
 /// The name the editor installs its preview sphere under.
 ///
-/// The sphere is an ordinary asset, so the chain (the project's list of render
+/// The sphere is an ordinary asset, so the rendering chain (the project's list of render
 /// passes) draws a material on it exactly as it draws a game's mesh: one
 /// instance, with its own material.
 pub const SPHERE_MESH_NAME: &str = "pill.preview.sphere";
 
 /// The asset name the editor gives the material a mesh preview draws with.
 ///
-/// A bare mesh has no material of its own, and the chain's default one is a
+/// A bare mesh has no material of its own, and the rendering chain's default one is a
 /// mirror. A metal with nothing behind the camera shows no diffuse light and
 /// reads as a flat dark shape, so a preview of a mesh gets a surface that shows
 /// its form instead.
@@ -172,7 +172,7 @@ pub fn snapshot_for(
                 transform: TransformComponent::default(),
                 mesh: frame_asset_key(mesh_handle),
                 // A bare mesh names no material, so it draws with the neutral
-                // one installed for previews rather than the chain's
+                // one installed for previews rather than the rendering chain's
                 // mirror-like default, which reads as an unlit shape.
                 material: preview_material_key(assets),
                 rendering_order: 0,
@@ -199,7 +199,7 @@ pub fn snapshot_for(
 ///
 /// If the store does not hold it - in a test, or on a renderer whose
 /// registration never ran against this world - the instance names no material,
-/// and the chain draws it with its own default.
+/// and the rendering chain draws it with its own default.
 pub fn preview_material_key(assets: &AssetManager) -> AssetKey {
     let material_handle = assets
         .handle_by_name::<Material>(MESH_MATERIAL_NAME)
@@ -330,7 +330,7 @@ const PREVIEW_SURFACE_ROUGHNESS: f32 = 0.55;
 ///
 /// Every vertex carries a position, a normal and texture coordinates, so a
 /// shader that reads those three draws the ball, and one that samples a map
-/// shows it wrapped around the ball. Its triangles wind the way the chain's
+/// shows it wrapped around the ball. Its triangles wind the way the rendering chain's
 /// culling expects, so the faces turned away from the camera are the ones
 /// dropped.
 pub fn sphere_mesh() -> Mesh {
@@ -362,7 +362,7 @@ pub fn sphere_mesh() -> Mesh {
             let top = ring * vertices_per_ring + segment;
             let bottom = top + vertices_per_ring;
             // Wound so that the outside of the ball is the face turned toward
-            // the camera, the side the chain keeps when it culls back faces.
+            // the camera, the side the rendering chain keeps when it culls back faces.
             // Swapping two corners of a triangle flips which side is the
             // front, so the order of the three indices is all that decides it.
             indices.extend_from_slice(&[top, top + 1, bottom]);
@@ -374,10 +374,10 @@ pub fn sphere_mesh() -> Mesh {
 
 /// Builds the material a mesh preview draws with.
 ///
-/// It names no shader, so it is drawn by whichever shader the chain uses for a
-/// material that names none: a project with its own chain sees its own shading,
+/// It names no shader, so it is drawn by whichever shader the rendering chain uses for a
+/// material that names none: a project with its own rendering chain sees its own shading,
 /// exactly as its scenes do. Its parameters are the slots the shipped PBR
-/// shader reads; a chain whose shader declares other slots ignores them.
+/// shader reads; a rendering chain whose shader declares other slots ignores them.
 pub fn mesh_preview_material() -> Material {
     Material::builder(MESH_MATERIAL_NAME)
         .color_parameter("pbr_base", PREVIEW_SURFACE_COLOR)
@@ -443,7 +443,7 @@ mod tests {
     }
 
     /// Every triangle of the preview sphere turns its front toward the outside
-    /// of the ball, so the chain's back-face culling drops the far side and the
+    /// of the ball, so the rendering chain's back-face culling drops the far side and the
     /// camera sees the near side. Wound the other way round, the visible pixels
     /// would be the inside of the far side, lit by nothing.
     #[test]
@@ -478,7 +478,7 @@ mod tests {
     }
 
     /// The material a mesh preview draws with is a mid-grey dielectric, not the
-    /// chain's mirror-like default: metal with no environment behind it takes
+    /// rendering chain's mirror-like default: metal with no environment behind it takes
     /// no diffuse light and reads as an unlit blob.
     #[test]
     fn the_mesh_preview_material_is_a_neutral_dielectric() {
@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(
             material.shader,
             pill_engine::Handle::INVALID,
-            "the chain's own shader is what draws it"
+            "the rendering chain's own shader is what draws it"
         );
         assert_eq!(
             material.parameters.get("pbr_base"),

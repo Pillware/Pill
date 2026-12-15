@@ -341,7 +341,7 @@ pub struct ScenePass<'a> {
     pub viewport: RenderViewport,
     /// Where the camera is, which decides which side of a face is shaded.
     pub camera_position: [f32; 3],
-    /// The lights the scene declares, as the GPU chains read them.
+    /// The lights the scene declares, as the GPU rendering chains read them.
     pub lights: &'a LightBlock,
     /// The fog the scene draws, its colour already resolved. A zero density
     /// draws none.
@@ -1559,7 +1559,7 @@ fn fullscreen_corners() -> [shaded::Placed; 3] {
 /// vertices.
 ///
 /// The model matrix's rows are what the shared instance code builds, so this
-/// uses the same transform the GPU chain's vertex shader applies.
+/// uses the same transform the GPU rendering chain's vertex shader applies.
 #[inline]
 fn world_position(model_matrix_rows: &[[f32; 4]; 3], position: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|row| {

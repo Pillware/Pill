@@ -60,7 +60,7 @@ public static class SceneStartup
         Commands commands,
         ResMut<AssetManager> assets)
     {
-        // The renderer's data crate installed the PBR chain when the host
+        // The renderer's data crate installed the PBR rendering chain when the host
         // loaded it, and the material file below names that shader by guid;
         // this project's job is the assets themselves.
         Handle<Mesh> pillMesh = assets.Import<Mesh>(

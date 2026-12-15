@@ -252,7 +252,7 @@ def project_roots() -> list[Path]:
 # =============================================================================
 
 # One project carries every anchor the mutation-heavy native suites need: the
-# ball/spline scene, the module list, the render chain, the embedded sound and
+# ball/spline scene, the module list, the rendering chain, the embedded sound and
 # the migration witnesses (`src/lib.rs`).
 NATIVE_PROJECT_ROOT = TEST_PROJECTS_ROOT / "native"
 NATIVE_PROJECT_PATH = host_project_path(NATIVE_PROJECT_ROOT)

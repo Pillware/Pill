@@ -39,7 +39,7 @@
 // =============================================================================
 
 /// The shader a newly created material or pass should name. The renderer that
-/// owns the chain reports which one it is.
+/// owns the rendering chain reports which one it is.
 pub mod defaults;
 
 /// The scene grid the editor's own surfaces draw: whether the grid is on, how

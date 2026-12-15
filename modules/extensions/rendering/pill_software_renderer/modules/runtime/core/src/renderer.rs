@@ -18,7 +18,7 @@
 //! same on a 240x240 display and in a 960x960 window, which is what a preview
 //! needs.
 //!
-//! A project's chain may also draw into offscreen colour targets
+//! A project's rendering chain may also draw into offscreen colour targets
 //! ([`crate::targets`]) before its last pass writes the display. The display and
 //! the pass that names a target decide its size, and the target holds `RGBA8`
 //! or `RGBA16F` pixels. A config that allows no offscreen memory allocates
@@ -100,7 +100,7 @@ const DEBUG_SECTION: &str = "display debug";
 /// The colour an offscreen target is cleared to before a frame's first pass
 /// draws into it, as linear channel values.
 ///
-/// A target is a picture the chain builds, not a display, so it starts black
+/// A target is a picture the rendering chain builds, not a display, so it starts black
 /// rather than at the display's background. A pass that adds light, such as a
 /// bloom or a depth-of-field sum, adds onto what is already there, so a tinted
 /// start would show through the result.
@@ -188,7 +188,7 @@ pub struct SoftwareRenderer {
     second_framebuffer: Option<Framebuffer>,
     /// The triangle rasterizer and its depth buffer.
     rasterizer: SceneRasterizer,
-    /// The offscreen colour targets the chain renders into, by name.
+    /// The offscreen colour targets the rendering chain renders into, by name.
     targets: TargetStore,
     /// The packed copies of the textures the frame samples.
     textures: TextureCache,
@@ -204,7 +204,7 @@ pub struct SoftwareRenderer {
     viewport: Option<RenderViewport>,
     /// The statistics of the most recent frame that drew.
     metrics: RenderMetrics,
-    /// The passes this renderer has already reported as skipped, so a chain that
+    /// The passes this renderer has already reported as skipped, so a rendering chain that
     /// names one says so once rather than every frame.
     reported_passes: BTreeSet<String>,
     /// How many frames this renderer has drawn.
@@ -554,12 +554,12 @@ impl SoftwareRenderer {
             .unwrap_or(full)
     }
 
-    /// Runs the frame's chain, one pass at a time.
+    /// Runs the frame's rendering chain, one pass at a time.
     ///
     /// Returns how many passes drew, and the pixel loops' counters added up over
-    /// them. A frame with no chain draws once over the surface, which is what a
+    /// them. A frame with no rendering chain draws once over the surface, which is what a
     /// project that named no pipeline asks for.
-    fn run_chain(
+    fn run_rendering_chain(
         &mut self,
         frame: &RenderFrame,
         camera: &CameraParameters,
@@ -811,7 +811,7 @@ impl SoftwareRenderer {
         }
     }
 
-    /// Reports `pass_name` once, so a chain that names something this renderer
+    /// Reports `pass_name` once, so a rendering chain that names something this renderer
     /// cannot draw says so a single time rather than every frame.
     fn report_once(&mut self, pass_name: &str, detail: &str) {
         if !self.reported_passes.insert(pass_name.to_owned()) {
@@ -937,7 +937,7 @@ impl PillRenderer for SoftwareRenderer {
         );
         let viewport = self.drawing_viewport();
 
-        // Step 4: Size the offscreen targets the chain names, and report the
+        // Step 4: Size the offscreen targets the rendering chain names, and report the
         // ones this config cannot hold. A target costs real memory, so the
         // pass that wanted it is what pays for it, and an embedded device with none says
         // so once instead of failing the frame.
@@ -958,9 +958,9 @@ impl PillRenderer for SoftwareRenderer {
             );
         }
 
-        // Step 5: Clear the display and run the chain. Each geometry pass draws
+        // Step 5: Clear the display and run the rendering chain. Each geometry pass draws
         // every instance into the target it names, with its own cull and depth
-        // settings, in chain order. The pass that writes the surface is what the
+        // settings, in rendering chain order. The pass that writes the surface is what the
         // frontend presents. Each part is timed separately, so the frame
         // breakdown can say where the draw's time went.
         self.frame_number = self.frame_number.wrapping_add(1);
@@ -968,7 +968,7 @@ impl PillRenderer for SoftwareRenderer {
         self.clear(frame.background);
         let clear_micros = clear_started.elapsed().as_micros() as u64;
         let scene_started = Instant::now();
-        let (passes_with_draws, stats) = self.run_chain(frame, &camera, viewport, assets);
+        let (passes_with_draws, stats) = self.run_rendering_chain(frame, &camera, viewport, assets);
         let scene_micros = scene_started.elapsed().as_micros() as u64;
 
         // Step 6: Draw the UI the frame carries for this surface, then the
@@ -1006,7 +1006,7 @@ impl PillRenderer for SoftwareRenderer {
             prepare_micros,
             submit_micros: 0,
             passes_with_draws: passes_with_draws + u32::from(drew_ui || drew_debug),
-            passes: chain_length(frame),
+            passes: rendering_chain_length(frame),
             instance_bytes: (frame.instances.len()
                 * std::mem::size_of::<pill_renderer_api::RenderInstance>())
                 as u64,
@@ -1056,11 +1056,11 @@ impl PillRenderer for SoftwareRenderer {
 // Free Functions
 // =============================================================================
 
-/// How many passes a frame's chain has, as the metrics count them.
+/// How many passes a frame's rendering chain has, as the metrics count them.
 ///
-/// A frame with no chain runs one implicit geometry pass, so its count is one
+/// A frame with no rendering chain runs one implicit geometry pass, so its count is one
 /// rather than none.
-fn chain_length(frame: &RenderFrame) -> u32 {
+fn rendering_chain_length(frame: &RenderFrame) -> u32 {
     frame.passes.len().max(1) as u32
 }
 
@@ -1735,7 +1735,7 @@ mod tests {
         assert_eq!(renderer.shading_method(), ShadingMethod::Flat);
     }
 
-    /// A chain that draws into two targets draws both, at the scale each pass
+    /// A rendering chain that draws into two targets draws both, at the scale each pass
     /// names. The frame carries one instance list, so the two pictures show the
     /// same scene at the same size.
     #[test]
@@ -1781,17 +1781,17 @@ mod tests {
         assert_eq!(
             renderer.metrics().passes,
             2,
-            "the metrics count the chain's passes"
+            "the metrics count the rendering chain's passes"
         );
         assert_eq!(renderer.metrics().passes_with_draws, 2);
         assert_eq!(
             renderer.framebuffer().pixel(120, 120),
             Some(background()),
-            "a chain that draws off screen leaves the display at its background"
+            "a rendering chain that draws off screen leaves the display at its background"
         );
     }
 
-    /// The pass that writes the surface is what the frontend presents; a chain
+    /// The pass that writes the surface is what the frontend presents; a rendering chain
     /// that writes only a target leaves the display alone.
     #[test]
     fn the_pass_that_writes_the_surface_is_the_one_presented() {
@@ -1818,7 +1818,7 @@ mod tests {
         );
     }
 
-    /// A pass's own cull setting decides which side it draws, so a chain can
+    /// A pass's own cull setting decides which side it draws, so a rendering chain can
     /// draw the inside of a shape the way a pass with no cull draws the outside.
     #[test]
     fn a_pass_draws_the_side_its_cull_setting_names() {
@@ -2094,7 +2094,7 @@ mod tests {
         );
     }
 
-    /// A chain that names an offscreen target gets the memory it asks for when
+    /// A rendering chain that names an offscreen target gets the memory it asks for when
     /// the config allows one, and none at all when it does not. The frame is
     /// still presented either way, because a target is what a pass draws into,
     /// not something the whole frame needs.

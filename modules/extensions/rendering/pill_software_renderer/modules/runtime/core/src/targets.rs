@@ -1,8 +1,8 @@
-//! The offscreen colour targets a chain renders into on the processor.
+//! The offscreen colour targets a rendering chain renders into on the processor.
 //!
 //! # Responsibilities
 //!
-//! - Hold one pixel buffer per offscreen target a frame's chain names
+//! - Hold one pixel buffer per offscreen target a frame's rendering chain names
 //!   ([`TargetStore`], [`RenderTarget`]).
 //! - Size a target from the surface and the scale of the pass that names it.
 //! - Store a target in the format the config allows ([`TargetAllowance`]), and
@@ -13,7 +13,7 @@
 //!
 //! # Design
 //!
-//! A target belongs to the chain, not to one pass. Two passes can name the same
+//! A target belongs to the rendering chain, not to one pass. Two passes can name the same
 //! target, which is how a blur reads back the level it just wrote. The store is
 //! therefore keyed by the name a pass carries, and the first pass that names a
 //! target decides its size.
@@ -21,12 +21,12 @@
 //! Every target is a buffer of whole pixels, so it costs `width * height * 4`
 //! bytes in `RGBA8` and `width * height * 8` in `RGBA16F`. That memory is the
 //! config's decision, not this store's. A config with no offscreen memory (the
-//! C6) allows no format, so a chain that names a target costs nothing there
+//! C6) allows no format, so a rendering chain that names a target costs nothing there
 //! beyond one log line, and the pass that wanted it is skipped.
 //!
 //! `RGBA8` holds sRGB-encoded channels, like the framebuffer and the display, so
 //! eight bits go as far as they do in a texture. `RGBA16F` holds linear light as
-//! halves, because a chain that adds passes up - a bloom summing bright pixels -
+//! halves, because a rendering chain that adds passes up - a bloom summing bright pixels -
 //! needs values above 1.0, which eight encoded bits cannot hold. A pass samples
 //! the target's packed surface, so the drawing code always works in one kind of
 //! value, and [`RenderTarget::pixel`] returns linear light whatever the storage
@@ -66,7 +66,7 @@ const fn bytes_per_pixel(format: OffscreenFormat) -> usize {
 // TargetAllowance
 // =============================================================================
 
-/// What a config allows a chain's offscreen targets to be.
+/// What a config allows a rendering chain's offscreen targets to be.
 ///
 /// It answers the one question the store asks about a config: whether it can
 /// hold a target at all, and in which format. The answer is worked out before
@@ -103,9 +103,9 @@ impl TargetAllowance {
     }
 }
 
-/// What `config` allows a chain's targets to be.
+/// What `config` allows a rendering chain's targets to be.
 ///
-/// A chain names no format of its own yet, so this is the most precise format
+/// A rendering chain names no format of its own yet, so this is the most precise format
 /// the config lists, and a config's list is ascending by precision. A renderer
 /// with no config draws on the machine it was built for, so it gets what the
 /// desktop reference config allows: both formats, in internal RAM.
@@ -126,7 +126,7 @@ pub fn offscreen_allowance(config: Option<&SoftwareRendererConfig>) -> TargetAll
 // Refusal
 // =============================================================================
 
-/// A target the chain named and the config could not hold.
+/// A target the rendering chain named and the config could not hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// The name the pass gave the target.
@@ -141,7 +141,7 @@ pub struct Refusal {
 
 /// One offscreen colour target: its pixels, its size and how they are stored.
 pub struct RenderTarget {
-    /// The name the chain gives it, which is also the texture slot a later pass
+    /// The name the rendering chain gives it, which is also the texture slot a later pass
     /// reads it by.
     name: String,
     /// Row length in pixels.
@@ -161,7 +161,7 @@ pub struct RenderTarget {
     /// [`Self::publish`] copies the result into the target's own picture. A
     /// target nothing draws into never allocates one.
     surface: Option<Framebuffer>,
-    /// The number of the frame the target was last cleared for, so a chain that
+    /// The number of the frame the target was last cleared for, so a rendering chain that
     /// writes it twice in one frame clears it once.
     last_cleared_frame: Option<u64>,
 }
@@ -189,7 +189,7 @@ impl RenderTarget {
         target
     }
 
-    /// The name the chain gives this target.
+    /// The name the rendering chain gives this target.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -249,7 +249,7 @@ impl RenderTarget {
 
     /// The packed surface a pass draws into.
     ///
-    /// It is allocated on the first call and kept, so a chain that draws here
+    /// It is allocated on the first call and kept, so a rendering chain that draws here
     /// every frame allocates nothing after its first. Its pixels are the
     /// picture the last `publish` carried into the target, until a pass draws
     /// over them.
@@ -261,7 +261,7 @@ impl RenderTarget {
 
     /// Clears the target the first time a frame draws into it.
     ///
-    /// A chain that builds one picture in several passes draws each of them
+    /// A rendering chain that builds one picture in several passes draws each of them
     /// over what the one before left, so only the first clears. `frame` is the
     /// number of the frame being drawn.
     pub fn clear_for_frame(&mut self, frame: u64, rgba: [f32; 4]) {
@@ -283,7 +283,7 @@ impl RenderTarget {
     ///
     /// `RGBA8` stores the surface's own sRGB-encoded channels, so the picture a
     /// target hands on is the one a display would have shown. `RGBA16F` stores it
-    /// in linear light, the form a lighting chain adds up; until a shading method shades in
+    /// in linear light, the form a lighting rendering chain adds up; until a shading method shades in
     /// floats, the values it holds are the ones eight bits could carry.
     pub fn publish(&mut self) {
         // The surface is lent out and given back, so reading it and writing the
@@ -375,7 +375,7 @@ impl RenderTarget {
 // TargetStore
 // =============================================================================
 
-/// The offscreen colour targets a chain renders into, by the name each pass
+/// The offscreen colour targets a rendering chain renders into, by the name each pass
 /// carries.
 #[derive(Default)]
 pub struct TargetStore {
@@ -397,14 +397,14 @@ impl TargetStore {
     /// Sizes and allocates every target `passes` names, and gives back the ones
     /// no pass names any more.
     ///
-    /// `surface` is the size the chain draws into, so a target is the surface
+    /// `surface` is the size the rendering chain draws into, so a target is the surface
     /// divided by the scale of the pass that names it. The first pass to name a
     /// target decides its size; a later one naming it at another scale finds it
     /// already there, because a target is one picture and not one per pass.
     ///
     /// `allowance` is what the config allows ([`offscreen_allowance`]). When it
     /// allows no format, nothing is allocated, and each target name comes back
-    /// once as a [`Refusal`] so the caller can log it. The chain keeps its
+    /// once as a [`Refusal`] so the caller can log it. The rendering chain keeps its
     /// passes, and the pass that wanted such a target is skipped instead.
     pub fn prepare<'a>(
         &mut self,
@@ -635,7 +635,7 @@ mod tests {
     }
 
     /// An embedded device with no offscreen memory costs nothing. No buffer is allocated,
-    /// and the chain's target is reported once rather than every frame.
+    /// and the rendering chain's target is reported once rather than every frame.
     #[test]
     fn a_config_with_no_offscreen_memory_allocates_nothing_and_says_so_once() {
         let passes = [pass_naming("bloom", 2)];
@@ -706,9 +706,9 @@ mod tests {
         assert_eq!(store.bytes(), 240 * 280 * 8);
     }
 
-    /// A chain that stops naming a target gives its memory back.
+    /// A rendering chain that stops naming a target gives its memory back.
     #[test]
-    fn a_target_the_chain_stops_naming_is_given_back() {
+    fn a_target_the_rendering_chain_stops_naming_is_given_back() {
         let allowance = TargetAllowance::Format(OffscreenFormat::Rgba8);
         let mut store = TargetStore::new();
         store.prepare(&[pass_naming("bloom", 1)], (16, 16), allowance);

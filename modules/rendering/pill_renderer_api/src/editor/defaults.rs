@@ -11,7 +11,7 @@
 //!
 //! An editor writes files. It does not own a rendering chain, so it cannot work
 //! out which shader a material or a pass should start with. The renderer that
-//! owns the chain knows, and says so through this value.
+//! owns the rendering chain knows, and says so through this value.
 //!
 //! A frontend that never creates a file ignores the value. A renderer that
 //! cannot name a shader leaves it empty. A created file then names no shader,
@@ -35,7 +35,7 @@ use pill_engine::{AssetGuid, Resource, World};
 /// can name one.
 ///
 /// `None` means the renderer had no shader to name. Neither a pass in the
-/// chain nor the shader the renderer falls back to was in the project's asset
+/// rendering chain nor the shader the renderer falls back to was in the project's asset
 /// store. A created file then names no shader, and the renderer draws the
 /// material with the shader it uses for one that names none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

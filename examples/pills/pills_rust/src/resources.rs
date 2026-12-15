@@ -79,7 +79,7 @@ pub(crate) fn res_directory() -> PathBuf {
 /// # Errors
 ///
 /// Returns an error when the asset manager is missing, when a file or its
-/// metadata fails to load, or when the PBR chain does not install.
+/// metadata fails to load, or when the PBR rendering chain does not install.
 pub(crate) fn load(world: &mut World) -> Result<SceneAssets, Box<dyn std::error::Error>> {
     // Step 1: Point the loader at this project's `res` directory and take the
     // asset manager from the world.
@@ -88,7 +88,7 @@ pub(crate) fn load(world: &mut World) -> Result<SceneAssets, Box<dyn std::error:
         .get_resource_mut::<AssetManager>()
         .ok_or("the engine AssetManager resource is missing")?;
 
-    // Step 2: Import the mesh, then the textures and the PBR chain. The
+    // Step 2: Import the mesh, then the textures and the PBR rendering chain. The
     // material names both by guid, so it can only load after them.
     let pill_mesh = import_mesh(assets, PILL_MESH)?;
     for (path, texture_type) in PILL_TEXTURES {

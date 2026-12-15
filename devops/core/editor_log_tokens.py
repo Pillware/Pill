@@ -564,7 +564,7 @@ CAMERA_PATTERN = log_layout.message_then_fields_pattern(
     re.escape(CAMERA_TOKEN),
     r'\s+view=(\d+)\s+yaw=(-?[0-9.eE+]+)\s+pitch=(-?[0-9.eE+]+)\s+distance=(-?[0-9.eE+]+)\s+orthographic=(true|false)\s+height=(-?[0-9.eE+]+)\s+pivot_x=(-?[0-9.eE+]+)\s+pivot_y=(-?[0-9.eE+]+)\s+pivot_z=(-?[0-9.eE+]+)',
 )
-# The passes an owner appended after a surface's chain, by the surface the
+# The passes an owner appended after a surface's rendering chain, by the surface the
 # renderer drew them on: an editor's own view, or the game's surface. The list
 # is empty when nothing was appended for that surface.
 APPEND_PASSES_TOKEN = "append passes"

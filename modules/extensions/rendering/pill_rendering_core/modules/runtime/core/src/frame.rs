@@ -3,10 +3,10 @@
 //! # Responsibilities
 //!
 //! - Fill the frame from the values a renderer gathered this update
-//!   ([`update_frame`]): the pass chain, the camera each surface draws through,
+//!   ([`update_frame`]): the rendering chain, the camera each surface draws through,
 //!   the instances to draw, the clocks, the debug geometry and the UI.
 //! - Turn the game's pipeline into plain passes ([`resolve_passes`]). Entries
-//!   that are switched off or point at dead assets are left out, and a chain
+//!   that are switched off or point at dead assets are left out, and a rendering chain
 //!   whose surface pass is not the last pass is reported in the log.
 //! - Collect the drawables the world offers ([`collect_instances`]) and pick
 //!   the camera the primary surface draws through ([`pick_camera`]).
@@ -39,7 +39,7 @@ use pill_renderer_api::frame::{
     PassKind, PassTarget, PostProcessMaterial, RenderFrame, RenderInstance, ResolvedPass,
 };
 use pill_renderer_api::lights::DirectionalLightBlock;
-use pill_renderer_api::{AppendPass, AssetKey, ChainSource, SurfaceCameras};
+use pill_renderer_api::{AppendPass, AssetKey, RenderingChainSource, SurfaceCameras};
 use pill_rendering::assets::{
     asset_key, Material, Mesh, PostProcessProfile, RenderPass, RenderingPipeline, Shader,
 };
@@ -94,11 +94,11 @@ static REPORTED_POST_PROCESSING: Mutex<Option<String>> = Mutex::new(None);
 /// without a resource hands over `None` or the empty value, and the frame says
 /// what that means: no camera binding, no debug geometry, no outlines, no UI.
 pub struct FrameInput<'a> {
-    /// The store the instances and the chain are resolved from.
+    /// The store the instances and the rendering chain are resolved from.
     pub assets: &'a AssetManager,
     /// The pipeline the game selected, or `None` when it selected none.
     pub pipeline: Option<Handle<RenderingPipeline>>,
-    /// The pipelines owners appended after every surface's chain, in the order
+    /// The pipelines owners appended after every surface's rendering chain, in the order
     /// they run.
     pub append_pipelines: &'a [AppendPipeline],
     /// This frame's duration in seconds, when the world carries a clock.
@@ -137,7 +137,7 @@ pub struct FrameInput<'a> {
     ///
     /// [`update_frame`] resolves it to the materials that match a running
     /// fullscreen pass's shader and carries those on the frame. `None` leaves
-    /// every pass drawing with the values its chain gives it.
+    /// every pass drawing with the values its rendering chain gives it.
     pub post_processing: Option<Handle<PostProcessProfile>>,
     /// The fog the scene declares, its colour already resolved from the colour
     /// the scene asked for or from the sky's horizon. A zero density draws no
@@ -188,7 +188,7 @@ pub fn frame_asset_key<T: pill_engine::Asset>(asset_handle: Handle<T>) -> AssetK
     AssetKey(asset_key(asset_handle))
 }
 
-/// Returns the pass chain this frame should run, taken from the pipeline the
+/// Returns the rendering chain this frame should run, taken from the pipeline the
 /// game selected.
 ///
 /// Only passes that are switched on and whose handle still resolves are kept.
@@ -199,7 +199,7 @@ pub fn frame_asset_key<T: pill_engine::Asset>(asset_handle: Handle<T>) -> AssetK
 ///
 /// A pass can be switched off in two places, and both are the game's own
 /// choice rather than a fault: on the pipeline entry, which affects only this
-/// chain, or on the pass asset itself, which affects every chain that names it.
+/// rendering chain, or on the pass asset itself, which affects every rendering chain that names it.
 ///
 /// With no pipeline, or one whose handle no longer resolves, the result is the
 /// built-in pass alone.
@@ -210,7 +210,7 @@ pub fn resolve_passes(
     let Some(pipeline) = pipeline.and_then(|handle| assets.get(handle)) else {
         // The handle exists but no longer resolves: the pipeline asset was
         // removed after the game selected it. That earns a warning, because
-        // the game asked for a chain and lost it. A game that never selected a
+        // the game asked for a rendering chain and lost it. A game that never selected a
         // pipeline is not news. Both fall back to the built-in pass.
         if pipeline.is_some() {
             warn!(
@@ -224,7 +224,7 @@ pub fn resolve_passes(
     let mut stale_pass_handle_count = 0usize;
     let mut passes = Vec::with_capacity(pipeline.passes.len());
     for entry in &pipeline.passes {
-        // The pipeline entry is switched off, so this chain leaves the pass out.
+        // The pipeline entry is switched off, so this rendering chain leaves the pass out.
         if !entry.enabled {
             continue;
         }
@@ -233,7 +233,7 @@ pub fn resolve_passes(
             continue;
         };
         // The pass asset itself is switched off, which hides it from every
-        // chain that names it.
+        // rendering chain that names it.
         if !pass.enabled {
             continue;
         }
@@ -263,14 +263,14 @@ pub fn resolve_passes(
             target: telemetry_target::RENDERING,
             stale_passes = stale_pass_handle_count,
             passes = pipeline.passes.len(),
-            "pass handles no longer resolve and are left out of the chain"
+            "pass handles no longer resolve and are left out of the rendering chain"
         );
     }
     passes.sort_by_key(|pass| pass.settings.order);
 
     // A pass that writes the surface has to run last, or the window shows
-    // something other than what the chain produced. Checking that here, where
-    // the chain changes, reports it once instead of once a frame.
+    // something other than what the rendering chain produced. Checking that here, where
+    // the rendering chain changes, reports it once instead of once a frame.
     let surface_pass_positions: Vec<usize> = passes
         .iter()
         .enumerate()
@@ -294,19 +294,19 @@ pub fn resolve_passes(
     passes
 }
 
-/// The sky a chain runs, as its authored pass declares it.
+/// The sky a rendering chain runs, as its authored pass declares it.
 ///
-/// The chain's sky pass names the shader of the kind of sky the chain accepts;
+/// The rendering chain's sky pass names the shader of the kind of sky the rendering chain accepts;
 /// the scene names the material. Comparing the two is what decides whether the
 /// pass draws, and this is the half the renderer can read without resolving the
-/// chain.
+/// rendering chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ChainSky {
-    /// The chain runs no sky pass at all.
+pub enum RenderingChainSky {
+    /// The rendering chain runs no sky pass at all.
     None,
-    /// The chain holds a sky pass, and it is switched off.
+    /// The rendering chain holds a sky pass, and it is switched off.
     SwitchedOff { pass_name: String },
-    /// The chain runs this sky pass.
+    /// The rendering chain runs this sky pass.
     Pass {
         /// The pass's name, for the log.
         pass_name: String,
@@ -315,7 +315,7 @@ pub enum ChainSky {
     },
 }
 
-/// Returns the sky pass a chain runs first, or why it runs none.
+/// Returns the sky pass a rendering chain runs first, or why it runs none.
 ///
 /// The rule is the one [`resolve_passes`] applies: a switched-off pipeline entry
 /// or a switched-off pass is left out, and the rest run in `order`, with equal
@@ -323,9 +323,12 @@ pub enum ChainSky {
 /// sky per frame - and the others are ignored.
 ///
 /// A pipeline that no longer resolves runs the built-in pass, which has no sky.
-pub fn chain_sky(assets: &AssetManager, pipeline: Option<Handle<RenderingPipeline>>) -> ChainSky {
+pub fn rendering_chain_sky(
+    assets: &AssetManager,
+    pipeline: Option<Handle<RenderingPipeline>>,
+) -> RenderingChainSky {
     let Some(pipeline) = pipeline.and_then(|handle| assets.get(handle)) else {
-        return ChainSky::None;
+        return RenderingChainSky::None;
     };
     let mut first_running: Option<(&RenderPass, usize)> = None;
     let mut switched_off_pass_name: Option<String> = None;
@@ -353,14 +356,14 @@ pub fn chain_sky(assets: &AssetManager, pipeline: Option<Handle<RenderingPipelin
         }
     }
     if let Some((pass, _)) = first_running {
-        return ChainSky::Pass {
+        return RenderingChainSky::Pass {
             pass_name: pass.name.clone(),
             shader: (pass.shader != Handle::INVALID).then_some(pass.shader),
         };
     }
     match switched_off_pass_name {
-        Some(pass_name) => ChainSky::SwitchedOff { pass_name },
-        None => ChainSky::None,
+        Some(pass_name) => RenderingChainSky::SwitchedOff { pass_name },
+        None => RenderingChainSky::None,
     }
 }
 
@@ -459,7 +462,7 @@ fn resolve_post_processing(
 
 /// Reports the post-processing warnings once per distinct set.
 ///
-/// The set is a fact about the scene and the chain, not about one frame, so it
+/// The set is a fact about the scene and the rendering chain, not about one frame, so it
 /// is stated once and stated again only when it changes. An empty set clears
 /// the record, so a profile that is fixed and then breaks again is reported.
 fn report_post_processing_warnings(warnings: Vec<String>) {
@@ -480,16 +483,16 @@ fn report_post_processing_warnings(warnings: Vec<String>) {
     *reported = Some(signature);
 }
 
-/// Returns the passes the frame runs after each surface's chain.
+/// Returns the passes the frame runs after each surface's rendering chain.
 ///
-/// Each owner's pipeline is resolved the same way the chain is, and every pass
+/// Each owner's pipeline is resolved the same way the rendering chain is, and every pass
 /// it yields carries the owner's choice of surfaces. The passes stay in the
 /// order the manager hands the pipelines over, which is by `order` and then by
 /// owner name, so they run in the order their owners asked for.
 ///
 /// An owner whose pipeline no longer resolves appends nothing. The frame logs
 /// that instead of running the built-in pass a second time, which is what the
-/// chain fallback would do.
+/// rendering chain fallback would do.
 pub fn resolve_append_passes(
     assets: &AssetManager,
     append_pipelines: &[AppendPipeline],
@@ -670,7 +673,7 @@ pub fn consumed_component_names() -> Vec<String> {
 
 /// Fills `frame` from one update's worth of world values.
 ///
-/// The pass chain is resolved again only when the asset revision, the
+/// The rendering chain is resolved again only when the asset revision, the
 /// pipeline's key or the list of appended pipelines moves, so most frames reuse
 /// the previous result. Everything else is rebuilt every frame: the clock, the
 /// debug geometry, the surfaces' cameras, the UI and the instances.
@@ -688,17 +691,17 @@ pub fn update_frame(
 ) {
     let assets = frame_input.assets;
 
-    // Step 1: Read the pipeline and resolve the chain when its inputs moved.
+    // Step 1: Read the pipeline and resolve the rendering chain when its inputs moved.
     // Read the pipeline every frame, because a game can set one, or switch a
-    // pass inside one, between any two frames. Resolve the chain again only
+    // pass inside one, between any two frames. Resolve the rendering chain again only
     // when the pipeline key, the appended pipelines or the asset revision
     // moved, because resolving copies every pass's strings and maps. Each
-    // re-resolve adds one to `chain_generation`, which tells the renderer
-    // whether the chain it built is still this chain.
+    // re-resolve adds one to `rendering_chain_generation`, which tells the renderer
+    // whether the rendering chain it built is still this rendering chain.
     //
     // The scene's sky is not part of that key: it is carried by the frame and
-    // bound by the renderer, so a scene that swaps it changes no chain.
-    let chain_source = ChainSource {
+    // bound by the renderer, so a scene that swaps it changes no rendering chain.
+    let rendering_chain_source = RenderingChainSource {
         revision: assets.revision(),
         pipeline: frame_input.pipeline.map(frame_asset_key),
         append_pipelines: frame_input
@@ -707,12 +710,12 @@ pub fn update_frame(
             .map(|append_pipeline| frame_asset_key(append_pipeline.pipeline))
             .collect(),
     };
-    if frame.chain_source.as_ref() != Some(&chain_source) {
+    if frame.rendering_chain_source.as_ref() != Some(&rendering_chain_source) {
         let _passes_zone = pill_core::profile_scope!("frame: resolve passes");
         frame.passes = resolve_passes(assets, frame_input.pipeline);
         frame.append_passes = resolve_append_passes(assets, frame_input.append_pipelines);
-        frame.chain_source = Some(chain_source);
-        frame.chain_generation = frame.chain_generation.wrapping_add(1);
+        frame.rendering_chain_source = Some(rendering_chain_source);
+        frame.rendering_chain_generation = frame.rendering_chain_generation.wrapping_add(1);
     }
 
     // Step 2: Copy this update's values into the frame: the clock, the debug
@@ -755,7 +758,7 @@ pub fn update_frame(
     frame.sky = frame_input.sky;
     // The scene's post-processing materials, each matched to a running pass by
     // the shader both name. Resolved every frame like the sky: a scene can swap
-    // its profile between any two frames, and nothing about the chain moves
+    // its profile between any two frames, and nothing about the rendering chain moves
     // when it does.
     frame.post_processing =
         resolve_post_processing(assets, frame_input.post_processing, &frame.passes);
@@ -880,7 +883,7 @@ mod tests {
     };
 
     // =========================================================================
-    // The chain
+    // The rendering chain
     // =========================================================================
 
     #[test]
@@ -897,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_entry_switched_off_is_left_out() {
+    fn a_rendering_chain_entry_switched_off_is_left_out() {
         let mut assets = AssetManager::new();
         let kept_pass = assets
             .add_named("kept", RenderPass::new("kept"))
@@ -910,7 +913,9 @@ mod tests {
             pass: left_out_pass,
             enabled: false,
         });
-        let pipeline_handle = assets.add_named("chain", pipeline).expect("a free name");
+        let pipeline_handle = assets
+            .add_named("rendering_chain", pipeline)
+            .expect("a free name");
 
         let passes = resolve_passes(&assets, Some(pipeline_handle));
 
@@ -920,12 +925,12 @@ mod tests {
                 .map(|pass| pass.name.as_str())
                 .collect::<Vec<_>>(),
             ["kept"],
-            "the entry this chain switched off is left out, and the pass asset itself stays on"
+            "the entry this rendering chain switched off is left out, and the pass asset itself stays on"
         );
     }
 
     #[test]
-    fn the_chain_runs_in_order_and_leaves_out_disabled_passes() {
+    fn the_rendering_chain_runs_in_order_and_leaves_out_disabled_passes() {
         let mut assets = AssetManager::new();
         let second = assets
             .add_named("second", RenderPass::new("second").with_order(1))
@@ -938,7 +943,7 @@ mod tests {
             .expect("a free name");
         let pipeline = assets
             .add_named(
-                "chain",
+                "rendering_chain",
                 RenderingPipeline::new()
                     .with_pass(second)
                     .with_pass(first)
@@ -976,7 +981,7 @@ mod tests {
             .add_named("opaque", RenderPass::new("opaque").with_shader(shader))
             .expect("a free name");
         let pipeline = assets
-            .add_named("chain", RenderingPipeline::new().with_pass(pass))
+            .add_named("rendering_chain", RenderingPipeline::new().with_pass(pass))
             .expect("a free name");
 
         let passes = resolve_passes(&assets, Some(pipeline));
@@ -1002,7 +1007,7 @@ mod tests {
             )
             .expect("a free name");
         let pipeline = assets
-            .add_named("chain", RenderingPipeline::new().with_pass(pass))
+            .add_named("rendering_chain", RenderingPipeline::new().with_pass(pass))
             .expect("a free name");
 
         let passes = resolve_passes(&assets, Some(pipeline));
@@ -1026,7 +1031,7 @@ mod tests {
             )
             .expect("a free name");
         let pipeline = assets
-            .add_named("chain", RenderingPipeline::new().with_pass(pass))
+            .add_named("rendering_chain", RenderingPipeline::new().with_pass(pass))
             .expect("a free name");
 
         let passes = resolve_passes(&assets, Some(pipeline));
@@ -1045,7 +1050,7 @@ mod tests {
             .add_named("only", RenderPass::new("only"))
             .expect("a free name");
         let pipeline = assets
-            .add_named("chain", RenderingPipeline::new().with_pass(pass))
+            .add_named("rendering_chain", RenderingPipeline::new().with_pass(pass))
             .expect("a free name");
         assets.remove(pipeline);
 
@@ -1056,13 +1061,13 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_handle_that_no_longer_resolves_is_left_out_of_the_chain() {
+    fn a_pass_handle_that_no_longer_resolves_is_left_out_of_the_rendering_chain() {
         let mut assets = AssetManager::new();
         let pass = assets
             .add_named("gone", RenderPass::new("gone"))
             .expect("a free name");
         let pipeline = assets
-            .add_named("chain", RenderingPipeline::new().with_pass(pass))
+            .add_named("rendering_chain", RenderingPipeline::new().with_pass(pass))
             .expect("a free name");
         assets.remove(pass);
 
@@ -1070,7 +1075,7 @@ mod tests {
 
         assert!(
             passes.is_empty(),
-            "a chain whose only pass is gone resolves to nothing"
+            "a rendering chain whose only pass is gone resolves to nothing"
         );
     }
 
@@ -1283,10 +1288,10 @@ mod tests {
         assert_eq!(frame.sequence, 2);
     }
 
-    /// The chain is resolved once and reused until the pipeline or the store
+    /// The rendering chain is resolved once and reused until the pipeline or the store
     /// moves, which keeps the cost of resolving it out of every frame.
     #[test]
-    fn the_chain_is_resolved_once_until_the_store_or_pipeline_moves() {
+    fn the_rendering_chain_is_resolved_once_until_the_store_or_pipeline_moves() {
         let assets = AssetManager::new();
         let mut frame = RenderFrame::default();
 
@@ -1298,13 +1303,13 @@ mod tests {
         }
 
         update_frame(&mut frame, frame_input(&assets), [], []);
-        let chain_generation = frame.chain_generation;
+        let rendering_chain_generation = frame.rendering_chain_generation;
 
         update_frame(&mut frame, frame_input(&assets), [], []);
 
         assert_eq!(
-            frame.chain_generation, chain_generation,
-            "the same store and pipeline reuse the chain"
+            frame.rendering_chain_generation, rendering_chain_generation,
+            "the same store and pipeline reuse the rendering chain"
         );
     }
 
@@ -1490,9 +1495,9 @@ mod tests {
         assert_eq!(light_block.ambient, [1.3, 0.5, 0.6, 5.0]);
     }
 
-    /// A store holding a sky pass that names `sky_shader`, and the chain that
+    /// A store holding a sky pass that names `sky_shader`, and the rendering chain that
     /// runs it.
-    fn sky_chain(
+    fn sky_rendering_chain(
         assets: &mut AssetManager,
         name: &str,
         sky_shader: Handle<Shader>,
@@ -1510,7 +1515,7 @@ mod tests {
             .expect("a free name");
         assets
             .add_named(
-                format!("{name}.chain"),
+                format!("{name}.rendering_chain"),
                 RenderingPipeline::new().with_pass(sky_pass),
             )
             .expect("a free name")
@@ -1555,39 +1560,39 @@ mod tests {
             .expect("a free name")
     }
 
-    /// The chain's sky, as the authored pass declares it: none, switched off, or
+    /// The rendering chain's sky, as the authored pass declares it: none, switched off, or
     /// the pass and the shader it draws with.
     #[test]
-    fn the_chain_reports_its_sky_and_the_order_it_runs_in() {
+    fn the_rendering_chain_reports_its_sky_and_the_order_it_runs_in() {
         let mut assets = AssetManager::new();
         let equirect = sky_shader(&mut assets, "equirect");
         let cubemap = sky_shader(&mut assets, "cubemap");
 
         assert_eq!(
-            chain_sky(&assets, None),
-            ChainSky::None,
+            rendering_chain_sky(&assets, None),
+            RenderingChainSky::None,
             "the built-in pass has no sky"
         );
 
-        let off_chain = sky_chain(&mut assets, "sky.off", equirect, false);
+        let off_rendering_chain = sky_rendering_chain(&mut assets, "sky.off", equirect, false);
         assert_eq!(
-            chain_sky(&assets, Some(off_chain)),
-            ChainSky::SwitchedOff {
+            rendering_chain_sky(&assets, Some(off_rendering_chain)),
+            RenderingChainSky::SwitchedOff {
                 pass_name: "sky.off".to_owned()
             }
         );
 
-        let on_chain = sky_chain(&mut assets, "sky.on", equirect, true);
+        let on_rendering_chain = sky_rendering_chain(&mut assets, "sky.on", equirect, true);
         assert_eq!(
-            chain_sky(&assets, Some(on_chain)),
-            ChainSky::Pass {
+            rendering_chain_sky(&assets, Some(on_rendering_chain)),
+            RenderingChainSky::Pass {
                 pass_name: "sky.on".to_owned(),
                 shader: Some(equirect),
             }
         );
 
         // Two sky passes: the lower order runs, which is the one the resolved
-        // chain draws its sky from.
+        // rendering chain draws its sky from.
         let later = assets
             .add_named(
                 "sky.later",
@@ -1606,38 +1611,38 @@ mod tests {
                     .with_order(1),
             )
             .expect("a free name");
-        let two_sky_chain = assets
+        let two_sky_rendering_chain = assets
             .add_named(
-                "chain.two",
+                "rendering_chain.two",
                 RenderingPipeline::new().with_pass(later).with_pass(earlier),
             )
             .expect("a free name");
 
-        let first_resolved_sky = resolve_passes(&assets, Some(two_sky_chain))
+        let first_resolved_sky = resolve_passes(&assets, Some(two_sky_rendering_chain))
             .into_iter()
             .find(|pass| pass.settings.kind == PassKind::Sky)
-            .expect("the chain runs a sky");
+            .expect("the rendering chain runs a sky");
         assert_eq!(
-            chain_sky(&assets, Some(two_sky_chain)),
-            ChainSky::Pass {
+            rendering_chain_sky(&assets, Some(two_sky_rendering_chain)),
+            RenderingChainSky::Pass {
                 pass_name: first_resolved_sky.name.clone(),
                 shader: Some(equirect),
             },
-            "the report and the resolved chain agree on which sky pass runs"
+            "the report and the resolved rendering chain agree on which sky pass runs"
         );
     }
 
     /// The sky reaches the frame as one value - the material the scene names,
-    /// with the panorama it draws - and swapping it costs the chain nothing:
+    /// with the panorama it draws - and swapping it costs the rendering chain nothing:
     /// the renderer binds that material for the pass, so no pass is rebuilt when
     /// a scene changes its sky.
     #[test]
-    fn the_frames_sky_is_carried_without_resolving_the_chain_again() {
+    fn the_frames_sky_is_carried_without_resolving_the_rendering_chain_again() {
         let mut assets = AssetManager::new();
         let shader = sky_shader(&mut assets, "equirect");
         let first_panorama = panorama(&mut assets, "pano.a");
         let second_panorama = panorama(&mut assets, "pano.b");
-        let pipeline = sky_chain(&mut assets, "sky.chain", shader, true);
+        let pipeline = sky_rendering_chain(&mut assets, "sky.rendering_chain", shader, true);
         let first_material = sky_material(&mut assets, "sky.a", shader, first_panorama);
         let second_material = sky_material(&mut assets, "sky.b", shader, second_panorama);
         let mut frame = RenderFrame::default();
@@ -1656,7 +1661,7 @@ mod tests {
             ..FrameInput::new(&assets)
         };
         update_frame(&mut frame, input(first_material, first_panorama), [], []);
-        let chain_generation = frame.chain_generation;
+        let rendering_chain_generation = frame.rendering_chain_generation;
         assert_eq!(
             frame.sky.map(|sky| sky.material),
             Some(frame_asset_key(first_material))
@@ -1668,8 +1673,8 @@ mod tests {
 
         update_frame(&mut frame, input(second_material, second_panorama), [], []);
         assert_eq!(
-            frame.chain_generation, chain_generation,
-            "a new sky leaves the chain alone"
+            frame.rendering_chain_generation, rendering_chain_generation,
+            "a new sky leaves the rendering chain alone"
         );
         assert_eq!(
             frame.sky,
@@ -1695,7 +1700,7 @@ mod tests {
             [],
         );
         assert_eq!(frame.sky, None, "a scene with no sky says so");
-        assert_eq!(frame.chain_generation, chain_generation);
+        assert_eq!(frame.rendering_chain_generation, rendering_chain_generation);
     }
 
     // =========================================================================
@@ -1746,7 +1751,7 @@ mod tests {
     }
 
     /// The scene's profile reaches the frame as one material per running pass,
-    /// matched by the shader both name, and it costs the chain nothing: the
+    /// matched by the shader both name, and it costs the rendering chain nothing: the
     /// pass keeps its own values and the renderer binds the material beside it.
     #[test]
     fn a_scenes_profile_reaches_the_frame_matched_by_shader() {
@@ -1758,7 +1763,7 @@ mod tests {
         let lens_pass = fullscreen_pass(&mut assets, "lens.pass", lens_shader, 2);
         let pipeline = assets
             .add_named(
-                "chain",
+                "rendering_chain",
                 RenderingPipeline::new()
                     .with_pass(bloom_pass)
                     .with_pass(lens_pass),
@@ -1766,7 +1771,7 @@ mod tests {
             .expect("a free name");
         let look = profile(&mut assets, "look", &[bloom_material]);
         // The second look exists before the first frame, so swapping it moves
-        // nothing in the store and the chain has no reason to resolve again.
+        // nothing in the store and the rendering chain has no reason to resolve again.
         let lens_material = post_material(&mut assets, "lens.material", lens_shader);
         let other_look = profile(&mut assets, "look.other", &[lens_material]);
         let mut frame = RenderFrame::default();
@@ -1796,9 +1801,9 @@ mod tests {
             frame.passes[0].parameters.is_empty() && frame.passes[0].textures.is_empty(),
             "the pass keeps its own values: the material is bound beside it"
         );
-        let chain_generation = frame.chain_generation;
+        let rendering_chain_generation = frame.rendering_chain_generation;
 
-        // A profile swap changes no chain.
+        // A profile swap changes no rendering chain.
         update_frame(
             &mut frame,
             FrameInput {
@@ -1811,8 +1816,8 @@ mod tests {
             [],
         );
         assert_eq!(
-            frame.chain_generation, chain_generation,
-            "a new look leaves the chain alone"
+            frame.rendering_chain_generation, rendering_chain_generation,
+            "a new look leaves the rendering chain alone"
         );
         assert_eq!(
             frame.post_processing,
@@ -1837,7 +1842,10 @@ mod tests {
         let unused = post_material(&mut assets, "unused.material", unused_shader);
         let bloom_pass = fullscreen_pass(&mut assets, "bloom.pass", bloom_shader, 1);
         let pipeline = assets
-            .add_named("chain", RenderingPipeline::new().with_pass(bloom_pass))
+            .add_named(
+                "rendering_chain",
+                RenderingPipeline::new().with_pass(bloom_pass),
+            )
             .expect("a free name");
         let look = profile(&mut assets, "look", &[first, second, unused]);
         let mut frame = RenderFrame::default();
@@ -1865,7 +1873,7 @@ mod tests {
         );
 
         // A profile whose handle no longer resolves leaves every pass as the
-        // chain declares it.
+        // rendering chain declares it.
         let removed_look = {
             let look = profile(&mut assets, "look.removed", &[]);
             assets.remove(look);

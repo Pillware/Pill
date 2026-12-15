@@ -471,7 +471,7 @@ impl AssetListing {
 }
 
 /// An asset the store holds that has no file of the project's behind it.
-/// Examples are a chain's built-in passes, the renderer's default material, and
+/// Examples are a rendering chain's built-in passes, the renderer's default material, and
 /// a pass a module builds in code.
 ///
 /// A picker offers these beside the listing's rows and badges them as the
@@ -555,7 +555,7 @@ pub struct AssetReferenceField {
     pub nested: bool,
     /// What the row reads for the asset the guid names: its path when the
     /// listing holds it. Otherwise it is the name the store loaded the asset
-    /// under, because a chain's built-in passes have no file of their own. It
+    /// under, because a rendering chain's built-in passes have no file of their own. It
     /// is `None` when neither knows the guid.
     pub label: Option<String>,
 }
@@ -1603,7 +1603,7 @@ fn resolve_asset_reference(
         },
         None => {
             // A name the store holds is an asset with no file to load, such as
-            // a chain's built-in pass or the renderer's default material. It is
+            // a rendering chain's built-in pass or the renderer's default material. It is
             // addressed by the name it was added under.
             let held_asset = world
                 .get_resource::<pill_engine::AssetManager>()

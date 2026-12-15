@@ -544,7 +544,7 @@ pub(super) fn apply(
 /// A new material - or a new pass - is written with the shader it draws through,
 /// so the file says which one that is instead of leaving it to a substitution
 /// the person cannot see. The renderer names that shader through
-/// [`DefaultShader`], because only it knows its chain.
+/// [`DefaultShader`], because only it knows its rendering chain.
 ///
 /// A document with no `shader` key belongs to a type that has no shader slot, and
 /// one that already names a shader keeps it. A world whose renderer never

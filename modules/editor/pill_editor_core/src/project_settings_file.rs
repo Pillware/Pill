@@ -291,7 +291,7 @@ pub fn add_target(text: &str, frontend: &str, name: &str) -> Result<String, Stri
         return Ok(join_lines(&lines));
     }
     let segments = [BUILD_TARGET_OVERRIDES_KEY, frontend, "targets", name];
-    // How much of the chain the file already has decides how much to write.
+    // How much of the rendering chain the file already has decides how much to write.
     let mut missing_from = segments.len() - 1;
     for depth in 1..segments.len() {
         if entry_at_path(&lines, &segments[..depth]).is_none() {

@@ -41,7 +41,11 @@ use pill_ui_frame::{
 };
 
 // Current crate
-use crate::stream_buffer::StreamBuffer;
+use crate::gpu::layout_entries::{float_texture_entry, sampler_entry, uniform_buffer_entry};
+use crate::gpu::sampler::clamp_sampler;
+use crate::gpu::stream_buffer::StreamBuffer;
+use crate::gpu::texture::{create_texture_2d, write_texture_level};
+use crate::gpu::uniform_buffer::uniform_buffer;
 
 // =============================================================================
 // Shader
@@ -187,45 +191,17 @@ impl UiRenderer {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> UiRenderer {
         let viewport_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pill_ui_frame viewport layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
+            entries: &[uniform_buffer_entry(0, wgpu::ShaderStages::VERTEX)],
         });
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pill_ui_frame texture layout"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                float_texture_entry(0, wgpu::ShaderStages::FRAGMENT, true),
+                sampler_entry(1, wgpu::ShaderStages::FRAGMENT, true),
             ],
         });
 
-        let viewport_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pill_ui_frame viewport"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let viewport_buffer = uniform_buffer(device, "pill_ui_frame viewport", 16);
         let viewport_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pill_ui_frame viewport bind group"),
             layout: &viewport_layout,
@@ -235,26 +211,13 @@ impl UiRenderer {
             }],
         });
 
-        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("pill_ui_frame sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("pill_ui_frame nearest sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
+        let linear_sampler =
+            clamp_sampler(device, "pill_ui_frame sampler", wgpu::FilterMode::Linear);
+        let nearest_sampler = clamp_sampler(
+            device,
+            "pill_ui_frame nearest sampler",
+            wgpu::FilterMode::Nearest,
+        );
 
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pill_ui_frame shader"),
@@ -358,9 +321,15 @@ impl UiRenderer {
         let texture_size = (texture.width, texture.height);
         let gpu_texture = match self.textures.remove(&texture.id) {
             Some(held_texture) if held_texture.texture_size == texture_size => held_texture.texture,
-            _ => create_srgb_texture(device, "pill_ui_frame texture", texture_size),
+            _ => create_texture_2d(
+                device,
+                "pill_ui_frame texture",
+                texture_size,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            ),
         };
-        upload_whole_texture(queue, &gpu_texture, texture_size, &texture.pixels);
+        write_texture_level(queue, &gpu_texture, 0, texture_size, 1, 4, &texture.pixels);
         let sampler = match texture.filter {
             UiTextureFilter::Nearest => &self.nearest_sampler,
             UiTextureFilter::Linear => &self.linear_sampler,
@@ -543,60 +512,6 @@ struct HeldTexture {
 // =============================================================================
 // Free Functions
 // =============================================================================
-
-/// Uploads `pixels` as the whole image of the 2D `texture`, which is
-/// `texture_size` texels.
-fn upload_whole_texture(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    texture_size: (u32, u32),
-    pixels: &[u8],
-) {
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        pixels,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(texture_size.0 * 4),
-            rows_per_image: Some(texture_size.1),
-        },
-        wgpu::Extent3d {
-            width: texture_size.0,
-            height: texture_size.1,
-            depth_or_array_layers: 1,
-        },
-    );
-}
-
-/// Creates an `Rgba8UnormSrgb` texture of `texture_size` texels that the shader
-/// can sample and the queue can write. Sampling an sRGB texture decodes it to
-/// linear light, which is what the shader expects.
-fn create_srgb_texture(
-    device: &wgpu::Device,
-    label: &str,
-    texture_size: (u32, u32),
-) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width: texture_size.0,
-            height: texture_size.1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    })
-}
 
 /// Converts a `clip` in logical pixels into the scissor rectangle a render pass
 /// takes: physical pixels, rounded outward and clamped to `target_size`.

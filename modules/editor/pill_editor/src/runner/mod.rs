@@ -5519,7 +5519,7 @@ fn reference_guid(value: Option<&serde_json::Value>) -> Option<String> {
     }
 }
 
-/// The store's own assets that no file in the project backs - a chain's
+/// The store's own assets that no file in the project backs - a rendering chain's
 /// built-in passes, the renderer's default material - in the form the pickers
 /// offer them.
 ///

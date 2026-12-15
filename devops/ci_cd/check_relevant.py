@@ -368,14 +368,14 @@ def area_checks(paths: Sequence[str]) -> List[Check]:
             suite_check("test_ray_tracing_validation.py", "renderer changed")
         )
 
-    # The example's committed render chain: the windowed host runs it and the
-    # renderer's chain log must name the project's own pass.
+    # The example's committed rendering chain: the windowed host runs it and
+    # the renderer's rendering chain log must name the project's own pass.
     if has(
         repository_relative(NATIVE_PROJECT_RES) + "/**",
         repository_relative(NATIVE_PROJECT_SRC) + "/**",
     ):
         selected.append(
-            suite_check("test_render_chains.py", "the example chain changed")
+            suite_check("test_rendering_chains.py", "the example rendering chain changed")
         )
         selected.append(
             suite_check("test_shader_recompile.py", "the example's shader changed")

@@ -1272,12 +1272,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_project_traced_lighting_rust"
+name = "host_project_scene"
 version = "0.1.0"
 dependencies = [
  "glam 0.33.7",
  "pill_engine",
+ "pill_project_ui",
+ "pill_renderer_api",
  "pill_rendering",
+ "serde",
 ]
 
 [[package]]

@@ -21,7 +21,7 @@
 //!
 //! A [`PassKind::Sky`](pill_renderer_api::frame::PassKind::Sky) pass is the
 //! one that carries no values of its own: it names the shader of the kind of sky
-//! the chain accepts, the scene's `SkyComponent` names the material, and the
+//! the rendering chain accepts, the scene's `SkyComponent` names the material, and the
 //! frame hands that material to the renderer, which binds it beside the pass.
 
 // Standard library
@@ -76,7 +76,7 @@ pub struct RenderPass {
     /// has to name a source for it.
     ///
     /// A slot named in both maps takes the input. That is the frame an earlier
-    /// pass of the same chain produced, which is usually what the pass wants.
+    /// pass of the same rendering chain produced, which is usually what the pass wants.
     pub textures: BTreeMap<String, Handle<Texture>>,
     /// The frame an earlier pass wrote, by the texture slot it binds to.
     ///
@@ -84,13 +84,13 @@ pub struct RenderPass {
     /// lives for one frame, is named by the pass that writes it, and has no
     /// handle to hold. The name `depth` means the frame's depth buffer instead
     /// of a colour target. A target name that no earlier pass writes stops the
-    /// chain from being built, with a message naming the pass and the target,
+    /// rendering chain from being built, with a message naming the pass and the target,
     /// instead of drawing a flat frame.
     pub inputs: BTreeMap<String, String>,
     /// What the pass draws, where it writes, and how the draw is set up.
     pub settings: PassSettings,
     /// Whether the pass runs at all. A disabled pass stays in the pipeline, so
-    /// toggling one is a one-field change rather than an edit to the chain.
+    /// toggling one is a one-field change rather than an edit to the rendering chain.
     pub enabled: bool,
 }
 

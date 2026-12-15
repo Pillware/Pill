@@ -131,17 +131,17 @@ pub struct RenderMetrics {
     /// draw queue and the instance buffer, uploading the instances, and
     /// refreshing the ray-traced geometry when ray tracing is on.
     pub prepare_micros: u64,
-    /// CPU time spent planning each extra surface's chain and submitting every
+    /// CPU time spent planning each extra surface's rendering chain and submitting every
     /// drawn surface to the GPU.
     pub submit_micros: u64,
-    /// Passes of the frame's chain that had at least one draw.
+    /// Passes of the frame's rendering chain that had at least one draw.
     ///
     /// This counts passes, not GPU draw commands. A pass draws every instance
     /// run it was planned with, using as many commands as those runs need.
-    /// Comparing it with `passes` shows how much of the chain drew. It says
+    /// Comparing it with `passes` shows how much of the rendering chain drew. It says
     /// nothing about batching.
     pub passes_with_draws: u32,
-    /// Passes of the frame's chain, whether or not they drew anything.
+    /// Passes of the frame's rendering chain, whether or not they drew anything.
     pub passes: u32,
     /// Bytes of instance data the frame's draw queue carried.
     pub instance_bytes: u64,

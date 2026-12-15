@@ -120,7 +120,7 @@ PILL_TEST_RS = MODULES_ROOT / "extensions" / "pill_test" / "modules" / "runtime"
 # shader whose vertex stage is a file of the renderer module's own `res`; a run
 # without the renderer leaves the project unable to initialize. A renderer
 # module also means a window, which this suite needs only for the project's own
-# render chain to load.
+# rendering chain to load.
 #
 # `engine::hot_reload` runs at debug so the scenarios can read the layer's own
 # statement of what it dropped (`FORGOTTEN_DROP_TOKEN`). The drop is otherwise

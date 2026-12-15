@@ -52,7 +52,7 @@ python devops/tests/test_hot_reload_suite.py
 python devops/tests/test_hot_reload_migration.py --cycles 2
 python devops/tests/test_csharp_bridge.py
 python devops/tests/test_ui_theme.py            # the UI theme pipeline, `pills_rust`
-python devops/tests/test_render_chains.py       # a committed .pipeline runs the frame, the native test project
+python devops/tests/test_rendering_chains.py    # a committed .pipeline runs the frame, the native test project
 python devops/tests/test_shader_recompile.py    # an edited project .hlsl reaches the GPU, the native test project
 python devops/tests/test_resource_layout_fingerprint.py  # a declared resource is kept, dropped or rebuilt, the native test project
 python devops/tests/test_module_resource_assert.py  # a module's declared resource is missing

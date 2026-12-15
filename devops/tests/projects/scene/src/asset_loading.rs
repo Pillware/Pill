@@ -5,26 +5,26 @@
 //!
 //! - Mount the project's `res` and ask the world for the model by path, so its
 //!   guid comes from the `.meta` file beside it.
-//! - Import the committed material document, which names the renderer chain's
+//! - Import the committed material document, which names the rendering chain's
 //!   shader.
 //! - Load the sample map, which no material binds: it is what gives the host's
 //!   asset watcher an import the asset suites can reimport in place.
 //! - Load the second material shader the preview suites compare against the
-//!   chain's.
+//!   rendering chain's.
 //! - Import the append-pass fixture, a fullscreen pass that samples the
-//!   surface's depth after the chain has drawn.
+//!   surface's depth after the rendering chain has drawn.
 //! - Hand the handles back, so the scene never looks an asset up by name.
 //!
 //! # Design
 //!
-//! The project runs the renderer's own chain, so every surface draws through
+//! The project runs the renderer's own rendering chain, so every surface draws through
 //! the material document rather than through a shader this file builds: the
-//! chain draws materials built for its shader alone, and a committed document
+//! rendering chain draws materials built for its shader alone, and a committed document
 //! is also what the editor lists and the asset suites edit.
 //!
 //! The material binds no map. The bundled model's texture coordinates are a
 //! parametric patch grid rather than a surface layout, so no photograph lands
-//! on it the way its author meant; the document draws the chain's own
+//! on it the way its author meant; the document draws the rendering chain's own
 //! constants instead, and only its parameters carry the look.
 //!
 //! A hot reload of the project calls `init` again on the same world, keeping
@@ -56,7 +56,7 @@ pub(crate) struct SceneAssets {
 pub(crate) fn load(world: &mut World) -> Result<SceneAssets, Box<dyn std::error::Error>> {
     /// The model the scene draws at every size and position.
     const MODEL_PATH: &str = "models/teapot.obj";
-    /// The standalone material document, which names the chain's shader.
+    /// The standalone material document, which names the rendering chain's shader.
     const MATERIAL_PATH: &str = "materials/teapot.material";
     /// The map no material binds. It is loaded by path because that is what
     /// registers an import with the host's asset watcher: the asset suites
@@ -65,7 +65,7 @@ pub(crate) fn load(world: &mut World) -> Result<SceneAssets, Box<dyn std::error:
     const SAMPLE_MAP_PATH: &str = "textures/reimport_sample.png";
     /// The second material shader. A material resolves the shader it names
     /// against the store, so a shader nothing loaded leaves the material on the
-    /// chain's own; loading it here is what lets the preview suites compare two
+    /// rendering chain's own; loading it here is what lets the preview suites compare two
     /// materials that differ in nothing but their shader.
     const PREVIEW_SHADER_PATH: &str = "shaders/preview_shader_probe_fragment.hlsl";
 

@@ -208,7 +208,7 @@ impl MaterialBuilder {
 /// Path of the default material this crate ships, relative to its `res/`.
 ///
 /// It is what a scene draws with when nothing names another material: a
-/// renderer's chain points its lit pass at it. Its shader is unset, so whichever
+/// renderer's rendering chain points its lit pass at it. Its shader is unset, so whichever
 /// renderer draws it substitutes the shader it would use for a material that
 /// names none.
 pub const DEFAULT_MATERIAL_PATH: &str = "materials/pill.pbr.material";
@@ -280,8 +280,8 @@ pub fn identity_material_parameters() -> BTreeMap<String, MaterialParameter> {
 /// person just made says which shader it draws through instead of leaving it to
 /// a substitution they cannot see.
 ///
-/// Naming a shader is also how a material joins a chain that draws only its
-/// own: a project with a custom chain points its materials at that chain's
+/// Naming a shader is also how a material joins a rendering chain that draws only its
+/// own: a project with a custom rendering chain points its materials at that rendering chain's
 /// shader. The maps are `BTreeMap`s for the reason [`Material`] gives.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]

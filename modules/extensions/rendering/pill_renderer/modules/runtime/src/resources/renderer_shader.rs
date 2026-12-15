@@ -38,6 +38,7 @@ use pill_core::telemetry::telemetry_target;
 use crate::{
     assets::{ShaderParameterSlot, ShaderTextureKind, ShaderTextureSlot},
     error::{RendererError, Result},
+    gpu::layout_entries::{sampler_entry_of_type, texture_entry, uniform_buffer_entry},
 };
 
 // =============================================================================
@@ -134,16 +135,8 @@ impl RendererShader {
         // shader declares slots of that kind.
         let parameters_bind_group_layout = {
             if !parameter_slots.is_empty() {
-                let bind_group_layout_entry = wgpu::BindGroupLayoutEntry {
-                    binding: 0, // (set = 2, binding = 0)
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                };
+                let bind_group_layout_entry =
+                    uniform_buffer_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT);
 
                 Some(
                     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -181,23 +174,18 @@ impl RendererShader {
 
                     // The texture half of the slot. A cubemap slot takes a cube
                     // view, which is what an HLSL `TextureCube` declares.
-                    bind_group_layout_entries.push(wgpu::BindGroupLayoutEntry {
-                        binding: texture_slot.texture_binding,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            multisampled: false,
-                            view_dimension: slot_view_dimension(texture_slot.kind),
-                            sample_type,
-                        },
-                        count: None,
-                    });
+                    bind_group_layout_entries.push(texture_entry(
+                        texture_slot.texture_binding,
+                        wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        sample_type,
+                        slot_view_dimension(texture_slot.kind),
+                    ));
 
-                    bind_group_layout_entries.push(wgpu::BindGroupLayoutEntry {
-                        binding: texture_slot.sampler_binding,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(sampler_type),
-                        count: None,
-                    });
+                    bind_group_layout_entries.push(sampler_entry_of_type(
+                        texture_slot.sampler_binding,
+                        wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        sampler_type,
+                    ));
                 }
 
                 Some(

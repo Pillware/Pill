@@ -36,15 +36,12 @@ pub mod error;
 /// The system that turns the world into the frame the renderer draws.
 pub mod frame;
 
-/// The per-instance transform the drawer uploads for the vertex shader.
-pub mod instance;
-
-/// Holds the frame's chain as GPU objects and the plan each frame is recorded
+/// Holds the frame's rendering chain as GPU objects and the plan each frame is recorded
 /// from.
-mod chain;
+mod rendering_chain;
 
-/// A GPU cache of decoded files, limited by bytes rather than by a count.
-mod budgeted_cache;
+/// General GPU helpers the renderer's own modules share.
+mod gpu;
 
 /// The generic off-screen snapshot path: colours or instance ids, read back.
 mod snapshot;
@@ -54,46 +51,27 @@ mod snapshot;
 mod overlay;
 
 /// The query sets and readbacks behind GPU profiling measurements.
-pub mod profiler;
-
-/// Hardware ray tracing: whether this build, this machine and this run can
-/// trace rays, and the device features the path asks for.
-mod ray_tracing;
+pub use gpu::profiler;
 
 /// The providers the renderer hosts: their declarations, the gates that decide
 /// them and the report they leave behind.
 mod providers;
 
-/// Mapping a GPU buffer back to the CPU without stalling a frame.
-mod readback;
-
-/// One queued draw per frame instance, and the sort key that puts draws
-/// sharing a shader, material and mesh next to each other.
-pub mod render_queue;
-
-/// The window surface, its swapchain, and the lifecycle that keeps them live.
+/// The window surface, its swapchain, and the lifecycle that keeps it live.
 mod surface;
-
-/// A texture's texels, in a buffer a shader indexes instead of sampling.
-mod texel_buffer;
 
 /// The wgpu renderer: the surfaces, the GPU caches and the frame submission.
 pub mod renderer;
-
-/// The GPU objects that mirror the asset store, refreshed one asset type at a
-/// time.
-mod rendering_resources_manager;
 
 /// One module per resource the renderer keeps, re-exported flat so callers
 /// name them without the path.
 pub mod resources;
 
-/// A GPU buffer rewritten every surface, shared by the overlay and the UI
-/// painter.
-mod stream_buffer;
-
 /// The UI painter: draws the frame's `pill_ui_frame` lists over each surface.
 mod ui;
+
+/// The WGSL text the renderer's own shader sources share.
+mod wgsl;
 
 /// The C ABI a host drives this renderer through when it loads it as a module.
 ///
@@ -109,7 +87,7 @@ pub mod config;
 /// Development shader reload: puts the WGSL the host re-cooked into the shader
 /// assets built from that source.
 #[cfg(any(test, all(debug_assertions, not(target_arch = "wasm32"))))]
-pub mod shader_hot_reload;
+pub use resources::shader_hot_reload;
 
 // Standard library
 use std::path::Path;
@@ -135,8 +113,10 @@ pub use pill_rendering::{
 
 // Current crate
 pub use error::RendererError;
+pub use frame::instance;
+pub use frame::instance::Instance;
+pub use frame::render_queue;
 pub use frame::{rendering_system, RenderFrame, RenderInstance, ResolvedPass};
-pub use instance::Instance;
 pub use renderer::Renderer;
 pub use resources::RenderingManager;
 
@@ -163,12 +143,12 @@ const MODULE_NAME: &str = env!("CARGO_PKG_NAME");
 /// It registers no components or asset types: `pill_rendering`'s own `register`
 /// declares them before this module loads, and doing it here would point the
 /// asset types' tables at this image, which reloads most often. What it does
-/// declare is the shaders its chain is built from, and the default chain that
+/// declare is the shaders its rendering chain is built from, and the default rendering chain that
 /// names them, so a project that never declares a frame still draws one.
 pub fn register(engine: &mut Engine) -> u32 {
     // Step 1: Declare this crate's own `res`, the shader sources the store
     // answers by path. A file that went missing stops the engine here rather
-    // than leaving the chain unbuilt.
+    // than leaving the rendering chain unbuilt.
     declare_crate_roots();
 
     // Step 2: Install the pipeline the renderer runs when a project declares
@@ -182,8 +162,8 @@ pub fn register(engine: &mut Engine) -> u32 {
         install_default_pbr_pipeline(engine.world_mut());
     }
 
-    // Step 2b: Import the shader this renderer ships, whether or not the chain
-    // above is the one running. A project that brought its own chain still gets
+    // Step 2b: Import the shader this renderer ships, whether or not the rendering chain
+    // above is the one running. A project that brought its own rendering chain still gets
     // the asset, because a material created in an editor names this shader and
     // a name nothing resolves is worse than no name at all.
     if let Some(assets) = engine.world_mut().get_resource_mut::<AssetManager>() {
@@ -203,8 +183,8 @@ pub fn register(engine: &mut Engine) -> u32 {
     }
 
     // Step 3: Say which shader a newly created material or pass should name.
-    // The editor writes files but owns no chain, so it cannot work this out;
-    // the shader below is the one this chain draws a shaderless material with,
+    // The editor writes files but owns no rendering chain, so it cannot work this out;
+    // the shader below is the one this rendering chain draws a shaderless material with,
     // and a store that does not hold it leaves the answer empty so no file
     // names a shader nothing can resolve.
     note_default_shader(engine.world_mut());
@@ -226,31 +206,31 @@ fn note_default_shader(world: &mut World) {
     let Some(shader_guid) = default_shader_guid(world) else {
         pill_core::info!(
             target: telemetry_target::RENDERING,
-            "a created file names no default shader: the chain names none this store holds"
+            "a created file names no default shader: the rendering chain names none this store holds"
         );
         return;
     };
     pill_core::info!(
         target: telemetry_target::RENDERING,
         guid = %shader_guid,
-        "a created material or pass names the chain's shader"
+        "a created material or pass names the rendering chain's shader"
     );
     if let Some(default_shader) = world.get_resource_mut::<DefaultShader>() {
         default_shader.guid = Some(shader_guid);
     }
 }
 
-/// The shader a created material or pass should name: the first one the chain
+/// The shader a created material or pass should name: the first one the rendering chain
 /// draws through.
 ///
-/// The chain is the project's rather than this renderer's, so the answer comes
+/// The rendering chain is the project's rather than this renderer's, so the answer comes
 /// from the passes: the first enabled one that names a shader of its own. A
-/// chain that names none falls back to the shader this renderer ships for its
+/// rendering chain that names none falls back to the shader this renderer ships for its
 /// own lit pass, and a store that holds neither leaves no answer, so no file
 /// names a shader nothing can resolve.
 fn default_shader_guid(world: &World) -> Option<AssetGuid> {
     let assets = world.get_resource::<AssetManager>()?;
-    let chain_shader_guid = world
+    let rendering_chain_shader_guid = world
         .get_resource::<RenderingManager>()
         .and_then(|rendering_manager| rendering_manager.pipeline())
         .and_then(|pipeline_handle| assets.get(pipeline_handle))
@@ -269,7 +249,7 @@ fn default_shader_guid(world: &World) -> Option<AssetGuid> {
                     assets.guid_of(pass.shader)
                 })
         });
-    chain_shader_guid.or_else(|| {
+    rendering_chain_shader_guid.or_else(|| {
         assets
             .handle_by_guid::<crate::assets::Shader>(config::pbr_pipeline::SHADER_GUID)
             .map(|_| config::pbr_pipeline::SHADER_GUID)
@@ -294,7 +274,7 @@ fn note_preview_generation(world: &mut World) {
 
 /// Declares the read-only roots this renderer's content lives under.
 ///
-/// The shared shader crate holds the sources the chain's shaders are cooked
+/// The shared shader crate holds the sources the rendering chain's shaders are cooked
 /// from, so its root is declared here for the shaders this renderer installs
 /// and for the headers a project shader includes. This crate keeps one tree of
 /// its own: the ray tracing stages, which are GPU-only and cooked to SPIR-V
@@ -310,7 +290,7 @@ fn note_preview_generation(world: &mut World) {
 /// Panics when `res` exists but one of the files this function names below it
 /// is missing; the message names the module and the path.
 fn declare_crate_roots() {
-    // The chain draws its default material from `pill_rendering`'s `res`, so
+    // The rendering chain draws its default material from `pill_rendering`'s `res`, so
     // that root is part of this renderer's content as well. A running process
     // usually has it already, from the data module's own registration; a test
     // and a statically linked build do not.
@@ -342,13 +322,13 @@ fn declare_crate_roots() {
 ///
 /// A failure is logged and not returned: with no pipeline installed the frame
 /// still draws through the built-in pass, and the log says what went wrong.
-/// Three failures reach here: a name the chain owns already taken by an asset
+/// Three failures reach here: a name the rendering chain owns already taken by an asset
 /// of another type, a shader source or its `.hlsl.meta` failing to load, and
 /// the default material's file failing to parse.
 ///
 /// # Panics
 ///
-/// Panics when one of the chain's shaders does not carry the guid its module
+/// Panics when one of the rendering chain's shaders does not carry the guid its module
 /// declares, which happens when the shader's `.hlsl.meta` is missing or names
 /// another guid.
 fn install_default_pbr_pipeline(world: &mut World) {
@@ -465,7 +445,7 @@ mod tests {
         );
     }
 
-    /// Registering installs the PBR chain and points the manager at it, so a
+    /// Registering installs the PBR rendering chain and points the manager at it, so a
     /// project that declares no pipeline still draws.
     #[test]
     fn registering_installs_the_pbr_pipeline_as_the_default_frame() {
@@ -484,9 +464,9 @@ mod tests {
         );
     }
 
-    /// A reload calls `register` again on a store that already holds the chain.
+    /// A reload calls `register` again on a store that already holds the rendering chain.
     #[test]
-    fn installing_the_chain_twice_returns_the_same_assets() {
+    fn installing_the_rendering_chain_twice_returns_the_same_assets() {
         let mut engine = engine_with_pill_rendering_registered();
         register(&mut engine);
         let pipeline_before_reload = installed_pipeline(&engine);

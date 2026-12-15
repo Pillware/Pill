@@ -515,15 +515,15 @@ STEPS: List[Step] = [
         [[PYTHON, "devops/tests/run_all.py", "--only", "test_ui_theme.py"]],
         working_directory=REPOSITORY_ROOT,
     ),
-    # The example's committed render chain: the windowed host runs
+    # The example's committed rendering chain: the windowed host runs
     # `devops/tests/projects/native`, whose `init` loads `res/pipelines/main.pipeline`
-    # by path, and the renderer's `pass chain:` line must name the project's
+    # by path, and the renderer's `rendering chain:` line must name the project's
     # own pass with draws. A host-tier suite, so it runs before the editor
     # lane's build.
     Step(
-        "renderer-chains",
-        "Render chain suite (a committed .pipeline runs the frame)",
-        [[PYTHON, "devops/tests/run_all.py", "--only", "test_render_chains.py"]],
+        "rendering-chains",
+        "Rendering chain suite (a committed .pipeline runs the frame)",
+        [[PYTHON, "devops/tests/run_all.py", "--only", "test_rendering_chains.py"]],
         working_directory=REPOSITORY_ROOT,
     ),
     # The project's own shader: the windowed host cooks a source that has no

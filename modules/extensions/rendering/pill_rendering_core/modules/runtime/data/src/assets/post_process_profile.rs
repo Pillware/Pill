@@ -1,4 +1,4 @@
-//! A scene's post-processing look, as the materials its chain passes draw
+//! A scene's post-processing look, as the materials its rendering chain passes draw
 //! with.
 //!
 //! # Responsibilities
@@ -12,7 +12,7 @@
 //! # Design
 //!
 //! The profile is the scene's half of post-processing, the way a sky material
-//! is the scene's half of the sky. The chain declares the passes and their
+//! is the scene's half of the sky. The rendering chain declares the passes and their
 //! shaders; the profile supplies the values, and the renderer matches a material
 //! to the running pass whose shader equals the material's own. Nothing here
 //! adds or removes a pass: a scene changes its look, never the frame's
@@ -65,7 +65,7 @@ impl ProfileMaterial {
 ///
 /// A renderer matches each material to the running pass whose shader equals the
 /// material's, and binds the material's values in place of that pass's own. A
-/// pass with no matching material draws with the values the chain gives it.
+/// pass with no matching material draws with the values the rendering chain gives it.
 #[asset(standalone)]
 #[pill_mirror_object(asset, standalone, shared = "pill_rendering::PostProcessProfile")]
 #[derive(Clone, Debug, Default)]

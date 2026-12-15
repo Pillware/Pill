@@ -217,11 +217,11 @@ impl ScriptComponent for LifecycleProbe {
 /// Registers the renderer, loads the bundled assets, and creates the scene.
 #[pill_project]
 pub fn init(engine: &mut Engine) -> u32 {
-    // Installs the renderer's own PBR chain and points the manager at it. The
-    // chain draws materials built for its `pill_pbr` shader, which is what the
+    // Installs the renderer's own PBR rendering chain and points the manager at it. The
+    // rendering chain draws materials built for its `pill_pbr` shader, which is what the
     // committed material document names - the editor's scene views and the
-    // standalone frontend then draw the same frame through the same chain, and
-    // a pick snapshot resolves its instances through that same chain.
+    // standalone frontend then draw the same frame through the same rendering chain, and
+    // a pick snapshot resolves its instances through that same rendering chain.
     pill_rendering::register(engine);
     __pill_register_TagAlphaComponent(engine.world_mut());
     __pill_register_ShowcaseComponent(engine.world_mut());
@@ -242,7 +242,7 @@ pub fn init(engine: &mut Engine) -> u32 {
     }
 
     // The append-pass fixture: a fullscreen pass that samples the depth the
-    // chain left on the surface, appended with `EditorViews` surfaces and a
+    // rendering chain left on the surface, appended with `EditorViews` surfaces and a
     // fixture order. The editor's scene views draw it and the game's own
     // surface never does, which is what the scene view suite reads.
     match asset_loading::load_append_pipeline(engine.world_mut()) {

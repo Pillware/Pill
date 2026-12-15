@@ -6,7 +6,7 @@
 //! - Declare the four fullscreen passes the frame ends with, and the shaders
 //!   they draw through ([`install`]).
 //! - Ship one default material per shader, and the profile that lists them, so
-//!   the chain's look and a scene's are the same kind of value.
+//!   the rendering chain's look and a scene's are the same kind of value.
 //! - Own the offscreen target names the passes hand between each other, and the
 //!   generated grain tile the last one samples.
 //!
@@ -129,7 +129,7 @@ const LENS_PASS: &str = "pill.pbr.pass.lens";
 
 // Every look value lives in a shipped `.material` file, one per shader, so a
 // scene can copy a file, change the numbers in it, and hand the copy to its
-// profile. The passes below start from those same materials, so the chain's
+// profile. The passes below start from those same materials, so the rendering chain's
 // own look and a scene's look are one set of values, not two.
 
 /// The default material the bloom prefilter pass starts from.
@@ -214,7 +214,7 @@ pub fn install(
 
     // Step 2: Import the material each pass starts from, then the profile that
     // lists them. Importing is what a project does with a material file of its
-    // own, so the chain's look and a scene's are the same kind of value.
+    // own, so the rendering chain's look and a scene's are the same kind of value.
     let bloom_prefilter_material = import_material(assets, BLOOM_PREFILTER_MATERIAL)?;
     let bloom_composite_material = import_material(assets, BLOOM_COMPOSITE_MATERIAL)?;
     let tonemap_material = import_material(assets, TONEMAP_MATERIAL)?;
@@ -292,7 +292,7 @@ pub fn install(
         tonemap_pass,
     )?;
 
-    // The last pass writes the surface, so the chain ends here. Its grain tile
+    // The last pass writes the surface, so the rendering chain ends here. Its grain tile
     // is the pass's own texture, not the material's: a material supplies the
     // values, and the pass supplies what earlier passes wrote.
     let mut lens_pass = RenderPass::new(LENS_PASS)
@@ -417,7 +417,7 @@ mod tests {
     use pill_rendering::MaterialParameter;
 
     /// Every pass starts from its own shipped material: the values and the
-    /// shader are the material's, so the chain's look and a scene's look are
+    /// shader are the material's, so the rendering chain's look and a scene's look are
     /// one set of values.
     #[test]
     fn every_installed_pass_carries_its_shipped_material() {

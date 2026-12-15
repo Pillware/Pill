@@ -26,7 +26,7 @@
 //!
 //! The root is declared rather than guessed: `declare_crate_roots` names it
 //! and every file this crate promises to ship, so a file that went missing
-//! stops the engine where it would otherwise leave a chain unbuilt.
+//! stops the engine where it would otherwise leave a rendering chain unbuilt.
 
 // Standard library
 use std::path::{Path, PathBuf};
@@ -243,9 +243,9 @@ pub fn resources_directory() -> PathBuf {
 /// includes. Declaring the same root again is what a reload does, and it
 /// changes nothing.
 ///
-/// The chain this crate installs imports the default material the data crate
+/// The rendering chain this crate installs imports the default material the data crate
 /// ships, so the data crate's root is declared here too: a caller that declares
-/// this crate's root has everything the chain reads.
+/// this crate's root has everything the rendering chain reads.
 ///
 /// # Panics
 ///

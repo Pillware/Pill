@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Build a frame from the world ([`frame`]): the pass chain, the camera each
+//! - Build a frame from the world ([`frame`]): the rendering chain, the camera each
 //!   surface draws through, the instances to draw, and the clocks and UI the
 //!   shaders and painter read.
 //! - Turn a camera and a transform into the matrices a shader reads, replacing

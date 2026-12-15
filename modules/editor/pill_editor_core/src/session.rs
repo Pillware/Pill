@@ -1027,7 +1027,7 @@ impl PreviewStates {
     /// Drop every picture when a new renderer generation draws the previews.
     ///
     /// A reloaded renderer keeps the assets but draws them through new code -
-    /// a new framing, a new chain, a new shader - so a picture that survived
+    /// a new framing, a new rendering chain, a new shader - so a picture that survived
     /// the swap may show what the old generation drew. The first call records
     /// the generation; every change after that forgets the pictures, and the
     /// pass that follows asks for them again.

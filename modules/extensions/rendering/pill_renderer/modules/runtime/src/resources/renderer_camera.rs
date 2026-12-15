@@ -37,6 +37,7 @@ use wgpu::util::DeviceExt;
 
 // Current crate
 use crate::components::{CameraComponent, TransformComponent};
+use crate::gpu::uniform_buffer::uniform_buffer_with_data;
 
 // The camera values themselves, and the maths that fills them, are shared by
 // every renderer; only the GPU objects below belong to this one.
@@ -73,7 +74,7 @@ pub struct RendererCamera {
     /// The layout the bind group was built from, kept beside it.
     pub bind_group_layout: wgpu::BindGroupLayout,
     /// The bind group every shader that reads the camera binds: at group 1 in
-    /// the chain's pipelines and the mesh drawer, at group 0 in the overlay's.
+    /// the rendering chain's pipelines and the mesh drawer, at group 0 in the overlay's.
     pub bind_group: wgpu::BindGroup,
     /// The shadow block the shaders read: whether the ray tracing shadow pass
     /// ran for this surface, and the mask's size.
@@ -153,22 +154,20 @@ impl RendererCamera {
     pub fn new(device: &wgpu::Device, camera_bind_group_layout: wgpu::BindGroupLayout) -> Self {
         let parameters_data = CameraParameters::new();
 
-        let parameters_uniform_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("camera_parameters_buffer"),
-                contents: bytemuck::cast_slice(&[parameters_data]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+        let parameters_uniform_buffer = uniform_buffer_with_data(
+            device,
+            "camera_parameters_buffer",
+            bytemuck::cast_slice(&[parameters_data]),
+        );
 
         // The shadow parameters start with the pass off, so the lit shaders
         // shade as if no shadow mask were bound.
         let shadow_parameters = ShadowParametersData::off();
-        let shadow_parameters_uniform_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("shadow_parameters_buffer"),
-                contents: bytemuck::bytes_of(&shadow_parameters),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+        let shadow_parameters_uniform_buffer = uniform_buffer_with_data(
+            device,
+            "shadow_parameters_buffer",
+            bytemuck::bytes_of(&shadow_parameters),
+        );
         // A stand-in the shader can always read: one pixel of four 16-bit
         // values, all of them fully lit.
         let shadow_mask_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -179,12 +178,11 @@ impl RendererCamera {
 
         // The reflection values start with the pass off, for the same reason.
         let reflection_parameters = ReflectionParametersData::off();
-        let reflection_parameters_uniform_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("reflection_parameters_buffer"),
-                contents: bytemuck::bytes_of(&reflection_parameters),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+        let reflection_parameters_uniform_buffer = uniform_buffer_with_data(
+            device,
+            "reflection_parameters_buffer",
+            bytemuck::bytes_of(&reflection_parameters),
+        );
         // One black packed pixel, so a shader that reads it blends in nothing.
         let reflection_colour_stand_in =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -195,12 +193,11 @@ impl RendererCamera {
 
         // The occlusion values start with the pass off, for the same reason.
         let occlusion_parameters = OcclusionParametersData::off();
-        let occlusion_parameters_uniform_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("occlusion_parameters_buffer"),
-                contents: bytemuck::bytes_of(&occlusion_parameters),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+        let occlusion_parameters_uniform_buffer = uniform_buffer_with_data(
+            device,
+            "occlusion_parameters_buffer",
+            bytemuck::bytes_of(&occlusion_parameters),
+        );
         // One open packed pixel: black radiance and sky visibility 1.
         let occlusion_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("occlusion_stand_in"),
@@ -210,12 +207,11 @@ impl RendererCamera {
 
         // The indirect-diffuse values start with the pass off too.
         let indirect_diffuse_parameters = IndirectDiffuseParametersData::off();
-        let indirect_diffuse_parameters_uniform_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("indirect_diffuse_parameters_buffer"),
-                contents: bytemuck::bytes_of(&indirect_diffuse_parameters),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+        let indirect_diffuse_parameters_uniform_buffer = uniform_buffer_with_data(
+            device,
+            "indirect_diffuse_parameters_buffer",
+            bytemuck::bytes_of(&indirect_diffuse_parameters),
+        );
         // One open packed pixel, so a shader that reads it adds no light.
         let indirect_diffuse_stand_in =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -226,12 +222,11 @@ impl RendererCamera {
 
         // The sky starts off: a block with no panorama and no average light, and
         // one zeroed texel for the binding to point at.
-        let sky_parameters_uniform_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("sky_parameters_buffer"),
-                contents: bytemuck::bytes_of(&SkyBlock::off()),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+        let sky_parameters_uniform_buffer = uniform_buffer_with_data(
+            device,
+            "sky_parameters_buffer",
+            bytemuck::bytes_of(&SkyBlock::off()),
+        );
         let sky_texels_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sky_texels_stand_in"),
             contents: bytemuck::cast_slice(&[[0u32; 2]]),

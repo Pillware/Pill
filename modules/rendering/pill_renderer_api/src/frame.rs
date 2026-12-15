@@ -5,8 +5,8 @@
 //!
 //! - Define [`RenderFrame`], the per-update renderer input, and the values it
 //!   holds: [`RenderInstance`] for each drawable, [`ResolvedPass`] for each
-//!   pass of the chain, [`AppendPass`] for a pass an owner added and
-//!   [`ChainSource`] for what the chain was built from. An asset the frame
+//!   pass of the rendering chain, [`AppendPass`] for a pass an owner added and
+//!   [`RenderingChainSource`] for what the rendering chain was built from. An asset the frame
 //!   names is an [`AssetKey`].
 //! - Define the vocabulary a resolved pass is written in: [`PassSettings`],
 //!   [`PassKind`], [`PassTarget`], [`PassSurfaces`], [`CullMode`] and
@@ -87,14 +87,14 @@ pub enum PassKind {
 #[derive(Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum PassTarget {
     /// The swapchain image. No pass can sample it, so a pass that writes here
-    /// belongs last in the chain. The renderer logs a warning when a chain has
+    /// belongs last in the rendering chain. The renderer logs a warning when a rendering chain has
     /// more than one pass writing the surface, or one that is not last.
     #[default]
     Surface,
     /// An offscreen colour target, named so that later passes can sample it.
     ///
     /// The renderer owns these targets. A pass may read only a target that an
-    /// earlier pass declared. Any other name is refused when the chain is
+    /// earlier pass declared. Any other name is refused when the rendering chain is
     /// built: the error names the pass and the target, the renderer logs it,
     /// and the pass is skipped rather than drawn with a missing input.
     Offscreen(String),
@@ -151,7 +151,7 @@ pub struct PassSettings {
     /// at full size, and `2` makes them half the surface on each axis, which
     /// is a quarter of the pixels.
     ///
-    /// A target belongs to the chain, not to one pass, so the first pass that
+    /// A target belongs to the rendering chain, not to one pass, so the first pass that
     /// names it decides its size. Drawing at half size is how the expensive,
     /// blurry steps cost fewer pixels: ambient occlusion, depth of field, a
     /// bloom level.
@@ -277,8 +277,8 @@ pub struct SkyView {
 /// pass by the shader both name.
 ///
 /// The material is here rather than in the pass because it is the scene's, not
-/// the chain's: a scene swaps its whole look by naming another profile, and the
-/// chain it runs stays the same. A renderer binds the material's parameter group
+/// the rendering chain's: a scene swaps its whole look by naming another profile, and the
+/// rendering chain it runs stays the same. A renderer binds the material's parameter group
 /// in place of the pass's own; the pass keeps the textures its earlier passes
 /// wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,7 +288,7 @@ pub struct PostProcessMaterial {
     pub shader: AssetKey,
     /// The material asset the scene's profile lists.
     pub material: AssetKey,
-    /// The material's own name, carried so the chain log can say which material
+    /// The material's own name, carried so the rendering chain log can say which material
     /// a pass drew with.
     pub name: String,
 }
@@ -343,7 +343,7 @@ pub struct RenderInstance {
 // ResolvedPass
 // =============================================================================
 
-/// One pass of the chain the renderer runs, with every handle turned into a
+/// One pass of the rendering chain the renderer runs, with every handle turned into a
 /// key.
 ///
 /// Both maps are `BTreeMap`s, never `HashMap`s. An empty `HashMap` points at a
@@ -353,7 +353,7 @@ pub struct RenderInstance {
 /// unmapped. Reading such a map after that faults, and a `BTreeMap` holds no
 /// such pointer.
 ///
-/// The renderer uses equality as its rebuild test: it rebuilds a chain when a
+/// The renderer uses equality as its rebuild test: it rebuilds a rendering chain when a
 /// pass no longer equals the pass its GPU objects were built from. A field
 /// added here is therefore compared too, without anything else having to know
 /// about it.
@@ -398,22 +398,22 @@ impl ResolvedPass {
 }
 
 // =============================================================================
-// ChainSource
+// RenderingChainSource
 // =============================================================================
 
-/// What the frame's pass chain was built from. When any of these values
-/// changes, the chain is built again.
+/// What the frame's rendering chain was built from. When any of these values
+/// changes, the rendering chain is built again.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChainSource {
-    /// The asset manager's revision when the chain was built.
+pub struct RenderingChainSource {
+    /// The asset manager's revision when the rendering chain was built.
     pub revision: u64,
-    /// Key of the pipeline asset the chain came from, when one is selected.
+    /// Key of the pipeline asset the rendering chain came from, when one is selected.
     pub pipeline: Option<AssetKey>,
     /// The pipelines the frame's append passes were built from, in the order
     /// they run.
     ///
     /// An owner that sets, clears or reorders an append pipeline changes this
-    /// list, which is what makes the frame build the whole chain again.
+    /// list, which is what makes the frame build the whole rendering chain again.
     pub append_pipelines: Vec<AssetKey>,
 }
 
@@ -432,10 +432,10 @@ pub enum PassSurfaces {
     EditorViews,
 }
 
-/// One owner's pass, appended after a surface's chain.
+/// One owner's pass, appended after a surface's rendering chain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppendPass {
-    /// The pass to run, built the way a chain pass is.
+    /// The pass to run, built the way a rendering chain pass is.
     pub pass: ResolvedPass,
     /// The surfaces it runs on.
     pub surfaces: PassSurfaces,
@@ -445,7 +445,7 @@ pub struct AppendPass {
 // RenderFrame
 // =============================================================================
 
-/// One frame's renderer input: the instances, the pass chain, the surface
+/// One frame's renderer input: the instances, the rendering chain, the surface
 /// cameras and the clock, taken from the world and handed to the renderer.
 ///
 /// Everything in it is an owned plain value, so a frame outlives the artifact
@@ -463,31 +463,31 @@ pub struct AppendPass {
 pub struct RenderFrame {
     /// Every drawable collected from the world this update, in traversal order.
     pub instances: Vec<RenderInstance>,
-    /// The chain to run this frame, built from the pipeline the game selected.
-    /// An empty chain asks for a cleared frame and nothing else, which is what
+    /// The rendering chain to run this frame, built from the pipeline the game selected.
+    /// An empty rendering chain asks for a cleared frame and nothing else, which is what
     /// a pipeline with every pass disabled means.
     pub passes: Vec<ResolvedPass>,
-    /// The passes owners appended after the chain, in the order they run.
+    /// The passes owners appended after the rendering chain, in the order they run.
     ///
     /// Each one says which surfaces it runs on, so an editor's own pass can
     /// stay off a game's window. They run after [`Self::passes`] and before the
     /// renderer's own overlay, so an appended pass draws over the picture the
-    /// chain produced.
+    /// rendering chain produced.
     pub append_passes: Vec<AppendPass>,
     /// What the current `passes` were built from.
     ///
     /// Building that list copies every pass's strings and maps, so it happens
-    /// again only when this value changes. `chain_generation` is the renderer's
-    /// cheap test that the chain its pipelines were built from is still this
-    /// chain.
-    pub chain_source: Option<ChainSource>,
+    /// again only when this value changes. `rendering_chain_generation` is the renderer's
+    /// cheap test that the rendering chain its pipelines were built from is still this
+    /// rendering chain.
+    pub rendering_chain_source: Option<RenderingChainSource>,
     /// Increased by one each time `passes` is built again.
-    pub chain_generation: u64,
+    pub rendering_chain_generation: u64,
     /// Seconds since the frame loop started.
     ///
     /// It travels in the engine's parameters, so a shader can animate without
     /// the game passing a value through a pass parameter. A pass parameter
-    /// cannot do that: it is uploaded once, when the chain is built, not once
+    /// cannot do that: it is uploaded once, when the rendering chain is built, not once
     /// per frame.
     pub seconds: f32,
     /// This frame's own duration: the amount `seconds` grows by.
@@ -559,15 +559,15 @@ pub struct RenderFrame {
     /// The knobs the ray-traced lighting passes read this frame, filled from
     /// the world's [`crate::RayTracingSettings`] or the default.
     pub ray_tracing_settings: crate::RayTracingSettings,
-    /// The sky the scene draws, when the scene stands in one the chain can
+    /// The sky the scene draws, when the scene stands in one the rendering chain can
     /// draw: the material it stands in, with the panorama and the appearance
     /// that material gives.
     ///
-    /// A renderer binds that material for the chain's sky pass and keeps the
+    /// A renderer binds that material for the rendering chain's sky pass and keeps the
     /// panorama where its own shaders can sample it by direction, which is how a
     /// reflected ray that leaves the scene sees the sky instead of a flat
     /// colour. `None` means the frame draws no sky - no scene declared one, or
-    /// the one it declared cannot be drawn through this chain - and then the
+    /// the one it declared cannot be drawn through this rendering chain - and then the
     /// sky pass plans nothing and the shaders keep the flat ambient term.
     pub sky: Option<SkyView>,
     /// The post-processing materials the scene supplies, each matched to a pass
@@ -575,7 +575,7 @@ pub struct RenderFrame {
     ///
     /// A renderer that runs a fullscreen pass whose shader is one of these draws
     /// the pass with the material's values. A pass with no material here draws
-    /// with its own, and an empty list leaves every pass as the chain declares
+    /// with its own, and an empty list leaves every pass as the rendering chain declares
     /// it.
     pub post_processing: Vec<PostProcessMaterial>,
     /// The fog the scene draws, with its colour already chosen. A density of
@@ -596,8 +596,8 @@ impl Default for RenderFrame {
             instances: Vec::new(),
             passes: Vec::new(),
             append_passes: Vec::new(),
-            chain_source: None,
-            chain_generation: 0,
+            rendering_chain_source: None,
+            rendering_chain_generation: 0,
             seconds: 0.0,
             delta_seconds: 0.0,
             surface_views: BTreeMap::new(),

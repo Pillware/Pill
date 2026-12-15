@@ -58,7 +58,7 @@ pub use game::{CameraMovementComponent, CurlNoiseComponent, DemoState, PILL_COUN
 /// builds the scene.
 #[pill_project]
 pub fn init(engine: &mut Engine) -> u32 {
-    // Registers the renderer's data and installs its PBR chain, which is where
+    // Registers the renderer's data and installs its PBR rendering chain, which is where
     // the pill material's shader comes from.
     pill_rendering::register(engine);
     game::register(engine.world_mut());
@@ -99,7 +99,7 @@ pub fn init(engine: &mut Engine) -> u32 {
 /// Loads the pill mesh, the map the material binds and the material itself.
 ///
 /// The order matters. The material names its map by guid, so the map loads
-/// first; its shader comes from the PBR chain `pill_rendering::register`
+/// first; its shader comes from the PBR rendering chain `pill_rendering::register`
 /// installed before this runs. Every import can run again without harm, so a
 /// reload gets the assets that are already loaded.
 ///

@@ -3426,13 +3426,13 @@ fn a_failed_mirrored_call_reports_its_message() {
 }
 
 /// The resource's mirrored `clear` runs against the world's own manager,
-/// clearing the chain the game selected.
+/// clearing the rendering chain the game selected.
 #[test]
 fn the_render_pipeline_clears_through_its_mirrored_method() {
     let mut engine = Engine::new();
     pill_rendering::register(&mut engine);
     let shared_name = "pill_rendering::RenderingManager";
-    // The renderer installs its default chain, and a game sets the one it
+    // The renderer installs its default rendering chain, and a game sets the one it
     // wants; this test stands in for that with a handle the manager holds.
     let selected_pipeline = Handle::from_raw(2, 0);
     engine

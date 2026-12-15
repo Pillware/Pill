@@ -58,7 +58,7 @@ pub struct SnapshotCamera {
 /// What one snapshot draws.
 #[derive(Clone, Debug)]
 pub enum SnapshotContent {
-    /// Instances drawn through the renderer's own chain of passes, the way it
+    /// Instances drawn through the renderer's own rendering chain of passes, the way it
     /// draws a frame.
     Scene {
         /// The instances to draw. An instance-id answer is one more than a

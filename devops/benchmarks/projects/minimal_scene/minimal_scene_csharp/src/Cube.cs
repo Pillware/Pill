@@ -9,7 +9,7 @@
 // `[Startup]` runs once for the life of the host, where a Rust project's
 // `init` runs again on every hot reload; nothing here needs the "already
 // built" guards the Rust twin keeps. The material file is imported after the
-// renderer's data crate has installed the PBR chain it names by guid - that
+// renderer's data crate has installed the PBR rendering chain it names by guid - that
 // happens when the host loads the module, before any project code runs.
 //
 // No light entity: the shipped passes carry their own rig baked into their

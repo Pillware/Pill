@@ -36,6 +36,7 @@ use pill_renderer_api::frame::MaterialParameter;
 use crate::{
     assets::{ShaderParameterSlot, ShaderParameterType, ShaderTextureSlot},
     error::{try_run_gpu_work_capturing_errors, ErrorContext, RendererError, Result},
+    gpu::uniform_buffer::uniform_buffer,
     resources::{check_slot_shape, RendererResourceStorage, RendererShader, RendererTextureHandle},
 };
 
@@ -174,12 +175,11 @@ pub(crate) fn shader_bind_groups<'views>(
         // The buffer is not kept anywhere else. A bind group keeps the
         // resources it references alive, so the buffer lives as long as the
         // group that reads it.
-        let parameters_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(&format!("{slot_owner_label}_parameters_buffer")),
-            size: uniform_size(&shader.parameter_slots) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let parameters_uniform_buffer = uniform_buffer(
+            device,
+            &format!("{slot_owner_label}_parameters_buffer"),
+            uniform_size(&shader.parameter_slots) as u64,
+        );
         write_parameters(
             queue,
             &parameters_uniform_buffer,

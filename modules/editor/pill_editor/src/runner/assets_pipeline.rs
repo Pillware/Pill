@@ -455,7 +455,7 @@ impl EditorWindow {
     /// `shader`. A name ending in `.*` stands for a group whose size only the
     /// document knows, and this function expands the two groups the renderer
     /// declares: `textures.*` comes from the shader the material uses, and
-    /// `passes.*` from the chain's own pass list.
+    /// `passes.*` from the rendering chain's own pass list.
     ///
     /// Returns an empty list when the asset has no settings document, or when
     /// no import registry holds a registered type.
@@ -532,7 +532,7 @@ impl EditorWindow {
     /// listing's path when the listing holds the file, otherwise the name the
     /// store loaded it under, or `None` when neither knows the guid.
     ///
-    /// A chain's built-in passes are built in code, so no file walk sees them;
+    /// A rendering chain's built-in passes are built in code, so no file walk sees them;
     /// their guid is the only thing a reference row can match.
     pub(super) fn asset_label(&mut self, guid: &Option<String>) -> Option<String> {
         let guid = guid.as_deref()?;
@@ -774,7 +774,7 @@ impl EditorWindow {
 ///
 /// A texture preview reads its file directly, so nothing has to be loaded for
 /// it. A material and a mesh are drawn from the store through the renderer's
-/// own chain, so the asset has to be there first. The tree lists files, and for
+/// own rendering chain, so the asset has to be there first. The tree lists files, and for
 /// most of them a tile is the first thing to open the asset.
 ///
 /// `asset_file` is the path the store names the asset under, not the absolute

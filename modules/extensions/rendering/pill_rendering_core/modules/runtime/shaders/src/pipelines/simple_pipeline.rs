@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Install the smallest chain that draws something. It is one geometry pass
+//! - Install the smallest rendering chain that draws something. It is one geometry pass
 //!   that draws through the renderer's own lit shader into the surface, and the
 //!   function hands back the pipeline asset ([`install`]).
 //!
@@ -10,12 +10,12 @@
 //!
 //! The pass names a shader, so it draws every instance whose material uses that
 //! shader. It writes only the surface, so it also draws the instances no pass
-//! in the chain claimed, each through its own material. The shader it installs
+//! in the rendering chain claimed, each through its own material. The shader it installs
 //! is the same lit one the renderer falls back to, with the same declared slots.
 //! A material written for the fallback therefore works here without being
 //! rebuilt.
 //!
-//! The renderer's built-in chain is a geometry pass that names no shader and
+//! The renderer's built-in rendering chain is a geometry pass that names no shader and
 //! draws every instance through its own material. Install this pipeline when a
 //! project wants that frame stored as an asset it can swap out.
 //!

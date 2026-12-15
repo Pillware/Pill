@@ -176,7 +176,7 @@ RENDERER_TARGET_TAG = "renderer_target"
 # The manifest key, under `[package.metadata.pill]`, through which a renderer
 # names the crate that holds the shader sources it draws with. That crate's
 # `res` is packed beside the linked modules', so a shipped build can import the
-# built-in shaders the renderer's chain names; the crate itself is linked as a
+# built-in shaders the renderer's rendering chain names; the crate itself is linked as a
 # dependency, not as a module.
 SHADER_CRATE_TAG = "shader_crate"
 # The requested feature that makes a shipping build windowed.
@@ -2592,7 +2592,7 @@ def main() -> int:
         root, modules + ([linked_renderer] if linked_renderer else [])
     )
     # The shader sources the linked renderer draws with live in a crate of their
-    # own, which rides the same pack: the renderer's chain names those shaders
+    # own, which rides the same pack: the renderer's rendering chain names those shaders
     # by path, and a shipped build has no module directory to read them from.
     shader_roots = renderer_shader_asset_roots(
         root, [linked_renderer] if linked_renderer else []

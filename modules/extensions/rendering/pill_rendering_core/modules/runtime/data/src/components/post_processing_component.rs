@@ -1,4 +1,4 @@
-//! The post-processing look a scene draws with, as the profile its chain
+//! The post-processing look a scene draws with, as the profile its rendering chain
 //! passes take their materials from.
 //!
 //! # Responsibilities
@@ -8,16 +8,16 @@
 //! # Design
 //!
 //! The component is the scene's half of post-processing, the way
-//! `SkyComponent` is the scene's half of the sky and the chain is the
-//! renderer's. The chain declares the passes and the shaders they run; the
+//! `SkyComponent` is the scene's half of the sky and the rendering chain is the
+//! renderer's. The rendering chain declares the passes and the shaders they run; the
 //! profile the component names supplies the materials, and the frame matches a
 //! material to the running pass whose shader equals the material's own.
 //!
 //! The component changes values, never structure. It cannot add or remove a
 //! pass, and its profile has no switch per entry: turning an effect off is a
-//! value (a bloom strength of zero), because the chain is what decides which
+//! value (a bloom strength of zero), because the rendering chain is what decides which
 //! passes run. A scene with no component draws every pass with the values the
-//! chain gives it.
+//! rendering chain gives it.
 
 // External crates
 use pill_engine::{component, Handle, World};
@@ -29,7 +29,7 @@ use crate::PostProcessProfile;
 // PostProcessingComponent
 // =============================================================================
 
-/// The post-processing profile a scene's chain passes take their values from.
+/// The post-processing profile a scene's rendering chain passes take their values from.
 ///
 /// A scene that carries more than one draws the profile on the lowest entity
 /// id. A scene that carries none draws every pass with its own values.

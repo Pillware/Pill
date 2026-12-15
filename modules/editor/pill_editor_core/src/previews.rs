@@ -61,7 +61,7 @@ pub fn render_previews(preferences_document: &Map<String, Value>) -> bool {
 /// material is named by the guid the listing holds for it, and a mesh by its
 /// file's path below the root it comes from - the name the store holds it under
 /// - because both are drawn from the store, through the material's own shader
-///   and the chain's geometry pass.
+///   and the rendering chain's geometry pass.
 pub fn preview_asset(
     listing_row: &AssetListing,
     asset_root: &Path,

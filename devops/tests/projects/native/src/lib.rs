@@ -78,10 +78,10 @@ const PASS_PATH: &str = "dwdw.render_pass";
 
 /// The frame this project runs, authored as a file: it names [`PASS_PATH`] by
 /// guid in the order the pass runs.
-const CHAIN_PATH: &str = "pipelines/main.pipeline";
+const RENDERING_CHAIN_PATH: &str = "pipelines/main.pipeline";
 
 /// The append-pass fixture's pass: a fullscreen pass that samples the surface's
-/// depth after the chain has drawn.
+/// depth after the rendering chain has drawn.
 const APPEND_PASS_PATH: &str = "append_depth_probe.render_pass";
 
 /// The one-pass pipeline the manager appends, naming [`APPEND_PASS_PATH`].
@@ -196,7 +196,7 @@ pub fn register(engine: &mut Engine) -> u32 {
     0
 }
 
-/// Seeds the render chain, the project's shader and the scene.
+/// Seeds the rendering chain, the project's shader and the scene.
 ///
 /// This is the one-time half: the host runs it on the artifact's first load,
 /// after [`register`], and a reload never reaches it. Everything below may
@@ -209,7 +209,7 @@ pub fn register(engine: &mut Engine) -> u32 {
 ///
 /// # Errors
 ///
-/// Returns 1 when the render chain or the project's shader will not load, or
+/// Returns 1 when the rendering chain or the project's shader will not load, or
 /// when an entity cannot be created. The host reads any non-zero status as a
 /// failed generation and rolls back to the previous library.
 #[pill_project(register = register)]
@@ -220,19 +220,19 @@ pub fn init(engine: &mut Engine) -> u32 {
     pill_core::info!(target: "project", "[project] init ran");
     // The frame this project runs is authored as files in `res`, not composed
     // here: `pipelines/main.pipeline` names `dwdw.render_pass` in the order it
-    // runs, and the manager hands that chain to the renderer.
-    let chain = {
+    // runs, and the manager hands that rendering chain to the renderer.
+    let rendering_chain = {
         let assets = engine
             .world_mut()
             .get_resource_mut::<AssetManager>()
             .expect("Engine always owns an AssetManager");
-        match load_chain(assets) {
-            Ok(chain) => chain,
+        match load_rendering_chain(assets) {
+            Ok(rendering_chain) => rendering_chain,
             Err(message) => {
                 pill_engine::tracing::error!(
                     target: "project",
                     error = message.as_str(),
-                    "[project] render chain failed to load"
+                    "[project] rendering chain failed to load"
                 );
                 return 1;
             }
@@ -242,10 +242,10 @@ pub fn init(engine: &mut Engine) -> u32 {
         .world_mut()
         .get_resource_mut::<RenderingManager>()
         .expect("the renderer data crate registers its manager")
-        .set_pipeline(chain);
+        .set_pipeline(rendering_chain);
     // The append-pass fixture, for the surfaces an editor's scene views draw:
-    // the pass runs after the chain has finished, which is what lets it read the
-    // depth the chain wrote. A run that loads no renderer cannot cook its
+    // the pass runs after the rendering chain has finished, which is what lets it read the
+    // depth the rendering chain wrote. A run that loads no renderer cannot cook its
     // fragment - the vertex stage it pairs with is a renderer module file - so
     // the fixture is skipped there rather than failing the project, the same way
     // the probe shader below is.
@@ -595,24 +595,24 @@ fn import_probe_shader(world: &mut World) -> Result<(), String> {
         .map_err(|error| format!("`{PROBE_SHADER_PATH}` did not load: {error}"))
 }
 
-/// Import the frame this project runs: its pass first, then the chain that
+/// Import the frame this project runs: its pass first, then the rendering chain that
 /// names it.
 ///
-/// A chain's file names its passes by guid, so the pass has to be in the store
-/// before the chain resolves it. Importing a file that is already loaded hands
+/// A rendering chain's file names its passes by guid, so the pass has to be in the store
+/// before the rendering chain resolves it. Importing a file that is already loaded hands
 /// back the same asset, which is what keeps a hot reload's second `init` from
 /// failing on a name that is taken.
 ///
 /// # Errors
 ///
-/// A message naming the file when the pass or the chain will not load.
-fn load_chain(assets: &mut AssetManager) -> Result<Handle<RenderingPipeline>, String> {
+/// A message naming the file when the pass or the rendering chain will not load.
+fn load_rendering_chain(assets: &mut AssetManager) -> Result<Handle<RenderingPipeline>, String> {
     assets
         .import_standalone_asset::<RenderPass>(Path::new(PASS_PATH))
         .map_err(|error| format!("`{PASS_PATH}` did not load: {error}"))?;
     assets
-        .import_standalone_asset::<RenderingPipeline>(Path::new(CHAIN_PATH))
-        .map_err(|error| format!("`{CHAIN_PATH}` did not load: {error}"))
+        .import_standalone_asset::<RenderingPipeline>(Path::new(RENDERING_CHAIN_PATH))
+        .map_err(|error| format!("`{RENDERING_CHAIN_PATH}` did not load: {error}"))
         .map(|loaded| loaded.handle)
 }
 
@@ -790,16 +790,16 @@ fn trail_witness_system(mut query: Query<&MarkerTrail>) {
 mod tests {
     use super::*;
 
-    /// A fresh world runs the chain the project's own files declare: `init`
+    /// A fresh world runs the rendering chain the project's own files declare: `init`
     /// imports `pipelines/main.pipeline`, hands it to the renderer's manager
-    /// instead of the installed default chain, and the chain holds the
+    /// instead of the installed default rendering chain, and the rendering chain holds the
     /// project's `dwdw.render_pass`.
     ///
     /// The test drives the two entry points in the order the host does -
     /// `register` first, then `init` - because `init` no longer registers the
     /// renderer itself.
     #[test]
-    fn init_hands_the_manager_the_chain_from_the_project_files() {
+    fn init_hands_the_manager_the_rendering_chain_from_the_project_files() {
         // A host mounts this project's `res` and registers the modules the
         // project lists before its entry points; the test mounts the directory
         // and registers what the scene needs itself.
@@ -848,14 +848,14 @@ mod tests {
             );
         }
 
-        // The chain loads straight from the project's files, so a broken file
+        // The rendering chain loads straight from the project's files, so a broken file
         // fails here with its own message rather than as a status code.
         let imported = {
             let assets = engine
                 .world_mut()
                 .get_resource_mut::<AssetManager>()
                 .expect("the engine owns an asset manager");
-            load_chain(assets).expect("the project's chain loads")
+            load_rendering_chain(assets).expect("the project's rendering chain loads")
         };
 
         assert_eq!(register(&mut engine), 0);
@@ -865,22 +865,25 @@ mod tests {
             .world()
             .get_resource::<RenderingManager>()
             .expect("the renderer data registers its manager");
-        let pipeline = manager.pipeline().expect("init set the chain");
+        let pipeline = manager.pipeline().expect("init set the rendering chain");
         let assets = engine
             .world()
             .get_resource::<AssetManager>()
             .expect("the engine owns an asset manager");
-        let chain = assets
-            .handle_by_name::<RenderingPipeline>(CHAIN_PATH)
-            .expect("the chain is imported under its path");
+        let rendering_chain = assets
+            .handle_by_name::<RenderingPipeline>(RENDERING_CHAIN_PATH)
+            .expect("the rendering chain is imported under its path");
         let pass = assets
             .handle_by_name::<RenderPass>(PASS_PATH)
             .expect("the pass is imported under its path");
 
         assert_eq!(pipeline, imported);
-        assert_eq!(imported, chain);
+        assert_eq!(imported, rendering_chain);
         assert_eq!(
-            assets.get(chain).expect("the chain is loaded").passes,
+            assets
+                .get(rendering_chain)
+                .expect("the rendering chain is loaded")
+                .passes,
             vec![pill_rendering::PipelinePass::new(pass)]
         );
     }

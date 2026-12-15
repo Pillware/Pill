@@ -15,7 +15,7 @@
 //!   snapshot's answers rather than by knowing a renderer type.
 //! - `reference_list_rows`, `reference_list_entry_row` and `list_drag_update`:
 //!   a reference family as a list a person reorders by dragging its rows, such
-//!   as a chain's pass list.
+//!   as a rendering chain's pass list.
 //! - `settings_commit`: the recorded command a committed settings value
 //!   queues.
 //! - The colour parameter shape (`parameters.<slot>.Color`, an array of
@@ -88,7 +88,7 @@ pub struct SettingsWalk<'a> {
 /// the index it held when the drag began.
 #[derive(Clone, Debug)]
 pub struct ListEntryDrag {
-    /// The settings key of the list it belongs to - `passes` for a chain's pass
+    /// The settings key of the list it belongs to - `passes` for a rendering chain's pass
     /// list.
     pub family: String,
     /// The entry's index in that list when the drag began.
@@ -205,7 +205,7 @@ pub fn asset_settings_rows(
 /// `passes[1]`, ... - as one editable list: a draggable row per entry, and the
 /// picker that appends the next one.
 ///
-/// A chain's `passes` list is the only family with bracketed entries; a
+/// A rendering chain's `passes` list is the only family with bracketed entries; a
 /// texture family expands to dotted keys such as `textures.base_color` and
 /// draws as plain rows. A drag reorders the list, and a drag or a remove
 /// rewrites the whole array in one recorded step, so undo takes back that one

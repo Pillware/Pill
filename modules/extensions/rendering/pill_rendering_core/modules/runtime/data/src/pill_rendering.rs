@@ -97,7 +97,7 @@ pub const MODULE_NAME: &str = "pill_rendering";
 /// kept tables calling into an image that is no longer mapped.
 ///
 /// It registers no system and installs no pipeline. Filling the frame, drawing
-/// it and shipping a default chain belong to a renderer (`pill_renderer`).
+/// it and shipping a default rendering chain belong to a renderer (`pill_renderer`).
 ///
 /// The components go in through [`register_components`]. The seven asset types
 /// declare themselves, so their tables point at code in the mapped image
@@ -119,7 +119,7 @@ pub fn register(engine: &mut Engine) -> u32 {
     // is the Rust type the field holds, so a type rename updates it
     // automatically. A `.*` key covers a whole family: `textures.*` is every
     // texture slot the material's shader declares, and `passes.*` is every
-    // entry of a chain's pass list.
+    // entry of a rendering chain's pass list.
     if let Some(import_registry) = engine
         .world_mut()
         .get_resource_mut::<pill_engine::ImportRegistry>()
@@ -167,7 +167,7 @@ pub fn register(engine: &mut Engine) -> u32 {
         engine.world_mut().insert_resource(RenderingManager::new());
     }
 
-    // Step 4: Declare this crate's own assets - the default material the chain
+    // Step 4: Declare this crate's own assets - the default material the rendering chain
     // draws with and the two default textures - from the crate's directory. The
     // store then answers `materials/pill.pbr.material` by name and the editor
     // lists the folder read-only. A file that went missing stops the engine

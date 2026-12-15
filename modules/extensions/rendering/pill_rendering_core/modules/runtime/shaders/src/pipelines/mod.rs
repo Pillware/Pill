@@ -33,7 +33,7 @@ pub mod pbr_pipeline;
 /// The post-processing passes the PBR frame composes.
 #[cfg(feature = "wgsl")]
 pub mod post_processing;
-/// The simple lit chain a project can opt into.
+/// The simple lit rendering chain a project can opt into.
 #[cfg(feature = "wgsl")]
 pub mod simple_pipeline;
 /// The sky pass drawn where the lit pass wrote nothing.
@@ -150,7 +150,7 @@ mod tests {
             .world_mut()
             .get_resource_mut::<AssetManager>()
             .expect("the engine inserts the store");
-        pbr_pipeline::install(assets).expect("the PBR chain installs");
+        pbr_pipeline::install(assets).expect("the PBR rendering chain installs");
         simple_pipeline::install(assets).expect("a free name");
         sky::create_default_assets(assets).expect("a free name");
         post_processing::install(assets).expect("a free name");

@@ -86,7 +86,7 @@ public static class CubeStartup
             .ColorParameter("pbr_emissive", Vector3.Zero)
             .ScalarParameter("pbr_metallic", 0.0f)
             .ScalarParameter("pbr_roughness", 0.35f);
-        // The chain is installed by the renderer's data crate; naming its
+        // The rendering chain is installed by the renderer's data crate; naming its
         // shader explicitly keeps the material off the built-in fallback.
         if (assets.FindByGuid<Shader>(CubeAssets.PbrShaderGuid) is Handle<Shader> shader)
             builder = builder.Shader(shader);

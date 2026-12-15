@@ -106,9 +106,9 @@ pub use debug_draw::{
 pub use display_output::{DisplayOutput, DisplayOutputSlot, FrameHandover, StripHandover};
 pub use error::RendererError;
 pub use frame::{
-    AppendPass, AssetKey, ChainSource, CullMode, FogView, MaterialParameter, PassKind,
-    PassSettings, PassSurfaces, PassTarget, RenderFrame, RenderInstance, ResolvedPass, SkyView,
-    DEFAULT_BACKGROUND, DEPTH_INPUT,
+    AppendPass, AssetKey, CullMode, FogView, MaterialParameter, PassKind, PassSettings,
+    PassSurfaces, PassTarget, RenderFrame, RenderInstance, RenderingChainSource, ResolvedPass,
+    SkyView, DEFAULT_BACKGROUND, DEPTH_INPUT,
 };
 pub use gizmos::{
     GizmoContext, GizmoDeclaration, GizmoDraw, GizmoDrawEntry, GizmoDrawing, GizmoEntry,

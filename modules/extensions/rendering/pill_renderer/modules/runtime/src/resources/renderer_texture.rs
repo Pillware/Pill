@@ -29,10 +29,15 @@
 //! Colour levels are filtered in linear light, because averaging the stored
 //! sRGB values darkens every level below the first.
 
+// External crates
+use pill_rendering::color_space::{linear_to_srgb, srgb_to_linear};
+
 // Current crate
 use crate::{
     assets::TextureType,
     error::{try_run_gpu_work_capturing_errors, Result},
+    gpu::sampler::clamp_sampler,
+    gpu::texture::{create_texture_with_view, write_texture_level},
 };
 
 // =============================================================================
@@ -170,45 +175,28 @@ impl RendererTexture {
         .map_err(|detail| texture_failure(texture_name, "creation", detail))?;
 
         try_run_gpu_work_capturing_errors(device, || {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
+            write_texture_level(
+                queue,
+                &texture,
+                0,
+                (width, height),
+                layer_count,
+                bytes_per_texel,
                 texel_bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_texel * width),
-                    rows_per_image: Some(height),
-                },
-                size,
             )
         })
         .map_err(|detail| texture_failure(texture_name, "upload", detail))?;
 
         for (level_index, level) in mip_levels.iter().enumerate() {
-            let level_size = wgpu::Extent3d {
-                width: level.width,
-                height: level.height,
-                depth_or_array_layers: layer_count,
-            };
             try_run_gpu_work_capturing_errors(device, || {
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level: level_index as u32 + 1,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
+                write_texture_level(
+                    queue,
+                    &texture,
+                    level_index as u32 + 1,
+                    (level.width, level.height),
+                    layer_count,
+                    bytes_per_texel,
                     &level.texels,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(bytes_per_texel * level.width),
-                        rows_per_image: Some(level.height),
-                    },
-                    level_size,
                 )
             })
             .map_err(|detail| texture_failure(texture_name, "upload", detail))?;
@@ -270,7 +258,7 @@ impl RendererTexture {
 
     /// An offscreen colour target: written by one pass, read by the next.
     ///
-    /// The caller picks the format because the chain has to carry the range
+    /// The caller picks the format because the rendering chain has to carry the range
     /// the scene produced until its tonemapping step. A format that cannot
     /// hold that range clips the picture on the way through.
     ///
@@ -285,50 +273,26 @@ impl RendererTexture {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> Result<Self> {
-        // Step 1: Describe the target. It is one layer, in the caller's
-        // format.
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-
-        // Step 2: Create the texture.
-        let texture = try_run_gpu_work_capturing_errors(device, || {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(target_label),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+        // Step 1: Create the target and the view the passes bind. It is one
+        // layer, in the caller's format.
+        let (texture, texture_view) = try_run_gpu_work_capturing_errors(device, || {
+            create_texture_with_view(
+                device,
+                target_label,
+                (width, height),
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            )
         })
         .map_err(|detail| crate::error::RendererError::Other {
             detail: format!("offscreen target `{target_label}` texture: {detail}"),
         })?;
 
-        // Step 3: Create the view the passes bind.
-        let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // Step 4: Create the sampler. A post pass samples the frame it is
+        // Step 2: Create the sampler. A post pass samples the frame it is
         // handed at whatever uv its own shader asks for, and wrapping there
         // would fold the opposite edge of the picture back into it.
         let sampler = try_run_gpu_work_capturing_errors(device, || {
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some(target_label),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-                ..Default::default()
-            })
+            clamp_sampler(device, target_label, wgpu::FilterMode::Linear)
         })
         .map_err(|detail| crate::error::RendererError::Other {
             detail: format!("offscreen target `{target_label}` sampler: {detail}"),
@@ -342,11 +306,11 @@ impl RendererTexture {
         })
     }
 
-    /// Creates the surface-sized depth buffer, with a sampler for reading it.
+    /// Creates the depth buffer for a surface of `size` texels, with a sampler
+    /// for reading it.
     ///
-    /// Taking the surface configuration rather than a size keeps the buffer
-    /// and the swapchain in step. The renderer rebuilds the depth texture on
-    /// every resize by passing the new configuration through here.
+    /// The renderer rebuilds the depth texture on every resize by passing the
+    /// new surface size through here.
     ///
     /// # Errors
     ///
@@ -354,57 +318,31 @@ impl RendererTexture {
     /// the driver refuses the texture or its sampler.
     pub fn new_depth_texture(
         device: &wgpu::Device,
-        surface_configuration: &wgpu::SurfaceConfiguration,
+        size: (u32, u32),
         depth_texture_label: &str,
     ) -> Result<Self> {
-        // Step 1: Match the surface's size, so the buffer follows the
-        // swapchain through every resize.
-        let size = wgpu::Extent3d {
-            width: surface_configuration.width,
-            height: surface_configuration.height,
-            depth_or_array_layers: 1,
-        };
-
-        // Step 2: Create the texture at the depth format.
-        let texture = try_run_gpu_work_capturing_errors(device, || {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(depth_texture_label),
+        // Step 1: Create the texture at the depth format and the view a pass
+        // binds.
+        let (texture, texture_view) = try_run_gpu_work_capturing_errors(device, || {
+            create_texture_with_view(
+                device,
+                depth_texture_label,
                 size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: Self::DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
+                Self::DEPTH_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            )
         })
         .map_err(|detail| crate::error::RendererError::Other {
             detail: format!("depth texture `{depth_texture_label}`: {detail}"),
         })?;
 
-        // Step 3: Create the view a pass binds.
-        let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // Step 4: Create a sampler that reads depth values. It is a read
+        // Step 2: Create a sampler that reads depth values. It is a read
         // sampler, not a comparison one: the depth slot's layout declares a
         // non-filtering sampler, so a comparison sampler could not bind. A
         // lookup reads the depth of the texel under the uv instead of blending
         // across a depth edge.
         let sampler = try_run_gpu_work_capturing_errors(device, || {
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("depth_read_sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Nearest,
-                min_filter: wgpu::FilterMode::Nearest,
-                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-                lod_min_clamp: 0.0,
-                lod_max_clamp: 100.0,
-                ..Default::default()
-            })
+            clamp_sampler(device, "depth_read_sampler", wgpu::FilterMode::Nearest)
         })
         .map_err(|detail| crate::error::RendererError::Other {
             detail: format!("depth texture `{depth_texture_label}` sampler: {detail}"),
@@ -517,27 +455,9 @@ fn build_mip_levels(
     levels
 }
 
-/// Decodes one stored sRGB channel to linear light.
-fn srgb_to_linear(encoded: f32) -> f32 {
-    if encoded <= 0.04045 {
-        encoded / 12.92
-    } else {
-        ((encoded + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// Encodes one linear-light channel as sRGB.
-fn linear_to_srgb(linear: f32) -> f32 {
-    if linear <= 0.003_130_8 {
-        linear * 12.92
-    } else {
-        1.055 * linear.powf(1.0 / 2.4) - 0.055
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{build_mip_levels, linear_to_srgb, srgb_to_linear};
+    use super::build_mip_levels;
     use crate::assets::TextureType;
 
     #[test]
@@ -585,14 +505,5 @@ mod tests {
     fn a_single_texel_texture_has_no_levels_below_it() {
         let texels = vec![10_u8, 20, 30, 255];
         assert!(build_mip_levels(&texels, 1, 1, TextureType::Color).is_empty());
-    }
-
-    #[test]
-    fn the_srgb_transfer_round_trips() {
-        for encoded_step in 0..=20 {
-            let encoded = encoded_step as f32 / 20.0;
-            let round_trip = linear_to_srgb(srgb_to_linear(encoded));
-            assert!((round_trip - encoded).abs() < 1e-5, "step {encoded_step}");
-        }
     }
 }

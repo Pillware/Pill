@@ -17,7 +17,7 @@
 //! [`Equirect`](pill_rendering::TextureType::Equirect) or a
 //! [`Cubemap`](pill_rendering::TextureType::Cubemap) texture. The pass is an
 //! ordinary [`RenderPass`] of kind [`PassKind::Sky`] that names the shader the
-//! chain accepts; the scene's material reaches it through the frame, and a pass
+//! rendering chain accepts; the scene's material reaches it through the frame, and a pass
 //! that resolves no panorama draws nothing.
 //! It draws one fullscreen triangle at the far plane and tests it against the
 //! depth the geometry pass wrote, so the sky shows only where no mesh drew.
@@ -246,7 +246,7 @@ pub fn default_sky_material_parameters() -> BTreeMap<String, MaterialParameter> 
 /// pass reads the depth those passes wrote, so `target` has to be the target
 /// they wrote.
 ///
-/// The pass names no material: its shader names the kind of sky the chain
+/// The pass names no material: its shader names the kind of sky the rendering chain
 /// accepts, and the scene's material reaches it through the frame; a pass that
 /// resolves no panorama draws nothing and reports nothing.
 pub fn sky_pass(pass_name: impl Into<String>, target: PassTarget, pass_order: u8) -> RenderPass {

@@ -14,7 +14,7 @@
 //! hot reload benchmarks that run on it measure the engine rather than the
 //! scene. Neither the mesh nor the material is built in code. The material
 //! names the renderer's PBR shader by guid, so it can only be imported after
-//! `pill_rendering::register` has installed that chain.
+//! `pill_rendering::register` has installed that rendering chain.
 //!
 //! `init` runs again on every hot reload, against the live world. Both setup
 //! steps can run twice without adding a second copy: the asset store hands
@@ -54,7 +54,7 @@ const CAMERA_TRANSLATION: [f32; 3] = [0.0, 0.0, 5.0];
 #[pill_project]
 pub fn init(engine: &mut Engine) -> u32 {
     // Step 1: Register the renderer's data and point the asset store at this
-    // project's `res`. The material names the PBR shader by guid, so the chain
+    // project's `res`. The material names the PBR shader by guid, so the rendering chain
     // has to be installed before the material is imported.
     pill_rendering::register(engine);
     AssetLoader::set_root(res_directory());

@@ -3,10 +3,10 @@
 //! # Responsibilities
 //!
 //! - Hold the pipeline the renderer should run: the game's choice, or none,
-//!   which leaves the renderer on its built-in chain.
+//!   which leaves the renderer on its built-in rendering chain.
 //! - Hold the append pipelines owners add, each with the surfaces it runs on and
-//!   an order, so any owner can draw after a surface's chain without replacing
-//!   the chain.
+//!   an order, so any owner can draw after a surface's rendering chain without replacing
+//!   the rendering chain.
 //! - Cross the module boundary: a project DLL sets the pipelines, the host's
 //!   renderer executes them, and both sides have to agree on one resource.
 //!
@@ -40,7 +40,7 @@ use crate::RenderingPipeline;
 // AppendPipeline
 // =============================================================================
 
-/// One package's pipeline, appended after a surface's chain.
+/// One package's pipeline, appended after a surface's rendering chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppendPipeline {
     /// The package that appended it; the same package's next call replaces this
@@ -58,7 +58,7 @@ pub struct AppendPipeline {
 // RenderingManager
 // =============================================================================
 
-/// The renderer's pipeline selection: the chain a surface runs, the pipelines
+/// The renderer's pipeline selection: the rendering chain a surface runs, the pipelines
 /// owners append after it, and the colour a frame with no sky starts from.
 #[derive(Clone, Debug)]
 #[pill_mirror_resource(
@@ -85,7 +85,7 @@ impl Default for RenderingManager {
 #[pill_mirror_impl]
 impl RenderingManager {
     /// Creates a manager with no pipeline, which leaves the renderer on its
-    /// built-in chain, and the engine's default background.
+    /// built-in rendering chain, and the engine's default background.
     pub fn new() -> Self {
         Self::default()
     }
@@ -113,10 +113,10 @@ impl RenderingManager {
 
     /// Hands the renderer a pipeline to run.
     ///
-    /// This call is what makes the renderer build a new chain. On its next
+    /// This call is what makes the renderer build a new rendering chain. On its next
     /// frame the renderer resolves the passes, checks that every offscreen
     /// target a pass reads was declared by an earlier pass, and creates the GPU
-    /// pipelines it does not have yet. Until then it keeps drawing the chain it
+    /// pipelines it does not have yet. Until then it keeps drawing the rendering chain it
     /// already has.
     #[pill_mirror_method]
     pub fn set_pipeline(&mut self, pipeline: Handle<RenderingPipeline>) {
@@ -129,13 +129,13 @@ impl RenderingManager {
         self.pipeline
     }
 
-    /// Drops the pipeline, which puts the renderer back on its built-in chain.
+    /// Drops the pipeline, which puts the renderer back on its built-in rendering chain.
     #[pill_mirror_method]
     pub fn clear(&mut self) {
         self.pipeline = None;
     }
 
-    /// Appends `pipeline` after the chain of the surfaces `surfaces` names.
+    /// Appends `pipeline` after the rendering chain of the surfaces `surfaces` names.
     ///
     /// The entry belongs to `owner_package` - the package that asked for it -
     /// so a second call from the same package replaces the first instead of

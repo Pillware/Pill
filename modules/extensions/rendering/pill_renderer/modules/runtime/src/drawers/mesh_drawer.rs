@@ -9,6 +9,8 @@
 //!   and upload them once per frame ([`MeshDrawer::upload_instances`]).
 //! - Open a render pass and record the draws of the ranges it is given
 //!   ([`MeshDrawer::record_draw_commands`]).
+//! - Draw runs of individual instances straight from the bound instance
+//!   buffer ([`draw_mesh_runs`]).
 //!
 //! # Design
 //!
@@ -35,8 +37,8 @@ use crate::{
         CAMERA_PARAMETERS_BIND_GROUP_LAYOUT_INDEX, ENGINE_PARAMETERS_BIND_GROUP_LAYOUT_INDEX,
         MATERIAL_PARAMETERS_BIND_GROUP_LAYOUT_INDEX, MATERIAL_TEXTURES_BIND_GROUP_LAYOUT_INDEX,
     },
+    frame::render_queue::QueuedDraw,
     profiler::GpuProfiler,
-    render_queue::QueuedDraw,
     resources::{
         RendererCamera, RendererMaterialHandle, RendererMeshHandle, RendererResourceStorage,
         RendererShader, RendererShaderHandle,
@@ -362,7 +364,7 @@ impl MeshDrawer {
         // Rendering data
         camera: &RendererCamera,
         render_queue: &[QueuedDraw],
-        draw_ranges: &[crate::chain::DrawRange],
+        draw_ranges: &[crate::rendering_chain::DrawRange],
         viewport: RenderViewport,
         // Counts the pass's shader invocations and the samples it made visible,
         // when GPU profiling is on.
@@ -487,5 +489,49 @@ impl MeshDrawer {
         // End the pass here: the borrow of the encoder must finish before the
         // caller can finish the encoder.
         drop(render_pass);
+    }
+}
+
+/// Draws the meshes at `(mesh_handle, instance_index)` as instanced draws,
+/// merging each run that shares a mesh and continues through consecutive
+/// instance indices into one call.
+///
+/// The caller binds the instance buffer at slot 1; each instance index is the
+/// position of that instance in the bound buffer. A mesh the storage does not
+/// hold is skipped, and its positions are left out of every run.
+pub(crate) fn draw_mesh_runs(
+    pass: &mut wgpu::RenderPass,
+    renderer_resource_storage: &RendererResourceStorage,
+    draws: impl Iterator<Item = (RendererMeshHandle, u32)>,
+) {
+    let mut bound_mesh: Option<(RendererMeshHandle, u32)> = None;
+    let mut instance_run: Option<Range<u32>> = None;
+    for (mesh_handle, instance_index) in draws {
+        let run_continues = bound_mesh.is_some_and(|(bound, _)| bound == mesh_handle)
+            && instance_run
+                .as_ref()
+                .is_some_and(|run| run.end == instance_index);
+        if run_continues {
+            if let Some(run) = &mut instance_run {
+                run.end = instance_index + 1;
+            }
+            continue;
+        }
+        if let (Some((_, index_count)), Some(run)) = (bound_mesh, instance_run.take()) {
+            pass.draw_indexed(0..index_count, 0, run);
+        }
+        if bound_mesh.is_none_or(|(bound, _)| bound != mesh_handle) {
+            let Some(mesh) = renderer_resource_storage.meshes.get(mesh_handle) else {
+                bound_mesh = None;
+                continue;
+            };
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            bound_mesh = Some((mesh_handle, mesh.index_count));
+        }
+        instance_run = Some(instance_index..instance_index + 1);
+    }
+    if let (Some((_, index_count)), Some(run)) = (bound_mesh, instance_run) {
+        pass.draw_indexed(0..index_count, 0, run);
     }
 }

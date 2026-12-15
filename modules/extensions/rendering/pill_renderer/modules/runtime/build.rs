@@ -3,10 +3,12 @@
 //! # Responsibilities
 //!
 //! - Cook every HLSL source under `res/` to the SPIR-V the ray tracing passes
-//!   embed. The shaders the chain draws with are not here: they live in
+//!   embed. The shaders the rendering chain draws with are not here: they live in
 //!   `pill_rendering_shaders` and that crate's build script cooks them.
 //! - Tell cargo which directories, headers and sources to watch, so that a
 //!   shader edit rebuilds the crate.
+//! - Define the `ray_tracing_enabled` cfg the source uses in place of the
+//!   `feature = "ray_tracing"` and `not(target_arch = "wasm32")` condition.
 //!
 //! # Design
 //!
@@ -53,5 +55,17 @@ fn main() {
     }
     for source_path in &report.discovered_sources {
         println!("cargo:rerun-if-changed={}", source_path.display());
+    }
+
+    // Step 4: Emit the one cfg alias the source uses instead of writing the
+    // ray-tracing feature plus wasm condition at every use. It is on when the
+    // feature is enabled and the target is not the web.
+    println!("cargo:rustc-check-cfg=cfg(ray_tracing_enabled)");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_RAY_TRACING");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
+    let ray_tracing_feature = std::env::var_os("CARGO_FEATURE_RAY_TRACING").is_some();
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if ray_tracing_feature && target_arch != "wasm32" {
+        println!("cargo:rustc-cfg=ray_tracing_enabled");
     }
 }

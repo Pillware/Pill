@@ -62,7 +62,7 @@ pub enum Role {
     UpscaledColour,
     /// Which lights reach a drawable or a pixel.
     ///
-    /// A planning role. It is answered while the chain is planned, not written
+    /// A planning role. It is answered while the rendering chain is planned, not written
     /// per pixel.
     LightSelection,
     /// Which instance slots each view draws.
@@ -102,7 +102,7 @@ impl Role {
         }
     }
 
-    /// Whether the role is answered while the render chain is planned, before
+    /// Whether the role is answered while the rendering chain is planned, before
     /// any pixel is written.
     pub fn is_planning(self) -> bool {
         matches!(self, Self::LightSelection | Self::VisibleInstanceSet)
@@ -136,10 +136,10 @@ pub enum RoleStandIn {
     Black,
     /// Every pixel reads `1.0`, so nothing is darkened.
     Clear,
-    /// The chain's own picture at native size, which is what a project without
+    /// The rendering chain's own picture at native size, which is what a project without
     /// an upscaler draws anyway.
     NativePicture,
-    /// No per-pixel value: the role is answered while the chain is planned.
+    /// No per-pixel value: the role is answered while the rendering chain is planned.
     Planning,
 }
 
@@ -163,8 +163,8 @@ impl RoleStandIn {
             Self::Lit => "fully lit",
             Self::Black => "black",
             Self::Clear => "nothing darkened",
-            Self::NativePicture => "the chain's picture at native size",
-            Self::Planning => "answered before the chain is planned",
+            Self::NativePicture => "the rendering chain's picture at native size",
+            Self::Planning => "answered before the rendering chain is planned",
         }
     }
 }
@@ -448,7 +448,7 @@ mod tests {
     use super::*;
 
     /// Every role has a name and a stand-in, and the two planning roles are the
-    /// ones answered before the chain is planned.
+    /// ones answered before the rendering chain is planned.
     #[test]
     fn every_role_names_itself_and_its_stand_in() {
         for role in Role::ALL {

@@ -147,10 +147,11 @@ impl Surface {
         // The providers are stated before the device exists, because the device has
         // to be opened with the features they need. Their declarations are what
         // the request below is built from.
-        let provider_host = crate::providers::ProviderHost::new(vec![crate::ray_tracing::probe(
-            gpu_backend,
-            adapter.features(),
-        )]);
+        let provider_host =
+            crate::providers::ProviderHost::new(vec![crate::providers::ray_tracing::probe(
+                gpu_backend,
+                adapter.features(),
+            )]);
         let mut wanted_features =
             wgpu::Features::DEPTH_CLIP_CONTROL | provider_host.requirements().features;
         // Added only when GPU profiling was asked for: the query features
@@ -164,7 +165,7 @@ impl Surface {
         // either way, so a run that expected the path and did not get it can
         // read the reason in the log.
         let ray_tracing_decision = provider_host
-            .startup_decision(crate::ray_tracing::PROVIDER_NAME)
+            .startup_decision(crate::providers::ray_tracing::PROVIDER_NAME)
             .cloned()
             .ok_or_else(|| RendererError::Backend {
                 detail: "the provider host does not carry the ray tracing provider".to_owned(),
@@ -412,11 +413,6 @@ impl Surface {
             self.surface_configuration.alpha_mode,
             wgpu::CompositeAlphaMode::PreMultiplied | wgpu::CompositeAlphaMode::PostMultiplied
         )
-    }
-
-    /// The whole configuration, for resources sized alongside the surface.
-    pub fn surface_configuration(&self) -> &wgpu::SurfaceConfiguration {
-        &self.surface_configuration
     }
 
     /// Reconfigures the surface for a new size.
