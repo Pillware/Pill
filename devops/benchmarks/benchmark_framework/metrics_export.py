@@ -45,6 +45,10 @@ from .processes import BenchmarkFailure
 EXPORT_ENVIRONMENT_VARIABLE = "PILL_METRICS_EXPORT"
 EXPORT_FORMAT_NAME = "pill-metrics"
 SUPPORTED_EXPORT_VERSION = 1
+FRAME_TIME_METRIC = "engine.frame_time_ms"
+ENGINE_PASS_METRIC = "ecs.frame_time_ms"
+SCOPE_PROFILING_ENVIRONMENT_VARIABLE = "PILL__ENGINE__SCOPE_PROFILING__LEVEL"
+SPAN_EXPORT_ENVIRONMENT_VARIABLE = "PILL_SPAN_EXPORT"
 
 
 class MetricsWindow:
@@ -104,22 +108,6 @@ class MetricsWindow:
                     samples[first_frame + offset] = float(value)
         return samples
 
-    def completed_frames(self) -> Optional[Tuple[int, int]]:
-        """The frames that ended in the window, as `(first, count)`, if it says."""
-        first: Optional[int] = None
-        count = 0
-        for record in self.records:
-            if record.get("kind") != "frames":
-                continue
-            record_first = record.get("first")
-            record_count = record.get("count")
-            if not isinstance(record_first, int) or not isinstance(record_count, int):
-                continue
-            if first is None:
-                first = record_first
-            count += record_count
-        return None if first is None else (first, count)
-
     def gauge(self, metric: str) -> Optional[float]:
         """The last value `metric` was set to in the window, if it was set."""
         value = None
@@ -139,7 +127,6 @@ class MetricsExportReader:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._position = 0
-        self._header_checked = False
         # Kept across reads, warm-up windows included: a node is described once,
         # in the first window that recorded it.
         self._scope_nodes: Dict[int, Dict[str, Any]] = {}
@@ -196,4 +183,3 @@ class MetricsExportReader:
         """Refuses an export of another format or a newer version."""
         if record.get("format") != EXPORT_FORMAT_NAME or int(record.get("version", 0)) > SUPPORTED_EXPORT_VERSION:
             raise BenchmarkFailure(f"unsupported metrics export: {record}")
-        self._header_checked = True

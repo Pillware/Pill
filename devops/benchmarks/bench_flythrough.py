@@ -78,15 +78,20 @@ from benchmark_framework import runner  # noqa: E402
 from benchmark_framework.host_logs import STARTUP_TOKEN  # noqa: E402
 from benchmark_framework.host_runs import (  # noqa: E402
     OPTIMIZED_DEVELOPMENT_PROFILE,
-    build_package,
-    cargo_binary,
     exclusive_host,
     host_environment,
     isolated_host,
+    prepare_host,
     resolve_project,
 )
 from benchmark_framework.locations import MODULES_ROOT, repository_relative  # noqa: E402
-from benchmark_framework.metrics_export import MetricsExportReader  # noqa: E402
+from benchmark_framework.metrics_export import (  # noqa: E402
+    EXPORT_ENVIRONMENT_VARIABLE,
+    FRAME_TIME_METRIC,
+    SCOPE_PROFILING_ENVIRONMENT_VARIABLE,
+    SPAN_EXPORT_ENVIRONMENT_VARIABLE,
+    MetricsExportReader,
+)
 from benchmark_framework.processes import BenchmarkFailure, TimedProcess  # noqa: E402
 from benchmark_framework.statistics import median, percentile_of_sorted  # noqa: E402
 
@@ -95,16 +100,10 @@ from core.projects import OPEN_WORLD_PROJECT_ROOT  # noqa: E402
 
 DEFAULT_PROJECT = repository_relative(OPEN_WORLD_PROJECT_ROOT)
 DEFAULT_RIDE_SECONDS = 30.0
-# The two per-frame series the ride is read from: the engine's frame time and
-# the project's place on the rail.
-FRAME_TIME_METRIC = "engine.frame_time_ms"
+# The project's place on the rail.
 PROGRESS_METRIC = "open_world.rail.progress"
 # The project's line for the frame that reaches the end of the rail.
 RIDE_COMPLETE_TOKEN = "[open_world] rail complete"
-# The environment the capture is recorded from; see the engine's metrics docs.
-METRICS_EXPORT_VARIABLE = "PILL_METRICS_EXPORT"
-SPAN_EXPORT_VARIABLE = "PILL_SPAN_EXPORT"
-SCOPE_LEVEL_VARIABLE = "PILL__ENGINE__SCOPE_PROFILING__LEVEL"
 SCOPE_LEVEL = "standard"
 # The first launch compiles the project and its modules.
 STARTUP_TIMEOUT_SECONDS = 900.0
@@ -257,34 +256,28 @@ def run(context: runner.BenchmarkContext) -> None:
     with isolated_host(project) if arguments.isolated_host else exclusive_host() as host_workspace:
         modules_root = host_workspace.modules_root if host_workspace is not None else MODULES_ROOT
         host_project = host_workspace.project_root if host_workspace is not None else project
-        if arguments.skip_build:
-            binary = cargo_binary("pill_standalone", arguments.profile, modules_root)
-            if not binary.is_file():
-                raise BenchmarkFailure(f"--skip-build: {repository_relative(binary)} does not exist")
-        else:
-            context.step("building the host")
-            binary = build_package(
-                "pill_standalone",
-                features,
-                arguments.profile,
-                echo=context.verbose,
-                workspace_root=modules_root if arguments.isolated_host else None,
-            )
+        binary = prepare_host(
+            context,
+            "pill_standalone",
+            features,
+            arguments.profile,
+            arguments.skip_build,
+            modules_root=host_workspace.modules_root if arguments.isolated_host else None,
+            build_step="building the host",
+        )
 
         output_directory = context.output_directory()
         capture_files: List[str] = []
-        launch_count = context.repetitions + (0 if arguments.no_warmup else 1)
-        for launch_index in range(launch_count):
-            is_warmup = launch_index == 0 and not arguments.no_warmup
+        for launch_index, is_warmup, repetition in runner.warmup_launches(context, not arguments.no_warmup):
             metrics_path = output_directory / f"ride_{launch_index + 1}.metrics.jsonl"
             spans_path = output_directory / f"ride_{launch_index + 1}.spans.jsonl"
             extra = {
-                METRICS_EXPORT_VARIABLE: str(metrics_path),
+                EXPORT_ENVIRONMENT_VARIABLE: str(metrics_path),
                 "OPEN_WORLD_RIDE_SECONDS": f"{ride_seconds:.3}",
             }
             if arguments.spans:
-                extra[SPAN_EXPORT_VARIABLE] = str(spans_path)
-                extra[SCOPE_LEVEL_VARIABLE] = SCOPE_LEVEL
+                extra[SPAN_EXPORT_ENVIRONMENT_VARIABLE] = str(spans_path)
+                extra[SCOPE_PROFILING_ENVIRONMENT_VARIABLE] = SCOPE_LEVEL
             if windowed:
                 # Uncapped, so a frame is the work rather than the display's refresh.
                 extra["PILL_PRESENT_MODE"] = "immediate"
@@ -310,7 +303,7 @@ def run(context: runner.BenchmarkContext) -> None:
                 spans_path.unlink(missing_ok=True)
                 continue
             summary = _record_ride(context, frame_times)
-            context.progress(launch_index if not arguments.no_warmup else launch_index + 1, summary)
+            context.progress(repetition, summary)
             capture_files.append(metrics_path.name)
             if arguments.spans:
                 capture_files.append(spans_path.name)

@@ -183,6 +183,33 @@ def _label_paths(document: Dict[str, Any]) -> Dict[str, str]:
     return paths
 
 
+def tree_rows(document: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The run's tree as plain display-order nodes: stable ids, depth and labels."""
+    rows: List[Dict[str, Any]] = []
+    for depth, breakdown, metric in _tree(document):
+        if breakdown is not None:
+            rows.append(
+                {
+                    "id": f"section:{breakdown.get('id', '')}",
+                    "kind": "section",
+                    "depth": depth,
+                    "label": breakdown.get("label", breakdown.get("id", "")),
+                }
+            )
+        else:
+            identifier = metric["id"]
+            rows.append(
+                {
+                    "id": identifier,
+                    "kind": "metric",
+                    "metric_id": identifier,
+                    "depth": depth,
+                    "label": metric.get("label", identifier),
+                }
+            )
+    return rows
+
+
 def render_run(document: Dict[str, Any]) -> str:
     """One run's metrics as a tree: median, its interval, spread and sample count."""
     rows = []

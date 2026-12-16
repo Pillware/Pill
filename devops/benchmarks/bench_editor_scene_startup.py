@@ -52,31 +52,27 @@ EXAMPLE USAGE
 # Standard library
 import argparse
 import re
-import shutil
 import sys
-import time
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Current package
 from bench_editor_startup import (  # noqa: E402
-    EDITOR_SAFETY_SECONDS,
     FIRST_FRAME_PATTERN,
-    SHUTDOWN_TIMEOUT_SECONDS,
     STARTUP_TIMEOUT_SECONDS,
+    editor_environment,
+    launch_editor,
+    reset_editor_sandbox,
 )
 from benchmark_framework import runner  # noqa: E402
-from benchmark_framework.host_logs import ANALYTICS_HEADING_TOKEN, parse_startup_analytics  # noqa: E402
 from benchmark_framework.host_runs import (  # noqa: E402
-    build_package,
-    cargo_binary,
     exclusive_host,
-    host_environment,
+    prepare_host,
     resolve_project,
 )
-from benchmark_framework.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
+from benchmark_framework.locations import SCRATCH_ROOT, repository_relative  # noqa: E402
 from benchmark_framework.log_tokens import LogToken  # noqa: E402
 from benchmark_framework.measurement import MeasurementRecorder  # noqa: E402
 from benchmark_framework.processes import BenchmarkFailure, TimedLine, TimedProcess  # noqa: E402
@@ -89,9 +85,9 @@ from benchmark_framework.startup_timeline import (  # noqa: E402
     ModuleSpan,
     milestone_times,
     module_spans,
-    record_host_analytics,
     record_milestones,
     record_module_spans,
+    record_startup_analytics,
     startup_log_tokens,
 )
 
@@ -351,6 +347,31 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _scene_ready_waiter(
+    context: runner.BenchmarkContext,
+) -> Callable[[TimedProcess], Tuple[TimedLine, int]]:
+    def wait_for_scene_frame(process: TimedProcess) -> Tuple[TimedLine, int]:
+        scene_attach = process.wait_for(
+            SCENE_SURFACE_ATTACHED_PATTERN,
+            context.timeout(STARTUP_TIMEOUT_SECONDS),
+            description="the editor's first scene surface",
+        )
+        matched = SCENE_SURFACE_ATTACHED_PATTERN.search(scene_attach.text)
+        if matched is None:
+            raise BenchmarkFailure(
+                "the scene surface attach line carries no surface id: {}".format(scene_attach.text)
+            )
+        scene_surface_id = int(matched.group(1))
+        scene_first_frame = process.wait_for(
+            scene_first_frame_pattern(scene_surface_id),
+            context.timeout(STARTUP_TIMEOUT_SECONDS),
+            description="the first frame on the scene viewport's surface",
+        )
+        return scene_first_frame, scene_surface_id
+
+    return wait_for_scene_frame
+
+
 def run(context: runner.BenchmarkContext) -> None:
     """Opens the editor `repetitions` times (plus a warm-up) and times each scene start and quit."""
     arguments = context.arguments
@@ -366,68 +387,34 @@ def run(context: runner.BenchmarkContext) -> None:
 
     # The sandbox starts empty for every benchmark run.
     scratch = SCRATCH_ROOT / "editor_scene_startup"
-    sandbox = scratch / "appdata"
-    commands_path = scratch / "commands.txt"
-    shutil.rmtree(sandbox, ignore_errors=True)
-    sandbox.mkdir(parents=True, exist_ok=True)
+    sandbox, commands_path = reset_editor_sandbox(scratch)
 
     with exclusive_host():
-        if arguments.build:
-            context.step("building the editor")
-            binary = build_package("pill_editor", echo=context.verbose)
-        else:
-            binary = cargo_binary("pill_editor")
-            if not binary.is_file():
-                raise BenchmarkFailure(
-                    "{} does not exist; build it once or pass --build".format(repository_relative(binary))
-                )
-        environment = host_environment(
-            project,
-            extra={
-                "LOCALAPPDATA": str(sandbox),
-                "XDG_STATE_HOME": str(sandbox),
-                "PILL_EDITOR_TEST_COMMANDS": str(commands_path),
-                "PILL_EDITOR_TEST_SECONDS": str(EDITOR_SAFETY_SECONDS),
-            },
+        binary = prepare_host(
+            context,
+            "pill_editor",
+            skip_build=not arguments.build,
+            build_step="building the editor",
+            skip_build_hint=" does not exist; build it once or pass --build",
         )
-        launch_count = context.repetitions + (0 if arguments.no_warmup else 1)
+        environment = editor_environment(project, sandbox, commands_path)
 
         # Each launch: open to the scene viewport's first frame, settle, quit, wait for the exit.
-        for launch_index in range(launch_count):
-            is_warmup = launch_index == 0 and not arguments.no_warmup
-            commands_path.write_text("# pill lab editor scene startup\n", encoding="utf-8")
-            with TimedProcess([str(binary)], MODULES_ROOT, environment, echo=context.verbose) as process:
-                scene_attach = process.wait_for(
-                    SCENE_SURFACE_ATTACHED_PATTERN,
-                    context.timeout(STARTUP_TIMEOUT_SECONDS),
-                    description="the editor's first scene surface",
-                )
-                matched = SCENE_SURFACE_ATTACHED_PATTERN.search(scene_attach.text)
-                if matched is None:
-                    raise BenchmarkFailure(
-                        "the scene surface attach line carries no surface id: {}".format(scene_attach.text)
-                    )
-                scene_surface_id = int(matched.group(1))
-                scene_first_frame = process.wait_for(
-                    scene_first_frame_pattern(scene_surface_id),
-                    context.timeout(STARTUP_TIMEOUT_SECONDS),
-                    description="the first frame on the scene viewport's surface",
-                )
-                # Every line up to the scene's first frame is stored, so the
-                # standard timeline finds its own "first frame presented" (the
-                # scene's line itself when the scene presented first).
-                lines = process.lines()
-                # The settle lets the startup's tail (icon sheet, first layout
-                # write) finish, so the quit measures a quit and not a race.
-                time.sleep(arguments.settle_seconds)
-                quit_requested = process.elapsed_seconds
-                with commands_path.open("a", encoding="utf-8") as commands:
-                    commands.write("quit\n")
-                exited = process.wait_for_exit(context.timeout(SHUTDOWN_TIMEOUT_SECONDS))
-                shutdown_milliseconds = (exited - quit_requested) * 1000.0
-                # The shutdown's own lines arrive after the quit, so they are
-                # read from the log the process left behind.
-                final_lines = process.lines()
+        for _launch_index, is_warmup, repetition in runner.warmup_launches(context, not arguments.no_warmup):
+            launch = launch_editor(
+                context,
+                binary,
+                environment,
+                commands_path,
+                _scene_ready_waiter(context),
+                arguments.settle_seconds,
+                "# pill lab editor scene startup\n",
+            )
+            lines = launch.lines
+            final_lines = launch.final_lines
+            scene_first_frame = launch.ready_line
+            scene_surface_id = launch.ready_extra
+            shutdown_milliseconds = launch.shutdown_milliseconds
             if is_warmup:
                 context.log(
                     "  [warm-up] spawn to scene viewport first frame {:.0f} ms (not recorded)".format(
@@ -436,7 +423,6 @@ def run(context: runner.BenchmarkContext) -> None:
                 )
                 continue
 
-            repetition = launch_index if not arguments.no_warmup else launch_index + 1
             milestones = scene_milestones(scene_surface_id)
             times = milestone_times(lines, milestones)
             record_milestones(
@@ -476,13 +462,8 @@ def run(context: runner.BenchmarkContext) -> None:
                     ),
                 ],
             )
-            record_quit_phases(recorder, final_lines, quit_requested, exited)
-            heading_indices = [
-                position for position, line in enumerate(lines) if ANALYTICS_HEADING_TOKEN in line.text
-            ]
-            if heading_indices:
-                following = [line.text for line in lines[heading_indices[0] + 1:]]
-                record_host_analytics(recorder, parse_startup_analytics(following))
+            record_quit_phases(recorder, final_lines, launch.quit_requested, launch.exited)
+            record_startup_analytics(recorder, lines)
             context.progress(
                 repetition,
                 "spawn to scene viewport first frame {:.0f} ms (module loads {:.0f} ms, window to scene frame {:.0f} ms), "

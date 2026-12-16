@@ -15,7 +15,7 @@ devops/benchmarks/
 ├── bench_shipping_release_build.py
 ├── bench_pills_iteration.py
 ├── benchmark_framework/      what every benchmark shares
-├── viewer/                   the web viewer: HTML, CSS, two JS modules, no build
+├── viewer/                   the web viewer: HTML, CSS, native ES modules, no build
 └── measurements/             the stored runs (gitignored, machine-specific; --measurements-dir moves it)
 ```
 

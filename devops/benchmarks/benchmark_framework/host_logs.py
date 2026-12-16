@@ -42,7 +42,6 @@ MODULE_DLL_LOADED_TOKEN = "module DLL loaded successfully"
 HEARTBEAT_PATTERN = re.compile(r"Heartbeat\s*\|\s*fps=([0-9.]+)\s+entity_count=(\d+)")
 MODULE_BUILD_STARTED_PATTERN = re.compile(r'module build started\s*\|\s*step=(\d+)\s+steps=(\d+)\s+module="([^"]+)"')
 MODULE_DLL_LOADED_PATTERN = re.compile(r'module DLL loaded successfully\s*\|\s*module="([^"]+)"')
-MODULE_WATCHING_PATTERN = re.compile(r'watching for source changes\s*\|\s*module="([^"]+)"')
 HOT_RELOAD_FINISHED_PATTERN = re.compile(
     r"Hot reload finished\s*\|\s*duration=\(build=([0-9.]+)ms,\s*stage=([0-9.]+)ms,\s*"
     r"load=([0-9.]+)ms,\s*init=([0-9.]+)ms,\s*migrate=([0-9.]+)ms\).*?\|\s*module=(\S+)"

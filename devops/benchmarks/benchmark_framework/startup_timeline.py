@@ -39,12 +39,14 @@ from typing import Dict, List, Optional, Sequence, Union
 from .host_logs import (
     ANALYTICS_HEADING_TOKEN,
     MODULE_BUILD_STARTED_PATTERN,
+    MODULE_DLL_LOADED_PATTERN,
     MODULE_DLL_LOADED_TOKEN,
     STARTUP_TOKEN,
+    parse_startup_analytics,
 )
 from .log_tokens import LogToken, milestone_token
 from .measurement import MeasurementRecorder
-from .processes import TimedLine
+from .processes import TimedLine, matches
 
 PatternText = Union[str, "re.Pattern[str]"]
 
@@ -89,6 +91,8 @@ MODULE_LOADS = Milestone(
 # spans hang under it in a report's tree.
 MODULE_LOADS_PHASE_IDENTIFIER = "phase.module_loads"
 
+MODULE_REGISTERED_PATTERN = re.compile(r"loadable artifact loaded|watching for source changes")
+
 # The lines the module spans and the host analytics are read from, beside the
 # milestones a benchmark waits for. A missing one is drift, not a quiet no-op:
 # the next module's build start ends the previous module's span.
@@ -108,7 +112,7 @@ STARTUP_LOG_TOKENS = [
     LogToken(
         "module_registered",
         "a module's registration",
-        re.compile(r"loadable artifact loaded|watching for source changes"),
+        MODULE_REGISTERED_PATTERN,
         "The end of a module's registration; the project's own span ends here instead of at its DLL.",
     ),
     LogToken(
@@ -138,9 +142,7 @@ def milestone_times(lines: Sequence[TimedLine], milestones: Sequence[Milestone])
         # Search from the last found milestone's line onwards.
         for offset in range(position, len(lines)):
             line = lines[offset]
-            pattern = milestone.pattern
-            matched = pattern in line.text if isinstance(pattern, str) else pattern.search(line.text)
-            if matched:
+            if matches(milestone.pattern, line.text):
                 times[milestone.identifier] = line.milliseconds
                 position = offset
                 break
@@ -209,7 +211,6 @@ class ModuleSpan:
     """One module's share of the startup, in milliseconds since the launch."""
 
     module: str
-    step: int
     started: float
     dll_loaded: Optional[float]
     registered: Optional[float]
@@ -222,10 +223,10 @@ def module_spans(lines: Sequence[TimedLine]) -> List[ModuleSpan]:
     for index, line in enumerate(lines):
         match = MODULE_BUILD_STARTED_PATTERN.search(line.text)
         if match:
-            starts.append((index, int(match.group(1)), match.group(3)))
+            starts.append((index, match.group(3)))
     spans: List[ModuleSpan] = []
     # Each span runs from its build start to the next start or the loop line.
-    for position, (start_index, step, module) in enumerate(starts):
+    for position, (start_index, module) in enumerate(starts):
         next_start_index = starts[position + 1][0] if position + 1 < len(starts) else len(lines)
         window = lines[start_index:next_start_index]
         dll_loaded: Optional[float] = None
@@ -234,13 +235,13 @@ def module_spans(lines: Sequence[TimedLine]) -> List[ModuleSpan]:
         quoted = f'module="{module}"'
         for line in window[1:]:
             text = line.text
-            if dll_loaded is None and "module DLL loaded successfully" in text and quoted in text:
+            if dll_loaded is None and MODULE_DLL_LOADED_PATTERN.search(text) and quoted in text:
                 dll_loaded = line.milliseconds
             elif (
                 dll_loaded is not None
                 and registered is None
                 and quoted in text
-                and ("loadable artifact loaded" in text or "watching for source changes" in text)
+                and MODULE_REGISTERED_PATTERN.search(text)
             ):
                 registered = line.milliseconds
             # The project loop ends the last module the startup loads.
@@ -255,7 +256,7 @@ def module_spans(lines: Sequence[TimedLine]) -> List[ModuleSpan]:
                 # loop) ends where its own lines end, not at whatever the
                 # process printed last.
                 ended = registered or dll_loaded or window[0].milliseconds
-        spans.append(ModuleSpan(module, step, window[0].milliseconds, dll_loaded, registered, ended))
+        spans.append(ModuleSpan(module, window[0].milliseconds, dll_loaded, registered, ended))
     return spans
 
 
@@ -338,6 +339,15 @@ def record_module_spans(
             parent_metric_identifier=parent_metric_identifier,
             description="Each module's span, in the order the host loaded them.",
         )
+
+
+def record_startup_analytics(recorder: MeasurementRecorder, lines: Sequence[TimedLine]) -> None:
+    """Records the host's own analytics table when the launch printed it."""
+    heading_indices = [position for position, line in enumerate(lines) if ANALYTICS_HEADING_TOKEN in line.text]
+    if not heading_indices:
+        return
+    following = [line.text for line in lines[heading_indices[0] + 1:]]
+    record_host_analytics(recorder, parse_startup_analytics(following))
 
 
 def record_host_analytics(recorder: MeasurementRecorder, analytics: Optional[Dict]) -> None:

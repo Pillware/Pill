@@ -68,7 +68,7 @@ def strip_ansi(text: str) -> str:
     return ANSI_ESCAPE_PATTERN.sub("", text)
 
 
-def _matches(pattern: TextPattern, text: str) -> bool:
+def matches(pattern: TextPattern, text: str) -> bool:
     """Whether `text` contains the literal `pattern`, or matches the regex."""
     if isinstance(pattern, str):
         return pattern in text
@@ -101,7 +101,6 @@ class TimedProcess:
         self._process: Optional[subprocess.Popen] = None
         self._lines: List[TimedLine] = []
         self._next_index = 0
-        self._ignored_count = 0
         self._condition = threading.Condition()
         self._reader: Optional[threading.Thread] = None
         self._finished = False
@@ -150,10 +149,8 @@ class TimedProcess:
             for raw_line in iter(self._process.stdout.readline, ""):
                 arrived = time.perf_counter() - self.launch_time
                 text = strip_ansi(raw_line.rstrip("\r\n"))
-                # Flood lines are counted, never stored.
+                # Flood lines are dropped, never stored.
                 if any(substring in text for substring in self.ignored_substrings):
-                    with self._condition:
-                        self._ignored_count += 1
                     continue
                 with self._condition:
                     self._lines.append(TimedLine(self._next_index, arrived, text))
@@ -209,12 +206,6 @@ class TimedProcess:
         with self._condition:
             return self._next_index
 
-    @property
-    def ignored_line_count(self) -> int:
-        """How many flood lines were counted and dropped."""
-        with self._condition:
-            return self._ignored_count
-
     def alive(self) -> bool:
         """Whether the process is still running."""
         return self._process is not None and self._process.poll() is None
@@ -255,10 +246,6 @@ class TimedProcess:
         with self._condition:
             return self._lines[self._position_of(start_index):]
 
-    def find_all(self, pattern: TextPattern, start_index: int = 0) -> List[TimedLine]:
-        """Every stored line from `start_index` on that matches `pattern`."""
-        return [line for line in self.lines(start_index) if _matches(pattern, line.text)]
-
     def tail(self, count: int = 40) -> str:
         """The last `count` stored lines, for a failure message."""
         with self._condition:
@@ -284,7 +271,7 @@ class TimedProcess:
             while True:
                 # Only lines that arrived since the last pass are searched.
                 for line in self._lines[self._position_of(searched_until):]:
-                    if _matches(pattern, line.text):
+                    if matches(pattern, line.text):
                         return line
                 searched_until = self._next_index
                 remaining = deadline - time.perf_counter()

@@ -63,10 +63,9 @@ from benchmark_framework.host_logs import (  # noqa: E402
     parse_total_reload_milliseconds,
 )
 from benchmark_framework.host_runs import (  # noqa: E402
-    build_package,
-    cargo_binary,
     exclusive_host,
     host_environment,
+    prepare_host,
 )
 from benchmark_framework.locations import MODULES_ROOT, repository_relative  # noqa: E402
 from benchmark_framework.log_tokens import LogToken  # noqa: E402
@@ -436,13 +435,12 @@ def run(context: runner.BenchmarkContext) -> None:
 
     try:
         with exclusive_host():
-            if arguments.skip_build:
-                binary = cargo_binary("pill_standalone")
-                if not binary.is_file():
-                    raise BenchmarkFailure(f"--skip-build: {repository_relative(binary)} does not exist")
-            else:
-                context.step("building the host")
-                binary = build_package("pill_standalone", echo=context.verbose)
+            binary = prepare_host(
+                context,
+                "pill_standalone",
+                skip_build=arguments.skip_build,
+                build_step="building the host",
+            )
             context.step("starting the host on the minimal scene project")
             with TimedProcess([str(binary)], MODULES_ROOT, environment, echo=context.verbose) as process:
                 process.wait_for(STARTUP_TOKEN, context.timeout(STARTUP_TIMEOUT_SECONDS), description="the project loop")
@@ -452,15 +450,14 @@ def run(context: runner.BenchmarkContext) -> None:
                 # Each case: one warm-up edit, then `repetitions` recorded ones.
                 for case in cases:
                     context.step(f"case {case}")
-                    for attempt in range(context.repetitions + 1):
-                        is_warmup = attempt == 0
+                    for _launch_index, is_warmup, repetition in runner.warmup_launches(context, warmup=True):
                         summary, rebuilt = case_runners[case](
                             context, process, edit_points[case], project_package, not is_warmup
                         )
                         if is_warmup:
                             context.log(f"  [warm-up] {case}: {summary} (not recorded)")
                         else:
-                            context.progress(attempt, f"{case}: {summary}")
+                            context.progress(repetition, f"{case}: {summary}")
                             rebuilt_by_case.setdefault(case, []).append(
                                 [[name, round(duration, 1)] for name, duration in rebuilt]
                             )

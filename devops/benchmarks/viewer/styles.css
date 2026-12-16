@@ -27,7 +27,6 @@
 
     --surface: #0a0a0a;
     --surface-elevated: #111111;
-    --surface-hover: #1a1a1a;
     --border: rgba(255, 255, 255, 0.06);
     --border-hover: rgba(255, 255, 255, 0.12);
 
@@ -39,7 +38,6 @@
     --font-sans: system-ui, -apple-system, 'Segoe UI', sans-serif;
     --font-code: 'Cascadia Mono', Consolas, ui-monospace, monospace;
 
-    --radius-sm: 4px;
     --radius-md: 10px;
     --radius-lg: 12px;
     --radius-xl: 16px;
@@ -329,55 +327,6 @@ code,
     text-transform: uppercase;
 }
 
-/* ---- Run row (sidebar) ---- */
-
-.benchmark-run-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    background: var(--glass-idle);
-    border: 1px solid transparent;
-    border-radius: 8px;
-    padding: 7px 10px;
-}
-.benchmark-run-label {
-    font-weight: 600;
-    font-size: 12px;
-}
-.benchmark-run-phase {
-    color: var(--text-muted);
-    font-size: 11px;
-    margin-left: auto;
-}
-.benchmark-run-note {
-    color: var(--text-muted);
-    font-size: 11px;
-    line-height: 1.4;
-    width: 100%;
-}
-
-.test-status-dot {
-    width: 10px;
-    height: 10px;
-    min-width: 10px;
-    border-radius: 50%;
-    background: var(--border-strong);
-    background: rgba(255, 255, 255, 0.16);
-}
-.test-status-dot.running {
-    background: var(--text-brand);
-    box-shadow: 0 0 8px var(--brand-500);
-    animation: pulse 1.2s ease-in-out infinite;
-}
-.test-status-dot.passed {
-    background: var(--improved);
-}
-.test-status-dot.failed,
-.test-status-dot.stopped {
-    background: var(--regressed);
-}
-
 /* ---- Inputs ---- */
 
 .search-input {
@@ -442,10 +391,6 @@ code,
 }
 .toc-item:hover {
     background: var(--glass-hover);
-}
-.toc-item.active {
-    background: rgba(255, 255, 255, 0.08);
-    font-weight: 700;
 }
 .sparkline-svg {
     flex-shrink: 0;

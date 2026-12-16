@@ -83,10 +83,8 @@ from benchmark_framework import runner  # noqa: E402
 from benchmark_framework.build_caches import ColdBuildDirectories, remove_tree  # noqa: E402
 from benchmark_framework.cargo_timings import (  # noqa: E402
     CrateCatalogue,
-    copy_report,
-    describe_build,
     read_report,
-    record_build,
+    record_and_describe,
     reports_written_since,
 )
 from benchmark_framework.host_runs import exclusive_host, resolve_project  # noqa: E402
@@ -284,17 +282,15 @@ def _shipping_build(
     if reports:
         report = read_report(reports[-1])
         identifier = f"{state}_cargo"
-        summary = record_build(
+        record_and_describe(
             context.recorder,
             report,
             identifier,
             f"{state} cargo build",
             catalogue,
-            report_copy=copy_report(report, report_directory, identifier),
+            report_directory,
+            log=context.log,
         )
-        context.log(f"    {state} cargo build:")
-        for line in describe_build(summary):
-            context.log(f"      {line}")
     else:
         context.recorder.note(f"A {state} build wrote no cargo timings report; its crates are not broken down.")
     _record_artifacts(context, state, artifacts_root, started_epoch)

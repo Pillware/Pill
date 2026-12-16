@@ -143,6 +143,15 @@ class BenchmarkContext:
         return seconds * self.timeout_scale
 
 
+def warmup_launches(context: BenchmarkContext, warmup: bool):
+    """Yields `(launch_index, is_warmup, repetition)` for a benchmark's launch loop."""
+    launch_count = context.repetitions + (1 if warmup else 0)
+    for launch_index in range(launch_count):
+        is_warmup = warmup and launch_index == 0
+        repetition = launch_index if warmup else launch_index + 1
+        yield launch_index, is_warmup, repetition
+
+
 def build_parser(definition: BenchmarkDefinition, program: Optional[str] = None) -> argparse.ArgumentParser:
     """The benchmark's parser: its own arguments after the shared ones."""
     epilog = ""

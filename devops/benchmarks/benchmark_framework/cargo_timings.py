@@ -406,7 +406,7 @@ def record_build(
     )
 
     # One metric per unit of a module and of an engine crate, slowest first.
-    slowest_first = _merged_units(report.units)
+    slowest_first = merged_units(report.units)
     module_identifiers = []
     for unit, copies in slowest_first:
         category = catalogue.category(unit.crate)
@@ -416,7 +416,7 @@ def record_build(
         recorder.add_sample(
             identifier,
             unit.duration_seconds * 1000.0,
-            label=_copies_label(unit.display_name, copies),
+            label=copies_label(unit.display_name, copies),
             unit="ms",
             better="lower",
             group=f"{build_label}: {CATEGORY_LABELS[category]}",
@@ -439,7 +439,7 @@ def record_build(
         recorder.add_sample(
             f"{build_identifier}.external.{metric_safe(unit.display_name + '_' + unit.version)}",
             unit.duration_seconds * 1000.0,
-            label=_copies_label(f"{unit.display_name} {unit.version}", copies),
+            label=copies_label(f"{unit.display_name} {unit.version}", copies),
             unit="ms",
             better="lower",
             group=f"{build_label}: slowest external crates",
@@ -450,7 +450,7 @@ def record_build(
     return summary
 
 
-def _merged_units(units: Sequence[CompiledUnit]) -> List[Any]:
+def merged_units(units: Sequence[CompiledUnit]) -> List[Any]:
     """`[(unit, copies), ...]`, slowest first, one entry per crate, kind and version.
 
     The returned unit carries the summed duration of every copy.
@@ -477,7 +477,7 @@ def _merged_units(units: Sequence[CompiledUnit]) -> List[Any]:
     return sorted(((unit, copies) for unit, copies in merged.values()), key=lambda entry: -entry[0].duration_seconds)
 
 
-def _copies_label(label: str, copies: int) -> str:
+def copies_label(label: str, copies: int) -> str:
     """`syn 3.0.5`, or `syn 3.0.5 (2 copies)` when cargo compiled it twice."""
     return label if copies == 1 else f"{label} ({copies} copies)"
 
@@ -524,3 +524,32 @@ def describe_build(summary: Dict[str, Any], slowest_count: int = 5) -> List[str]
         shown = [f"{entry['unit']} ({entry['end'] - entry['start']:.1f} s)" for entry in chain if entry["end"] - entry["start"] >= 1.0]
         lines.append("critical path: " + (" -> ".join(shown) if shown else "no unit over 1 s"))
     return lines
+
+
+def record_and_describe(
+    recorder: MeasurementRecorder,
+    report: TimingsReport,
+    build_identifier: str,
+    build_label: str,
+    catalogue: CrateCatalogue,
+    report_directory: Path,
+    measured_wall_milliseconds: Optional[float] = None,
+    slowest_external_count: int = DEFAULT_SLOWEST_EXTERNAL_COUNT,
+    log: Any = print,
+) -> Dict[str, Any]:
+    """Copies one timings report beside the run, records it and logs its summary."""
+    report_copy = copy_report(report, report_directory, build_identifier)
+    summary = record_build(
+        recorder,
+        report,
+        build_identifier,
+        build_label,
+        catalogue,
+        report_copy=report_copy,
+        measured_wall_milliseconds=measured_wall_milliseconds,
+        slowest_external_count=slowest_external_count,
+    )
+    log(f"    {build_label}:")
+    for line in describe_build(summary):
+        log(f"      {line}")
+    return summary

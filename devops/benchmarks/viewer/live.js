@@ -133,6 +133,30 @@ function styleValue(name, fallback) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
 }
 
+/** A y-axis range padded by 10% and kept above zero for a non-negative series. */
+function paddedRange(minimum, maximum) {
+  if (!Number.isFinite(minimum) || !Number.isFinite(maximum)) {
+    minimum = 0;
+    maximum = 1;
+  }
+  if (minimum === maximum) {
+    const padding = Math.abs(minimum) * 0.1 || 1;
+    minimum -= padding;
+    maximum += padding;
+  } else {
+    const padding = (maximum - minimum) * 0.1;
+    minimum = minimum >= 0 ? Math.max(0, minimum - padding) : minimum - padding;
+    maximum += padding;
+  }
+  return [minimum, maximum];
+}
+
+/** Maps a domain onto a pixel range with the same linear formula in both charts. */
+function linearScale(domainMinimum, domainMaximum, rangeMinimum, rangeMaximum) {
+  const domainSpan = domainMaximum - domainMinimum || 1;
+  return (value) => rangeMinimum + ((value - domainMinimum) / domainSpan) * (rangeMaximum - rangeMinimum);
+}
+
 // -----------------------------------------------------------------------------
 // Records
 // -----------------------------------------------------------------------------
@@ -421,23 +445,13 @@ function drawChart() {
     if (point.y < minimum) minimum = point.y;
     if (point.y > maximum) maximum = point.y;
   }
-  if (!Number.isFinite(minimum) || !Number.isFinite(maximum)) {
-    minimum = 0;
-    maximum = 1;
-  }
-  if (minimum === maximum) {
-    const padding = Math.abs(minimum) * 0.1 || 1;
-    minimum -= padding;
-    maximum += padding;
-  } else {
-    const padding = (maximum - minimum) * 0.1;
-    minimum = minimum >= 0 ? Math.max(0, minimum - padding) : minimum - padding;
-    maximum += padding;
-  }
+  [minimum, maximum] = paddedRange(minimum, maximum);
   const firstX = points.length ? points[0].x : 0;
   const lastX = points.length ? points[points.length - 1].x : 1;
   const xMinimum = firstX;
   const xMaximum = Math.max(lastX, firstX + (state.xMetric ? Math.abs(lastX) * 0.001 || 1 : 1));
+  const toX = linearScale(xMinimum, xMaximum, left, left + plotWidth);
+  const toY = linearScale(minimum, maximum, top + plotHeight, top);
 
   target.strokeStyle = border;
   target.lineWidth = 1;
@@ -469,17 +483,13 @@ function drawChart() {
 
   if (points.length < 2) {
     if (points.length === 1) {
-      const toX = () => left + plotWidth / 2;
-      const toY = (value) => top + plotHeight - ((value - minimum) / (maximum - minimum || 1)) * plotHeight;
       target.fillStyle = seriesColor;
       target.beginPath();
-      target.arc(toX(), toY(points[0].y), 3, 0, Math.PI * 2);
+      target.arc(left + plotWidth / 2, toY(points[0].y), 3, 0, Math.PI * 2);
       target.fill();
     }
     return;
   }
-  const toX = (value) => left + ((value - xMinimum) / (xMaximum - xMinimum || 1)) * plotWidth;
-  const toY = (value) => top + plotHeight - ((value - minimum) / (maximum - minimum || 1)) * plotHeight;
 
   target.strokeStyle = seriesColor;
   target.lineWidth = 1.4;
@@ -541,21 +551,9 @@ function drawOverview() {
     if (value < yMin) yMin = value;
     if (value > yMax) yMax = value;
   }
-  if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {
-    yMin = 0;
-    yMax = 1;
-  }
-  if (yMin === yMax) {
-    const padding = Math.abs(yMin) * 0.1 || 1;
-    yMin -= padding;
-    yMax += padding;
-  } else {
-    const padding = (yMax - yMin) * 0.1;
-    yMin = yMin >= 0 ? Math.max(0, yMin - padding) : yMin - padding;
-    yMax += padding;
-  }
-  const toX = (value) => left + ((value - xMin) / (xMax - xMin || 1)) * plotWidth;
-  const toY = (value) => top + plotHeight - ((value - yMin) / (yMax - yMin || 1)) * plotHeight;
+  [yMin, yMax] = paddedRange(yMin, yMax);
+  const toX = linearScale(xMin, xMax, left, left + plotWidth);
+  const toY = linearScale(yMin, yMax, top + plotHeight, top);
 
   target.beginPath();
   target.rect(left, top, plotWidth, plotHeight);

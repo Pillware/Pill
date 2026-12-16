@@ -35,7 +35,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, Optional, Sequence
+from typing import Any, Dict, Iterator, Optional, Sequence
 
 # Current package
 from .locations import MODULES_ROOT, REPOSITORY_ROOT, SCRATCH_ROOT, repository_relative
@@ -181,6 +181,34 @@ def build_package(
     if not binary.is_file():
         raise BenchmarkFailure(f"the build reported success but {repository_relative(binary)} is missing")
     return binary
+
+
+def prepare_host(
+    context: Any,
+    package: str,
+    feature_arguments: Sequence[str] = (),
+    profile: str = "dev",
+    skip_build: bool = False,
+    modules_root: Optional[Path] = None,
+    build_step: Optional[str] = None,
+    skip_build_hint: Optional[str] = None,
+) -> Path:
+    """Returns the binary to launch, building it first unless `skip_build` is set.
+
+    The build must stay immediately before the launch: a narrower build in
+    between re-splits the shared DLLs, and the launch then fails with
+    `0xC0000139`.
+    """
+    if skip_build:
+        binary = cargo_binary(package, profile, modules_root)
+        if not binary.is_file():
+            if skip_build_hint is not None:
+                raise BenchmarkFailure(f"{repository_relative(binary)}{skip_build_hint}")
+            raise BenchmarkFailure(f"--skip-build: {repository_relative(binary)} does not exist")
+        return binary
+    context.step(build_step or f"building {package}")
+    workspace_root = modules_root if modules_root is not None and modules_root != MODULES_ROOT else None
+    return build_package(package, feature_arguments, profile, echo=context.verbose, workspace_root=workspace_root)
 
 
 # =============================================================================

@@ -30,11 +30,11 @@ DESCRIPTION
 # Standard library
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Sequence, Union
 
 # Current package
 from .measurement import MeasurementRecorder
-from .processes import TimedLine
+from .processes import TimedLine, matches
 
 PatternText = Union[str, "re.Pattern[str]"]
 # The group a run's token verdict is recorded under.
@@ -63,10 +63,7 @@ def token_text(token: LogToken) -> str:
 
 def token_matches(token: LogToken, lines: Sequence[TimedLine]) -> bool:
     """Whether any of `lines` carries the token."""
-    pattern = token.pattern
-    if isinstance(pattern, str):
-        return any(pattern in line.text for line in lines)
-    return any(pattern.search(line.text) for line in lines)
+    return any(matches(token.pattern, line.text) for line in lines)
 
 
 def missing_tokens(lines: Sequence[TimedLine], tokens: Sequence[LogToken]) -> List[LogToken]:
@@ -113,10 +110,6 @@ class LogTokenLedger:
         self._misses_per_launch.append(len(missing))
         return missing
 
-    def declared(self) -> List[LogToken]:
-        """Every token the run has looked for, in the order it first saw it."""
-        return list(self._tokens.values())
-
     def missing(self) -> List[LogToken]:
         """The tokens at least one launch did not carry, in declaration order."""
         return [token for token in self._tokens.values() if self._hits[token.identifier] < self.launches]
@@ -124,16 +117,6 @@ class LogTokenLedger:
     def missing_launches(self, token: LogToken) -> int:
         """How many launches did not carry `token`."""
         return self.launches - self._hits.get(token.identifier, 0)
-
-    def summary(self) -> str:
-        """One sentence for the report: `14 of 14 log tokens matched`."""
-        total = len(self._tokens)
-        missing = len(self.missing())
-        if not total:
-            return "no log tokens were declared"
-        if not missing:
-            return "{} of {} log tokens matched".format(total, total)
-        return "{} of {} log tokens matched; {} did not appear".format(total - missing, total, missing)
 
     def attachment(self) -> Dict[str, Any]:
         """The `log_tokens` attachment: the verdict and every token the run looked for."""

@@ -51,22 +51,23 @@ import argparse
 import re
 import shutil
 import sys
+import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Current package
 from benchmark_framework import runner  # noqa: E402
-from benchmark_framework.host_logs import ANALYTICS_HEADING_TOKEN, parse_startup_analytics  # noqa: E402
 from benchmark_framework.host_runs import (  # noqa: E402
-    build_package,
-    cargo_binary,
     exclusive_host,
     host_environment,
+    prepare_host,
     resolve_project,
 )
 from benchmark_framework.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
-from benchmark_framework.processes import BenchmarkFailure, TimedProcess  # noqa: E402
+from benchmark_framework.processes import TimedLine, TimedProcess  # noqa: E402
 from benchmark_framework.startup_timeline import (  # noqa: E402
     ENGINE_WELCOME,
     FIRST_OUTPUT,
@@ -75,9 +76,9 @@ from benchmark_framework.startup_timeline import (  # noqa: E402
     Milestone,
     milestone_times,
     module_spans,
-    record_host_analytics,
     record_milestones,
     record_module_spans,
+    record_startup_analytics,
     startup_log_tokens,
 )
 
@@ -92,6 +93,97 @@ SHUTDOWN_TIMEOUT_SECONDS = 120.0
 EDITOR_SAFETY_SECONDS = 1200
 
 FIRST_FRAME_PATTERN = re.compile(r"first frame presented")
+
+
+@dataclass
+class EditorLaunch:
+    """One scripted editor launch: its ready line, startup lines and quit timing."""
+
+    ready_line: TimedLine
+    ready_extra: Any
+    lines: List[TimedLine]
+    final_lines: List[TimedLine]
+    quit_requested: float
+    exited: float
+    shutdown_milliseconds: float
+
+
+def reset_editor_sandbox(scratch: Path) -> Tuple[Path, Path]:
+    """Makes an empty editor state sandbox under `scratch`; returns its folder and commands file."""
+    sandbox = scratch / "appdata"
+    commands_path = scratch / "commands.txt"
+    shutil.rmtree(sandbox, ignore_errors=True)
+    sandbox.mkdir(parents=True, exist_ok=True)
+    return sandbox, commands_path
+
+
+def editor_environment(
+    project: Path,
+    sandbox: Path,
+    commands_path: Path,
+    safety_seconds: float = EDITOR_SAFETY_SECONDS,
+    extra: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """The sandboxed editor environment: its state folder, scripted commands and safety timeout."""
+    editor_extra = {
+        "LOCALAPPDATA": str(sandbox),
+        "XDG_STATE_HOME": str(sandbox),
+        "PILL_EDITOR_TEST_COMMANDS": str(commands_path),
+        "PILL_EDITOR_TEST_SECONDS": str(safety_seconds),
+    }
+    editor_extra.update(extra or {})
+    return host_environment(project, extra=editor_extra)
+
+
+def launch_editor(
+    context: runner.BenchmarkContext,
+    binary: Path,
+    environment: Dict[str, str],
+    commands_path: Path,
+    ready_waiter: Callable[[TimedProcess], Tuple[TimedLine, Any]],
+    settle_seconds: float,
+    commands_header: str,
+    shutdown_timeout_seconds: float = SHUTDOWN_TIMEOUT_SECONDS,
+) -> EditorLaunch:
+    """Launches the editor, waits for `ready_waiter`, settles, requests quit and waits for exit."""
+    commands_path.write_text(commands_header, encoding="utf-8")
+    with TimedProcess([str(binary)], MODULES_ROOT, environment, echo=context.verbose) as process:
+        ready_line, ready_extra = ready_waiter(process)
+        lines = process.lines()
+        # The settle lets the startup's tail (icon sheet, first layout
+        # write) finish, so the quit measures a quit and not a race.
+        time.sleep(settle_seconds)
+        quit_requested = process.elapsed_seconds
+        with commands_path.open("a", encoding="utf-8") as commands:
+            commands.write("quit\n")
+        exited = process.wait_for_exit(context.timeout(shutdown_timeout_seconds))
+        shutdown_milliseconds = (exited - quit_requested) * 1000.0
+        # The shutdown's own lines arrive after the quit, so they are
+        # read from the log the process left behind.
+        final_lines = process.lines()
+    return EditorLaunch(
+        ready_line,
+        ready_extra,
+        lines,
+        final_lines,
+        quit_requested,
+        exited,
+        shutdown_milliseconds,
+    )
+
+
+def _first_frame_waiter(context: runner.BenchmarkContext) -> Callable[[TimedProcess], Tuple[TimedLine, Any]]:
+    def wait_for_frame(process: TimedProcess) -> Tuple[TimedLine, Any]:
+        line = process.wait_for(
+            FIRST_FRAME_PATTERN,
+            context.timeout(STARTUP_TIMEOUT_SECONDS),
+            description="the editor's first frame",
+        )
+        return line, None
+
+    return wait_for_frame
+
+
 MILESTONES = [
     FIRST_OUTPUT,
     ENGINE_WELCOME,
@@ -151,8 +243,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(context: runner.BenchmarkContext) -> None:
     """Opens the editor `repetitions` times (plus a warm-up) and records each start and quit."""
-    import time
-
     arguments = context.arguments
     recorder = context.recorder
     project = resolve_project(arguments.project)
@@ -164,54 +254,35 @@ def run(context: runner.BenchmarkContext) -> None:
 
     # The sandbox starts empty for every benchmark run.
     scratch = SCRATCH_ROOT / "editor_startup"
-    sandbox = scratch / "appdata"
-    commands_path = scratch / "commands.txt"
-    shutil.rmtree(sandbox, ignore_errors=True)
-    sandbox.mkdir(parents=True, exist_ok=True)
+    sandbox, commands_path = reset_editor_sandbox(scratch)
 
     with exclusive_host():
-        if arguments.skip_build:
-            binary = cargo_binary("pill_editor")
-            if not binary.is_file():
-                raise BenchmarkFailure(f"--skip-build: {repository_relative(binary)} does not exist")
-        else:
-            context.step("building the editor")
-            binary = build_package("pill_editor", echo=context.verbose)
-        environment = host_environment(
-            project,
-            extra={
-                "LOCALAPPDATA": str(sandbox),
-                "XDG_STATE_HOME": str(sandbox),
-                "PILL_EDITOR_TEST_COMMANDS": str(commands_path),
-                "PILL_EDITOR_TEST_SECONDS": str(EDITOR_SAFETY_SECONDS),
-            },
+        binary = prepare_host(
+            context,
+            "pill_editor",
+            skip_build=arguments.skip_build,
+            build_step="building the editor",
         )
-        launch_count = context.repetitions + (0 if arguments.no_warmup else 1)
+        environment = editor_environment(project, sandbox, commands_path)
 
         # Each launch: open to the first frame, settle, quit, wait for the exit.
-        for launch_index in range(launch_count):
-            is_warmup = launch_index == 0 and not arguments.no_warmup
-            commands_path.write_text("# pill lab editor startup\n", encoding="utf-8")
-            with TimedProcess([str(binary)], MODULES_ROOT, environment, echo=context.verbose) as process:
-                first_frame = process.wait_for(
-                    FIRST_FRAME_PATTERN,
-                    context.timeout(STARTUP_TIMEOUT_SECONDS),
-                    description="the editor's first frame",
-                )
-                lines = process.lines()
-                # The settle lets the startup's tail (icon sheet, first layout
-                # write) finish, so the quit measures a quit and not a race.
-                time.sleep(arguments.settle_seconds)
-                quit_requested = process.elapsed_seconds
-                with commands_path.open("a", encoding="utf-8") as commands:
-                    commands.write("quit\n")
-                exited = process.wait_for_exit(context.timeout(SHUTDOWN_TIMEOUT_SECONDS))
-                shutdown_milliseconds = (exited - quit_requested) * 1000.0
+        for _launch_index, is_warmup, repetition in runner.warmup_launches(context, not arguments.no_warmup):
+            launch = launch_editor(
+                context,
+                binary,
+                environment,
+                commands_path,
+                _first_frame_waiter(context),
+                arguments.settle_seconds,
+                "# pill lab editor startup\n",
+            )
+            lines = launch.lines
+            first_frame = launch.ready_line
+            shutdown_milliseconds = launch.shutdown_milliseconds
             if is_warmup:
                 context.log(f"  [warm-up] spawn to first frame {first_frame.milliseconds:.0f} ms (not recorded)")
                 continue
 
-            repetition = launch_index if not arguments.no_warmup else launch_index + 1
             times = milestone_times(lines, MILESTONES)
             record_milestones(
                 recorder,
@@ -234,12 +305,7 @@ def run(context: runner.BenchmarkContext) -> None:
                 description="From the scripted quit to the process closing its output: unloading every module.",
             )
             record_module_spans(recorder, module_spans(lines))
-            heading_indices = [
-                position for position, line in enumerate(lines) if ANALYTICS_HEADING_TOKEN in line.text
-            ]
-            if heading_indices:
-                following = [line.text for line in lines[heading_indices[0] + 1:]]
-                record_host_analytics(recorder, parse_startup_analytics(following))
+            record_startup_analytics(recorder, lines)
             context.progress(
                 repetition,
                 f"spawn to first frame {first_frame.milliseconds:.0f} ms, quit to exit {shutdown_milliseconds:.0f} ms",
