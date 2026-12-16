@@ -10,9 +10,15 @@ DESCRIPTION
     format), flushed every quarter second:
 
         {"format":"pill-metrics","version":1,"pid":4242,"flush_interval_ms":250}
-        {"t":1.25,"metric":"engine.frame_time_ms","kind":"histogram","values":[16.6,16.7]}
+        {"t":1.25,"metric":"engine.frame_time_ms","kind":"histogram","frame":61,"values":[16.6,16.7]}
+        {"t":1.25,"kind":"frames","first":61,"count":15}
         {"t":1.25,"metric":"ecs.entities","kind":"gauge","value":200001}
         {"t":1.25,"metric":"assets.loaded","kind":"counter","total":42}
+
+    A histogram line's `frame` is the frame its first value was recorded in, so
+    `histogram_by_frame()` names the frame of every sample instead of relying
+    on a reader counting them, and a `frames` line says which frames ended
+    during the flush.
 
     The file is only appended to and each histogram line holds the samples
     recorded since the previous one, so `MetricsExportReader.read_new()`
@@ -77,6 +83,42 @@ class MetricsWindow:
             if record.get("metric") == metric and record.get("kind") == "histogram":
                 values.extend(float(value) for value in record.get("values", []) if value is not None)
         return values
+
+    def histogram_by_frame(self, metric: str) -> Dict[int, float]:
+        """Every sample of `metric` keyed by the frame it was recorded in.
+
+        A histogram line names the frame its first value came from, so value
+        `n` of a line belongs to frame `frame + n`: two series align even when
+        one of them skipped a frame. A line written without a frame number (an
+        older export) is skipped.
+        """
+        samples: Dict[int, float] = {}
+        for record in self.records:
+            if record.get("metric") != metric or record.get("kind") != "histogram":
+                continue
+            first_frame = record.get("frame")
+            if not isinstance(first_frame, int):
+                continue
+            for offset, value in enumerate(record.get("values") or []):
+                if value is not None:
+                    samples[first_frame + offset] = float(value)
+        return samples
+
+    def completed_frames(self) -> Optional[Tuple[int, int]]:
+        """The frames that ended in the window, as `(first, count)`, if it says."""
+        first: Optional[int] = None
+        count = 0
+        for record in self.records:
+            if record.get("kind") != "frames":
+                continue
+            record_first = record.get("first")
+            record_count = record.get("count")
+            if not isinstance(record_first, int) or not isinstance(record_count, int):
+                continue
+            if first is None:
+                first = record_first
+            count += record_count
+        return None if first is None else (first, count)
 
     def gauge(self, metric: str) -> Optional[float]:
         """The last value `metric` was set to in the window, if it was set."""

@@ -133,8 +133,8 @@ def check_flags_choose_the_posture(failures: list) -> None:
     )
     editor = print_command(RENDERING_PROJECT, "--editor")
     check(
-        "cargo run -p pill_editor" in editor,
-        f"--editor starts the editor crate: {editor}",
+        "cargo run -p pill_editor" in editor and "--features" not in editor,
+        f"--editor starts the editor crate without a rendering feature: {editor}",
         failures,
     )
     shipping = print_command(RENDERING_PROJECT, "--shipping")

@@ -2505,7 +2505,7 @@ fn create_gpu_profiler(
     }
     pill_core::info!(
         target: telemetry_target::RENDERING,
-        "GPU profiling on: pass timings every {GPU_REPORT_INTERVAL} frames"
+        "GPU profiling on: pass timings as a metric series every frame, logged every {GPU_REPORT_INTERVAL} frames"
     );
     let mut profiler = Profiler::new(
         device,

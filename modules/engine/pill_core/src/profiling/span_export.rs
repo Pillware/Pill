@@ -8,6 +8,8 @@
 //! - Drain per-thread senders on a writer thread of this crate's own, which
 //!   never blocks a recording thread: a full buffer drops spans and counts
 //!   them.
+//! - Hand every line to the live capture stream as well, when one is
+//!   listening; see [`crate::capture`].
 //!
 //! # Design
 //!
@@ -23,8 +25,13 @@
 //! {"kind":"call_site","id":3,"name":"frame","function":"module","file":"x.rs","line":40,"lane":"coarse"}
 //! {"kind":"thread","id":0,"name":"main","root":"frame"}
 //! {"kind":"span","s":7,"n":12,"p":6,"th":0,"b":1000,"e":250000}
+//! {"kind":"frame","n":41,"t_ns":250000}
 //! {"kind":"dropped","total":4}
 //! ```
+//!
+//! A `frame` record closes one measured frame: `n` is its index and `t_ns` its
+//! end on the same clock the spans use, so a reader places every span in the
+//! frame it belongs to instead of counting frame spans.
 
 // Standard library
 use std::collections::HashSet;
@@ -46,6 +53,8 @@ enum Message {
     Table(String),
     /// One zone's span.
     Span(String),
+    /// The end of one measured frame.
+    Marker(String),
     /// How many spans have been dropped in total.
     Dropped(u64),
 }
@@ -96,9 +105,10 @@ pub fn install(path: &Path) {
     }
 }
 
-/// Whether the span stream is open.
+/// Whether a span sink is open: the export file, the live capture stream, or
+/// both.
 pub fn is_installed() -> bool {
-    INSTALLED.load(Ordering::Relaxed)
+    INSTALLED.load(Ordering::Relaxed) || crate::capture::is_active()
 }
 
 /// Nanoseconds since this stream's clock started.
@@ -175,7 +185,30 @@ pub fn emit_span(span: u64, node: u32, parent: u64, thread: u32, begin_ns: u64, 
     send(Message::Span(text));
 }
 
+/// Writes one frame marker: the frame's index and the time it ended.
+///
+/// Emitted at the frame boundary, after the frame's spans closed, so a reader
+/// can close the frame there and know which frame the spans that follow belong
+/// to.
+pub fn emit_frame_marker(frame: u64, end_ns: u64) {
+    if !is_installed() {
+        return;
+    }
+    let text = format!("{{\"kind\":\"frame\",\"n\":{frame},\"t_ns\":{end_ns}}}");
+    send(Message::Marker(text));
+}
+
 fn send(message: Message) {
+    // Both sinks receive every line; a table line also joins the preamble, so
+    // a client that connects later can read the spans that follow.
+    match &message {
+        Message::Table(text) => {
+            crate::capture::preamble(text);
+            crate::capture::forward(text);
+        }
+        Message::Span(text) | Message::Marker(text) => crate::capture::forward(text),
+        Message::Dropped(_) => {}
+    }
     let Some(sender) = SENDER.get().and_then(Option::as_ref) else {
         return;
     };
@@ -206,7 +239,7 @@ fn run_writer(path: &Path, receiver: std::sync::mpsc::Receiver<Message>) {
     let _ = file.flush();
     for message in receiver {
         let line = match message {
-            Message::Table(text) | Message::Span(text) => text,
+            Message::Table(text) | Message::Span(text) | Message::Marker(text) => text,
             Message::Dropped(total) => format!("{{\"kind\":\"dropped\",\"total\":{total}}}"),
         };
         if writeln!(file, "{line}").is_err() {

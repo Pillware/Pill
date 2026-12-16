@@ -293,8 +293,9 @@ def render_comparison(comparison: Dict[str, Any], top: Optional[int] = None, mar
     lines.append(f"  verdicts: {summary or 'nothing to compare'}")
     rules = comparison["rules"]
     lines.append(
-        f"  rules: a change must pass {rules['noise_threshold'] * 100:.0f}% and p < "
-        f"{rules['significance_level']}, with at least {rules['minimum_samples']} samples a side"
+        f"  rules: a change must pass {rules['noise_threshold'] * 100:.0f}% and the unit's "
+        f"absolute floor, and p < {rules['significance_level']}, with at least "
+        f"{rules['minimum_samples']} samples a side"
     )
     # A line the current run lost changes what its metrics mean, so it comes
     # before the verdict table.

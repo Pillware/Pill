@@ -39,13 +39,13 @@ from .processes import TimedLine
 from .startup_timeline import module_spans
 
 
-def _metric(identifier: str, samples: List[float], better: str = "lower") -> dict:
+def _metric(identifier: str, samples: List[float], better: str = "lower", unit: str = "ms") -> dict:
     """A metric document with `samples`, summarized like a stored one."""
     return {
         "id": identifier,
         "label": identifier,
         "group": "",
-        "unit": "ms",
+        "unit": unit,
         "better": better,
         "samples": samples,
         "summary": statistics.summarize(samples),
@@ -95,6 +95,26 @@ def check_verdicts() -> None:
     assert noisy["verdict"] == "noise", noisy
     higher = comparison.compare_metric(_metric("a", shifted, "higher"), _metric("a", base, "higher"))
     assert higher["verdict"] == "improved", higher
+    # A change below the unit's absolute floor stays unchanged, in both directions.
+    micro = [0.001 + index * 1e-7 for index in range(10)]
+    doubled_micro = [value * 2 for value in micro]
+    floor_lower = comparison.compare_metric(_metric("a", doubled_micro), _metric("a", micro))
+    assert floor_lower["verdict"] == "unchanged", floor_lower
+    floor_improved = comparison.compare_metric(_metric("a", micro), _metric("a", doubled_micro))
+    assert floor_improved["verdict"] == "unchanged", floor_improved
+    small_ratio = [0.1 + index * 1e-5 for index in range(10)]
+    larger_ratio = [value * 1.04 for value in small_ratio]
+    floor_higher = comparison.compare_metric(
+        _metric("a", larger_ratio, "higher", "ratio"), _metric("a", small_ratio, "higher", "ratio")
+    )
+    assert floor_higher["verdict"] == "unchanged", floor_higher
+    # The same 100% shift at 1 ms to 2 ms is over the floor and still regresses.
+    milliseconds = [1.0 + index * 1e-3 for index in range(10)]
+    doubled_milliseconds = [value * 2 for value in milliseconds]
+    real_regression = comparison.compare_metric(
+        _metric("a", doubled_milliseconds), _metric("a", milliseconds)
+    )
+    assert real_regression["verdict"] == "regressed", real_regression
     assert comparison.compare_metric(_metric("a", base), None)["verdict"] == "only_current"
     # A comparison across two scope levels warns; one within a level does not.
     standard = {"benchmark": "x", "parameters": {"scope_profiling": "standard"}, "metrics": []}
@@ -285,6 +305,18 @@ def check_metrics_export_reader() -> None:
         window = reader.read_new()
         assert window.scope_nodes(), "the node table survives a later read"
         assert window.scope_samples(1) == [(2.0, 1.0, 1), (3.0, 1.5, 2)], window.scope_samples(1)
+        # A histogram line names the frame of its first value, so a reader can
+        # place every sample by frame instead of by its position; a `frames`
+        # line says which frames ended in the window.
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                '{"t":0.75,"kind":"frames","first":10,"count":3}\n'
+                '{"t":0.75,"metric":"engine.frame_time_ms","kind":"histogram",'
+                '"frame":10,"values":[9.0,8.0]}\n'
+            )
+        stamped = reader.read_new()
+        assert stamped.histogram_by_frame("engine.frame_time_ms") == {10: 9.0, 11: 8.0}, stamped.records
+        assert stamped.completed_frames() == (10, 3), stamped.completed_frames()
 
 
 def check_scope_tree_breakdowns() -> None:
@@ -450,6 +482,294 @@ def check_measurements_directory_option() -> None:
     assert locations.measurements_root_is_default()
 
 
+def check_viewer_server() -> None:
+    """The viewer server: routes, security, jobs, output offsets and relay exit."""
+    import http.client
+    import json
+    import socket
+    import sys
+    import tempfile
+    import threading
+    import time
+    from pathlib import Path
+    from urllib.parse import quote
+
+    from . import viewer_server
+
+    previous_jobs = viewer_server.ViewerRequestHandler.jobs
+    viewer_server.ViewerRequestHandler.jobs = viewer_server.JobRegistry()
+    server = viewer_server.ViewerHTTPServer(("127.0.0.1", 0), viewer_server.ViewerRequestHandler)
+    port = server.server_address[1]
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    def request(method: str, path: str, body: bytes = b"", headers: dict = None) -> Tuple[int, dict, bytes]:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request(method, path, body=body, headers=headers or {})
+            response = connection.getresponse()
+            return response.status, dict(response.getheaders()), response.read()
+        finally:
+            connection.close()
+
+    try:
+        status, _, body = request("GET", "/")
+        assert status == 200 and b"Pill Lab" in body, (status, body[:80])
+        status, _, body = request("GET", "/api/catalog")
+        assert status == 200 and "benchmarks" in json.loads(body), (status, body[:80])
+
+        # Security: text/plain POST and a foreign Origin or Host are refused.
+        status, _, _ = request("POST", "/api/jobs", b'{"benchmark":"x"}', {"Content-Type": "text/plain"})
+        assert status == 415, status
+        status, _, _ = request(
+            "POST",
+            "/api/jobs",
+            b'{"benchmark":"x"}',
+            {"Content-Type": "application/json", "Origin": "https://evil.example"},
+        )
+        assert status == 403, status
+        status, _, _ = request("GET", "/api/catalog", headers={"Host": "evil.example"})
+        assert status == 403, status
+        status, _, body = request(
+            "POST",
+            "/api/jobs",
+            b'{"benchmark":"does_not_exist","arguments":""}',
+            {"Content-Type": "application/json"},
+        )
+        assert status == 400 and "error" in json.loads(body), (status, body[:80])
+
+        # A finished job keeps its output and rejects bad offsets with 400.
+        job = viewer_server.Job(
+            "self_test_probe",
+            [],
+            command=[sys.executable, "-u", "-c", "print('hello'); print('world')"],
+        )
+        viewer_server.ViewerRequestHandler.jobs.track(job)
+        deadline = time.time() + 5
+        snapshot = {}
+        while time.time() < deadline:
+            status, _, body = request("GET", f"/api/jobs/{job.identifier}?offset=0")
+            assert status == 200, status
+            snapshot = json.loads(body)
+            if snapshot["state"] != "running":
+                break
+            time.sleep(0.02)
+        assert snapshot.get("state") == "passed", snapshot
+        assert "hello" in snapshot["output"] and "world" in snapshot["output"], snapshot["output"]
+        status, _, body = request("GET", f"/api/jobs/{job.identifier}?offset={snapshot['next_offset']}")
+        assert status == 200 and json.loads(body)["output"] == "", body
+        status, _, body = request("GET", f"/api/jobs/{job.identifier}?offset=nope")
+        assert status == 400 and "error" in json.loads(body), (status, body[:80])
+
+        # An unexpected route failure still answers JSON instead of hanging.
+        original_versions = viewer_server.viewer_versions
+
+        def broken_versions():
+            raise RuntimeError("probe failure")
+
+        viewer_server.viewer_versions = broken_versions
+        try:
+            status, _, body = request("GET", "/api/viewer-version")
+        finally:
+            viewer_server.viewer_versions = original_versions
+        assert status == 500 and "error" in json.loads(body), (status, body[:80])
+
+        # A disconnected client is seen while a relay is idle.
+        client, peer = socket.socketpair()
+        try:
+            assert not viewer_server._client_disconnected(client)
+            peer.close()
+            deadline = time.time() + 1
+            while time.time() < deadline and not viewer_server._client_disconnected(client):
+                time.sleep(0.01)
+            assert viewer_server._client_disconnected(client), "a closed peer was not noticed"
+        finally:
+            client.close()
+
+        # A file relay stops when its page disconnects even though the file is idle.
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / "capture.jsonl"
+            capture.write_text('{"kind":"frame","n":0}\n', encoding="utf-8")
+            before = set(threading.enumerate())
+            connection = socket.create_connection(("127.0.0.1", port), timeout=3)
+            connection.sendall(
+                f"GET /api/live?source=file&file={quote(str(capture))}&spans=1 HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
+            )
+            stream = connection.makefile("rb")
+            seen = b""
+            deadline = time.time() + 3
+            while time.time() < deadline and b'"frame"' not in seen:
+                line = stream.readline()
+                if not line:
+                    break
+                seen += line
+            assert b'"frame"' in seen, seen[-200:]
+            stream.close()
+            connection.close()
+            deadline = time.time() + 2
+            lingering = []
+            while time.time() < deadline:
+                lingering = [thread for thread in threading.enumerate() if thread not in before and thread.is_alive()]
+                if not lingering:
+                    break
+                time.sleep(0.02)
+            assert not lingering, f"file relay kept {len(lingering)} thread(s) after the page closed"
+
+        # The output buffer keeps offsets and trims old text incrementally.
+        original_cap = viewer_server.MAXIMUM_JOB_OUTPUT_CHARACTERS
+        viewer_server.MAXIMUM_JOB_OUTPUT_CHARACTERS = 24
+        try:
+            trimmed = viewer_server.Job(
+                "self_test_trim",
+                [],
+                command=[sys.executable, "-u", "-c", "print('line one'); print('line two'); print('line three')"],
+            )
+            deadline = time.time() + 5
+            trimmed_snapshot = {}
+            while time.time() < deadline:
+                trimmed_snapshot = trimmed.snapshot(0)
+                if trimmed_snapshot["state"] != "running":
+                    break
+                time.sleep(0.02)
+            assert trimmed_snapshot["state"] == "passed", trimmed_snapshot
+            assert trimmed_snapshot["next_offset"] > 0, trimmed_snapshot
+            assert "line three" in trimmed_snapshot["output"], trimmed_snapshot["output"]
+            assert trimmed.snapshot(trimmed_snapshot["next_offset"])["output"] == ""
+        finally:
+            viewer_server.MAXIMUM_JOB_OUTPUT_CHARACTERS = original_cap
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+        viewer_server.ViewerRequestHandler.jobs = previous_jobs
+
+
+def check_viewer_api() -> None:
+    """The viewer API: options, captures, history, caching and former names."""
+    import http.client
+    import json
+    import sys
+    import tempfile
+    import threading
+    import time
+    from pathlib import Path
+
+    from . import locations, measurement, storage, viewer_server
+
+    original_cap = viewer_server.MAXIMUM_JOB_HISTORY
+    previous_jobs = viewer_server.ViewerRequestHandler.jobs
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        locations.use_measurements_root(str(root))
+        viewer_server._CATALOG_CACHE.clear()
+        viewer_server._TREND_CACHE.clear()
+        viewer_server._CAPTURE_CACHE.clear()
+        try:
+            recorder = measurement.MeasurementRecorder()
+            recorder.add_sample("frame_time", 1.0, label="frame time", unit="ms")
+            old_run = "camera_flythrough_2026-01-01_00-00-00"
+            document = {
+                "format": measurement.FORMAT_NAME,
+                "schema_version": measurement.SCHEMA_VERSION,
+                "benchmark": "camera_flythrough",
+                "run_id": old_run,
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "title": "Camera flythrough",
+                "label": "old",
+                "metrics": recorder.metrics_document(),
+                "attachments": {"capture": {"files": ["ride_1.metrics.jsonl"]}},
+            }
+            path = storage.write_measurement(document)
+            capture_folder = path.parent / path.stem
+            capture_folder.mkdir(parents=True, exist_ok=True)
+            (capture_folder / "ride_1.metrics.jsonl").write_text('{"kind":"frame","n":0}\n', encoding="utf-8")
+
+            payload = viewer_server.catalog()
+            flythrough = next(item for item in payload["benchmarks"] if item["name"] == "flythrough")
+            assert all(item["name"] != "camera_flythrough" for item in payload["benchmarks"]), payload["benchmarks"]
+            assert [run["run_id"] for run in flythrough["runs"]] == [old_run], flythrough["runs"]
+            assert flythrough["runs"][0]["storage_benchmark"] == "camera_flythrough"
+            options = {option["name"]: option for option in flythrough["options"]}
+            assert "--ride-seconds" in options and options["--ride-seconds"]["kind"] == "number", options
+            assert viewer_server._load_measurement("flythrough", old_run)["run_id"] == old_run
+            assert viewer_server.trend("flythrough")["run_ids"] == [old_run]
+
+            captures = viewer_server.capture_files("flythrough")
+            assert captures["captures"], captures
+            listed = captures["captures"][0]["files"]
+            assert listed and listed[0]["path"].endswith("ride_1.metrics.jsonl"), listed
+
+            # Catalog is cached until the store changes.
+            original_builder = viewer_server._build_catalog
+
+            def fail_builder():
+                raise AssertionError("the catalog cache missed")
+
+            viewer_server._build_catalog = fail_builder
+            try:
+                viewer_server.catalog()
+            finally:
+                viewer_server._build_catalog = original_builder
+            (capture_folder / "ride_1.metrics.jsonl").write_text('{"kind":"frame","n":1}\n', encoding="utf-8")
+            assert viewer_server.catalog()["benchmarks"], "a changed capture did not invalidate the catalog"
+
+            # Job history is bounded and finished jobs stay queryable.
+            viewer_server.MAXIMUM_JOB_HISTORY = 2
+            viewer_server.ViewerRequestHandler.jobs = viewer_server.JobRegistry()
+            jobs = []
+            for index in range(3):
+                job = viewer_server.Job(
+                    "self_test_history",
+                    [],
+                    command=[sys.executable, "-u", "-c", f"print('job {index}')"],
+                )
+                viewer_server.ViewerRequestHandler.jobs.track(job)
+                jobs.append(job)
+                deadline = time.time() + 5
+                while time.time() < deadline and job.state == "running":
+                    time.sleep(0.02)
+                assert job.state == "passed", job.snapshot(0)
+
+            server = viewer_server.ViewerHTTPServer(("127.0.0.1", 0), viewer_server.ViewerRequestHandler)
+            port = server.server_address[1]
+            server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            server_thread.start()
+            try:
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    connection.request("GET", "/api/jobs")
+                    response = connection.getresponse()
+                    listed_jobs = json.loads(response.read())["jobs"]
+                    assert response.status == 200 and len(listed_jobs) == 2, listed_jobs
+                    assert jobs[0].identifier not in {entry["id"] for entry in listed_jobs}
+                    connection.request("GET", f"/api/jobs/{jobs[-1].identifier}?offset=0")
+                    response = connection.getresponse()
+                    detail = json.loads(response.read())
+                    assert response.status == 200 and "job 2" in detail["output"], detail
+                    connection.request("GET", "/api/captures?benchmark=flythrough")
+                    response = connection.getresponse()
+                    captured = json.loads(response.read())
+                    assert response.status == 200 and captured["captures"], captured
+                    connection.request("GET", "/api/catalog")
+                    response = connection.getresponse()
+                    catalog_payload = json.loads(response.read())
+                    assert response.status == 200 and "recent_jobs" in catalog_payload, catalog_payload
+                finally:
+                    connection.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                server_thread.join(timeout=2)
+        finally:
+            viewer_server.MAXIMUM_JOB_HISTORY = original_cap
+            viewer_server.ViewerRequestHandler.jobs = previous_jobs
+            locations.use_measurements_root(None)
+            viewer_server._CATALOG_CACHE.clear()
+            viewer_server._TREND_CACHE.clear()
+            viewer_server._CAPTURE_CACHE.clear()
+
+
 CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("exact rank test", check_exact_rank_test),
     ("tied rank test", check_tied_rank_test),
@@ -464,6 +784,8 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("cargo timings report", check_cargo_timings),
     ("cold build directories", check_cold_build_directories),
     ("measurements directory option", check_measurements_directory_option),
+    ("viewer server", check_viewer_server),
+    ("viewer API", check_viewer_api),
 ]
 
 

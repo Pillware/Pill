@@ -66,15 +66,17 @@ TEST_PROJECT_NAMES = (
 # The projects the Pill Lab benchmarks drive. They are benchmark-owned for the
 # same reason the test projects are test-owned: a benchmark edits their sources,
 # and a change made to an example or a test project never moves a stored
-# measurement. Each group holds one Rust and one C# project running the same
-# scene, and each project is named after its own directory, so its package name
-# is unique and the host never shares its staged DLL with another project.
+# measurement. A group holds a Rust project and, where a scene has a managed
+# twin, a C# project running the same one. Each project is named after its own
+# directory, so its package name is unique and the host never shares its staged
+# DLL with another project.
 BENCHMARK_PROJECTS_ROOT = DEVOPS_ROOT / "benchmarks" / "projects"
 BENCHMARK_PROJECTS = {
     "minimal_scene_rust": BENCHMARK_PROJECTS_ROOT / "minimal_scene" / "minimal_scene_rust",
     "minimal_scene_csharp": BENCHMARK_PROJECTS_ROOT / "minimal_scene" / "minimal_scene_csharp",
     "ecs_performance_rust": BENCHMARK_PROJECTS_ROOT / "ecs_performance" / "ecs_performance_rust",
     "ecs_performance_csharp": BENCHMARK_PROJECTS_ROOT / "ecs_performance" / "ecs_performance_csharp",
+    "open_world_rust": BENCHMARK_PROJECTS_ROOT / "open_world" / "open_world_rust",
 }
 
 # The official examples, the tracked counterpart of the local checkout above:
@@ -330,3 +332,9 @@ MINIMAL_SCENE_CSHARP_PROJECT_ROOT = BENCHMARK_PROJECTS["minimal_scene_csharp"]
 # the load the frame time benchmarks measure, headless and windowed.
 ECS_PERFORMANCE_PROJECT_ROOT = BENCHMARK_PROJECTS["ecs_performance_rust"]
 ECS_PERFORMANCE_CSHARP_PROJECT_ROOT = BENCHMARK_PROJECTS["ecs_performance_csharp"]
+
+# A blank world whose camera rides a spline: the flythrough benchmark's
+# subject. It has no C# twin, because the spline component's managed mirror
+# samples only two coordinates.
+OPEN_WORLD_PROJECT_ROOT = BENCHMARK_PROJECTS["open_world_rust"]
+OPEN_WORLD_PROJECT_LIB_RS = OPEN_WORLD_PROJECT_ROOT / "src" / "lib.rs"

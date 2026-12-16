@@ -13,14 +13,15 @@ DESCRIPTION
       informational    the metric is only reported (`better` is null)
       only_current /   the metric exists on one side only
       only_baseline
-      unchanged        the medians differ by less than the noise threshold
+      unchanged        the medians differ by less than the noise threshold or
+                       the unit's absolute floor
       too_few_samples  the change is past the threshold, but a side has fewer
                        than `MINIMUM_SAMPLES` samples, so no test is trusted
       noise            the change is past the threshold, but the rank test
                        cannot tell the two runs apart (p >= 0.05): it is
                        within the run-to-run spread
-      improved /       past the threshold and significant, in the metric's
-      regressed        better or worse direction
+      improved /       past the threshold and the unit's absolute floor, and
+      regressed        significant, in the metric's better or worse direction
 
     The threshold guards against changes too small to matter even when they
     are real; the test guards against changes that are large only by luck.
@@ -44,6 +45,26 @@ NOISE_THRESHOLD = 0.03
 SIGNIFICANCE_LEVEL = 0.05
 # Fewer samples than this on either side and no verdict is trusted.
 MINIMUM_SAMPLES = 5
+# A change below its unit's absolute floor is not meaningful, even at a large
+# relative size: 1 µs to 2 µs is real, but it is not a regression worth leading
+# with. Time floors all equal 10 µs; the other units get their own small floor.
+ABSOLUTE_FLOOR_MS = 0.01
+ABSOLUTE_CHANGE_FLOORS = {
+    "ns": ABSOLUTE_FLOOR_MS * 1e6,
+    "us": ABSOLUTE_FLOOR_MS * 1e3,
+    "ms": ABSOLUTE_FLOOR_MS,
+    "s": ABSOLUTE_FLOOR_MS / 1000,
+    "fps": 0.5,
+    "count": 1.0,
+    "percent": 0.5,
+    "bytes": 1024.0,
+    "ratio": 0.01,
+}
+
+
+def absolute_floor(unit: str) -> float:
+    """The smallest absolute change in `unit` that can receive a verdict."""
+    return ABSOLUTE_CHANGE_FLOORS.get(unit, 0.0)
 
 VERDICTS = (
     "regressed",
@@ -138,6 +159,9 @@ def compare_metric(
     elif relative_change is None or abs(relative_change) < threshold:
         row["verdict"] = "unchanged"
         row["verdict_text"] = "no meaningful change"
+    elif abs(row["absolute_change"]) < absolute_floor(unit):
+        row["verdict"] = "unchanged"
+        row["verdict_text"] = "change is below the unit's absolute floor"
     elif min(len(current_samples), len(baseline_samples)) < MINIMUM_SAMPLES:
         row["verdict"] = "too_few_samples"
         row["verdict_text"] = (
@@ -233,6 +257,7 @@ def compare_documents(
             "noise_threshold": threshold,
             "significance_level": SIGNIFICANCE_LEVEL,
             "minimum_samples": MINIMUM_SAMPLES,
+            "absolute_floors": dict(ABSOLUTE_CHANGE_FLOORS),
         },
         "parameter_differences": _differences(current_parameters, baseline_parameters, parameter_names),
         "level_warning": _level_warning(current_parameters, baseline_parameters),

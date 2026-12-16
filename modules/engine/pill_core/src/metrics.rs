@@ -8,6 +8,10 @@
 //! - Export every value to a JSON-lines file when the process starts with
 //!   [`METRICS_EXPORT_ENVIRONMENT_VARIABLE`] set, so a tool outside the
 //!   process - a benchmark - can read them.
+//! - Forward the same lines to the live capture stream when the process starts
+//!   with `PILL_STREAM_PORT` set; see [`crate::capture`].
+//! - Name the frame each histogram sample came from, so a per-frame series in
+//!   the export lines up with the frame indices the span stream reports.
 //!
 //! # Design
 //!
@@ -25,7 +29,8 @@
 //!
 //! ```text
 //! {"format":"pill-metrics","version":1,"pid":4242,"flush_interval_ms":250}
-//! {"t":1.250,"metric":"engine.frame_time_ms","kind":"histogram","values":[16.61,16.70]}
+//! {"t":1.250,"metric":"engine.frame_time_ms","kind":"histogram","frame":61,"values":[16.61,16.70]}
+//! {"t":1.250,"kind":"frames","first":61,"count":15}
 //! {"t":1.250,"metric":"ecs.entities","kind":"gauge","value":200001}
 //! {"t":1.250,"metric":"assets.loaded","kind":"counter","total":42}
 //! ```
@@ -33,8 +38,11 @@
 //! The file is only appended to, and each histogram line carries exactly the
 //! samples recorded since the previous flush, so a reader that remembers a
 //! byte offset reads exactly what was recorded after it. `t` is seconds since
-//! the export started. Nothing in the engine reads a value back; with the
-//! export off, the recorder keeps no values at all.
+//! the export started. A histogram line's `frame` is the frame its first value
+//! was recorded in, so the series names frames instead of relying on the
+//! reader counting values, and a `frames` line says which frames ended during
+//! the flush. Nothing in the engine reads a value back; with the export off,
+//! the recorder keeps no values at all.
 //!
 //! The writer thread lives in `pill_core.dll`, which is never unloaded, and
 //! runs until the process exits.
@@ -130,6 +138,8 @@ struct ExportCell {
     kind: MetricKind,
     /// Histogram samples recorded since the last flush, in order.
     pending_samples: Vec<f64>,
+    /// The frame the first pending sample was recorded in.
+    first_frame: Option<u64>,
     /// The gauge's current value, once anything set it.
     gauge_value: Option<f64>,
     /// The counter's running total.
@@ -144,6 +154,7 @@ impl ExportCell {
         Self {
             kind,
             pending_samples: Vec::new(),
+            first_frame: None,
             gauge_value: None,
             counter_total: 0,
             changed: false,
@@ -156,38 +167,57 @@ struct MetricsExport {
     cells: Mutex<BTreeMap<String, Arc<Mutex<ExportCell>>>>,
     /// Nodes whose `scope_node` line has already been written.
     described_scope_nodes: Mutex<HashSet<u32>>,
-    file: Mutex<File>,
+    /// The export file, when the environment named one. Without a path the
+    /// export feeds only the live capture stream.
+    file: Mutex<Option<File>>,
+    /// The file's path, for the warning a failed write produces.
+    path: Option<PathBuf>,
+    /// The first frame the export has not reported as ended yet.
+    reported_frames: Mutex<u64>,
     started: Instant,
 }
 
 impl MetricsExport {
-    /// Creates (or truncates) `path` and writes the format line.
+    /// Creates (or truncates) `path` and writes the format line, or keeps no
+    /// file at all when no path is given.
     ///
     /// # Errors
     ///
     /// Returns the I/O error when the file cannot be created or written.
-    fn create(path: &Path) -> std::io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)?;
-        writeln!(
-            file,
+    fn create(path: Option<&Path>) -> std::io::Result<Self> {
+        let mut text = format!(
             "{{\"format\":\"{EXPORT_FORMAT_NAME}\",\"version\":{EXPORT_FORMAT_VERSION},\"pid\":{},\"flush_interval_ms\":{}}}",
             std::process::id(),
             EXPORT_FLUSH_INTERVAL.as_millis()
-        )?;
-        file.flush()?;
+        );
+        text.push('\n');
+        // A client of the live stream that connects later still learns which
+        // records follow.
+        crate::capture::preamble(text.trim_end());
+        let file = match path {
+            Some(path) => {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(path)?;
+                file.write_all(text.as_bytes())?;
+                file.flush()?;
+                Some(file)
+            }
+            None => None,
+        };
         Ok(Self {
             cells: Mutex::new(BTreeMap::new()),
             described_scope_nodes: Mutex::new(HashSet::new()),
             file: Mutex::new(file),
+            path: path.map(Path::to_path_buf),
+            reported_frames: Mutex::new(0),
             started: Instant::now(),
         })
     }
@@ -236,10 +266,11 @@ impl MetricsExport {
                         continue;
                     }
                     let samples = std::mem::take(&mut cell.pending_samples);
+                    let first_frame = cell.first_frame.take().unwrap_or(0);
                     let values: Vec<String> =
                         samples.iter().map(|value| json_number(*value)).collect();
                     text.push_str(&format!(
-                        "{{\"t\":{seconds:.3},\"metric\":{quoted_name},\"kind\":\"histogram\",\"values\":[{}]}}\n",
+                        "{{\"t\":{seconds:.3},\"metric\":{quoted_name},\"kind\":\"histogram\",\"frame\":{first_frame},\"values\":[{}]}}\n",
                         values.join(",")
                     ));
                 }
@@ -266,19 +297,41 @@ impl MetricsExport {
             }
             line_count += 1;
         }
-        // Step 2: Append the scope recorder's frame summaries, as their own
+        // Step 2: Report the frames that ended during this window, so a reader
+        // can place a series in time even when no series recorded a number and
+        // can tell a gap from a slow flush.
+        let ended_frame = crate::capture::frame_index();
+        {
+            let mut reported = self
+                .reported_frames
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if ended_frame > *reported {
+                text.push_str(&format!(
+                    "{{\"t\":{seconds:.3},\"kind\":\"frames\",\"first\":{},\"count\":{}}}\n",
+                    *reported,
+                    ended_frame - *reported
+                ));
+                *reported = ended_frame;
+                line_count += 1;
+            }
+        }
+        // Step 3: Append the scope recorder's frame summaries, as their own
         // line kinds. They never go through a metric cell, so no Tracy plot is
         // created for a scope node.
         text.push_str(&self.scope_lines(seconds));
-        // Step 3: Append the whole pass in one write, so a reader never sees
-        // half of a pass's lines.
+        // Step 4: Hand the whole pass to the live stream, then append it in one
+        // write, so a reader never sees half of a pass's lines.
         if !text.is_empty() {
+            crate::capture::forward(text.trim_end());
             let mut file = self
                 .file
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            file.write_all(text.as_bytes())?;
-            file.flush()?;
+            if let Some(file) = file.as_mut() {
+                file.write_all(text.as_bytes())?;
+                file.flush()?;
+            }
         }
         Ok(line_count)
     }
@@ -325,13 +378,18 @@ impl MetricsExport {
                         crate::profiling::recorder::RootKind::Frame => "frame",
                         crate::profiling::recorder::RootKind::Other => "other",
                     };
-                    text.push_str(&format!(
-                        "{{\"t\":{seconds:.3},\"kind\":\"scope_node\",\"node\":{node_id},\"parent\":{parent},\"name\":{},\"function\":{},\"file\":{},\"line\":{line},\"lane\":\"{}\",\"root\":\"{root}\"}}\n",
+                    let node_line = format!(
+                        "{{\"t\":{seconds:.3},\"kind\":\"scope_node\",\"node\":{node_id},\"parent\":{parent},\"name\":{},\"function\":{},\"file\":{},\"line\":{line},\"lane\":\"{}\",\"root\":\"{root}\"}}",
                         json_string(crate::profiling::recorder::name_text(name)),
                         json_string(function),
                         json_string(file),
                         lane.as_str(),
-                    ));
+                    );
+                    // A client that connects later still learns every node's
+                    // name, so a span of a frame it watched always resolves.
+                    crate::capture::preamble(&node_line);
+                    text.push_str(&node_line);
+                    text.push('\n');
                 }
             }
             let inclusive: Vec<String> = samples
@@ -376,6 +434,7 @@ impl EngineMetricsRecorder {
     /// forwarded.
     pub fn new() -> Self {
         crate::profiling::span_export::install_from_environment();
+        crate::capture::install_from_environment();
         Self {
             #[cfg(feature = "tracy")]
             tracy_forwarding_state: Arc::new(TracyForwardingState {
@@ -394,13 +453,28 @@ impl EngineMetricsRecorder {
     /// Returns the I/O error when the export file cannot be created, or the
     /// writer thread cannot start.
     pub fn with_export(path: &Path) -> std::io::Result<Self> {
+        Self::with_sinks(Some(path))
+    }
+
+    /// Creates a recorder that exports every value to `path` when one is
+    /// given, and to the live capture stream, and starts the thread that
+    /// drains both.
+    ///
+    /// With no path the recorder keeps no file: the export exists only so the
+    /// flush loop can feed the stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when the export file cannot be created, or the
+    /// writer thread cannot start.
+    pub fn with_sinks(path: Option<&Path>) -> std::io::Result<Self> {
         crate::profiling::span_export::install_from_environment();
+        crate::capture::install_from_environment();
         let export = Arc::new(MetricsExport::create(path)?);
         let writer_export = export.clone();
-        let reported_path = path.to_path_buf();
         std::thread::Builder::new()
             .name("pill-metrics-export".to_owned())
-            .spawn(move || run_export_writer(&writer_export, &reported_path))?;
+            .spawn(move || run_export_writer(&writer_export))?;
         let mut recorder = Self::new();
         recorder.export = Some(export);
         Ok(recorder)
@@ -555,11 +629,17 @@ impl metrics::GaugeFn for MetricHandle {
 
 impl metrics::HistogramFn for MetricHandle {
     fn record(&self, value: f64) {
-        self.with_cell(|cell| cell.pending_samples.push(value));
+        let frame = crate::capture::frame_index();
+        self.with_cell(|cell| {
+            cell.first_frame.get_or_insert(frame);
+            cell.pending_samples.push(value);
+        });
         self.plot(value);
     }
     fn record_many(&self, value: f64, count: usize) {
+        let frame = crate::capture::frame_index();
         self.with_cell(|cell| {
+            cell.first_frame.get_or_insert(frame);
             cell.pending_samples
                 .extend(std::iter::repeat_n(value, count))
         });
@@ -622,18 +702,20 @@ fn json_string(text: &str) -> String {
 /// The export writer's loop: one flush every [`EXPORT_FLUSH_INTERVAL`] until
 /// the process exits. A failed write is reported once and the loop goes on, so
 /// a full disk does not take the process down with it.
-fn run_export_writer(export: &MetricsExport, path: &Path) {
+fn run_export_writer(export: &MetricsExport) {
     let mut reported_failure = false;
     loop {
         std::thread::sleep(EXPORT_FLUSH_INTERVAL);
         if let Err(error) = export.flush() {
             if !reported_failure {
-                tracing::warn!(
-                    target: telemetry_target::ENGINE,
-                    path = %path.display(),
-                    %error,
-                    "metrics export cannot write"
-                );
+                if let Some(path) = &export.path {
+                    tracing::warn!(
+                        target: telemetry_target::ENGINE,
+                        path = %path.display(),
+                        %error,
+                        "metrics export cannot write"
+                    );
+                }
                 reported_failure = true;
             }
         }
@@ -655,28 +737,35 @@ fn export_path_from_environment() -> Option<PathBuf> {
 /// the recorder was installed and `false` when another recorder was already
 /// installed, which then stays in place.
 pub fn install_metrics() -> bool {
-    let recorder = match export_path_from_environment() {
-        Some(path) => match EngineMetricsRecorder::with_export(&path) {
+    let path = export_path_from_environment();
+    // A capture stream on its own needs the flush loop too, so the export is
+    // created whenever either sink is configured.
+    let streaming = crate::capture::install_from_environment();
+    let recorder = if path.is_some() || streaming {
+        match EngineMetricsRecorder::with_sinks(path.as_deref()) {
             Ok(recorder) => {
-                tracing::info!(
-                    target: telemetry_target::ENGINE,
-                    path = %path.display(),
-                    flush_interval_ms = EXPORT_FLUSH_INTERVAL.as_millis() as u64,
-                    "metrics export started"
-                );
+                if let Some(path) = &path {
+                    tracing::info!(
+                        target: telemetry_target::ENGINE,
+                        path = %path.display(),
+                        flush_interval_ms = EXPORT_FLUSH_INTERVAL.as_millis() as u64,
+                        "metrics export started"
+                    );
+                }
                 recorder
             }
             Err(error) => {
                 tracing::warn!(
                     target: telemetry_target::ENGINE,
-                    path = %path.display(),
+                    path = %path.as_deref().unwrap_or(Path::new("")).display(),
                     %error,
                     "metrics export cannot start"
                 );
                 EngineMetricsRecorder::new()
             }
-        },
-        None => EngineMetricsRecorder::new(),
+        }
+    } else {
+        EngineMetricsRecorder::new()
     };
     install_metrics_with(recorder)
 }

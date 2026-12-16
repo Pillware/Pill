@@ -131,17 +131,16 @@ def build_host_command(generator, project_root: Path, flags) -> list:
 
     A window needs the `rendering` feature and nothing else decides it: a
     project that enables a renderer gets one unless `--headless` says no, and a
-    project that enables none is headless by construction. The module features
-    are the host's business - its generated wrappers carry them - so they never
-    appear here.
+    project that enables none is headless by construction. The editor always
+    includes its rendering dependencies and declares no `rendering` feature, so
+    its command carries none. The module features are the host's business - its
+    generated wrappers carry them - so they never appear here.
     """
     package = EDITOR_PACKAGE if flags["editor"] else GAME_PACKAGE
-    draws = False
-    if not flags["headless"]:
-        draws = generator.load_renderer(project_root) is not None
     command = ["cargo", "run", "-p", package]
-    if draws:
-        command += ["--features", RENDERING_FEATURE]
+    if package == GAME_PACKAGE and not flags["headless"]:
+        if generator.load_renderer(project_root) is not None:
+            command += ["--features", RENDERING_FEATURE]
     return command
 
 

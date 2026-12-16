@@ -74,9 +74,16 @@ function formatValue(value, unit) {
   return Number.isInteger(value) ? value.toLocaleString('en-US') : value.toLocaleString('en-US', { maximumFractionDigits: 2 });
 }
 
-/** The axis title a unit gets. */
+/** The unit suffix a value gets. */
 function unitLabel(unit) {
   return { ns: 'ns', us: 'µs', ms: 'ms', s: 's', fps: 'fps', count: 'count', percent: '%', bytes: 'bytes', ratio: 'x' }[unit] || unit;
+}
+
+/** The full axis title naming the quantity and its unit, not just the unit. */
+function valueAxisTitle(unit) {
+  const quantity = { ns: 'Time', us: 'Time', ms: 'Time', s: 'Time', fps: 'Frame rate', count: 'Count', percent: 'Percent', bytes: 'Size', ratio: 'Ratio' }[unit] || 'Value';
+  if (unit === 'count') return quantity;
+  return `${quantity} (${unitLabel(unit)})`;
 }
 
 /** A signed relative change: `+3.89%`. */
@@ -140,6 +147,15 @@ function h(tag, properties = {}, ...children) {
     element.appendChild(typeof child === 'string' || typeof child === 'number' ? document.createTextNode(String(child)) : child);
   }
   return element;
+}
+
+/** Runs a click handler on Enter or Space for a non-button control. */
+function activateOnKey(handler) {
+  return (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    handler(event);
+  };
 }
 
 /** GETs or POSTs JSON; throws the server's error message. */
@@ -210,6 +226,8 @@ const state = {
   jobOutput: '',
   jobOffset: 0,
   lastArguments: {},
+  // The run panel's decoded option values, keyed by benchmark name and dest.
+  runOptions: new Map(),
   loadToken: 0,
   pendingOpenMetric: null,
 };
@@ -759,7 +777,7 @@ function renderError(message) {
 // Sidebar
 // -----------------------------------------------------------------------------
 
-/** The brand, the benchmark list, the run state and the table of contents. */
+/** The brand, the benchmark list and the table of contents. */
 function renderSidebar() {
   const catalog = state.catalog;
   sidebar.replaceChildren(
@@ -771,17 +789,36 @@ function renderSidebar() {
       h('span', { class: 'sidebar-lab', text: 'LAB' }),
     ),
   );
+  // The live capture page: a running app's capture stream, or a file as it grows.
+  sidebar.appendChild(
+    h(
+      'div',
+      { class: 'sidebar-section' },
+      h('div', { class: 'sidebar-section-label', text: 'Live' }),
+      h(
+        'a',
+        { class: 'category-option', href: '/live' },
+        h('span', { text: 'Live capture' }),
+        h('span', { class: 'count', text: '›' }),
+      ),
+    ),
+  );
   if (!catalog) return;
 
-  // The benchmark list, with each one's stored run count.
+  // The benchmark list, with each one's stored run count; benchmarks that
+  // actually have runs come first so empty ones do not bury them.
+  const ordered = [...catalog.benchmarks].sort((first, second) => Number(second.runs.length > 0) - Number(first.runs.length > 0));
+  const withRuns = ordered.filter((benchmark) => benchmark.runs.length > 0);
+  const withoutRuns = ordered.filter((benchmark) => benchmark.runs.length === 0);
   const picker = h('div', { class: 'category-picker' });
-  for (const benchmark of catalog.benchmarks) {
+  const addOption = (benchmark) => {
     picker.appendChild(
       h(
         'button',
         {
           type: 'button',
           class: `category-option${benchmark.name === state.benchmark ? ' active' : ''}${benchmark.runs.length ? '' : ' empty'}`,
+          'aria-current': benchmark.name === state.benchmark ? 'true' : null,
           onclick: () => {
             if (benchmark.name !== state.benchmark) selectBenchmark(benchmark.name);
           },
@@ -790,26 +827,13 @@ function renderSidebar() {
         h('span', { class: 'count', text: String(benchmark.runs.length) }),
       ),
     );
+  };
+  for (const benchmark of withRuns) addOption(benchmark);
+  if (withoutRuns.length) {
+    picker.appendChild(h('div', { class: 'category-divider', text: withoutRuns.length === 1 ? 'No stored runs' : `No stored runs (${withoutRuns.length})` }));
+    for (const benchmark of withoutRuns) addOption(benchmark);
   }
-  sidebar.appendChild(h('div', { class: 'sidebar-section' }, h('div', { class: 'sidebar-section-label', text: 'Category' }), picker));
-
-  // The selected benchmark's run state.
-  const benchmark = selectedBenchmark();
-  if (benchmark) {
-    const job = state.job && state.job.benchmark === benchmark.name ? state.job : null;
-    const phase = job ? job.state : 'idle';
-    const phaseText = { idle: 'not run', running: 'running…', passed: 'done', failed: 'failed', stopped: 'stopped' }[phase];
-    sidebar.appendChild(
-      h(
-        'div',
-        { class: 'sidebar-section' },
-        h('div', { class: 'sidebar-section-label', text: 'Run benchmark' }),
-        benchmark.has_script
-          ? h('div', { class: 'benchmark-run-row' }, h('span', { class: `test-status-dot ${phase}` }), h('span', { class: 'benchmark-run-label', text: benchmark.title }), h('span', { class: 'benchmark-run-phase', text: phaseText }))
-          : h('p', { class: 'benchmark-run-note', text: 'Stored runs only: no bench script by this name.' }),
-      ),
-    );
-  }
+  sidebar.appendChild(h('div', { class: 'sidebar-section' }, h('div', { class: 'sidebar-section-label', text: 'Benchmarks' }), picker));
 
   // The table of contents: one entry per metric, grouped, with a sparkline of
   // its samples and a dot for its verdict.
@@ -832,8 +856,8 @@ function renderSidebar() {
     const group = h('div', { class: 'toc-group' }, h('div', { class: 'toc-group-header', text: groupName }));
     for (const row of groupRows) {
       const item = h(
-        'a',
-        { class: 'toc-item', 'data-name': `${row.label} ${row.group} ${row.id}`.toLowerCase(), onclick: () => focusMetric(row.id) },
+        'button',
+        { type: 'button', class: 'toc-item', 'data-name': `${row.label} ${row.group} ${row.id}`.toLowerCase(), onclick: () => focusMetric(row.id) },
         h('span', { class: `direction-dot ${row.verdict}` }),
         sparkline(row.currentSamples),
         h('span', { text: row.label }),
@@ -931,7 +955,7 @@ function renderMain() {
 function runOptionText(run) {
   const parts = [formatTimestamp(run.timestamp), `${run.git_commit_short}${run.git_dirty ? '*' : ''}`];
   if (run.label) parts.push(run.label);
-  parts.push(`${run.metric_count} metrics`);
+  parts.push(`${run.metric_count}m`);
   return parts.join(' · ');
 }
 
@@ -976,7 +1000,7 @@ function renderPickers(benchmark) {
         baselineSelect,
         h('p', {
           class: 'baseline-hint',
-          text: `A change counts past ${(rules.noise_threshold * 100).toFixed(0)}% when the rank test separates the runs (p < ${rules.significance_level}) with at least ${rules.minimum_samples} samples a side; anything smaller is reported as noise.`,
+          text: `A change counts past ${(rules.noise_threshold * 100).toFixed(0)}% and the unit's absolute floor when the rank test separates the runs (p < ${rules.significance_level}) with at least ${rules.minimum_samples} samples a side; anything smaller is reported as unchanged or noise.`,
         }),
       ),
     ),
@@ -1056,22 +1080,27 @@ function renderEnvironments() {
     const element = h('div', { class: `info-panel${open ? '' : ' collapsed'}` });
     const environment = document.environment || {};
     const hint = [side === 'current' ? 'run' : 'baseline', formatTimestamp(document.timestamp), environment.rustc ? environment.rustc.split(' (')[0] : null, `schema v${document.schema_version}`].filter(Boolean).join(' · ');
-    element.appendChild(
-      h(
+    const toggleEnvironment = () => {
+      if (state.openEnvironments.has(side)) state.openEnvironments.delete(side);
+      else state.openEnvironments.add(side);
+      const collapsed = element.classList.toggle('collapsed');
+      header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    };
+    const header = h(
         'div',
         {
           class: 'info-panel-header',
-          onclick: () => {
-            if (state.openEnvironments.has(side)) state.openEnvironments.delete(side);
-            else state.openEnvironments.add(side);
-            element.classList.toggle('collapsed');
-          },
+          role: 'button',
+          tabindex: '0',
+          'aria-expanded': open ? 'true' : 'false',
+          onclick: toggleEnvironment,
+          onkeydown: activateOnKey(toggleEnvironment),
         },
         h('span', { class: 'collapse-icon', text: '▾' }),
         h('span', { text: 'environment' }),
         h('span', { class: 'panel-hint', text: hint }),
-      ),
     );
+    element.appendChild(header);
     const body = h('div', { class: 'info-panel-body' });
     for (const [heading, rows] of sections) {
       const visible = rows.filter(([, value]) => value !== null && value !== undefined && value !== '');
@@ -1110,7 +1139,101 @@ function renderEnvironments() {
 // The run panel: start a benchmark and follow its output
 // -----------------------------------------------------------------------------
 
-/** The benchmark's name, state chips, arguments, Run/Stop and the terminal. */
+/** The form value of one benchmark option: what the person changed, else its default. */
+function optionKey(benchmark, option) {
+  return `${benchmark.name}:${option.dest || option.name}`;
+}
+
+function optionValue(benchmark, option) {
+  const key = optionKey(benchmark, option);
+  if (state.runOptions.has(key)) return state.runOptions.get(key);
+  if (option.kind === 'flag') return Boolean(option.default);
+  if (option.default === null || option.default === undefined) return '';
+  return String(option.default);
+}
+
+/** Quotes an argument for the server's shlex.split when it needs it. */
+function quoteArgument(value) {
+  if (!value || /^[A-Za-z0-9_@%+=:,./\\-]+$/.test(value)) return value;
+  return `"${value.replace(/(["\\])/g, '\\$1')}"`;
+}
+
+/** The command-line arguments the run panel's visible options and extra text describe. */
+function buildArguments(benchmark) {
+  const parts = [];
+  for (const option of benchmark.options || []) {
+    const value = optionValue(benchmark, option);
+    if (option.kind === 'flag') {
+      if (Boolean(value) !== Boolean(option.default)) parts.push(option.name);
+      continue;
+    }
+    const text = String(value ?? '').trim();
+    if (!text) continue;
+    if (option.kind !== 'multiple' && option.default !== null && option.default !== undefined && String(option.default) === text) continue;
+    const values = option.kind === 'multiple' ? text.split(/[\s,]+/).filter(Boolean) : [text];
+    for (const entry of values) parts.push(option.name, quoteArgument(entry));
+  }
+  const extra = (state.lastArguments[benchmark.name] || '').trim();
+  if (extra) parts.push(extra);
+  return parts.join(' ');
+}
+
+function commandPreview(benchmark) {
+  const argumentsText = buildArguments(benchmark);
+  return `python devops/benchmarks/pill_lab.py run ${benchmark.name}${argumentsText ? ` ${argumentsText}` : ''}`;
+}
+
+/** One visible control for an argparse option a benchmark declares. */
+function optionControl(benchmark, option, onchange) {
+  const value = optionValue(benchmark, option);
+  const commit = (next) => {
+    state.runOptions.set(optionKey(benchmark, option), next);
+    onchange();
+  };
+  let control;
+  if (option.kind === 'flag') {
+    control = h('input', { type: 'checkbox', checked: Boolean(value), onchange: (event) => commit(event.target.checked) });
+  } else if (option.kind === 'choice' && option.choices?.length) {
+    control = h('select', { class: 'run-option-input', onchange: (event) => commit(event.target.value) });
+    const choices = [...new Set(option.choices.map(String))];
+    if (value && !choices.includes(String(value))) choices.unshift(String(value));
+    for (const choice of choices) control.appendChild(h('option', { value: choice, text: choice }));
+    control.value = String(value || choices[0] || '');
+  } else if (option.kind === 'integer' || option.kind === 'number') {
+    control = h('input', {
+      class: 'run-option-input',
+      type: 'number',
+      step: option.kind === 'integer' ? '1' : 'any',
+      value: String(value),
+      placeholder: option.default === null || option.default === undefined ? '' : String(option.default),
+      oninput: (event) => commit(event.target.value),
+    });
+  } else if (option.kind === 'multiple') {
+    control = h('input', {
+      class: 'run-option-input',
+      type: 'text',
+      value: String(value),
+      placeholder: option.choices?.length ? option.choices.join(', ') : 'comma or space separated',
+      oninput: (event) => commit(event.target.value),
+    });
+  } else {
+    control = h('input', {
+      class: 'run-option-input',
+      type: 'text',
+      value: String(value),
+      placeholder: option.default === null || option.default === undefined ? '' : String(option.default),
+      oninput: (event) => commit(event.target.value),
+    });
+  }
+  return h(
+    'label',
+    { class: `run-option${option.kind === 'flag' ? ' run-option-flag' : ''}`, title: option.help || '' },
+    h('span', { class: 'run-option-name', text: option.name }),
+    control,
+  );
+}
+
+/** The benchmark's name, state chips, visible options, Run/Stop and the terminal. */
 function renderRunPanel(benchmark) {
   const panel = h('div', { class: 'benchmark-run-panel' });
   if (!benchmark.has_script) return panel;
@@ -1125,29 +1248,54 @@ function renderRunPanel(benchmark) {
   }
   if (otherRunning) chips.appendChild(h('span', { class: 'meta-chip state-running', text: `${state.job.benchmark} is running` }));
 
+  const preview = h('code', { class: 'run-command-preview', text: commandPreview(benchmark) });
+  const refreshPreview = () => {
+    preview.textContent = commandPreview(benchmark);
+  };
   const input = h('input', {
     class: 'search-input',
     type: 'text',
     spellcheck: 'false',
-    placeholder: `--repetitions ${benchmark.default_repetitions ?? 5} --label my-change`,
+    placeholder: `Extra arguments, e.g. --repetitions ${benchmark.default_repetitions ?? 5} --label my-change`,
     value: state.lastArguments[benchmark.name] || '',
-    title: `Arguments for pill_lab.py run ${benchmark.name}; --help lists them`,
+    title: `Additional arguments for pill_lab.py run ${benchmark.name}`,
+    oninput: (event) => {
+      state.lastArguments[benchmark.name] = event.target.value;
+      refreshPreview();
+    },
   });
   const runButton = h('button', {
     class: `test-run-button ${running ? '' : 'primary'}`,
     type: 'button',
     disabled: running || otherRunning,
     text: running ? 'Running…' : phase === 'idle' ? 'Run' : 'Run again',
-    onclick: () => startJob(benchmark.name, input.value),
+    onclick: () => startJob(benchmark),
   });
   input.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !runButton.disabled) startJob(benchmark.name, input.value);
+    if (event.key === 'Enter' && !runButton.disabled) startJob(benchmark);
   });
   const controls = h('div', { class: 'benchmark-run-controls' }, input, running ? h('button', { class: 'test-run-button', type: 'button', text: 'Stop', onclick: stopJob }) : null, runButton);
   panel.appendChild(h('div', { class: 'benchmark-run-head' }, h('div', { class: 'benchmark-run-titles' }, h('span', { class: 'benchmark-run-title', text: benchmark.name }), chips), controls));
 
+  const options = benchmark.options || [];
+  if (options.length) {
+    panel.appendChild(
+      h(
+        'div',
+        { class: 'run-options-panel' },
+        h('div', { class: 'run-options-title', text: 'Options' }),
+        h('div', { class: 'run-options' }, ...options.map((option) => optionControl(benchmark, option, refreshPreview))),
+        h('div', { class: 'run-command' }, h('span', { class: 'run-command-label', text: 'Command' }), preview),
+      ),
+    );
+  }
+
   // The terminal: folded until a run starts or a person opens it.
   const open = state.terminalOpen || running;
+  const toggleTerminal = () => {
+    state.terminalOpen = terminal.classList.contains('collapsed');
+    terminal.classList.toggle('collapsed');
+  };
   const terminal = h(
     'div',
     { class: `tests-terminal${open ? '' : ' collapsed'}` },
@@ -1155,10 +1303,11 @@ function renderRunPanel(benchmark) {
       'div',
       {
         class: 'tests-terminal-head',
-        onclick: () => {
-          state.terminalOpen = !terminal.classList.contains('collapsed') ? false : true;
-          terminal.classList.toggle('collapsed');
-        },
+        role: 'button',
+        tabindex: '0',
+        'aria-expanded': open ? 'true' : 'false',
+        onclick: toggleTerminal,
+        onkeydown: activateOnKey(toggleTerminal),
       },
       h('span', { class: 'tests-terminal-head-left' }, h('span', { class: 'tests-terminal-toggle', text: '▾' }), h('span', { text: `Terminal — ${benchmark.name}` })),
       h('span', { class: `tests-terminal-dot ${phase}`, text: phase === 'idle' ? 'idle' : running ? 'running' : 'ended' }),
@@ -1176,21 +1325,29 @@ function renderRunPanel(benchmark) {
   return panel;
 }
 
-/** Starts a job for `benchmark` with the typed arguments, then polls it. */
-async function startJob(benchmark, argumentsText) {
-  state.lastArguments[benchmark] = argumentsText;
+/** Replaces only the run panel, leaving the report's charts and tables alone. */
+function redrawRunPanel(benchmark = selectedBenchmark()) {
+  if (!benchmark) return;
+  const existing = main.querySelector('.benchmark-run-panel');
+  if (existing) existing.replaceWith(renderRunPanel(benchmark));
+  else renderMain();
+}
+
+/** Starts a job for `benchmark` with its visible options and extra arguments, then polls it. */
+async function startJob(benchmark) {
+  const argumentsText = buildArguments(benchmark);
   try {
-    state.job = await api('/api/jobs', { benchmark, arguments: argumentsText });
+    state.job = await api('/api/jobs', { benchmark: benchmark.name, arguments: argumentsText });
   } catch (error) {
-    state.job = { benchmark, state: 'failed', exit_code: null };
+    state.job = { benchmark: benchmark.name, state: 'failed', exit_code: null };
     state.jobOutput = `Could not start: ${error.message}\n`;
-    renderAll();
+    redrawRunPanel(benchmark);
     return;
   }
   state.jobOutput = state.job.output || '';
   state.jobOffset = state.job.next_offset || 0;
   state.terminalOpen = true;
-  renderAll();
+  redrawRunPanel(benchmark);
   void pollJob();
 }
 
@@ -1209,9 +1366,9 @@ async function pollJob() {
   state.jobOffset = snapshot.next_offset;
   state.job = { ...snapshot, output: '' };
   const terminal = document.getElementById('terminal');
-  if (terminal) {
+  if (terminal && snapshot.output) {
     const atBottom = terminal.scrollHeight - terminal.scrollTop - terminal.clientHeight < 40;
-    terminal.textContent = state.jobOutput;
+    terminal.appendChild(document.createTextNode(snapshot.output));
     if (atBottom) terminal.scrollTop = terminal.scrollHeight;
   }
   if (snapshot.state === 'running') {
@@ -1225,8 +1382,25 @@ async function pollJob() {
   if (snapshot.state === 'passed' && state.benchmark === snapshot.benchmark) {
     const newest = selectedBenchmark()?.runs[0]?.run_id || null;
     selectBenchmark(snapshot.benchmark, newest, previousCurrent && previousCurrent !== newest ? previousCurrent : undefined);
-  } else {
-    renderAll();
+  } else if (state.benchmark === snapshot.benchmark) {
+    redrawRunPanel();
+  }
+}
+
+/** Loads a finished job's output into the run panel after a reload. */
+async function restoreFinishedJob(summary) {
+  state.job = { ...summary };
+  state.jobOffset = 0;
+  state.jobOutput = '';
+  try {
+    const snapshot = await api(`/api/jobs/${encodeURIComponent(summary.id)}?offset=0`);
+    if (!state.job || state.job.id !== summary.id || state.job.state === 'running') return;
+    state.job = { ...snapshot, output: '' };
+    state.jobOffset = snapshot.next_offset || 0;
+    state.jobOutput = snapshot.output || '';
+    if (state.benchmark === snapshot.benchmark) redrawRunPanel();
+  } catch {
+    // The job has left the server's bounded history; the summary still shows.
   }
 }
 
@@ -1251,8 +1425,8 @@ function renderStatTiles(headlines) {
     const comparing = Boolean(state.comparison) && metric.relative_change !== null && metric.relative_change !== undefined;
     row.appendChild(
       h(
-        'div',
-        { class: `stat-tile ${railClass(metric)}`, onclick: () => focusMetric(metric.id), title: metric.description },
+        'button',
+        { type: 'button', class: `stat-tile ${railClass(metric)}`, onclick: () => focusMetric(metric.id), title: metric.description },
         h('div', { class: 'stat-label', text: metric.label }),
         h('div', { class: 'stat-value', text: formatValue(metric.current?.median, metric.unit) }),
         comparing
@@ -1325,7 +1499,7 @@ function renderBanner(rows) {
   return null;
 }
 
-/** The headline metrics of one unit as bars: this run in red, the baseline in grey. */
+/** The headline metrics of one unit as bars: this run in blue, the baseline in grey. */
 function renderOverview(headlines) {
   if (!headlines.length) return null;
   const unit = headlines[0].unit;
@@ -1519,7 +1693,6 @@ function selectRunFromTrend(runId, asBaseline) {
   void loadSelection();
 }
 
-/** The table of every metric, in the order the benchmark declared them. */
 /** Switches the "All metrics" layout, remembers it, and redraws. */
 function setMetricView(view) {
   if (state.metricView === view) return;
@@ -1543,6 +1716,7 @@ function metricViewButton(label, view) {
   });
 }
 
+/** The table of every metric, in the order the benchmark declared them. */
 function renderAllMetricsTable(rows) {
   const comparing = Boolean(state.comparison);
   const treeMode = state.metricView === 'tree';
@@ -1819,18 +1993,23 @@ function metricCard(row) {
     'data-verdict': row.verdict,
   });
   const comparing = Boolean(state.comparison) && row.relative_change !== null && row.relative_change !== undefined;
+  const toggleCard = () => {
+    if (state.openCards.has(row.id)) state.openCards.delete(row.id);
+    else state.openCards.add(row.id);
+    writeHash();
+    const replacement = metricCard(row);
+    card.replaceWith(replacement);
+  };
   card.appendChild(
     h(
       'div',
       {
         class: 'benchmark-header',
-        onclick: () => {
-          if (state.openCards.has(row.id)) state.openCards.delete(row.id);
-          else state.openCards.add(row.id);
-          writeHash();
-          const replacement = metricCard(row);
-          card.replaceWith(replacement);
-        },
+        role: 'button',
+        tabindex: '0',
+        'aria-expanded': open ? 'true' : 'false',
+        onclick: toggleCard,
+        onkeydown: activateOnKey(toggleCard),
       },
       h('span', { class: 'collapse-icon', text: '▾' }),
       h('h3', {}, row.label, row.better === null ? h('span', { class: 'param-badge', text: 'reported only' }) : null),
@@ -1855,7 +2034,7 @@ function metricCardBody(row) {
   const drawChart = (selected) => {
     let chart;
     if (selected === 'distribution') {
-      chart = histogramChart({ current: row.currentSamples, format, unitLabel: unitLabel(row.unit) });
+      chart = histogramChart({ current: row.currentSamples, format, unitLabel: unitLabel(row.unit), valueTitle: valueAxisTitle(row.unit) });
     } else if (selected === 'history') {
       chart = trendChart({ points: trendMetric.points, format, currentRunId: state.currentRun, baselineRunId: state.baselineRun, onSelectRun: selectRunFromTrend });
     } else {
@@ -1867,6 +2046,7 @@ function metricCardBody(row) {
         median: summary.median,
         format,
         unitLabel: unitLabel(row.unit),
+        valueTitle: valueAxisTitle(row.unit),
       });
     }
     chartHost.replaceChildren(chart);
@@ -2077,13 +2257,41 @@ async function start() {
     renderMain();
     return;
   }
+  if (!state.catalog.running_job) {
+    const recent = state.catalog.recent_jobs || [];
+    const latest = recent.find((job) => job.benchmark === name) || recent[0];
+    if (latest) void restoreFinishedJob(latest);
+  }
   state.pendingOpenMetric = fromHash.open;
   selectBenchmark(name, fromHash.run, fromHash.base === null ? undefined : fromHash.base);
 }
 
 window.addEventListener('hashchange', () => {
   const fromHash = readHash();
-  if (fromHash.benchmark && fromHash.benchmark !== state.benchmark) selectBenchmark(fromHash.benchmark, fromHash.run, fromHash.base ?? undefined);
+  if (fromHash.benchmark && fromHash.benchmark !== state.benchmark) {
+    if (state.catalog?.benchmarks.some((benchmark) => benchmark.name === fromHash.benchmark)) {
+      selectBenchmark(fromHash.benchmark, fromHash.run, fromHash.base === null ? undefined : fromHash.base);
+    }
+    return;
+  }
+  if (fromHash.benchmark !== state.benchmark) return;
+  const runs = selectedBenchmark()?.runs || [];
+  const knownRun = (identifier) => Boolean(identifier) && runs.some((entry) => entry.run_id === identifier);
+  const nextRun = knownRun(fromHash.run) ? fromHash.run : state.currentRun;
+  const nextBase = knownRun(fromHash.base) && fromHash.base !== nextRun ? fromHash.base : null;
+  if (nextRun !== state.currentRun || nextBase !== state.baselineRun) {
+    state.currentRun = nextRun;
+    state.baselineRun = nextBase;
+    state.openCards.clear();
+    void loadSelection();
+    return;
+  }
+  if (fromHash.open && metricRows().some((row) => row.id === fromHash.open)) {
+    focusMetric(fromHash.open);
+  } else if (!fromHash.open && state.openCards.size === 1) {
+    state.openCards.clear();
+    renderMain();
+  }
 });
 
 // The colours are read from CSS once the stylesheet is in; a check here keeps

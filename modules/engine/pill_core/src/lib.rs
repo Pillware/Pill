@@ -37,6 +37,9 @@
 // Modules
 // =============================================================================
 
+/// Capture recording and the live capture stream: metres by name, and the
+/// socket a lab watches them on.
+pub mod capture;
 /// Color palettes for debug visualization.
 pub mod color;
 /// A growable run of plain (`Copy`) elements in engine-owned native memory.
