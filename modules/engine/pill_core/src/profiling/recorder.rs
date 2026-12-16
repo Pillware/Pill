@@ -550,7 +550,18 @@ static WARNED_CALL_SITES: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 
 /// Ends the frame: merges every thread's totals into one summary and hands it
 /// to the sink.
+///
+/// It also closes the frame in the capture: the frame's index moves, and the
+/// span stream receives a marker naming it, so every later record says which
+/// frame it came from.
 pub fn end_frame() {
+    let ended_frame = crate::capture::advance_frame();
+    // The marker shares the span stream's clock, so a reader can compare it
+    // with the spans it closes.
+    crate::profiling::span_export::emit_frame_marker(
+        ended_frame,
+        crate::profiling::span_export::now_ns(),
+    );
     if recording_level() == RecordingLevel::Off {
         return;
     }

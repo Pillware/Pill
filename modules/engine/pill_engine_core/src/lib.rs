@@ -300,6 +300,17 @@ pub use pill_core::{
 };
 
 // =============================================================================
+// Capture Recording Re-exports
+// =============================================================================
+
+// The recording entry points live in `pill_core`'s shared library, so a module
+// or a project records into the process's one recorder. Re-exported here for the
+// same flat-namespace reason as the profiling macros.
+pub use pill_core::capture::{
+    advance_frame, frame_index, record_histogram, record_histogram_labelled, set_gauge,
+};
+
+// =============================================================================
 // Test Fixtures
 // =============================================================================
 

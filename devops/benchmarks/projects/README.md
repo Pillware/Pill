@@ -11,8 +11,8 @@ never moves a stored measurement, and a clean checkout can run every benchmark
 without a developer's `examples/local` checkout.
 
 No benchmark spells a path to one. `devops/core/projects.py` names them
-(`BENCHMARK_PROJECTS`, and the roles `MINIMAL_SCENE_*` and `ECS_PERFORMANCE_*`),
-and each benchmark takes its default `--project` from there.
+(`BENCHMARK_PROJECTS`, and the roles `MINIMAL_SCENE_*`, `ECS_PERFORMANCE_*` and
+`OPEN_WORLD_*`), and each benchmark takes its default `--project` from there.
 
 Every project in this folder is built in release by the `examples` step of
 `devops/ci_cd/verify.py` (`devops/tests/test_examples.py`), which walks the
@@ -24,12 +24,13 @@ edit.
 | --- | --- | --- |
 | [`minimal_scene/`](minimal_scene/README.md) | One cube, one camera, one light, spinning. | `host_startup`, `editor_startup`, `editor_scene_startup`, `development_clean_build_and_launch`, `shipping_release_build`, `hot_reload` |
 | [`ecs_performance/`](ecs_performance/README.md) | 100,000 pills moved through a curl noise field every frame. | `pills_iteration`, `pills_windowed` |
+| [`open_world/`](open_world/README.md) | A blank world whose camera rides a spline, recording every frame. | `flythrough` |
 
 ## Conventions
 
-- A group holds one Rust project and one C# project running the same scene,
-  named `<group>_rust` and `<group>_csharp`. The Rust one is the default a
-  benchmark runs; `--project` picks the C# one.
+- A group holds a Rust project and, where the scene has a managed twin, a C#
+  project running the same one, named `<group>_rust` and `<group>_csharp`. The
+  Rust one is the default a benchmark runs; `--project` picks the C# one.
 - A project is named after its directory, and the name is unique in the
   repository. The host keys its generated wrapper and the staged DLLs by package
   name, so a project sharing a name with an example would share them too.

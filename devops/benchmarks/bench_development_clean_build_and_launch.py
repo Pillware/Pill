@@ -71,16 +71,20 @@ EXAMPLE USAGE
 # Standard library
 import argparse
 import re
-import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Current package
-from bench_editor_startup import FIRST_FRAME_PATTERN  # noqa: E402
+from bench_editor_startup import (  # noqa: E402
+    FIRST_FRAME_PATTERN,
+    editor_environment,
+    launch_editor,
+    reset_editor_sandbox,
+)
 from bench_editor_startup import MILESTONES as EDITOR_MILESTONES  # noqa: E402
 from bench_host_startup import FIRST_FRAME as HOST_FIRST_FRAME  # noqa: E402
 from bench_host_startup import MILESTONES as HOST_MILESTONES  # noqa: E402
@@ -89,14 +93,12 @@ from benchmark_framework.build_caches import ColdBuildDirectories  # noqa: E402
 from benchmark_framework.cargo_timings import (  # noqa: E402
     CrateCatalogue,
     TimingsReport,
-    copy_report,
-    describe_build,
     metric_safe,
     read_report,
-    record_build,
+    record_and_describe,
     reports_written_since,
 )
-from benchmark_framework.host_logs import ANALYTICS_HEADING_TOKEN, STARTUP_TOKEN, parse_startup_analytics  # noqa: E402
+from benchmark_framework.host_logs import STARTUP_TOKEN  # noqa: E402
 from benchmark_framework.host_runs import (  # noqa: E402
     OPTIMIZED_DEVELOPMENT_PROFILE,
     PROFILE_DIRECTORIES,
@@ -111,9 +113,9 @@ from benchmark_framework.processes import BenchmarkFailure, TimedLine, TimedProc
 from benchmark_framework.startup_timeline import (  # noqa: E402
     milestone_times,
     module_spans,
-    record_host_analytics,
     record_milestones,
     record_module_spans,
+    record_startup_analytics,
     startup_log_tokens,
 )
 
@@ -194,31 +196,6 @@ def _host_build_identifier(report: TimingsReport, position: int, used: Dict[str,
     return identifier, label
 
 
-def _record_build_report(
-    context: runner.BenchmarkContext,
-    report: TimingsReport,
-    identifier: str,
-    label: str,
-    catalogue: CrateCatalogue,
-    report_directory: Path,
-    measured_wall_milliseconds: Optional[float] = None,
-) -> None:
-    """Copies one timings report beside the run, records it and prints its summary."""
-    report_copy = copy_report(report, report_directory, identifier)
-    summary = record_build(
-        context.recorder,
-        report,
-        identifier,
-        label,
-        catalogue,
-        report_copy=report_copy,
-        measured_wall_milliseconds=measured_wall_milliseconds,
-    )
-    context.log(f"    {label}:")
-    for line in describe_build(summary):
-        context.log(f"      {line}")
-
-
 def _record_launch_lines(recorder, lines: List[TimedLine]) -> None:
     """The shader cook, the startup batch's size and the host's analytics table."""
     for line in lines:
@@ -244,10 +221,7 @@ def _record_launch_lines(recorder, lines: List[TimedLine]) -> None:
                 group="Other startup work",
                 description="How many modules, project and editor crates the startup batch compiled.",
             )
-    heading_indices = [position for position, line in enumerate(lines) if ANALYTICS_HEADING_TOKEN in line.text]
-    if heading_indices:
-        following = [line.text for line in lines[heading_indices[0] + 1:]]
-        record_host_analytics(recorder, parse_startup_analytics(following))
+    record_startup_analytics(recorder, lines)
 
 
 def _launch(
@@ -259,36 +233,41 @@ def _launch(
     """Opens the frontend once on the cold module tree; returns its lines up to ready."""
     arguments = context.arguments
     extra_environment = {CARGO_TIMINGS_VARIABLE: "1"}
-    commands_path = scratch / "commands.txt"
     if arguments.frontend == "editor":
         # A fresh sandbox per repetition: every launch is a first start.
-        sandbox = scratch / "appdata"
-        shutil.rmtree(sandbox, ignore_errors=True)
-        sandbox.mkdir(parents=True, exist_ok=True)
-        commands_path.write_text("# pill lab clean build\n", encoding="utf-8")
-        extra_environment.update(
-            {
-                "LOCALAPPDATA": str(sandbox),
-                "XDG_STATE_HOME": str(sandbox),
-                "PILL_EDITOR_TEST_COMMANDS": str(commands_path),
-                "PILL_EDITOR_TEST_SECONDS": str(EDITOR_SAFETY_SECONDS),
-            }
+        sandbox, commands_path = reset_editor_sandbox(scratch)
+        environment = editor_environment(
+            project,
+            sandbox,
+            commands_path,
+            safety_seconds=EDITOR_SAFETY_SECONDS,
+            extra=extra_environment,
         )
+
+        def wait_for_first_frame(process: TimedProcess) -> Tuple[TimedLine, object]:
+            line = process.wait_for(
+                FIRST_FRAME_PATTERN,
+                context.timeout(READY_TIMEOUT_SECONDS),
+                description="the editor's first frame",
+            )
+            return line, None
+
+        # The quit is asked for once the startup's tail has settled, and the
+        # exit waited for, so the host's builds are over before the clean.
+        launch = launch_editor(
+            context,
+            binary,
+            environment,
+            commands_path,
+            wait_for_first_frame,
+            arguments.settle_seconds,
+            "# pill lab clean build\n",
+            shutdown_timeout_seconds=SHUTDOWN_TIMEOUT_SECONDS,
+        )
+        return launch.lines
     environment = host_environment(project, extra=extra_environment)
 
     with TimedProcess([str(binary)], MODULES_ROOT, environment, echo=context.verbose) as process:
-        if arguments.frontend == "editor":
-            process.wait_for(
-                FIRST_FRAME_PATTERN, context.timeout(READY_TIMEOUT_SECONDS), description="the editor's first frame"
-            )
-            lines = process.lines()
-            # The quit is asked for once the startup's tail has settled, and the
-            # exit waited for, so the host's builds are over before the clean.
-            time.sleep(arguments.settle_seconds)
-            with commands_path.open("a", encoding="utf-8") as commands:
-                commands.write("quit\n")
-            process.wait_for_exit(context.timeout(SHUTDOWN_TIMEOUT_SECONDS))
-            return lines
         loop_line = process.wait_for(
             STARTUP_TOKEN, context.timeout(READY_TIMEOUT_SECONDS), description="the project loop"
         )
@@ -359,14 +338,15 @@ def run(context: runner.BenchmarkContext) -> None:
             frontend_reports = reports_written_since(FRONTEND_TIMINGS_DIRECTORY, build_started_epoch)
             if not frontend_reports:
                 raise BenchmarkFailure(f"cargo wrote no timings report into {repository_relative(FRONTEND_TIMINGS_DIRECTORY)}")
-            _record_build_report(
-                context,
+            record_and_describe(
+                context.recorder,
                 read_report(frontend_reports[-1]),
                 "frontend_build",
                 f"{package} build",
                 catalogue,
                 report_directory,
                 measured_wall_milliseconds=build_milliseconds,
+                log=context.log,
             )
             if not binary.is_file():
                 raise BenchmarkFailure(f"the build reported success but {repository_relative(binary)} is missing")
@@ -406,7 +386,7 @@ def run(context: runner.BenchmarkContext) -> None:
             for position, report_path in enumerate(host_reports):
                 report = read_report(report_path)
                 identifier, label = _host_build_identifier(report, position, used_identifiers)
-                _record_build_report(context, report, identifier, label, catalogue, report_directory)
+                record_and_describe(context.recorder, report, identifier, label, catalogue, report_directory, log=context.log)
             record_module_spans(recorder, module_spans(lines))
             _record_launch_lines(recorder, lines)
             # The lines this launch's phases and spans are read from. A headless

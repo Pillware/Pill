@@ -48,21 +48,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Current package
 from benchmark_framework import runner  # noqa: E402
-from benchmark_framework.host_logs import (  # noqa: E402
-    ANALYTICS_HEADING_TOKEN,
-    STARTUP_TOKEN,
-    parse_startup_analytics,
-)
+from benchmark_framework.host_logs import STARTUP_TOKEN  # noqa: E402
 from benchmark_framework.host_runs import (  # noqa: E402
     OPTIMIZED_DEVELOPMENT_PROFILE,
-    build_package,
-    cargo_binary,
     exclusive_host,
     host_environment,
+    prepare_host,
     resolve_project,
 )
 from benchmark_framework.locations import MODULES_ROOT, repository_relative  # noqa: E402
-from benchmark_framework.processes import BenchmarkFailure, TimedProcess  # noqa: E402
+from benchmark_framework.processes import TimedProcess  # noqa: E402
 from benchmark_framework.startup_timeline import (  # noqa: E402
     ENGINE_WELCOME,
     FIRST_OUTPUT,
@@ -71,9 +66,9 @@ from benchmark_framework.startup_timeline import (  # noqa: E402
     Milestone,
     milestone_times,
     module_spans,
-    record_host_analytics,
     record_milestones,
     record_module_spans,
+    record_startup_analytics,
     startup_log_tokens,
 )
 
@@ -121,19 +116,18 @@ def run(context: runner.BenchmarkContext) -> None:
     recorder.note("Times are line arrival times on the benchmark's clock, from the process spawn.")
 
     with exclusive_host():
-        if arguments.skip_build:
-            binary = cargo_binary("pill_standalone", arguments.profile)
-            if not binary.is_file():
-                raise BenchmarkFailure(f"--skip-build: {repository_relative(binary)} does not exist")
-        else:
-            context.step("building the host")
-            binary = build_package("pill_standalone", features, arguments.profile, echo=context.verbose)
+        binary = prepare_host(
+            context,
+            "pill_standalone",
+            features,
+            arguments.profile,
+            arguments.skip_build,
+            build_step="building the host",
+        )
         environment = host_environment(project)
-        launch_count = context.repetitions + (0 if arguments.no_warmup else 1)
 
         # Each launch runs until the project loop (and the first frame), then stops.
-        for launch_index in range(launch_count):
-            is_warmup = launch_index == 0 and not arguments.no_warmup
+        for _launch_index, is_warmup, repetition in runner.warmup_launches(context, not arguments.no_warmup):
             with TimedProcess([str(binary)], MODULES_ROOT, environment, echo=context.verbose) as process:
                 loop_line = process.wait_for(
                     STARTUP_TOKEN, context.timeout(STARTUP_TIMEOUT_SECONDS), description="the project loop"
@@ -150,7 +144,6 @@ def run(context: runner.BenchmarkContext) -> None:
                 context.log(f"  [warm-up] spawn to project loop {loop_line.milliseconds:.0f} ms (not recorded)")
                 continue
 
-            repetition = launch_index if not arguments.no_warmup else launch_index + 1
             times = milestone_times(lines, MILESTONES)
             record_milestones(
                 recorder,
@@ -166,12 +159,7 @@ def run(context: runner.BenchmarkContext) -> None:
             expected = MILESTONES if arguments.windowed else [m for m in MILESTONES if m is not FIRST_FRAME]
             context.check_log_tokens(lines, startup_log_tokens(expected))
             record_module_spans(recorder, module_spans(lines))
-            heading_indices = [
-                position for position, line in enumerate(lines) if ANALYTICS_HEADING_TOKEN in line.text
-            ]
-            if heading_indices:
-                following = [line.text for line in lines[heading_indices[0] + 1:]]
-                record_host_analytics(recorder, parse_startup_analytics(following))
+            record_startup_analytics(recorder, lines)
             context.progress(repetition, f"spawn to project loop {loop_line.milliseconds:.0f} ms")
 
 

@@ -1,0 +1,347 @@
+<!doctype html>
+<!--
+  DESCRIPTION: the live capture page. `pill_lab.py serve` serves it; it relays
+  the engine's capture stream (or a capture file as it grows) and draws the
+  ride's frames as they are recorded. No build step and no dependencies.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pill Lab - Live capture</title>
+    <link rel="icon" href="pill_mark.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="styles.css" />
+    <style>
+      body.live-page {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--surface);
+        color: var(--text-primary);
+        font-family: var(--font-sans);
+      }
+      .live-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+        padding: 12px 20px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface-elevated);
+      }
+      .live-bar a {
+        color: var(--text-secondary);
+        text-decoration: none;
+        margin-right: 8px;
+      }
+      .live-bar a:hover {
+        color: var(--text-primary);
+      }
+      .live-field,
+      .live-check {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--text-secondary);
+        font-size: 13px;
+        white-space: nowrap;
+      }
+      .live-field > span {
+        color: var(--text-muted);
+      }
+      .live-bar select,
+      .live-bar input[type='text'],
+      .live-bar input[type='number'] {
+        background: var(--surface);
+        color: var(--text-primary);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px 8px;
+        font: inherit;
+        font-size: 13px;
+      }
+      .live-field select {
+        min-width: 110px;
+        max-width: 260px;
+      }
+      .live-bar input[type='text'] {
+        min-width: 220px;
+        font-family: var(--font-code);
+      }
+      .live-bar .live-check input[type='checkbox'] {
+        width: 16px;
+        height: 16px;
+        min-width: 0;
+        margin: 0;
+        padding: 0;
+        accent-color: var(--brand-500);
+      }
+      .live-bar button {
+        background: var(--brand-500);
+        color: #fff;
+        border: 0;
+        border-radius: 6px;
+        padding: 7px 14px;
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .live-bar button:hover:not(:disabled) {
+        background: var(--brand-400);
+      }
+      .live-bar button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      .live-bar #pause {
+        background: var(--surface);
+        color: var(--text-primary);
+        border: 1px solid var(--border);
+      }
+      .live-bar #pause:hover:not(:disabled) {
+        background: var(--glass-hover);
+        border-color: var(--border-hover);
+      }
+      .live-status {
+        display: inline-flex;
+        align-items: center;
+        padding: 4px 10px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: var(--surface);
+        color: var(--text-secondary);
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      .live-stats {
+        margin-left: auto;
+        color: var(--text-secondary);
+        font-family: var(--font-code);
+        font-size: 12px;
+      }
+      .live-main {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 340px;
+        gap: 16px;
+        padding: 16px 20px;
+      }
+      .live-views {
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        min-width: 0;
+      }
+      .live-chart-panel {
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--surface-elevated);
+        padding: 12px;
+        min-height: 380px;
+      }
+      .live-chart-panel canvas {
+        width: 100%;
+        height: 300px;
+        display: block;
+        touch-action: none;
+      }
+      .live-chart-panel #overview {
+        height: 110px;
+        margin-bottom: 10px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--surface);
+      }
+      .live-panel-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px 14px;
+        flex-wrap: wrap;
+        margin-bottom: 6px;
+      }
+      .live-panel-head h2 {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--text-muted);
+      }
+      .live-chart-controls {
+        display: flex;
+        align-items: center;
+        gap: 6px 14px;
+        flex-wrap: wrap;
+      }
+      .live-chart-controls label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--text-muted);
+        font-size: 12px;
+      }
+      .live-chart-controls select {
+        background: var(--surface);
+        color: var(--text-primary);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 4px 6px;
+        font: inherit;
+        font-size: 12px;
+        max-width: 280px;
+      }
+      .live-overview-head {
+        margin-top: 2px;
+      }
+      .live-legend {
+        display: flex;
+        gap: 12px;
+        color: var(--text-secondary);
+        font-size: 12px;
+      }
+      .live-legend span {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .live-legend i {
+        width: 14px;
+        height: 3px;
+        border-radius: 2px;
+        display: inline-block;
+      }
+      .live-note {
+        color: var(--text-muted);
+        font-size: 12px;
+        font-family: var(--font-code);
+      }
+      .live-side {
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--surface-elevated);
+        padding: 12px 16px;
+        overflow: auto;
+        max-height: calc(100vh - 110px);
+      }
+      .live-side h2 {
+        margin: 14px 0 8px;
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--text-muted);
+      }
+      .live-side h2:first-child {
+        margin-top: 0;
+      }
+      .live-side p {
+        margin: 0;
+        color: var(--text-secondary);
+        font-size: 13px;
+        line-height: 1.5;
+      }
+      .live-side ol {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        font-family: var(--font-code);
+        font-size: 12px;
+      }
+      .live-side li {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 4px 0;
+        border-bottom: 1px solid var(--border);
+        color: var(--text-secondary);
+      }
+      .live-side li span:first-child {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .live-side li span:last-child {
+        color: var(--text-primary);
+        flex: none;
+      }
+      @media (max-width: 1000px) {
+        .live-main {
+          grid-template-columns: 1fr;
+        }
+        .live-side {
+          max-height: none;
+        }
+        .live-stats {
+          margin-left: 0;
+          width: 100%;
+        }
+      }
+    </style>
+  </head>
+  <body class="live-page">
+    <header class="live-bar">
+      <a href="/">&larr; Pill Lab</a>
+      <label class="live-field" for="source">
+        <span>source</span>
+        <select id="source">
+          <option value="stream">running app</option>
+          <option value="file">capture file</option>
+        </select>
+      </label>
+      <label class="live-field" id="capture-file-field" for="capture-file" hidden>
+        <span>capture</span>
+        <select id="capture-file">
+          <option value="">choose stored capture…</option>
+        </select>
+      </label>
+      <label class="live-field" for="source-value">
+        <span id="source-value-label">port</span>
+        <input id="source-value" type="text" value="9090" spellcheck="false" />
+      </label>
+      <button id="connect" type="button">Connect</button>
+      <button id="pause" type="button" disabled>Pause</button>
+      <label class="live-check" for="spans"><input id="spans" type="checkbox" checked /> <span>zones</span></label>
+      <span id="status" class="live-status" role="status">idle</span>
+      <span id="stats" class="live-stats"></span>
+    </header>
+    <main class="live-main">
+      <div class="live-views">
+        <section class="live-chart-panel">
+          <div class="live-panel-head">
+            <h2 id="chart-title">Capture chart</h2>
+            <div class="live-chart-controls">
+              <label for="series">y <select id="series"></select></label>
+              <label for="x-axis">x <select id="x-axis"><option value="">frame</option></select></label>
+              <div id="legend" class="live-legend"></div>
+            </div>
+          </div>
+          <div class="live-panel-head live-overview-head">
+            <h2>Capture overview</h2>
+            <span class="live-note">drag to brush · double-click to show all</span>
+          </div>
+          <canvas id="overview"></canvas>
+          <canvas id="chart"></canvas>
+        </section>
+        <section class="live-chart-panel">
+          <div class="live-panel-head">
+            <h2>Timeline</h2>
+            <span class="live-note">wheel zooms · drag pans · double-click follows</span>
+            <span id="timeline-summary" class="live-note"></span>
+          </div>
+          <canvas id="timeline"></canvas>
+        </section>
+      </div>
+      <aside class="live-side">
+        <h2>Last frame</h2>
+        <p id="frame-summary">waiting for a frame…</p>
+        <h2>Top zones (self time)</h2>
+        <ol id="zones"><li><span>no zones yet</span><span></span></li></ol>
+        <h2>GPU (last frame)</h2>
+        <ol id="gpu"><li><span>no GPU timings</span><span></span></li></ol>
+        <h2>Capture</h2>
+        <p id="capture-summary">nothing received yet</p>
+      </aside>
+    </main>
+    <script src="live.js"></script>
+  </body>
+</html>

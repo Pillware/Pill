@@ -9,7 +9,8 @@ Procedural Fluid Flow", SIGGRAPH 2007): three decorrelated noise fields form a
 vector potential, and each pill moves along its curl, which is divergence free -
 so the pills swirl instead of bunching into sinks. A tuning overlay retunes the
 field live, and the camera flies with WASD while a right-button drag looks
-around.
+around. The Rust project keeps its tuning and debug overlays in `src/overlay.rs`;
+the C# twin mirrors them.
 
 `ecs_performance_rust` and `ecs_performance_csharp` run the same field, the same
 system layout and the same tuning keys against the same `res` tree:

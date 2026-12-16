@@ -42,18 +42,24 @@ EXAMPLE USAGE
 
 # Standard library
 import argparse
-import json
 import os
 import re
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Current package
 from benchmark_framework import runner  # noqa: E402
+from benchmark_framework.cargo_timings import (  # noqa: E402
+    copies_label,
+    merged_units,
+    metric_safe,
+    read_report,
+    reports_written_since,
+)
 from benchmark_framework.host_runs import OPTIMIZED_DEVELOPMENT_PROFILE, exclusive_host, run_cargo  # noqa: E402
 from benchmark_framework.locations import MODULES_ROOT, REPOSITORY_ROOT, repository_relative  # noqa: E402
 from benchmark_framework.processes import BenchmarkFailure  # noqa: E402
@@ -61,7 +67,6 @@ from benchmark_framework.processes import BenchmarkFailure  # noqa: E402
 DEFAULT_PACKAGE = "pill_standalone"
 DEFAULT_TOUCH = "engine_core=modules/engine/pill_engine_core/src/lib.rs"
 TIMINGS_DIRECTORY = MODULES_ROOT / "target" / "cargo-timings"
-UNIT_DATA_PATTERN = re.compile(r"const UNIT_DATA = (\[.*?\]);\s*\n", re.S)
 TOUCH_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
@@ -106,40 +111,6 @@ def _touch(path: Path) -> None:
     os.utime(path, (now, now))
 
 
-def _newest_timings_report(since: float) -> Optional[Path]:
-    """The cargo timings report written after `since` (seconds since the epoch), if any."""
-    if not TIMINGS_DIRECTORY.is_dir():
-        return None
-    reports = [path for path in TIMINGS_DIRECTORY.glob("cargo-timing-*.html") if path.stat().st_mtime >= since - 1]
-    return max(reports, key=lambda path: path.stat().st_mtime) if reports else None
-
-
-def _timing_units(report: Path) -> List[Dict]:
-    """The units of one cargo timings report: name, mode, target, start and duration."""
-    match = UNIT_DATA_PATTERN.search(report.read_text(encoding="utf-8", errors="replace"))
-    if not match:
-        raise BenchmarkFailure(f"{repository_relative(report)} carries no UNIT_DATA; cargo's report format changed")
-    return json.loads(match.group(1))
-
-
-def _unit_name(unit: Dict) -> str:
-    """A unit's readable name: the crate, its target kind, and a build-script marker."""
-    name = unit.get("name", "?")
-    # Cargo spells a non-library target as `<name> "bin"`; keep only the kind.
-    target_words = [word.strip('"') for word in (unit.get("target") or "").split()]
-    kinds = [word for word in target_words if word and word != name]
-    if kinds:
-        name = f"{name} ({' '.join(kinds)})"
-    if unit.get("mode") == "run-custom-build":
-        name = f"{name} (build script run)"
-    return name
-
-
-def _metric_safe(text: str) -> str:
-    """`text` reduced to the characters a metric id holds."""
-    return re.sub(r"[^a-z0-9_]+", "_", text.lower()).strip("_")
-
-
 def _record_build(
     context: runner.BenchmarkContext,
     case: str,
@@ -163,14 +134,14 @@ def _record_build(
     )
     if not with_timings:
         return milliseconds
-    report = _newest_timings_report(started)
-    if report is None:
+    reports = reports_written_since(TIMINGS_DIRECTORY, started)
+    if not reports:
         context.recorder.note(f"{case}: cargo wrote no timings report; per-crate times are missing.")
         return milliseconds
-    units = _timing_units(report)
+    report = read_report(reports[-1])
     recorder.add_sample(
         f"{case}.unit_count",
-        len(units),
+        len(report.units),
         label=f"{label}: units rebuilt",
         unit="count",
         better=None,
@@ -179,12 +150,12 @@ def _record_build(
     )
     # One metric per rebuilt unit, slowest first in the declaration order of
     # the first repetition.
-    for unit in sorted(units, key=lambda unit: -float(unit.get("duration", 0.0))):
-        name = _unit_name(unit)
+    for unit, copies in merged_units(report.units):
+        name = unit.display_name
         recorder.add_sample(
-            f"{case}.crate.{_metric_safe(name)}",
-            float(unit.get("duration", 0.0)) * 1000.0,
-            label=name,
+            f"{case}.crate.{metric_safe(name)}",
+            unit.duration_seconds * 1000.0,
+            label=copies_label(name, copies),
             unit="ms",
             better="lower",
             group=f"Crates: {label}",

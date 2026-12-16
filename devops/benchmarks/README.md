@@ -15,14 +15,14 @@ devops/benchmarks/
 ├── bench_shipping_release_build.py
 ├── bench_pills_iteration.py
 ├── benchmark_framework/      what every benchmark shares
-├── viewer/                   the web viewer: HTML, CSS, two JS modules, no build
+├── viewer/                   the web viewer: HTML, CSS, native ES modules, no build
 └── measurements/             the stored runs (gitignored, machine-specific; --measurements-dir moves it)
 ```
 
-Everything is standard-library Python 3.8+, and the viewer has no build step.
-It loads only two things from the network: the Inter font and the favicon
-(`pillengine.org`). Offline it works the same, with the system font and no tab
-icon. The benchmarks that build the engine need the Rust toolchain.
+Everything is standard-library Python 3.8+, and the viewer has no build step
+and loads no external assets: it uses the local `pill_mark.svg` icon and the
+system sans-serif stack. The benchmarks that build the engine need the Rust
+toolchain.
 
 ## Quick start
 
@@ -57,17 +57,21 @@ Every data command takes `--json`.
 The viewer does the same from the page, in the layout of the earlier Pill Lab
 dashboard:
 
-- The sidebar holds the benchmarks with their run counts, the run state, and a
-  filterable list of every metric with a sparkline and a verdict dot.
+- The sidebar holds the benchmarks with their run counts (benchmarks with
+  stored runs first, empty ones grouped below), and a filterable list of every
+  metric with a sparkline and a verdict dot.
 - The main column holds, in order:
   - the **Measurement / Compare against** pickers;
   - both runs' environment panels (rows that differ are red, and the link icon
     breaks when the setups differ);
-  - the run panel: type arguments and press **Run**, and the output streams
-    into its terminal;
+  - the run panel: its visible option controls come from the benchmark's
+    argparse options, extra arguments remain available in the text field, and
+    pressing **Run** streams the output into the terminal; a restarted page
+    restores the latest job's state and output;
   - headline tiles, the log-token verdict (below), a regression banner, the
     headline bar chart, one card per breakdown with its phase bar, the history
-    of every stored run, and a table of all metrics;  - one collapsible card per metric, with Samples, Distribution and History
+    of every stored run, and a table of all metrics;
+  - one collapsible card per metric, with Samples, Distribution and History
     charts and its statistics.
 
 The all-metrics table has a **Tree / List** switch above it, the same choice
@@ -120,27 +124,94 @@ listing reads the store from disk.
 | `pills_iteration` | `devops/benchmarks/projects/ecs_performance/ecs_performance_rust`, 100,000 entities, in the **shipping** posture: the project is linked into `pill_standalone` by `pill.py build` and built in a release profile, so no development host and no reload machinery is in the run. Every frame's time comes from the engine's metrics export (see below), and each `--window-seconds` window records the loop's period (start to start, draw and present included - the rate the demo runs at), the engine frame up to the end of the systems, the engine pass inside it, and the percentiles and worst of both, plus the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced, so the period and the engine frame are the same number. `--windowed` adds the renderer, uncapped, and the draw and present the frame ends before. With `metrics` it also records the frame's scope tree (see "The scope tree" above); `--no-scopes` turns it off for an overhead A/B. `--no-metrics` falls back to the Heartbeat line's window averages, with no `metrics` build. | 10 windows of 3 s after 2 warm-up windows |
 | `pills_windowed` | The same pills demo in its window and the same shipping posture, built `rendering,metrics` with the project's renderer linked in, present mode uncapped. It records the same per-frame metrics - the loop's period is the rate the window shows, and the draw and present is the rest of it the engine frame leaves out - plus each GPU pass's time from the renderer's profiler (`engine.gpu_profiling`, baked in by the build, one report every 120 frames) as a "GPU passes" breakdown, and the surface size. Its history is kept apart from the headless runs, so a comparison never sets a drawn frame against an undrawn one. It opens a window on the desktop while it runs. | 10 windows of 3 s after 2 warm-up windows |
 | `traced_lighting` | `examples/rendering/traced_lighting_rust` in its window and the `pills_windowed` shipping posture, built `rendering,metrics` with present mode uncapped and GPU profiling baked in: the same frame-period and engine-frame metrics per `--window-seconds` window. Per repetition it then reads the window back with `PrintWindow` (`benchmark_framework/window_capture.py`, Windows-only, no third-party imaging) for `--captures` frames and records, per named region of the fixed shot - penumbra, crease, open floor, metal row, static floor - the noise (standard deviation of `luma - 5x5 box mean`, in percent of full luma scale), the flicker (per-pixel standard deviation across the burst) and the mean luma, plus one PNG of the first capture beside the run's JSON. A blank or unchanging capture is refused. `--capture-only` skips the build and the timing windows and captures the development host (`pill.py run`), which is the inner loop of a renderer change. | 5 windows of 3 s after 2 warm-up windows, 8 captures per window |
+| `flythrough` | The `open_world` project, whose camera rides a spline across the world at a fixed rate, recorded as a **capture**. The capture is the engine's metrics export - the frame time and the project's `open_world.rail.progress`, one sample per frame, so a reader pairs "this frame" with "this piece of world" - and, with `--spans`, the span stream of every zone beside it (`attachments.capture` names the files). Each launch is one ride, recorded after a warm-up ride. The ride's frames give the mean, p50, p95, p99 and worst frame, the frame count, the ride time, the frame rate and the frames at least twice the median. Uncapped present mode, hot reload watchers off; `--ride-seconds` sets the pass length, `--headless` drops the renderer, `--isolated-host` builds and launches a private copy of the engine workspace and host (first run cold) without taking the host lock. | 5 rides + 1 warm-up, 30 s each, `devops/benchmarks/projects/open_world/open_world_rust` |
 
 ### The benchmark projects
 
 The benchmarks run on their own projects under `projects/`, never on an example
 or a test project, so a change made for a demo or a suite never moves a stored
 measurement. `devops/core/projects.py` names them (`BENCHMARK_PROJECTS` and the
-`MINIMAL_SCENE_*` and `ECS_PERFORMANCE_*` roles), and a benchmark imports its
-default from there instead of spelling a path. Each group holds one Rust and
-one C# project running the same scene, and each project is named after its own
-directory, so the host never shares a staged DLL between it and another
-project.
+`MINIMAL_SCENE_*`, `ECS_PERFORMANCE_*` and `OPEN_WORLD_*` roles), and a
+benchmark imports its default from there instead of spelling a path. A group
+holds a Rust project and, where the scene has a managed twin, a C# project
+running the same one; each project is named after its own directory, so the
+host never shares a staged DLL between it and another project.
 
 | Group | What it is | Benchmarks |
 | --- | --- | --- |
 | `minimal_scene` | One cube, one camera, one light, spinning; its mesh and material are files under `res`. The Rust project also loads `pill_spline` and depends on its crate, so a module edit cascades into a project reload. | `host_startup`, `editor_startup`, `editor_scene_startup`, `development_clean_build_and_launch`, `shipping_release_build`, `hot_reload` |
 | `ecs_performance` | 100,000 pills moved through a curl noise field every frame, with a tuning overlay. | `pills_iteration`, `pills_windowed` |
+| `open_world` | A blank world whose camera rides a spline, recording every frame of the ride. Content added to the project is the workload; there is no C# twin yet. | `flythrough` |
 
 `development_incremental_build` builds the engine's own packages and runs no
 project. `--project DIR` points a run at the group's C# twin, or at any other
 project. The project is stored with the run as a parameter, so a comparison
 against a run on another project lists that difference beside its verdict.
+
+### Live capture
+
+A capture can also be watched while it is recorded, the way Tracy watches a
+zone timeline. The engine listens on a local socket and streams the same JSON
+lines the export files hold:
+
+```powershell
+$env:PILL_STREAM_PORT = "9090"                       # off when unset or 0
+$env:PILL__ENGINE__SCOPE_PROFILING__LEVEL = "standard"  # zones, for spans
+python devops/benchmarks/pill_lab.py serve           # prints the live URL
+```
+
+The page is `http://127.0.0.1:<port>/live` (also linked from the sidebar). It
+connects to `127.0.0.1:9090` by default, or to a capture file as it grows
+(pick a stored capture from the server's list or type a path), and draws
+three things:
+
+- **The selected series**, chosen from every per-frame metric the capture
+  records (frame time, GPU passes, system and project metrics), over frame
+  numbers or any other observed metric as the x axis.
+- **The capture overview and timeline**, with a whole-capture overview strip
+  above the detail chart. Drag on the overview to brush a frame range that
+  drives both the detail chart and the timeline; double-click to return to the
+  whole capture. The timeline draws one lane per zone name positioned in real
+  time under the frame boundaries that hold them; the wheel zooms, a drag pans,
+  a double click follows the newest frame again, and hovering a span names it
+  and its time. Without zones (`zones` off in the bar) the timeline stays
+  empty and the chart is what is left.
+- **The readouts**: the last frame's zones by self time, the last GPU timing of
+  every pass, and the capture's counters.
+
+**Pause** keeps the stream connected while freezing the current view; new
+records keep arriving in the background and **Resume** catches up. Sample and
+frame metadata are bounded, and the oldest span lists are released first when
+the budget is full.
+
+Every record names its frame, so the views agree on what "frame 812" is:
+
+- a frame marker (`{"kind":"frame","n":812,"t_ns":…}`) closes each measured
+  frame in the span stream, on the spans' own clock;
+- a histogram line carries the frame of its **first** value
+  (`{"kind":"histogram","frame":812,"values":[…]}`), so a series that records one
+  value per frame names its frames instead of relying on the reader counting
+  values, and two series of different lengths still line up;
+- a `frames` line per flush says which frames ended in it.
+
+`PILL__ENGINE__GPU_PROFILING=1` (`engine.gpu_profiling`) adds one series per pass, `renderer.gpu_pass_ms{pass=…}`,
+and the frame's total as `renderer.gpu_ms`, **every frame** - the log block stays
+on its 120-frame cadence, but the series is what a timeline draws. The
+`flythrough` benchmark turns it on for windowed runs.
+
+- **One client, newest wins.** A page reload reconnects and the app keeps
+  running; a second viewer replaces the first.
+- **A slow client never slows a frame.** Lines go through a bounded queue to a
+  writer thread; a full queue drops lines instead of blocking, so a stalled
+  viewer costs the game nothing.
+- **Late joiners get the tables.** The format line and the call-site and thread
+  tables are replayed to a client that connects mid-run, so its spans resolve.
+- **Volume.** A standard-level span stream is about 16 KB per frame (~1 MB/s at
+  60 fps); the metrics stream is a few hundred bytes per frame. Watch metrics
+  alone when the graph is what matters, or shorten the ride.
+- **The stream is a view, not the record.** A benchmark still writes the
+  export files; the socket is for watching. `PILL_STREAM_BIND` names another
+  address than the loopback if a viewer runs on another machine.
 
 Shared flags on every benchmark: `--repetitions N`, `--label TEXT`,
 `--note TEXT`, `--compare-to SELECTOR`, `--no-save`, `--json`, `--verbose`
@@ -401,7 +472,9 @@ disagree. For each metric:
 
 1. The centre is the **median**. Its uncertainty is a bootstrap 95% interval,
    with a fixed seed so the same two files always give the same answer.
-2. A change smaller than **3%** of the baseline median is *unchanged*.
+2. A change smaller than **3%** of the baseline median, or smaller than the
+   unit's absolute floor (10 µs for time units, plus small floors for fps,
+   count, percent, bytes and ratio), is *unchanged*.
 3. With fewer than **5 samples** on either side the change is reported as
    *too few samples*: never trust a verdict from a smoke run.
 4. Otherwise a two-sided **Mann-Whitney U** test decides. It is exact for small
@@ -411,9 +484,10 @@ disagree. For each metric:
 
 Both the threshold and the test are needed. Two back-to-back runs of identical
 code routinely differ by more than 3%, and a long enough run makes a 0.3%
-change "significant". The comparison also lists the parameters and
-environment fields that differ between the two runs (another profile, power
-plan or toolchain), because those explain more regressions than code does.
+change "significant"; the absolute floor keeps 1 µs → 2 µs from reading as a
+regression. The comparison also lists the parameters and environment fields
+that differ between the two runs (another profile, power plan or toolchain),
+because those explain more regressions than code does.
 
 `pill_lab.py self-test` checks the statistics, the verdicts and the log parsers
 against known answers in about a second. Run it after changing

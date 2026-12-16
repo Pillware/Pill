@@ -67,7 +67,6 @@ EXAMPLE USAGE
 
 # Standard library
 import argparse
-import re
 import sys
 import time
 from pathlib import Path
@@ -92,9 +91,18 @@ from benchmark_framework.host_runs import (  # noqa: E402
     shipping_artifact,
     shipping_environment,
 )
+from benchmark_framework.cargo_timings import metric_safe  # noqa: E402
 from benchmark_framework.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
 from benchmark_framework.measurement import MeasurementRecorder  # noqa: E402
-from benchmark_framework.metrics_export import EXPORT_ENVIRONMENT_VARIABLE, MetricsExportReader, MetricsWindow  # noqa: E402
+from benchmark_framework.metrics_export import (  # noqa: E402
+    ENGINE_PASS_METRIC,
+    EXPORT_ENVIRONMENT_VARIABLE,
+    FRAME_TIME_METRIC,
+    SCOPE_PROFILING_ENVIRONMENT_VARIABLE,
+    SPAN_EXPORT_ENVIRONMENT_VARIABLE,
+    MetricsExportReader,
+    MetricsWindow,
+)
 from benchmark_framework.processes import BenchmarkFailure, TimedProcess  # noqa: E402
 from benchmark_framework.statistics import percentile_of_sorted  # noqa: E402
 
@@ -112,16 +120,11 @@ WINDOWED_SETTINGS_OVERRIDES = {
     "PILL__ENGINE__PRESENT_MODE": "immediate",
     "PILL__ENGINE__GPU_PROFILING": "1",
 }
-# The scope recorder's switch and its span stream.
-SCOPE_PROFILING_ENVIRONMENT_VARIABLE = "PILL__ENGINE__SCOPE_PROFILING__LEVEL"
-SPAN_EXPORT_ENVIRONMENT_VARIABLE = "PILL_SPAN_EXPORT"
 # The histograms the engine records every frame. Each covers one span: the
 # loop's period (start to start), the frame up to the end of the systems, the
 # engine's own pass, and the draw and present that follow the frame.
-FRAME_METRIC = "engine.frame_time_ms"
 LOOP_PERIOD_METRIC = "engine.loop_period_ms"
 PRESENT_METRIC = "engine.present_time_ms"
-ENGINE_PASS_METRIC = "ecs.frame_time_ms"
 # The gauges reported beside the frames: (export name, metric id, label).
 WORLD_GAUGES = (
     ("ecs.entities", "entities", "entities"),
@@ -186,7 +189,7 @@ def _record_scope_tree(recorder: MeasurementRecorder, window: MetricsWindow) -> 
     def label_of(node_id: int) -> str:
         return "/".join(path_parts(node_id)) or f"node {node_id}"
 
-    base = {node["node"]: "scope." + ".".join(_metric_safe(part) for part in path_parts(node["node"])) for node in nodes}
+    base = {node["node"]: "scope." + ".".join(metric_safe(part) or "pass" for part in path_parts(node["node"])) for node in nodes}
     measured = {}
     group = "Scope tree (one sample per window)"
     for node in nodes:
@@ -248,7 +251,7 @@ def _record_scope_tree(recorder: MeasurementRecorder, window: MetricsWindow) -> 
             continue
         phases = [base[child] + ".inclusive" for child in child_ids] + [base[node_id] + ".self"]
         recorder.breakdown(
-            "scope." + _metric_safe(label_of(node_id)),
+            "scope." + (metric_safe(label_of(node_id)) or "pass"),
             label_of(node_id),
             phases,
             total_metric_identifier=base[node_id] + ".inclusive",
@@ -295,7 +298,7 @@ def _record_scope_tree(recorder: MeasurementRecorder, window: MetricsWindow) -> 
             mean = sum(samples) / len(samples)
             total += mean
             system = name[len("ecs.system_time_ms{") : -1]
-            identifier = "system." + _metric_safe(system)
+            identifier = "system." + (metric_safe(system) or "pass")
             recorder.add_sample(
                 identifier,
                 mean,
@@ -327,9 +330,9 @@ def _record_scope_tree(recorder: MeasurementRecorder, window: MetricsWindow) -> 
 
 def _record_frame_window(recorder: MeasurementRecorder, window: MetricsWindow, window_seconds: float) -> str:
     """Records one window's frame metrics from the export; returns the progress text."""
-    frames = sorted(window.histogram(FRAME_METRIC))
+    frames = sorted(window.histogram(FRAME_TIME_METRIC))
     if not frames:
-        raise BenchmarkFailure(f"the metrics export recorded no {FRAME_METRIC} sample in a {window_seconds:.0f} s window")
+        raise BenchmarkFailure(f"the metrics export recorded no {FRAME_TIME_METRIC} sample in a {window_seconds:.0f} s window")
     engine_frame_mean = sum(frames) / len(frames)
     loop_periods = sorted(window.histogram(LOOP_PERIOD_METRIC))
     present_times = sorted(window.histogram(PRESENT_METRIC))
@@ -558,11 +561,6 @@ def _measure_with_heartbeat(context: runner.BenchmarkContext, process: TimedProc
     return recording_started_at_line
 
 
-def _metric_safe(text: str) -> str:
-    """`text` reduced to the characters a metric id holds."""
-    return re.sub(r"[^a-z0-9_]+", "_", text.lower()).strip("_") or "pass"
-
-
 def _record_rendering(context: runner.BenchmarkContext, process: TimedProcess, recording_started_at_line: int) -> None:
     """Records the surface size and every GPU pass time the renderer reported while frames were recorded.
 
@@ -587,7 +585,7 @@ def _record_rendering(context: runner.BenchmarkContext, process: TimedProcess, r
     pass_identifiers: List[str] = []
     for report in reports:
         for label, milliseconds in report.items():
-            identifier = f"gpu.{_metric_safe(label)}"
+            identifier = f"gpu.{metric_safe(label) or 'pass'}"
             recorder.add_sample(
                 identifier,
                 milliseconds,

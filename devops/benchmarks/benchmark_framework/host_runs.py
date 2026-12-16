@@ -18,7 +18,11 @@ DESCRIPTION
         fails with `0xC0000139`;
       * `host_environment()` names the project and, for the measurements
         that must not be disturbed by background work, turns the three hot
-        reload watchers off.
+        reload watchers off;
+      * `isolated_host()` prepares a private copy of the engine workspace and
+        project under `local/pill_lab/isolated_host/`, so a benchmark builds
+        its own `pill_standalone` and runs it beside a developer's host,
+        without taking the machine host lock or clearing stray hosts.
 
 --- SCRIPT ---
 """
@@ -26,14 +30,16 @@ DESCRIPTION
 # Standard library
 import contextlib
 import os
+import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, Optional, Sequence
+from typing import Any, Dict, Iterator, Optional, Sequence
 
 # Current package
-from .locations import MODULES_ROOT, REPOSITORY_ROOT, repository_relative
+from .locations import MODULES_ROOT, REPOSITORY_ROOT, SCRATCH_ROOT, repository_relative
 from .processes import BenchmarkFailure
 
 # The cargo profile directory each profile name builds into.
@@ -65,10 +71,10 @@ def executable_suffix() -> str:
     return ".exe" if os.name == "nt" else ""
 
 
-def cargo_binary(package: str, profile: str = "dev") -> Path:
+def cargo_binary(package: str, profile: str = "dev", modules_root: Optional[Path] = None) -> Path:
     """Where `cargo build -p <package> --profile <profile>` writes its executable."""
     directory = PROFILE_DIRECTORIES.get(profile, profile)
-    return MODULES_ROOT / "target" / directory / f"{package}{executable_suffix()}"
+    return (modules_root or MODULES_ROOT) / "target" / directory / f"{package}{executable_suffix()}"
 
 
 def resolve_project(project: str) -> Path:
@@ -125,6 +131,7 @@ def run_cargo(
     timeout_seconds: float = DEFAULT_BUILD_TIMEOUT_SECONDS,
     environment: Optional[Dict[str, str]] = None,
     echo: bool = False,
+    workspace_root: Optional[Path] = None,
 ) -> float:
     """Runs `cargo <arguments>` in `modules/`; returns its wall time in milliseconds.
 
@@ -136,7 +143,7 @@ def run_cargo(
     try:
         completed = subprocess.run(
             command,
-            cwd=str(MODULES_ROOT),
+            cwd=str(workspace_root or MODULES_ROOT),
             env=environment,
             capture_output=not echo,
             text=True,
@@ -162,13 +169,25 @@ def build_package(
     profile: str = "dev",
     timeout_seconds: float = DEFAULT_BUILD_TIMEOUT_SECONDS,
     echo: bool = False,
+    workspace_root: Optional[Path] = None,
 ) -> Path:
     """Builds `package` in `profile` and returns the executable it produced."""
     arguments = ["build", "-p", package, *feature_arguments]
     if profile != "dev":
         arguments += ["--profile", profile]
-    run_cargo(arguments, f"{package} ({profile})", timeout_seconds, echo=echo)
-    binary = cargo_binary(package, profile)
+    environment = None
+    if workspace_root is not None:
+        environment = dict(os.environ)
+        environment["CARGO_TARGET_DIR"] = str(workspace_root / "target")
+    run_cargo(
+        arguments,
+        f"{package} ({profile})",
+        timeout_seconds,
+        environment=environment,
+        echo=echo,
+        workspace_root=workspace_root,
+    )
+    binary = cargo_binary(package, profile, workspace_root)
     if not binary.is_file():
         raise BenchmarkFailure(f"the build reported success but {repository_relative(binary)} is missing")
     return binary
@@ -298,3 +317,179 @@ def restore_shipping_bundle_stub() -> None:
     if completed.returncode != 0:
         tail = (completed.stdout or "") + (completed.stderr or "")
         raise BenchmarkFailure(f"the shipping bundle stub could not be restored (exit {completed.returncode})\n{tail[-3000:]}")
+
+def prepare_host(
+    context: Any,
+    package: str,
+    feature_arguments: Sequence[str] = (),
+    profile: str = "dev",
+    skip_build: bool = False,
+    modules_root: Optional[Path] = None,
+    build_step: Optional[str] = None,
+    skip_build_hint: Optional[str] = None,
+) -> Path:
+    """Returns the binary to launch, building it first unless `skip_build` is set.
+
+    The build must stay immediately before the launch: a narrower build in
+    between re-splits the shared DLLs, and the launch then fails with
+    `0xC0000139`.
+    """
+    if skip_build:
+        binary = cargo_binary(package, profile, modules_root)
+        if not binary.is_file():
+            if skip_build_hint is not None:
+                raise BenchmarkFailure(f"{repository_relative(binary)}{skip_build_hint}")
+            raise BenchmarkFailure(f"--skip-build: {repository_relative(binary)} does not exist")
+        return binary
+    context.step(build_step or f"building {package}")
+    workspace_root = modules_root if modules_root is not None and modules_root != MODULES_ROOT else None
+    return build_package(package, feature_arguments, profile, echo=context.verbose, workspace_root=workspace_root)
+
+
+# =============================================================================
+# Isolated host workspace
+# =============================================================================
+
+# The persistent private engine workspace an isolated benchmark builds in. It
+# lives under the gitignored `local/` tree; its `target` directory is kept
+# between runs so the cold build is paid once.
+ISOLATED_HOST_ROOT = SCRATCH_ROOT / "isolated_host"
+
+
+@dataclass(frozen=True)
+class HostWorkspace:
+    """The workspace and project an isolated host benchmark builds and launches."""
+
+    modules_root: Path
+    project_root: Path
+
+
+def _skip_isolated_directory(directory: Path) -> bool:
+    """Whether a directory under the engine workspace is build output, not source."""
+    if directory.name in ("target", "pill_standalone_temp"):
+        return True
+    if directory.parent.name == "projects_generated" and directory.name.startswith("host_"):
+        return True
+    if directory.parent.name == "generated" and directory.name.startswith("host_module_"):
+        return True
+    return False
+
+
+def _copy_if_changed(source: Path, destination: Path) -> None:
+    """Copies a source file unless the destination already has its size and mtime."""
+    try:
+        source_stat = source.stat()
+        destination_stat = destination.stat()
+        if (
+            source_stat.st_size == destination_stat.st_size
+            and source_stat.st_mtime_ns == destination_stat.st_mtime_ns
+        ):
+            return
+    except OSError:
+        pass
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, destination)
+
+
+def _mirror_source_tree(source: Path, destination: Path) -> None:
+    """Makes `destination` mirror `source`, keeping build output and host wrappers."""
+    destination.mkdir(parents=True, exist_ok=True)
+    source_entries = {
+        entry.name: entry
+        for entry in source.iterdir()
+        if not (entry.is_dir() and _skip_isolated_directory(entry))
+    }
+    for existing in list(destination.iterdir()):
+        if existing.name in source_entries:
+            continue
+        if existing.is_dir() and _skip_isolated_directory(existing):
+            continue
+        if existing.is_dir():
+            shutil.rmtree(existing)
+        else:
+            existing.unlink()
+    for name, source_entry in source_entries.items():
+        destination_entry = destination / name
+        if source_entry.is_dir():
+            if destination_entry.exists() and not destination_entry.is_dir():
+                destination_entry.unlink()
+            _mirror_source_tree(source_entry, destination_entry)
+        else:
+            if destination_entry.is_dir():
+                shutil.rmtree(destination_entry)
+            _copy_if_changed(source_entry, destination_entry)
+
+
+@contextlib.contextmanager
+def _isolated_workspace_lock(lock_path: Path) -> Iterator[None]:
+    """Serializes isolated runs on the private workspace without taking the machine lock."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR)
+    waited = False
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if not waited:
+                    print(
+                        f"  [WAIT] Another isolated benchmark holds {lock_path};"
+                        " waiting for it to finish.",
+                        flush=True,
+                    )
+                    waited = True
+                time.sleep(0.5)
+        yield
+    finally:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(descriptor)
+
+
+@contextlib.contextmanager
+def isolated_host(project_root: Path) -> Iterator[HostWorkspace]:
+    """A private copy of the engine workspace and the project, for an isolated run.
+
+    The copy lives under `local/pill_lab/isolated_host/` and keeps its `target`
+    directory between runs. The host built there has the private workspace as
+    its compile-time root, so it reads and writes its module build tree,
+    generated wrappers and staged libraries there, never the shared
+    `modules/target` a developer's host uses. Only source files are mirrored on
+    each run.
+    """
+    try:
+        project_relative = project_root.resolve().relative_to(REPOSITORY_ROOT)
+    except ValueError as error:
+        raise BenchmarkFailure(
+            f"--isolated-host needs a project inside {REPOSITORY_ROOT}: {project_root}"
+        ) from error
+    workspace = ISOLATED_HOST_ROOT
+    workspace.mkdir(parents=True, exist_ok=True)
+    with _isolated_workspace_lock(workspace / ".lock"):
+        _mirror_source_tree(MODULES_ROOT, workspace / "modules")
+        _mirror_source_tree(
+            REPOSITORY_ROOT / "build" / "pill_shipping_bundle",
+            workspace / "build" / "pill_shipping_bundle",
+        )
+        isolated_project = workspace / project_relative
+        _mirror_source_tree(project_root, isolated_project)
+        yield HostWorkspace(modules_root=workspace / "modules", project_root=isolated_project)

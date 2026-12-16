@@ -57,6 +57,12 @@ pub(crate) const GPU_PROFILING_FEATURES: Features = Features::TIMESTAMP_QUERY
     .union(Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
     .union(Features::PIPELINE_STATISTICS_QUERY);
 
+/// The metric each pass's GPU time is recorded under, one series per pass.
+const GPU_PASS_METRIC: &str = "renderer.gpu_pass_ms";
+
+/// The metric a frame's whole GPU time is recorded under.
+const GPU_TOTAL_METRIC: &str = "renderer.gpu_ms";
+
 /// How many frames can be waiting for their results at once.
 ///
 /// The ring must be deeper than the GPU can fall behind the CPU. A frame whose
@@ -440,6 +446,10 @@ impl GpuProfiler {
                 if !section_timings.is_empty() {
                     self.latest_section_timings = section_timings;
                     self.latest_timing_frame_sequence = Some(record.frame_sequence);
+                    // Every resolved frame records the series, not only the
+                    // report frames the log line covers, so a capture charts
+                    // each pass over the whole run.
+                    self.record_pass_series();
                 }
             }
 
@@ -509,6 +519,25 @@ impl GpuProfiler {
             }
             // The record drops at the end of this loop body, which hands the
             // spans it still holds to Tracy.
+        }
+    }
+
+    /// Records the latest timings as per-frame series: one sample per pass
+    /// under [`GPU_PASS_METRIC`], and the frame's total under
+    /// [`GPU_TOTAL_METRIC`].
+    ///
+    /// The log line [`Self::log_latest_measurements`] writes covers every
+    /// `GPU_REPORT_FRAME_INTERVAL` frames, which is too coarse for a timeline;
+    /// these series carry every frame a readback answered.
+    fn record_pass_series(&self) {
+        let mut total_milliseconds = 0.0_f64;
+        for (label, milliseconds) in &self.latest_section_timings {
+            let milliseconds = f64::from(*milliseconds);
+            total_milliseconds += milliseconds;
+            pill_engine::record_histogram_labelled(GPU_PASS_METRIC, "pass", label, milliseconds);
+        }
+        if !self.latest_section_timings.is_empty() {
+            pill_engine::record_histogram(GPU_TOTAL_METRIC, total_milliseconds);
         }
     }
 

@@ -74,6 +74,9 @@ class BenchmarkDefinition:
     add_arguments: Callable[[argparse.ArgumentParser], None] = lambda parser: None
     default_repetitions: int = 5
     example_usage: Sequence[str] = field(default_factory=tuple)
+    # Stored benchmark names this definition absorbed after a rename, so the
+    # viewer merges their runs into this benchmark's history.
+    former_names: Sequence[str] = field(default_factory=tuple)
     # Whether the environment snapshot asks for the .NET SDK version.
     include_dotnet: bool = False
 
@@ -138,6 +141,15 @@ class BenchmarkContext:
     def timeout(self, seconds: float) -> float:
         """`seconds`, scaled by `--timeout-scale`."""
         return seconds * self.timeout_scale
+
+
+def warmup_launches(context: BenchmarkContext, warmup: bool):
+    """Yields `(launch_index, is_warmup, repetition)` for a benchmark's launch loop."""
+    launch_count = context.repetitions + (1 if warmup else 0)
+    for launch_index in range(launch_count):
+        is_warmup = warmup and launch_index == 0
+        repetition = launch_index if warmup else launch_index + 1
+        yield launch_index, is_warmup, repetition
 
 
 def build_parser(definition: BenchmarkDefinition, program: Optional[str] = None) -> argparse.ArgumentParser:

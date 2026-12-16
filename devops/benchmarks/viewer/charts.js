@@ -6,8 +6,8 @@
 //                     interval shaded behind it, a dashed median line, IQR
 //                     outliers as red crosses and the baseline's samples in grey
 //     histogramChart  the sample distribution in Sturges' bins
-//     barChart        horizontal bars, this run in the brand red against the
-//                     baseline in grey
+//     barChart        horizontal bars, this run in blue against the baseline
+//                     in grey (red stays reserved for regressions and outliers)
 //     trendChart      one metric's median across every stored run
 //     sparkline       the faint line the sidebar shows beside each metric
 //
@@ -184,7 +184,7 @@ function drawYTitle(svg, text, top, bottom) {
  * the 95% interval of the median shaded behind them, a dashed median line,
  * and the baseline's samples in grey when one is selected.
  */
-export function samplesChart({ current, baseline, interval, median, format, unitLabel }) {
+export function samplesChart({ current, baseline, interval, median, format, unitLabel, valueTitle }) {
   const width = 640;
   const height = 300;
   const left = 74;
@@ -232,7 +232,7 @@ export function samplesChart({ current, baseline, interval, median, format, unit
   }
   svg.appendChild(xGrid);
   svgText(svg, (left + width - right) / 2, height - 6, 'Sample', { 'text-anchor': 'middle', class: 'axis-title' });
-  drawYTitle(svg, `Time (${unitLabel})`, top, height - bottom);
+  drawYTitle(svg, valueTitle || unitLabel || 'Value', top, height - bottom);
 
   // Outliers by the 1.5 IQR rule, from the current run only.
   const sorted = [...current].sort((first, second) => first - second);
@@ -284,7 +284,7 @@ export function samplesChart({ current, baseline, interval, median, format, unit
 // =============================================================================
 
 /** The sample distribution; the bin count follows Sturges' rule, at least five bins. */
-export function histogramChart({ current, format, unitLabel }) {
+export function histogramChart({ current, format, unitLabel, valueTitle }) {
   const width = 640;
   const height = 300;
   const left = 54;
@@ -308,7 +308,7 @@ export function histogramChart({ current, format, unitLabel }) {
   const slot = (width - left - right) / binCount;
   drawValueGrid(svg, countTicks, y, left, width - right, (value) => String(value));
   drawYTitle(svg, 'Count', top, height - bottom);
-  svgText(svg, (left + width - right) / 2, height - 6, `Time (${unitLabel})`, { 'text-anchor': 'middle', class: 'axis-title' });
+  svgText(svg, (left + width - right) / 2, height - 6, valueTitle || unitLabel || 'Value', { 'text-anchor': 'middle', class: 'axis-title' });
   const labelEvery = Math.ceil(binCount / 8);
   bins.forEach((count, index) => {
     const binLow = minimum + index * binWidth;
@@ -345,8 +345,8 @@ export function histogramChart({ current, format, unitLabel }) {
 // =============================================================================
 
 /**
- * Horizontal bars, one category per row: this run in the brand red and the
- * baseline in grey below it, on one shared value axis.
+ * Horizontal bars, one category per row: this run in blue and the baseline in
+ * grey below it, on one shared value axis.
  *
  * categories: [{ label, current, baseline }]
  */
@@ -408,8 +408,8 @@ export function barChart({ categories, format, axisTitle }) {
 
 /**
  * One point per stored run, oldest left, with the 95% interval as a band.
- * The selected run is marked in the brand red and the baseline in grey;
- * clicking a point selects it (shift-click: as the baseline).
+ * The selected run is marked in blue and the baseline in grey; clicking (or
+ * focusing and pressing Enter) a point selects it (shift-click: as the baseline).
  */
 export function trendChart({ points, format, currentRunId, baselineRunId, onSelectRun, compact = false }) {
   const width = 640;
@@ -450,9 +450,14 @@ export function trendChart({ points, format, currentRunId, baselineRunId, onSele
     const isCurrent = point.run_id === currentRunId;
     const isBaseline = point.run_id === baselineRunId;
     const color = isCurrent ? cssColor('--series-this-run') : isBaseline ? cssColor('--series-baseline-solid') : lineColor;
-    const group = svgElement('g', { class: 'trend-point' });
+    const group = svgElement('g', {
+      class: 'trend-point',
+      tabindex: onSelectRun ? 0 : null,
+      role: onSelectRun ? 'button' : null,
+      'aria-label': onSelectRun ? `${point.label || point.run_id}: ${format(point.median)}. Enter selects the run, Shift+Enter makes it the baseline.` : null,
+    });
     group.appendChild(svgElement('circle', { cx: x(index), cy: y(point.median), r: 12, class: 'hit-area' }));
-    group.appendChild(svgElement('circle', { cx: x(index), cy: y(point.median), r: isCurrent || isBaseline ? 5 : 3, fill: color, stroke: cssColor('--surface-elevated'), 'stroke-width': 1.5 }));
+    group.appendChild(svgElement('circle', { class: 'trend-dot', cx: x(index), cy: y(point.median), r: isCurrent || isBaseline ? 5 : 3, fill: color, stroke: cssColor('--surface-elevated'), 'stroke-width': 1.5 }));
     group.addEventListener('pointermove', (event) =>
       showTooltip(event, point.label || point.run_id, [
         { value: format(point.median), label: 'median', swatch: color },
@@ -467,6 +472,11 @@ export function trendChart({ points, format, currentRunId, baselineRunId, onSele
     if (onSelectRun) {
       group.style.cursor = 'pointer';
       group.addEventListener('click', (event) => onSelectRun(point.run_id, event.shiftKey));
+      group.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        onSelectRun(point.run_id, event.shiftKey);
+      });
     }
     svg.appendChild(group);
   });
