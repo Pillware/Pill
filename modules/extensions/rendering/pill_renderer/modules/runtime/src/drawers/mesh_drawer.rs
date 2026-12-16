@@ -174,7 +174,9 @@ impl DrawBatch {
         if shader.reads_engine_parameters {
             render_pass.set_bind_group(
                 ENGINE_PARAMETERS_BIND_GROUP_LAYOUT_INDEX,
-                &renderer_resource_storage.engine_parameters.bind_group,
+                &renderer_resource_storage
+                    .engine_parameters
+                    .engine_parameters_bind_group,
                 &[],
             );
             debug!(target: telemetry_target::RENDERING, "engine parameters bound");
@@ -811,7 +813,9 @@ fn configure_gbuffer_pass(
     render_pass.set_scissor_rect(viewport.x, viewport.y, viewport.width, viewport.height);
     render_pass.set_bind_group(
         ENGINE_PARAMETERS_BIND_GROUP_LAYOUT_INDEX,
-        &renderer_resource_storage.engine_parameters.bind_group,
+        &renderer_resource_storage
+            .engine_parameters
+            .engine_parameters_bind_group,
         &[],
     );
     render_pass.set_bind_group(

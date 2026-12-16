@@ -44,8 +44,8 @@ use pill_ui_frame::{
 use crate::gpu::layout_entries::{float_texture_entry, sampler_entry, uniform_buffer_entry};
 use crate::gpu::sampler::clamp_sampler;
 use crate::gpu::stream_buffer::StreamBuffer;
-use crate::gpu::texture::{create_texture_2d, write_texture_level};
-use crate::gpu::uniform_buffer::uniform_buffer;
+use crate::gpu::texture::{create_texture_2d, write_texture_mip_level};
+use crate::gpu::uniform_buffer::create_uniform_buffer;
 
 // =============================================================================
 // Shader
@@ -154,7 +154,7 @@ impl UiRenderer {
             ],
         });
 
-        let viewport_buffer = uniform_buffer(device, "pill_ui_frame viewport", 16);
+        let viewport_buffer = create_uniform_buffer(device, "pill_ui_frame viewport", 16);
         let viewport_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pill_ui_frame viewport bind group"),
             layout: &viewport_layout,
@@ -282,7 +282,7 @@ impl UiRenderer {
                 wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             ),
         };
-        write_texture_level(queue, &gpu_texture, 0, texture_size, 1, 4, &texture.pixels);
+        write_texture_mip_level(queue, &gpu_texture, 0, texture_size, 1, 4, &texture.pixels);
         let sampler = match texture.filter {
             UiTextureFilter::Nearest => &self.nearest_sampler,
             UiTextureFilter::Linear => &self.linear_sampler,

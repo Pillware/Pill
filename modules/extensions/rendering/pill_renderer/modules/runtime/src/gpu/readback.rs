@@ -3,7 +3,7 @@
 //! # Responsibilities
 //!
 //! - Start a buffer's mapping once the frame that wrote it was submitted
-//!   ([`MapState::start`]).
+//!   ([`MapState::start_buffer_mapping`]).
 //! - Poll that mapping without waiting, hand the mapped bytes to a decoder and
 //!   report one of three outcomes ([`MapState::poll`]).
 //! - Own a readback buffer together with its mapping, for a caller that needs
@@ -15,7 +15,7 @@
 //!
 //! Reading a buffer back cannot block a frame, so the work is split. The copy
 //! is recorded while the frame is built, and only after that frame is
-//! submitted does [`MapState::start`] ask the device to map the buffer. Asking
+//! submitted does [`MapState::start_buffer_mapping`] ask the device to map the buffer. Asking
 //! earlier would make the submission fail. A later poll decodes whatever has
 //! arrived by then.
 //!
@@ -40,7 +40,7 @@ use wgpu::Buffer;
 /// The map callback has not reported yet.
 const MAPPING_PENDING: u8 = 0;
 /// The callback reported that the buffer is mapped and readable.
-const MAPPING_DONE: u8 = 1;
+const MAPPING_MAPPED: u8 = 1;
 /// The callback reported that the device refused to map the buffer.
 const MAPPING_FAILED: u8 = 2;
 
@@ -93,7 +93,7 @@ impl MapState {
     ///
     /// Only call this after the submission that wrote the buffer. A map asked
     /// for earlier makes that submission fail.
-    pub(crate) fn start(buffer: &Buffer) -> Self {
+    pub(crate) fn start_buffer_mapping(buffer: &Buffer) -> Self {
         // Step 1: Make the atomic byte that this state and the callback share.
         let outcome_code = Arc::new(AtomicU8::new(MAPPING_PENDING));
         let callback_outcome_code = Arc::clone(&outcome_code);
@@ -101,12 +101,12 @@ impl MapState {
         buffer
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |map_result| {
-                let reported_code = if map_result.is_ok() {
-                    MAPPING_DONE
+                let reported_outcome_code = if map_result.is_ok() {
+                    MAPPING_MAPPED
                 } else {
                     MAPPING_FAILED
                 };
-                callback_outcome_code.store(reported_code, Ordering::Release);
+                callback_outcome_code.store(reported_outcome_code, Ordering::Release);
             });
         Self { outcome_code }
     }
@@ -123,7 +123,7 @@ impl MapState {
     /// What the device's callback reported.
     pub(crate) fn outcome(&self) -> MapOutcome {
         match self.outcome_code.load(Ordering::Acquire) {
-            MAPPING_DONE => MapOutcome::Mapped,
+            MAPPING_MAPPED => MapOutcome::Mapped,
             MAPPING_FAILED => MapOutcome::Failed,
             _ => MapOutcome::Pending,
         }
@@ -152,7 +152,7 @@ impl MapState {
     pub(crate) fn from_outcome(outcome: MapOutcome) -> Self {
         let outcome_code = match outcome {
             MapOutcome::Pending => MAPPING_PENDING,
-            MapOutcome::Mapped => MAPPING_DONE,
+            MapOutcome::Mapped => MAPPING_MAPPED,
             MapOutcome::Failed => MAPPING_FAILED,
         };
         Self {
@@ -181,16 +181,16 @@ impl MappedReadback {
     }
 
     /// Asks for the map, unless one is already under way.
-    pub(crate) fn start(&mut self) {
+    pub(crate) fn start_buffer_mapping(&mut self) {
         if self.map_state.is_none() {
-            self.map_state = Some(MapState::start(&self.buffer));
+            self.map_state = Some(MapState::start_buffer_mapping(&self.buffer));
         }
     }
 
     /// Polls the map without waiting, decoding through `read` once.
     ///
     /// While no map is under way this answers [`ReadbackOutcome::Pending`], and keeps
-    /// answering it until [`Self::start`] asks for the next map.
+    /// answering it until [`Self::start_buffer_mapping`] asks for the next map.
     pub(crate) fn poll<T>(&mut self, read: impl FnOnce(&[u8]) -> T) -> ReadbackOutcome<T> {
         let Some(map_state) = self.map_state.as_ref() else {
             return ReadbackOutcome::Pending;
@@ -282,8 +282,8 @@ pub(crate) fn read_buffers_blocking<T>(
         .map(|slice| slice.get_mapped_range())
         .collect::<std::result::Result<_, _>>()
         .ok()?;
-    let readbacks: Vec<&[u8]> = mapped_ranges.iter().map(|range| &range[..]).collect();
-    Some(read(readbacks.as_slice()))
+    let readback_bytes: Vec<&[u8]> = mapped_ranges.iter().map(|range| &range[..]).collect();
+    Some(read(readback_bytes.as_slice()))
 }
 
 // =============================================================================

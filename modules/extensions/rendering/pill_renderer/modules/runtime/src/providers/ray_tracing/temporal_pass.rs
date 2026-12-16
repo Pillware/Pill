@@ -19,7 +19,7 @@
 
 // Current crate
 use crate::gpu::layout_entries::{storage_buffer_entry, uniform_buffer_entry};
-use crate::gpu::uniform_buffer::uniform_buffer_with_data;
+use crate::gpu::uniform_buffer::create_uniform_buffer_with_contents;
 
 // =============================================================================
 // Constants
@@ -69,10 +69,10 @@ pub(crate) struct TemporalParams {
 
 impl TemporalParams {
     /// Builds the block for one surface and one reset mode.
-    pub(crate) fn new(size: (u32, u32), feedback: f32, reset_mode: u32) -> Self {
+    pub(crate) fn new(surface_size: (u32, u32), feedback: f32, reset_mode: u32) -> Self {
         Self {
-            width: size.0.max(1),
-            height: size.1.max(1),
+            width: surface_size.0.max(1),
+            height: surface_size.1.max(1),
             feedback: feedback.clamp(0.02, 1.0),
             reset_mode,
             history_cap: HISTORY_LENGTH_RELIGHT_CAP,
@@ -136,31 +136,31 @@ impl TemporalPipelines {
     /// Returns the wgpu error description when the shader or a pipeline cannot
     /// be created.
     pub(crate) fn new(device: &wgpu::Device) -> Result<Self, String> {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("temporal_compute"),
             source: wgpu::ShaderSource::Wgsl(TEMPORAL_SHADER.into()),
         });
 
-        let uniform_entry =
+        let uniform_layout_entry =
             |binding: u32| uniform_buffer_entry(binding, wgpu::ShaderStages::COMPUTE);
-        let storage_entry = |binding: u32, read_only: bool| {
+        let storage_layout_entry = |binding: u32, read_only: bool| {
             storage_buffer_entry(binding, wgpu::ShaderStages::COMPUTE, read_only)
         };
 
         // Shared bindings: 0 params, 1 geometry, 2 surface, 3 previous, 4
         // lengths in, 5 lengths out.
         let mut shadow_entries = vec![
-            uniform_entry(0),
-            storage_entry(1, true),
-            storage_entry(2, true),
-            storage_entry(3, true),
-            storage_entry(4, true),
-            storage_entry(5, false),
+            uniform_layout_entry(0),
+            storage_layout_entry(1, true),
+            storage_layout_entry(2, true),
+            storage_layout_entry(3, true),
+            storage_layout_entry(4, true),
+            storage_layout_entry(5, false),
         ];
         shadow_entries.extend([
-            storage_entry(6, true),
-            storage_entry(7, true),
-            storage_entry(8, false),
+            storage_layout_entry(6, true),
+            storage_layout_entry(7, true),
+            storage_layout_entry(8, false),
         ]);
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("temporal_shadow_layout"),
@@ -175,24 +175,24 @@ impl TemporalPipelines {
         let shadow_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("temporal_shadow_pipeline"),
             layout: Some(&shadow_pipeline_layout),
-            module: &module,
+            module: &shader_module,
             entry_point: Some("shadow_main"),
             compilation_options: Default::default(),
             cache: None,
         });
 
         let mut indirect_entries = vec![
-            uniform_entry(0),
-            storage_entry(1, true),
-            storage_entry(2, true),
-            storage_entry(3, true),
-            storage_entry(4, true),
-            storage_entry(5, false),
+            uniform_layout_entry(0),
+            storage_layout_entry(1, true),
+            storage_layout_entry(2, true),
+            storage_layout_entry(3, true),
+            storage_layout_entry(4, true),
+            storage_layout_entry(5, false),
         ];
         indirect_entries.extend([
-            storage_entry(12, true),
-            storage_entry(14, true),
-            storage_entry(15, false),
+            storage_layout_entry(12, true),
+            storage_layout_entry(14, true),
+            storage_layout_entry(15, false),
         ]);
         let indirect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("temporal_indirect_layout"),
@@ -207,7 +207,7 @@ impl TemporalPipelines {
         let indirect_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("temporal_indirect_pipeline"),
             layout: Some(&indirect_pipeline_layout),
-            module: &module,
+            module: &shader_module,
             entry_point: Some("indirect_main"),
             compilation_options: Default::default(),
             cache: None,
@@ -217,12 +217,12 @@ impl TemporalPipelines {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("spatial_shadow_layout"),
                 entries: &[
-                    uniform_entry(0),
-                    storage_entry(20, true),
-                    storage_entry(21, true),
-                    storage_entry(22, true),
-                    storage_entry(23, false),
-                    storage_entry(24, true),
+                    uniform_layout_entry(0),
+                    storage_layout_entry(20, true),
+                    storage_layout_entry(21, true),
+                    storage_layout_entry(22, true),
+                    storage_layout_entry(23, false),
+                    storage_layout_entry(24, true),
                 ],
             });
         let spatial_shadow_pipeline_layout =
@@ -235,7 +235,7 @@ impl TemporalPipelines {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("spatial_shadow_pipeline"),
                 layout: Some(&spatial_shadow_pipeline_layout),
-                module: &module,
+                module: &shader_module,
                 entry_point: Some("spatial_shadow_main"),
                 compilation_options: Default::default(),
                 cache: None,
@@ -245,12 +245,12 @@ impl TemporalPipelines {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("spatial_indirect_layout"),
                 entries: &[
-                    uniform_entry(0),
-                    storage_entry(30, true),
-                    storage_entry(31, true),
-                    storage_entry(32, true),
-                    storage_entry(33, false),
-                    storage_entry(35, true),
+                    uniform_layout_entry(0),
+                    storage_layout_entry(30, true),
+                    storage_layout_entry(31, true),
+                    storage_layout_entry(32, true),
+                    storage_layout_entry(33, false),
+                    storage_layout_entry(35, true),
                 ],
             });
         let spatial_indirect_pipeline_layout =
@@ -263,7 +263,7 @@ impl TemporalPipelines {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("spatial_indirect_pipeline"),
                 layout: Some(&spatial_indirect_pipeline_layout),
-                module: &module,
+                module: &shader_module,
                 entry_point: Some("spatial_indirect_main"),
                 compilation_options: Default::default(),
                 cache: None,
@@ -272,15 +272,15 @@ impl TemporalPipelines {
         let reflection_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("temporal_reflection_layout"),
             entries: &[
-                uniform_entry(0),
-                storage_entry(1, true),
-                storage_entry(2, true),
-                storage_entry(3, true),
-                storage_entry(4, true),
-                storage_entry(5, false),
-                storage_entry(40, true),
-                storage_entry(41, true),
-                storage_entry(42, false),
+                uniform_layout_entry(0),
+                storage_layout_entry(1, true),
+                storage_layout_entry(2, true),
+                storage_layout_entry(3, true),
+                storage_layout_entry(4, true),
+                storage_layout_entry(5, false),
+                storage_layout_entry(40, true),
+                storage_layout_entry(41, true),
+                storage_layout_entry(42, false),
             ],
         });
         let reflection_pipeline_layout =
@@ -293,7 +293,7 @@ impl TemporalPipelines {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("temporal_reflection_pipeline"),
                 layout: Some(&reflection_pipeline_layout),
-                module: &module,
+                module: &shader_module,
                 entry_point: Some("reflection_main"),
                 compilation_options: Default::default(),
                 cache: None,
@@ -303,12 +303,12 @@ impl TemporalPipelines {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("spatial_reflection_layout"),
                 entries: &[
-                    uniform_entry(0),
-                    storage_entry(50, true),
-                    storage_entry(51, true),
-                    storage_entry(52, true),
-                    storage_entry(53, false),
-                    storage_entry(54, true),
+                    uniform_layout_entry(0),
+                    storage_layout_entry(50, true),
+                    storage_layout_entry(51, true),
+                    storage_layout_entry(52, true),
+                    storage_layout_entry(53, false),
+                    storage_layout_entry(54, true),
                 ],
             });
         let spatial_reflection_pipeline_layout =
@@ -321,7 +321,7 @@ impl TemporalPipelines {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("spatial_reflection_pipeline"),
                 layout: Some(&spatial_reflection_pipeline_layout),
-                module: &module,
+                module: &shader_module,
                 entry_point: Some("spatial_reflection_main"),
                 compilation_options: Default::default(),
                 cache: None,
@@ -358,7 +358,10 @@ impl TemporalPipelines {
         history_prev: &wgpu::Buffer,
         history_out: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        fn entry<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
+        fn bind_group_entry<'a>(
+            binding: u32,
+            buffer: &'a wgpu::Buffer,
+        ) -> wgpu::BindGroupEntry<'a> {
             wgpu::BindGroupEntry {
                 binding,
                 resource: buffer.as_entire_binding(),
@@ -368,15 +371,15 @@ impl TemporalPipelines {
             label: Some("temporal_shadow_bind_group"),
             layout: &self.shadow_layout,
             entries: &[
-                entry(0, params),
-                entry(1, geometry),
-                entry(2, surface),
-                entry(3, previous),
-                entry(4, lengths_prev),
-                entry(5, lengths_out),
-                entry(6, current_shadow),
-                entry(7, history_prev),
-                entry(8, history_out),
+                bind_group_entry(0, params),
+                bind_group_entry(1, geometry),
+                bind_group_entry(2, surface),
+                bind_group_entry(3, previous),
+                bind_group_entry(4, lengths_prev),
+                bind_group_entry(5, lengths_out),
+                bind_group_entry(6, current_shadow),
+                bind_group_entry(7, history_prev),
+                bind_group_entry(8, history_out),
             ],
         })
     }
@@ -396,7 +399,10 @@ impl TemporalPipelines {
         history_prev: &wgpu::Buffer,
         history_out: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        fn entry<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
+        fn bind_group_entry<'a>(
+            binding: u32,
+            buffer: &'a wgpu::Buffer,
+        ) -> wgpu::BindGroupEntry<'a> {
             wgpu::BindGroupEntry {
                 binding,
                 resource: buffer.as_entire_binding(),
@@ -406,15 +412,15 @@ impl TemporalPipelines {
             label: Some("temporal_indirect_bind_group"),
             layout: &self.indirect_layout,
             entries: &[
-                entry(0, params),
-                entry(1, geometry),
-                entry(2, surface),
-                entry(3, previous),
-                entry(4, lengths_prev),
-                entry(5, lengths_out),
-                entry(12, raw_indirect),
-                entry(14, history_prev),
-                entry(15, history_out),
+                bind_group_entry(0, params),
+                bind_group_entry(1, geometry),
+                bind_group_entry(2, surface),
+                bind_group_entry(3, previous),
+                bind_group_entry(4, lengths_prev),
+                bind_group_entry(5, lengths_out),
+                bind_group_entry(12, raw_indirect),
+                bind_group_entry(14, history_prev),
+                bind_group_entry(15, history_out),
             ],
         })
     }
@@ -431,7 +437,10 @@ impl TemporalPipelines {
         shadow_out: &wgpu::Buffer,
         lengths: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        fn entry<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
+        fn bind_group_entry<'a>(
+            binding: u32,
+            buffer: &'a wgpu::Buffer,
+        ) -> wgpu::BindGroupEntry<'a> {
             wgpu::BindGroupEntry {
                 binding,
                 resource: buffer.as_entire_binding(),
@@ -441,12 +450,12 @@ impl TemporalPipelines {
             label: Some("spatial_shadow_bind_group"),
             layout: &self.spatial_shadow_layout,
             entries: &[
-                entry(0, params),
-                entry(20, geometry),
-                entry(21, surface),
-                entry(22, history_in),
-                entry(23, shadow_out),
-                entry(24, lengths),
+                bind_group_entry(0, params),
+                bind_group_entry(20, geometry),
+                bind_group_entry(21, surface),
+                bind_group_entry(22, history_in),
+                bind_group_entry(23, shadow_out),
+                bind_group_entry(24, lengths),
             ],
         })
     }
@@ -463,7 +472,10 @@ impl TemporalPipelines {
         indirect_out: &wgpu::Buffer,
         lengths: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        fn entry<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
+        fn bind_group_entry<'a>(
+            binding: u32,
+            buffer: &'a wgpu::Buffer,
+        ) -> wgpu::BindGroupEntry<'a> {
             wgpu::BindGroupEntry {
                 binding,
                 resource: buffer.as_entire_binding(),
@@ -473,12 +485,12 @@ impl TemporalPipelines {
             label: Some("spatial_indirect_bind_group"),
             layout: &self.spatial_indirect_layout,
             entries: &[
-                entry(0, params),
-                entry(30, geometry),
-                entry(31, surface),
-                entry(32, history_in),
-                entry(33, indirect_out),
-                entry(35, lengths),
+                bind_group_entry(0, params),
+                bind_group_entry(30, geometry),
+                bind_group_entry(31, surface),
+                bind_group_entry(32, history_in),
+                bind_group_entry(33, indirect_out),
+                bind_group_entry(35, lengths),
             ],
         })
     }
@@ -488,17 +500,17 @@ impl TemporalPipelines {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         shadow_bind_group: &wgpu::BindGroup,
-        size: (u32, u32),
+        surface_size: (u32, u32),
     ) {
-        let workgroups_x = size.0.max(1).div_ceil(8);
-        let workgroups_y = size.1.max(1).div_ceil(8);
+        let workgroup_count_x = surface_size.0.max(1).div_ceil(8);
+        let workgroup_count_y = surface_size.1.max(1).div_ceil(8);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("temporal shadow pass"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.shadow_pipeline);
         pass.set_bind_group(0, shadow_bind_group, &[]);
-        pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
+        pass.dispatch_workgroups(workgroup_count_x, workgroup_count_y, 1);
     }
 
     /// Records the indirect accumulation dispatch into `encoder`.
@@ -506,17 +518,17 @@ impl TemporalPipelines {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         indirect_bind_group: &wgpu::BindGroup,
-        size: (u32, u32),
+        surface_size: (u32, u32),
     ) {
-        let workgroups_x = size.0.max(1).div_ceil(8);
-        let workgroups_y = size.1.max(1).div_ceil(8);
+        let workgroup_count_x = surface_size.0.max(1).div_ceil(8);
+        let workgroup_count_y = surface_size.1.max(1).div_ceil(8);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("temporal indirect pass"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.indirect_pipeline);
         pass.set_bind_group(0, indirect_bind_group, &[]);
-        pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
+        pass.dispatch_workgroups(workgroup_count_x, workgroup_count_y, 1);
     }
 
     /// Creates the reflection history dispatch's bind group.
@@ -534,7 +546,10 @@ impl TemporalPipelines {
         history_prev: &wgpu::Buffer,
         history_out: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        fn entry<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
+        fn bind_group_entry<'a>(
+            binding: u32,
+            buffer: &'a wgpu::Buffer,
+        ) -> wgpu::BindGroupEntry<'a> {
             wgpu::BindGroupEntry {
                 binding,
                 resource: buffer.as_entire_binding(),
@@ -544,15 +559,15 @@ impl TemporalPipelines {
             label: Some("temporal_reflection_bind_group"),
             layout: &self.reflection_layout,
             entries: &[
-                entry(0, params),
-                entry(1, geometry),
-                entry(2, surface),
-                entry(3, previous),
-                entry(4, lengths_prev),
-                entry(5, lengths_out),
-                entry(40, raw_reflection),
-                entry(41, history_prev),
-                entry(42, history_out),
+                bind_group_entry(0, params),
+                bind_group_entry(1, geometry),
+                bind_group_entry(2, surface),
+                bind_group_entry(3, previous),
+                bind_group_entry(4, lengths_prev),
+                bind_group_entry(5, lengths_out),
+                bind_group_entry(40, raw_reflection),
+                bind_group_entry(41, history_prev),
+                bind_group_entry(42, history_out),
             ],
         })
     }
@@ -562,17 +577,17 @@ impl TemporalPipelines {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         bind_group: &wgpu::BindGroup,
-        size: (u32, u32),
+        surface_size: (u32, u32),
     ) {
-        let workgroups_x = size.0.max(1).div_ceil(8);
-        let workgroups_y = size.1.max(1).div_ceil(8);
+        let workgroup_count_x = surface_size.0.max(1).div_ceil(8);
+        let workgroup_count_y = surface_size.1.max(1).div_ceil(8);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("temporal reflection pass"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.reflection_pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
+        pass.dispatch_workgroups(workgroup_count_x, workgroup_count_y, 1);
     }
 
     /// Records the shadow spatial filter dispatch into `encoder`.
@@ -580,17 +595,17 @@ impl TemporalPipelines {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         bind_group: &wgpu::BindGroup,
-        size: (u32, u32),
+        surface_size: (u32, u32),
     ) {
-        let workgroups_x = size.0.max(1).div_ceil(8);
-        let workgroups_y = size.1.max(1).div_ceil(8);
+        let workgroup_count_x = surface_size.0.max(1).div_ceil(8);
+        let workgroup_count_y = surface_size.1.max(1).div_ceil(8);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("spatial shadow pass"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.spatial_shadow_pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
+        pass.dispatch_workgroups(workgroup_count_x, workgroup_count_y, 1);
     }
 
     /// Records the indirect spatial filter dispatch into `encoder`.
@@ -598,17 +613,17 @@ impl TemporalPipelines {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         bind_group: &wgpu::BindGroup,
-        size: (u32, u32),
+        surface_size: (u32, u32),
     ) {
-        let workgroups_x = size.0.max(1).div_ceil(8);
-        let workgroups_y = size.1.max(1).div_ceil(8);
+        let workgroup_count_x = surface_size.0.max(1).div_ceil(8);
+        let workgroup_count_y = surface_size.1.max(1).div_ceil(8);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("spatial indirect pass"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.spatial_indirect_pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
+        pass.dispatch_workgroups(workgroup_count_x, workgroup_count_y, 1);
     }
 
     /// Creates the reflection spatial filter's bind group.
@@ -623,7 +638,10 @@ impl TemporalPipelines {
         reflection_out: &wgpu::Buffer,
         lengths: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        fn entry<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
+        fn bind_group_entry<'a>(
+            binding: u32,
+            buffer: &'a wgpu::Buffer,
+        ) -> wgpu::BindGroupEntry<'a> {
             wgpu::BindGroupEntry {
                 binding,
                 resource: buffer.as_entire_binding(),
@@ -633,12 +651,12 @@ impl TemporalPipelines {
             label: Some("spatial_reflection_bind_group"),
             layout: &self.spatial_reflection_layout,
             entries: &[
-                entry(0, params),
-                entry(50, geometry),
-                entry(51, surface),
-                entry(52, history_in),
-                entry(53, reflection_out),
-                entry(54, lengths),
+                bind_group_entry(0, params),
+                bind_group_entry(50, geometry),
+                bind_group_entry(51, surface),
+                bind_group_entry(52, history_in),
+                bind_group_entry(53, reflection_out),
+                bind_group_entry(54, lengths),
             ],
         })
     }
@@ -648,22 +666,22 @@ impl TemporalPipelines {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         bind_group: &wgpu::BindGroup,
-        size: (u32, u32),
+        surface_size: (u32, u32),
     ) {
-        let workgroups_x = size.0.max(1).div_ceil(8);
-        let workgroups_y = size.1.max(1).div_ceil(8);
+        let workgroup_count_x = surface_size.0.max(1).div_ceil(8);
+        let workgroup_count_y = surface_size.1.max(1).div_ceil(8);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("spatial reflection pass"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.spatial_reflection_pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
+        pass.dispatch_workgroups(workgroup_count_x, workgroup_count_y, 1);
     }
 
     /// Creates the per-surface uniform buffer holding one dispatch's params.
-    pub(crate) fn create_params_buffer(device: &wgpu::Device) -> wgpu::Buffer {
-        uniform_buffer_with_data(
+    pub(crate) fn create_temporal_params_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+        create_uniform_buffer_with_contents(
             device,
             "temporal_params",
             bytemuck::bytes_of(&TemporalParams::new((1, 1), 0.1, RESET_MODE_NONE)),

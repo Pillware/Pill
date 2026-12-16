@@ -46,18 +46,18 @@ const CLOSEST_HIT_STAGE: &[u8] =
 /// The three stages, in the order the hit groups name them.
 const STAGES: [TraceStage; 3] = [
     TraceStage {
-        bytes: RAYGEN_STAGE,
-        stage: vk::ShaderStageFlags::RAYGEN_KHR,
+        spirv_bytes: RAYGEN_STAGE,
+        stage_flags: vk::ShaderStageFlags::RAYGEN_KHR,
         label: "shadow ray generation",
     },
     TraceStage {
-        bytes: MISS_STAGE,
-        stage: vk::ShaderStageFlags::MISS_KHR,
+        spirv_bytes: MISS_STAGE,
+        stage_flags: vk::ShaderStageFlags::MISS_KHR,
         label: "shadow miss",
     },
     TraceStage {
-        bytes: CLOSEST_HIT_STAGE,
-        stage: vk::ShaderStageFlags::CLOSEST_HIT_KHR,
+        spirv_bytes: CLOSEST_HIT_STAGE,
+        stage_flags: vk::ShaderStageFlags::CLOSEST_HIT_KHR,
         label: "shadow closest hit",
     },
 ];
@@ -147,9 +147,9 @@ pub(crate) struct ShadowDispatch {
     /// The frame's instance table, as a Vulkan handle.
     pub(crate) instances: vk::Buffer,
     /// The pool the instances' vertices and normals live in.
-    pub(crate) pool: vk::Buffer,
+    pub(crate) instance_pool: vk::Buffer,
     /// The pool's indices.
-    pub(crate) pool_indices: vk::Buffer,
+    pub(crate) instance_pool_indices: vk::Buffer,
     /// The top-level structure the frame built.
     pub(crate) top_level: vk::AccelerationStructureKHR,
     /// The frame slot's frame block, as a Vulkan handle.
@@ -161,13 +161,13 @@ pub(crate) struct ShadowDispatch {
     /// The primary G-buffer surface record.
     pub(crate) gbuffer_surface: vk::Buffer,
     /// The mask's width and height in pixels.
-    pub(crate) size: (u32, u32),
+    pub(crate) mask_size: (u32, u32),
     /// The surface camera's world-to-clip matrix, inverted.
     pub(crate) inverse_view_projection: [[f32; 4]; 4],
     /// The surface the dispatch fills, so two surfaces keep their own sets.
-    pub(crate) surface: u32,
+    pub(crate) surface_index: u32,
     /// Which slot of the frame ring the structure came from.
-    pub(crate) slot: usize,
+    pub(crate) frame_slot_index: usize,
 }
 
 // =============================================================================
@@ -208,26 +208,28 @@ impl ShadowPass {
     ///
     /// Returns a message when the descriptor set for this dispatch cannot be
     /// allocated.
-    pub(crate) fn record(
+    pub(crate) fn record_dispatch(
         &mut self,
         raw: &RawDevice,
         command_buffer: vk::CommandBuffer,
         dispatch: ShadowDispatch,
     ) -> Result<(), String> {
-        let descriptor_set =
-            self.pipeline
-                .descriptor_set_for(raw, dispatch.slot, dispatch.surface)?;
+        let descriptor_set = self.pipeline.descriptor_set_for(
+            raw,
+            dispatch.frame_slot_index,
+            dispatch.surface_index,
+        )?;
         write_bindings(raw, descriptor_set, &dispatch);
         let push_constants = ShadowPushConstants {
             inverse_view_projection: dispatch.inverse_view_projection,
-            width: dispatch.size.0.max(1),
-            height: dispatch.size.1.max(1),
+            width: dispatch.mask_size.0.max(1),
+            height: dispatch.mask_size.1.max(1),
         };
         // SAFETY: every handle bound here was created on this device and stays
         // alive for the submission this command buffer becomes, and the set is
         // this pipeline's own.
         unsafe {
-            self.pipeline.record(
+            self.pipeline.record_dispatch(
                 raw,
                 command_buffer,
                 descriptor_set,
@@ -288,8 +290,8 @@ fn write_bindings(raw: &RawDevice, descriptor_set: vk::DescriptorSet, dispatch: 
             .range(vk::WHOLE_SIZE)]
     };
     let instance_info = buffer_info(dispatch.instances);
-    let pool_info = buffer_info(dispatch.pool);
-    let index_info = buffer_info(dispatch.pool_indices);
+    let instance_pool_info = buffer_info(dispatch.instance_pool);
+    let instance_pool_indices_info = buffer_info(dispatch.instance_pool_indices);
     let frame_block_info = [vk::DescriptorBufferInfo::default()
         .buffer(dispatch.frame_block)
         .offset(0)
@@ -301,26 +303,26 @@ fn write_bindings(raw: &RawDevice, descriptor_set: vk::DescriptorSet, dispatch: 
             mem::size_of::<crate::providers::ray_tracing::trace_pipeline::TraceViewBlock>()
                 as vk::DeviceSize,
         )];
-    let geometry_info = buffer_info(dispatch.gbuffer_geometry);
-    let surface_info = buffer_info(dispatch.gbuffer_surface);
+    let gbuffer_geometry_info = buffer_info(dispatch.gbuffer_geometry);
+    let gbuffer_surface_info = buffer_info(dispatch.gbuffer_surface);
     let instance_write = vk::WriteDescriptorSet::default()
         .dst_set(descriptor_set)
         .dst_binding(2)
         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
         .descriptor_count(1)
         .buffer_info(&instance_info);
-    let pool_write = vk::WriteDescriptorSet::default()
+    let instance_pool_write = vk::WriteDescriptorSet::default()
         .dst_set(descriptor_set)
         .dst_binding(3)
         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
         .descriptor_count(1)
-        .buffer_info(&pool_info);
-    let index_write = vk::WriteDescriptorSet::default()
+        .buffer_info(&instance_pool_info);
+    let instance_pool_indices_write = vk::WriteDescriptorSet::default()
         .dst_set(descriptor_set)
         .dst_binding(4)
         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
         .descriptor_count(1)
-        .buffer_info(&index_info);
+        .buffer_info(&instance_pool_indices_info);
     let frame_block_write = vk::WriteDescriptorSet::default()
         .dst_set(descriptor_set)
         .dst_binding(7)
@@ -333,18 +335,18 @@ fn write_bindings(raw: &RawDevice, descriptor_set: vk::DescriptorSet, dispatch: 
         .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
         .descriptor_count(1)
         .buffer_info(&view_block_info);
-    let geometry_write = vk::WriteDescriptorSet::default()
+    let gbuffer_geometry_write = vk::WriteDescriptorSet::default()
         .dst_set(descriptor_set)
         .dst_binding(10)
         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
         .descriptor_count(1)
-        .buffer_info(&geometry_info);
-    let surface_write = vk::WriteDescriptorSet::default()
+        .buffer_info(&gbuffer_geometry_info);
+    let gbuffer_surface_write = vk::WriteDescriptorSet::default()
         .dst_set(descriptor_set)
         .dst_binding(11)
         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
         .descriptor_count(1)
-        .buffer_info(&surface_info);
+        .buffer_info(&gbuffer_surface_info);
     // SAFETY: the set belongs to this pipeline's pool, and every write names
     // live objects of this device.
     unsafe {
@@ -353,12 +355,12 @@ fn write_bindings(raw: &RawDevice, descriptor_set: vk::DescriptorSet, dispatch: 
                 structure_write,
                 mask_write,
                 instance_write,
-                pool_write,
-                index_write,
+                instance_pool_write,
+                instance_pool_indices_write,
                 frame_block_write,
                 view_block_write,
-                geometry_write,
-                surface_write,
+                gbuffer_geometry_write,
+                gbuffer_surface_write,
             ],
             &[],
         );

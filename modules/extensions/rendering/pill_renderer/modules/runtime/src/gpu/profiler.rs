@@ -356,33 +356,33 @@ impl GpuProfiler {
         // Step 1: Start a readback for each category the frame recorded.
         if !self.skipping_frame {
             let frame_slot_index = self.frame_slot_index;
-            let timestamp_count = self.timestamp_query_count.get();
-            let statistics_count = self.pipeline_statistics_query_count.get();
-            let occlusion_count = self.occlusion_query_count.get();
+            let timestamp_query_count = self.timestamp_query_count.get();
+            let pipeline_statistics_query_count = self.pipeline_statistics_query_count.get();
+            let occlusion_query_count = self.occlusion_query_count.get();
             let timestamp_buffer = self.timestamp_resolve_slots[frame_slot_index]
                 .as_ref()
-                .map(|resolve_slot| &resolve_slot.readback);
+                .map(|resolve_slot| &resolve_slot.readback_buffer);
             let statistics_buffer = self.pipeline_statistics_resolve_slots[frame_slot_index]
                 .as_ref()
-                .map(|resolve_slot| &resolve_slot.readback);
+                .map(|resolve_slot| &resolve_slot.readback_buffer);
             let occlusion_buffer = self.occlusion_resolve_slots[frame_slot_index]
                 .as_ref()
-                .map(|resolve_slot| &resolve_slot.readback);
+                .map(|resolve_slot| &resolve_slot.readback_buffer);
             let record = &mut self.frame_records[frame_slot_index];
             record.frame_sequence = self.current_frame_sequence;
-            record.timestamp_names = self.timestamp_query_names.clone();
-            record.timestamp_count = timestamp_count;
-            record.statistics_count = statistics_count;
-            record.occlusion_count = occlusion_count;
+            record.timestamp_query_names = self.timestamp_query_names.clone();
+            record.timestamp_query_count = timestamp_query_count;
+            record.pipeline_statistics_query_count = pipeline_statistics_query_count;
+            record.occlusion_query_count = occlusion_query_count;
             record.timestamp_map = timestamp_buffer
-                .filter(|_| timestamp_count > 0)
-                .map(MapState::start);
+                .filter(|_| timestamp_query_count > 0)
+                .map(MapState::start_buffer_mapping);
             record.statistics_map = statistics_buffer
-                .filter(|_| statistics_count > 0)
-                .map(MapState::start);
+                .filter(|_| pipeline_statistics_query_count > 0)
+                .map(MapState::start_buffer_mapping);
             record.occlusion_map = occlusion_buffer
-                .filter(|_| occlusion_count > 0)
-                .map(MapState::start);
+                .filter(|_| occlusion_query_count > 0)
+                .map(MapState::start_buffer_mapping);
         }
         // Step 2: Move the ring on, so the next frame uses another slot.
         self.frame_slot_index = (self.frame_slot_index + 1) % FRAMES_IN_FLIGHT;
@@ -413,27 +413,27 @@ impl GpuProfiler {
                 &record.timestamp_map,
                 &self.timestamp_resolve_slots[frame_slot_index],
             ) {
-                let ticks = match map_state.poll(&resolve_slot.readback, |bytes| {
-                    first_u64_values(bytes, record.timestamp_count as usize)
+                let timestamp_ticks = match map_state.poll(&resolve_slot.readback_buffer, |bytes| {
+                    read_first_u64_values(bytes, record.timestamp_query_count as usize)
                 }) {
-                    ReadbackOutcome::Done(ticks) => ticks,
+                    ReadbackOutcome::Done(timestamp_ticks) => timestamp_ticks,
                     ReadbackOutcome::Pending | ReadbackOutcome::Failed => Vec::new(),
                 };
-                if ticks.is_empty() && record.timestamp_count > 0 {
+                if timestamp_ticks.is_empty() && record.timestamp_query_count > 0 {
                     warn_unreadable_readback("timestamps");
                 }
                 let mut section_timings = Vec::new();
-                for (pair_index, pair) in ticks.as_chunks::<2>().0.iter().enumerate() {
+                for (pair_index, pair) in timestamp_ticks.as_chunks::<2>().0.iter().enumerate() {
                     if let Some(Some(span)) = record.spans.get(pair_index) {
                         span.upload(pair[0] as i64, pair[1] as i64);
                     }
-                    let name = record
-                        .timestamp_names
+                    let section_name = record
+                        .timestamp_query_names
                         .get(pair_index * 2)
                         .cloned()
                         .unwrap_or_else(|| format!("Section {pair_index}"));
                     section_timings.push((
-                        name,
+                        section_name,
                         self.timestamp_ticks_to_milliseconds(pair[1].saturating_sub(pair[0])),
                     ));
                 }
@@ -449,18 +449,23 @@ impl GpuProfiler {
                 &record.statistics_map,
                 &self.pipeline_statistics_resolve_slots[frame_slot_index],
             ) {
-                let stride = self.pipeline_statistics_types.bits().count_ones() as usize;
-                let statistic_values = match map_state.poll(&resolve_slot.readback, |bytes| {
-                    first_u64_values(bytes, record.statistics_count as usize * stride)
-                }) {
-                    ReadbackOutcome::Done(statistic_values) => statistic_values,
-                    ReadbackOutcome::Pending | ReadbackOutcome::Failed => Vec::new(),
-                };
-                if statistic_values.is_empty() && record.statistics_count > 0 {
+                let statistics_per_query =
+                    self.pipeline_statistics_types.bits().count_ones() as usize;
+                let statistic_values =
+                    match map_state.poll(&resolve_slot.readback_buffer, |bytes| {
+                        read_first_u64_values(
+                            bytes,
+                            record.pipeline_statistics_query_count as usize * statistics_per_query,
+                        )
+                    }) {
+                        ReadbackOutcome::Done(statistic_values) => statistic_values,
+                        ReadbackOutcome::Pending | ReadbackOutcome::Failed => Vec::new(),
+                    };
+                if statistic_values.is_empty() && record.pipeline_statistics_query_count > 0 {
                     warn_unreadable_readback("pipeline statistics");
                 }
                 let statistics: Vec<GpuStatistics> = statistic_values
-                    .chunks_exact(stride.max(1))
+                    .chunks_exact(statistics_per_query.max(1))
                     .map(|query_values| {
                         pipeline_statistics_from_query_values(
                             self.pipeline_statistics_types,
@@ -489,13 +494,13 @@ impl GpuProfiler {
                 &record.occlusion_map,
                 &self.occlusion_resolve_slots[frame_slot_index],
             ) {
-                let samples = match map_state.poll(&resolve_slot.readback, |bytes| {
-                    first_u64_values(bytes, record.occlusion_count as usize)
+                let samples = match map_state.poll(&resolve_slot.readback_buffer, |bytes| {
+                    read_first_u64_values(bytes, record.occlusion_query_count as usize)
                 }) {
                     ReadbackOutcome::Done(samples) => samples,
                     ReadbackOutcome::Pending | ReadbackOutcome::Failed => Vec::new(),
                 };
-                if samples.is_empty() && record.occlusion_count > 0 {
+                if samples.is_empty() && record.occlusion_query_count > 0 {
                     warn_unreadable_readback("occlusion samples");
                 }
                 if !samples.is_empty() {
@@ -665,28 +670,33 @@ impl GpuProfiler {
             if recorded_query_count == 0 {
                 return;
             }
-            let byte_len = self.timestamp_query_result_bytes * recorded_query_count as u64;
+            let byte_count = self.timestamp_query_result_bytes * recorded_query_count as u64;
 
             let frame_slot_index = self.frame_slot_index;
-            let slot = &mut self.timestamp_resolve_slots[frame_slot_index];
+            let buffer_slot = &mut self.timestamp_resolve_slots[frame_slot_index];
             let resolve_slot = ensure_buffer_slot(
                 device,
-                slot,
-                byte_len,
+                buffer_slot,
+                byte_count,
                 "gpu_profiler.timestamp_queries.resolve",
             );
 
-            encoder.resolve_query_set(query_set, 0..recorded_query_count, &resolve_slot.resolve, 0);
+            encoder.resolve_query_set(
+                query_set,
+                0..recorded_query_count,
+                &resolve_slot.resolve_buffer,
+                0,
+            );
 
             // Resolved results cannot be mapped, so they are copied into the
             // readback buffer.
 
             encoder.copy_buffer_to_buffer(
-                &resolve_slot.resolve,
+                &resolve_slot.resolve_buffer,
                 0,
-                &resolve_slot.readback,
+                &resolve_slot.readback_buffer,
                 0,
-                byte_len,
+                byte_count,
             );
         }
     }
@@ -757,29 +767,34 @@ impl GpuProfiler {
             if recorded_query_count == 0 {
                 return;
             }
-            let byte_len =
+            let byte_count =
                 self.pipeline_statistics_query_result_bytes * recorded_query_count as u64;
 
             let frame_slot_index = self.frame_slot_index;
-            let slot = &mut self.pipeline_statistics_resolve_slots[frame_slot_index];
+            let buffer_slot = &mut self.pipeline_statistics_resolve_slots[frame_slot_index];
             let resolve_slot = ensure_buffer_slot(
                 device,
-                slot,
-                byte_len,
+                buffer_slot,
+                byte_count,
                 "gpu_profiler.pipeline_statistics_queries.resolve",
             );
 
-            encoder.resolve_query_set(query_set, 0..recorded_query_count, &resolve_slot.resolve, 0);
+            encoder.resolve_query_set(
+                query_set,
+                0..recorded_query_count,
+                &resolve_slot.resolve_buffer,
+                0,
+            );
 
             // Resolved results cannot be mapped, so they are copied into the
             // readback buffer.
 
             encoder.copy_buffer_to_buffer(
-                &resolve_slot.resolve,
+                &resolve_slot.resolve_buffer,
                 0,
-                &resolve_slot.readback,
+                &resolve_slot.readback_buffer,
                 0,
-                byte_len,
+                byte_count,
             );
         }
     }
@@ -834,28 +849,33 @@ impl GpuProfiler {
                 return;
             }
             // One u64 per occlusion query.
-            let byte_len = std::mem::size_of::<u64>() as u64 * recorded_query_count as u64;
+            let byte_count = std::mem::size_of::<u64>() as u64 * recorded_query_count as u64;
 
             let frame_slot_index = self.frame_slot_index;
-            let slot = &mut self.occlusion_resolve_slots[frame_slot_index];
+            let buffer_slot = &mut self.occlusion_resolve_slots[frame_slot_index];
             let resolve_slot = ensure_buffer_slot(
                 device,
-                slot,
-                byte_len,
+                buffer_slot,
+                byte_count,
                 "gpu_profiler.occlusion_queries.resolve",
             );
 
-            encoder.resolve_query_set(query_set, 0..recorded_query_count, &resolve_slot.resolve, 0);
+            encoder.resolve_query_set(
+                query_set,
+                0..recorded_query_count,
+                &resolve_slot.resolve_buffer,
+                0,
+            );
 
             // Resolved results cannot be mapped, so they are copied into the
             // readback buffer.
 
             encoder.copy_buffer_to_buffer(
-                &resolve_slot.resolve,
+                &resolve_slot.resolve_buffer,
                 0,
-                &resolve_slot.readback,
+                &resolve_slot.readback_buffer,
                 0,
-                byte_len,
+                byte_count,
             );
         }
     }
@@ -876,10 +896,10 @@ struct FrameRecord {
     spans: Vec<Option<GpuTimelineSpan>>,
     /// The timeline generation the zones began on.
     gpu_timeline_generation: u64,
-    timestamp_names: Vec<String>,
-    timestamp_count: u32,
-    statistics_count: u32,
-    occlusion_count: u32,
+    timestamp_query_names: Vec<String>,
+    timestamp_query_count: u32,
+    pipeline_statistics_query_count: u32,
+    occlusion_query_count: u32,
     /// The timestamp, statistics and occlusion readbacks in flight.
     timestamp_map: Option<MapState>,
     statistics_map: Option<MapState>,
@@ -889,12 +909,12 @@ struct FrameRecord {
 impl FrameRecord {
     /// Whether at least one readback was asked for, and all of them finished.
     fn has_finished_readbacks(&self) -> bool {
-        let is_finished =
+        let is_map_finished =
             |map_state: &Option<MapState>| map_state.as_ref().is_none_or(MapState::finished);
         self.is_waiting_for_readback()
-            && is_finished(&self.timestamp_map)
-            && is_finished(&self.statistics_map)
-            && is_finished(&self.occlusion_map)
+            && is_map_finished(&self.timestamp_map)
+            && is_map_finished(&self.statistics_map)
+            && is_map_finished(&self.occlusion_map)
     }
 
     /// Whether this slot still waits for a readback.
@@ -909,12 +929,12 @@ impl FrameRecord {
 // Resolve Slot
 // =============================================================================
 
-/// One ring slot's buffers. Queries resolve into `resolve`, which is then
-/// copied into `readback` for the CPU to map. wgpu only allows a mappable
+/// One ring slot's buffers. Queries resolve into `resolve_buffer`, which is then
+/// copied into `readback_buffer` for the CPU to map. wgpu only allows a mappable
 /// buffer as a copy destination, so a query cannot resolve into one directly.
 struct ResolveSlot {
-    resolve: Buffer,
-    readback: Buffer,
+    resolve_buffer: Buffer,
+    readback_buffer: Buffer,
 }
 
 // =============================================================================
@@ -928,7 +948,7 @@ pub(crate) fn gpu_profiling_requested() -> bool {
 }
 
 /// The first `value_count` 64-bit values of a mapped readback's bytes.
-fn first_u64_values(bytes: &[u8], value_count: usize) -> Vec<u64> {
+fn read_first_u64_values(bytes: &[u8], value_count: usize) -> Vec<u64> {
     let mapped_u64_values: &[u64] = bytemuck::cast_slice(bytes);
     mapped_u64_values[..value_count.min(mapped_u64_values.len())].to_vec()
 }
@@ -950,29 +970,29 @@ fn warn_unreadable_readback(measurement: &str) {
 #[inline]
 fn ensure_buffer_slot<'a>(
     device: &wgpu::Device,
-    slot: &'a mut Option<ResolveSlot>,
+    buffer_slot: &'a mut Option<ResolveSlot>,
     size_bytes: u64,
-    label: &str,
+    buffer_label: &str,
 ) -> &'a ResolveSlot {
-    let needs_new_buffer = slot
+    let needs_new_buffer = buffer_slot
         .as_ref()
-        .map(|resolve_slot| resolve_slot.resolve.size() < size_bytes)
+        .map(|resolve_slot| resolve_slot.resolve_buffer.size() < size_bytes)
         .unwrap_or(true);
     if needs_new_buffer {
         let create_buffer = |usage: BufferUsages| {
             device.create_buffer(&BufferDescriptor {
-                label: Some(label),
+                label: Some(buffer_label),
                 size: size_bytes,
                 usage,
                 mapped_at_creation: false,
             })
         };
-        *slot = Some(ResolveSlot {
-            resolve: create_buffer(BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC),
-            readback: create_buffer(BufferUsages::MAP_READ | BufferUsages::COPY_DST),
+        *buffer_slot = Some(ResolveSlot {
+            resolve_buffer: create_buffer(BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC),
+            readback_buffer: create_buffer(BufferUsages::MAP_READ | BufferUsages::COPY_DST),
         });
     }
-    slot.as_ref().unwrap()
+    buffer_slot.as_ref().unwrap()
 }
 
 /// Reads one query's pipeline statistics in the order wgpu writes them: one
@@ -1016,25 +1036,25 @@ fn read_current_timestamp(
             mapped_at_creation: false,
         })
     };
-    let resolve = create_buffer(BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC);
-    let readback = create_buffer(BufferUsages::MAP_READ | BufferUsages::COPY_DST);
+    let resolve_buffer = create_buffer(BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC);
+    let readback_buffer = create_buffer(BufferUsages::MAP_READ | BufferUsages::COPY_DST);
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("gpu_profiler.calibration"),
     });
     encoder.write_timestamp(timestamp_query_set, 0);
-    encoder.resolve_query_set(timestamp_query_set, 0..1, &resolve, 0);
-    encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, readback_bytes);
+    encoder.resolve_query_set(timestamp_query_set, 0..1, &resolve_buffer, 0);
+    encoder.copy_buffer_to_buffer(&resolve_buffer, 0, &readback_buffer, 0, readback_bytes);
     queue.submit(std::iter::once(encoder.finish()));
 
-    let map_state = MapState::start(&readback);
+    let map_state = MapState::start_buffer_mapping(&readback_buffer);
     device
         .poll(PollType::Wait {
             submission_index: None,
             timeout: None,
         })
         .ok()?;
-    match map_state.poll(&readback, |bytes| first_u64_values(bytes, 1)) {
+    match map_state.poll(&readback_buffer, |bytes| read_first_u64_values(bytes, 1)) {
         ReadbackOutcome::Done(readback_values) => readback_values.first().copied(),
         ReadbackOutcome::Pending | ReadbackOutcome::Failed => None,
     }

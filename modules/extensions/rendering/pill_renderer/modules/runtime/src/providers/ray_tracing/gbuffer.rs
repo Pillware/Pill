@@ -54,32 +54,35 @@ pub(crate) const NO_HISTORY_MOTION_BITS: u32 = 0x7FFF_7FFF;
 // =============================================================================
 
 /// Packs two finite floats as two 16-bit halves into one 32-bit word.
-pub(crate) fn pack_half_pair(first: f32, second: f32) -> u32 {
-    let low = f32_to_f16_bits(first) as u32;
-    let high = f32_to_f16_bits(second) as u32;
-    low | (high << 16)
+pub(crate) fn pack_half_pair(low_half: f32, high_half: f32) -> u32 {
+    let low_half_bits = f32_to_f16_bits(low_half) as u32;
+    let high_half_bits = f32_to_f16_bits(high_half) as u32;
+    low_half_bits | (high_half_bits << 16)
 }
 
 /// Unpacks one 32-bit word into its two 16-bit halves.
 pub(crate) fn unpack_half_pair(word: u32) -> (f32, f32) {
-    let low = (word & 0xFFFF) as u16;
-    let high = (word >> 16) as u16;
-    (f16_bits_to_f32(low), f16_bits_to_f32(high))
+    let low_half_bits = (word & 0xFFFF) as u16;
+    let high_half_bits = (word >> 16) as u16;
+    (
+        f16_bits_to_f32(low_half_bits),
+        f16_bits_to_f32(high_half_bits),
+    )
 }
 
 /// Packs four values into the two words a packed role-buffer pixel holds.
-pub(crate) fn pack_role_pixel(values: [f32; 4]) -> [u32; 2] {
+pub(crate) fn pack_role_pixel(channels: [f32; 4]) -> [u32; 2] {
     [
-        pack_half_pair(values[0], values[1]),
-        pack_half_pair(values[2], values[3]),
+        pack_half_pair(channels[0], channels[1]),
+        pack_half_pair(channels[2], channels[3]),
     ]
 }
 
 /// Unpacks the two words of a packed role-buffer pixel into its four values.
-pub(crate) fn unpack_role_pixel(packed: [u32; 2]) -> [f32; 4] {
-    let (first, second) = unpack_half_pair(packed[0]);
-    let (third, fourth) = unpack_half_pair(packed[1]);
-    [first, second, third, fourth]
+pub(crate) fn unpack_role_pixel(packed_words: [u32; 2]) -> [f32; 4] {
+    let (first_channel, second_channel) = unpack_half_pair(packed_words[0]);
+    let (third_channel, fourth_channel) = unpack_half_pair(packed_words[1]);
+    [first_channel, second_channel, third_channel, fourth_channel]
 }
 
 /// Encodes a unit normal into two octahedral 16-bit halves.
@@ -92,9 +95,9 @@ pub(crate) fn encode_normal(normal: [f32; 3]) -> u32 {
     if z < 0.0 {
         let sign_x = if x >= 0.0 { 1.0 } else { -1.0 };
         let sign_y = if y >= 0.0 { 1.0 } else { -1.0 };
-        let old_x = x;
+        let x_before_fold = x;
         x = (1.0 - y.abs()) * sign_x;
-        y = (1.0 - old_x.abs()) * sign_y;
+        y = (1.0 - x_before_fold.abs()) * sign_y;
     }
     pack_half_pair(x * 0.5 + 0.5, y * 0.5 + 0.5)
 }
@@ -105,15 +108,17 @@ pub(crate) fn decode_normal(word: u32) -> [f32; 3] {
     let x = x_half * 2.0 - 1.0;
     let y = y_half * 2.0 - 1.0;
     let z = 1.0 - x.abs() - y.abs();
-    let (mut nx, mut ny, nz) = (x, y, z);
+    let (mut normal_x, mut normal_y, normal_z) = (x, y, z);
     if z < 0.0 {
         let sign_x = if x >= 0.0 { 1.0 } else { -1.0 };
         let sign_y = if y >= 0.0 { 1.0 } else { -1.0 };
-        nx = (1.0 - y.abs()) * sign_x;
-        ny = (1.0 - x.abs()) * sign_y;
+        normal_x = (1.0 - y.abs()) * sign_x;
+        normal_y = (1.0 - x.abs()) * sign_y;
     }
-    let length = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-8);
-    [nx / length, ny / length, nz / length]
+    let length = (normal_x * normal_x + normal_y * normal_y + normal_z * normal_z)
+        .sqrt()
+        .max(1e-8);
+    [normal_x / length, normal_y / length, normal_z / length]
 }
 
 // =============================================================================
@@ -140,13 +145,14 @@ mod tests {
     /// three roles and the histories.
     #[test]
     fn the_resident_traced_layout_sums_to_the_budget() {
-        let gbuffer = GBUFFER_GEOMETRY_BYTES_PER_PIXEL
+        let gbuffer_bytes_per_pixel = GBUFFER_GEOMETRY_BYTES_PER_PIXEL
             + GBUFFER_SURFACE_BYTES_PER_PIXEL
             + GBUFFER_PREVIOUS_BYTES_PER_PIXEL * 2;
-        let roles = 8 * 3;
-        let histories = crate::providers::ray_tracing::temporal::HISTORY_BYTES_PER_PIXEL;
+        let role_buffer_bytes_per_pixel = 8 * 3;
+        let history_bytes_per_pixel =
+            crate::providers::ray_tracing::temporal::HISTORY_BYTES_PER_PIXEL;
         assert_eq!(
-            gbuffer + roles + histories,
+            gbuffer_bytes_per_pixel + role_buffer_bytes_per_pixel + history_bytes_per_pixel,
             TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL
         );
         assert_eq!(TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL, 120);
@@ -155,9 +161,9 @@ mod tests {
     /// A packed role-buffer pixel round-trips through its two half words.
     #[test]
     fn a_packed_role_pixel_round_trips() {
-        let values = [0.25_f32, 0.5, 1.5, 0.75];
-        let unpacked = unpack_role_pixel(pack_role_pixel(values));
-        for (actual, expected) in unpacked.into_iter().zip(values) {
+        let role_pixel_channels = [0.25_f32, 0.5, 1.5, 0.75];
+        let unpacked_channels = unpack_role_pixel(pack_role_pixel(role_pixel_channels));
+        for (actual, expected) in unpacked_channels.into_iter().zip(role_pixel_channels) {
             assert!((actual - expected).abs() < 0.001);
         }
     }
@@ -180,16 +186,19 @@ mod tests {
                 + direction[1] * direction[1]
                 + direction[2] * direction[2])
                 .sqrt();
-            let normalized = [
+            let normalized_direction = [
                 direction[0] / length,
                 direction[1] / length,
                 direction[2] / length,
             ];
-            let decoded = decode_normal(encode_normal(normalized));
-            let dot = normalized[0] * decoded[0]
-                + normalized[1] * decoded[1]
-                + normalized[2] * decoded[2];
-            assert!(dot > 0.995, "normal {normalized:?} decoded as {decoded:?}");
+            let decoded_normal = decode_normal(encode_normal(normalized_direction));
+            let dot = normalized_direction[0] * decoded_normal[0]
+                + normalized_direction[1] * decoded_normal[1]
+                + normalized_direction[2] * decoded_normal[2];
+            assert!(
+                dot > 0.995,
+                "normal {normalized_direction:?} decoded as {decoded_normal:?}"
+            );
         }
     }
 
@@ -198,9 +207,9 @@ mod tests {
     #[test]
     fn half_pairs_round_trip_and_the_sentinel_is_not_finite() {
         let word = pack_half_pair(-3.5, 12.25);
-        let (first, second) = unpack_half_pair(word);
-        assert!((first + 3.5).abs() < 0.01);
-        assert!((second - 12.25).abs() < 0.05);
+        let (first_half, second_half) = unpack_half_pair(word);
+        assert!((first_half + 3.5).abs() < 0.01);
+        assert!((second_half - 12.25).abs() < 0.05);
         let (sentinel_x, sentinel_y) = unpack_half_pair(NO_HISTORY_MOTION_BITS);
         assert!(sentinel_x.is_nan());
         assert!(sentinel_y.is_nan());

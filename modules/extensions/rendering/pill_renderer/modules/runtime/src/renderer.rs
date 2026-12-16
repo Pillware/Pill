@@ -578,7 +578,7 @@ impl SurfaceTarget {
             inverse_view_projection,
             previous_view_projection,
             previous_camera_position,
-            size: [size.0, size.1],
+            surface_size: [size.0, size.1],
             reserved: [0, 0],
         }
     }
@@ -797,7 +797,7 @@ fn graph_role_toggles(
     provider_host: &crate::providers::ProviderHost,
     frame: &RenderFrame,
 ) -> GraphRoleToggles {
-    if !provider_host.runs(crate::providers::ray_tracing::PROVIDER_NAME) {
+    if !provider_host.provider_runs(crate::providers::ray_tracing::PROVIDER_NAME) {
         return GraphRoleToggles::default();
     }
     GraphRoleToggles {
@@ -880,7 +880,7 @@ fn surface_graph_input_key(
         size: (draw.size.0.max(1), draw.size.1.max(1)),
         provider_runs: state
             .provider_host
-            .runs(crate::providers::ray_tracing::PROVIDER_NAME),
+            .provider_runs(crate::providers::ray_tracing::PROVIDER_NAME),
         roles,
         gbuffer_debug_view,
         toggles: draw
@@ -1041,7 +1041,7 @@ fn declare_surface_render_graph(
         ));
     }
 
-    for (name, bytes_per_pixel, format, previous_frame) in [
+    for (name, bytes_per_pixel, format, keeps_previous_frame) in [
         (GRAPH_GBUFFER_GEOMETRY, 8, "packed uint2", false),
         (GRAPH_GBUFFER_SURFACE, 16, "packed uint4", false),
         (GRAPH_GBUFFER_PREVIOUS, 16, "two packed uint2", true),
@@ -1060,7 +1060,7 @@ fn declare_surface_render_graph(
             size.0,
             size.1,
             bytes_per_pixel,
-            previous_frame,
+            keeps_previous_frame,
         ));
     }
     graph.add_resource(RenderGraphResource::frame_wide(
@@ -1354,10 +1354,10 @@ fn linear_graph_resolution(graph: &RenderGraph) -> RenderGraphResolution {
             name: node.name.clone(),
             kind: node.kind,
             declared_order: node.declared_order,
-            once_per_frame: node.once_per_frame,
-            reads: node.reads.clone(),
-            writes: node.writes.clone(),
-            state: RenderGraphNodeState::Ran { execution_order },
+            runs_once_per_frame: node.runs_once_per_frame,
+            read_resource_names: node.read_resource_names.clone(),
+            write_resource_names: node.write_resource_names.clone(),
+            node_state: RenderGraphNodeState::Ran { execution_order },
         })
         .collect();
     nodes.sort_by_key(|node| node.declared_order);
@@ -1369,8 +1369,8 @@ fn linear_graph_resolution(graph: &RenderGraph) -> RenderGraphResolution {
             producer: None,
             writers: Vec::new(),
             readers: Vec::new(),
-            first_use: None,
-            last_use: None,
+            first_use_index: None,
+            last_use_index: None,
         })
         .collect();
     RenderGraphResolution {
@@ -1396,7 +1396,7 @@ fn graph_summary_debug_frame(
     let mut lines = vec![format!("GRAPH SURFACE {surface_id}")];
     if let Some(resolution) = resolution {
         for node in &resolution.nodes {
-            lines.push(match &node.state {
+            lines.push(match &node.node_state {
                 RenderGraphNodeState::Ran { .. } => format!("RAN {}", node.name),
                 RenderGraphNodeState::Dropped { reason } => {
                     format!("DROP {} {}", node.name, reason)
@@ -1452,7 +1452,7 @@ impl Renderer {
             .join(", ");
         if !target
             .appended_log
-            .changed(comma_separated_pass_names.clone())
+            .record_if_changed(comma_separated_pass_names.clone())
         {
             return;
         }
@@ -2509,7 +2509,7 @@ impl SharedGpuState {
             &device,
             &renderer_resource_storage
                 .engine_parameters
-                .bind_group_layout,
+                .engine_parameters_bind_group_layout,
             &camera_bind_group_layout,
             depth_format,
             surface_format,
@@ -2691,9 +2691,9 @@ impl SharedGpuState {
             .resolution
             .nodes
             .iter()
-            .filter(|node| matches!(node.state, RenderGraphNodeState::Ran { .. }))
+            .filter(|node| matches!(node.node_state, RenderGraphNodeState::Ran { .. }))
             .collect();
-        ran_nodes.sort_by_key(|node| match node.state {
+        ran_nodes.sort_by_key(|node| match node.node_state {
             RenderGraphNodeState::Ran { execution_order } => execution_order,
             RenderGraphNodeState::Dropped { .. } => usize::MAX,
         });
@@ -2733,7 +2733,7 @@ impl SharedGpuState {
         let ran: Vec<&str> = resolution
             .nodes
             .iter()
-            .filter(|node| matches!(node.state, RenderGraphNodeState::Ran { .. }))
+            .filter(|node| matches!(node.node_state, RenderGraphNodeState::Ran { .. }))
             .map(|node| node.name.as_str())
             .collect();
         let dropped: Vec<&str> = resolution
@@ -2754,7 +2754,7 @@ impl SharedGpuState {
             dropped.join(","),
             channels.join(",")
         );
-        if !target.graph_change_log.changed(signature) {
+        if !target.graph_change_log.record_if_changed(signature) {
             return;
         }
         let ran_text = ran.join(",");
@@ -2788,7 +2788,7 @@ impl SharedGpuState {
             .map(|node| node.name.clone())
             .collect();
         let signature = dropped.join(", ");
-        if !target.dropped_passes_log.changed(signature) || dropped.is_empty() {
+        if !target.dropped_passes_log.record_if_changed(signature) || dropped.is_empty() {
             return;
         }
         let surface = target.id.0;
@@ -3052,7 +3052,7 @@ impl SharedGpuState {
             true,
         ) && self
             .provider_host
-            .runs(crate::providers::ray_tracing::PROVIDER_NAME);
+            .provider_runs(crate::providers::ray_tracing::PROVIDER_NAME);
         // A change of the switch is logged once, so an automated run that
         // toggles ray-traced shadows gets a line proving the toggle took
         // effect: the pass logs that it stopped, and logs its count again the
@@ -3109,14 +3109,14 @@ impl SharedGpuState {
     /// Reports how many pixels the mask found shadowed, once per state of the
     /// switch.
     fn report_shadow_evidence(&mut self, target: &mut SurfaceTarget) {
-        if target.shadow_reported.has_value() || target.shadow_frame_count < 4 {
+        if target.shadow_reported.has_recorded_value() || target.shadow_frame_count < 4 {
             return;
         }
         let surface = target.id.0;
         let Some(mask) = target.shadow_mask.as_ref() else {
             return;
         };
-        target.shadow_reported.changed(true);
+        target.shadow_reported.record_if_changed(true);
         let byte_count = mask.byte_count(SHADOW_BYTES_PER_PIXEL);
         let Some((shadowed_per_light, pixels)) = read_buffers_blocking(
             &self.device,
@@ -3170,7 +3170,7 @@ impl SharedGpuState {
             true,
         ) && self
             .provider_host
-            .runs(crate::providers::ray_tracing::PROVIDER_NAME);
+            .provider_runs(crate::providers::ray_tracing::PROVIDER_NAME);
         if requested != target.reflection_traced {
             target.reflection_traced = requested;
             target.reflection_reported.reset();
@@ -3182,14 +3182,14 @@ impl SharedGpuState {
                 "ray traced reflections switch"
             );
         }
-        if !requested || target.reflection_reported.has_value() {
+        if !requested || target.reflection_reported.has_recorded_value() {
             return;
         }
         // Say it once per run: a machine that cannot trace reports that once
         // instead of on every frame.
         #[cfg(not(ray_tracing_enabled))]
         {
-            target.reflection_reported.changed(true);
+            target.reflection_reported.record_if_changed(true);
             pill_core::warn!(
                 target: telemetry_target::RENDERING,
                 "ray traced reflections are off: this build has no ray tracing path"
@@ -3197,7 +3197,7 @@ impl SharedGpuState {
         }
         #[cfg(ray_tracing_enabled)]
         if self.ray_tracing.is_none() {
-            target.reflection_reported.changed(true);
+            target.reflection_reported.record_if_changed(true);
             pill_core::warn!(
                 target: telemetry_target::RENDERING,
                 "ray traced reflections are off: this build or adapter has no ray tracing path"
@@ -3223,7 +3223,7 @@ impl SharedGpuState {
             true,
         ) || !self
             .provider_host
-            .runs(crate::providers::ray_tracing::PROVIDER_NAME)
+            .provider_runs(crate::providers::ray_tracing::PROVIDER_NAME)
         {
             target.reflection_colour = None;
             target.reflection_frame_count = 0;
@@ -3249,14 +3249,14 @@ impl SharedGpuState {
     /// Reports how many pixels the reflection pass lit, once per state of the
     /// switch.
     fn report_reflection_evidence(&mut self, target: &mut SurfaceTarget) {
-        if target.reflection_reported.has_value() || target.reflection_frame_count < 4 {
+        if target.reflection_reported.has_recorded_value() || target.reflection_frame_count < 4 {
             return;
         }
         let surface = target.id.0;
         let Some(colour) = target.reflection_colour.as_ref() else {
             return;
         };
-        target.reflection_reported.changed(true);
+        target.reflection_reported.record_if_changed(true);
         let byte_count = colour.byte_count(REFLECTION_BYTES_PER_PIXEL);
         let Some((lit, pixels)) = read_buffers_blocking(
             &self.device,
@@ -3372,7 +3372,7 @@ impl SharedGpuState {
                     provider_host.record_provider_commands(reflection_encoder);
                 }
                 Err(error) => {
-                    if target.reflection_reported.changed(true) {
+                    if target.reflection_reported.record_if_changed(true) {
                         pill_core::warn!(
                             target: telemetry_target::RENDERING,
                             "ray traced reflections are off: {error}"
@@ -3413,7 +3413,7 @@ impl SharedGpuState {
         );
         let running = self
             .provider_host
-            .runs(crate::providers::ray_tracing::PROVIDER_NAME);
+            .provider_runs(crate::providers::ray_tracing::PROVIDER_NAME);
         let requested = wanted && running;
         if requested != target.indirect_traced {
             if requested {
@@ -3429,14 +3429,14 @@ impl SharedGpuState {
                 "ray traced indirect lighting switch"
             );
         }
-        if !wanted || running || target.indirect_reported.has_value() {
+        if !wanted || running || target.indirect_reported.has_recorded_value() {
             return;
         }
         // The game asked for traced indirect light and the provider is not
         // running: say why once, so a scene left on the analytic ambient is not
         // a mystery. A pass that fails after the provider started reports that
         // itself, in `trace_surface_indirect`.
-        target.indirect_reported.changed(true);
+        target.indirect_reported.record_if_changed(true);
         let reason = self
             .provider_host
             .startup_decision(crate::providers::ray_tracing::PROVIDER_NAME)
@@ -3467,7 +3467,7 @@ impl SharedGpuState {
             true,
         ) || !self
             .provider_host
-            .runs(crate::providers::ray_tracing::PROVIDER_NAME)
+            .provider_runs(crate::providers::ray_tracing::PROVIDER_NAME)
         {
             target.indirect_diffuse = None;
             target.indirect_frame_count = 0;
@@ -3493,7 +3493,7 @@ impl SharedGpuState {
     /// Reports how many pixels the indirect pass traced and how many it found
     /// occluded, once per state of the switch.
     fn report_indirect_evidence(&mut self, target: &mut SurfaceTarget) {
-        if target.indirect_reported.has_value() || target.indirect_frame_count < 4 {
+        if target.indirect_reported.has_recorded_value() || target.indirect_frame_count < 4 {
             return;
         }
         let surface = target.id.0;
@@ -3503,7 +3503,7 @@ impl SharedGpuState {
         let Some(gbuffer) = target.gbuffer_surface.as_ref() else {
             return;
         };
-        target.indirect_reported.changed(true);
+        target.indirect_reported.record_if_changed(true);
         let indirect_byte_count = indirect.byte_count(INDIRECT_DIFFUSE_BYTES_PER_PIXEL);
         let gbuffer_byte_count = gbuffer.byte_count(GBUFFER_SURFACE_BYTES_FOR_EVIDENCE);
         let Some((traced, occluded, pixels)) = read_buffers_blocking(
@@ -3631,7 +3631,7 @@ impl SharedGpuState {
                     provider_host.record_provider_commands(indirect_encoder);
                 }
                 Err(error) => {
-                    if target.indirect_reported.changed(true) {
+                    if target.indirect_reported.record_if_changed(true) {
                         pill_core::warn!(
                             target: telemetry_target::RENDERING,
                             "ray traced indirect lighting is off: {error}"
@@ -3704,7 +3704,7 @@ impl SharedGpuState {
         if !any_role
             || !self
                 .provider_host
-                .runs(crate::providers::ray_tracing::PROVIDER_NAME)
+                .provider_runs(crate::providers::ray_tracing::PROVIDER_NAME)
         {
             target.gbuffer_geometry = None;
             target.gbuffer_surface = None;
@@ -3809,8 +3809,8 @@ impl SharedGpuState {
         draw: &SurfaceDraw<'_>,
     ) {
         use crate::providers::ray_tracing::temporal::{
-            is_camera_cut, light_block_changed, winning_reset, CameraCutState, CameraProjection,
-            ResetFlags,
+            is_camera_cut, light_block_changed, winning_reset_reason, CameraCutState,
+            CameraProjection, ResetFlags,
         };
         use crate::providers::ray_tracing::temporal_pass::{
             TemporalParams, TemporalPipelines, RESET_MODE_FULL, RESET_MODE_NONE, RESET_MODE_RELIGHT,
@@ -3830,7 +3830,8 @@ impl SharedGpuState {
             let device = &self.device;
             let queue = &self.queue;
             if target.temporal_params.is_none() {
-                target.temporal_params = Some(TemporalPipelines::create_params_buffer(device));
+                target.temporal_params =
+                    Some(TemporalPipelines::create_temporal_params_buffer(device));
             }
             let prepare_pair = |pair: &mut [Option<SurfaceBuffer>; 2],
                                 bytes_per_pixel: u64,
@@ -3884,9 +3885,9 @@ impl SharedGpuState {
 
         // Step 1: Which reset conditions apply this frame, and which one wins.
         let mut flags = ResetFlags {
-            start: target.history_start_pending,
-            resize: target.history_resize_pending,
-            switch: target.history_switch_pending,
+            renderer_rebuilt: target.history_start_pending,
+            surface_resized: target.history_resize_pending,
+            role_switched: target.history_switch_pending,
             ..Default::default()
         };
         target.history_start_pending = false;
@@ -3894,13 +3895,13 @@ impl SharedGpuState {
         target.history_switch_pending = false;
         if let Some(previous_epoch) = target.previous_restore_epoch {
             if previous_epoch != draw.frame.restore_epoch {
-                flags.restore = true;
+                flags.restore_epoch_moved = true;
             }
         }
         target.previous_restore_epoch = Some(draw.frame.restore_epoch);
         if let Some(previous_lights) = target.previous_light_block {
             if light_block_changed(&previous_lights, &draw.frame.lights) {
-                flags.relight = true;
+                flags.light_block_changed = true;
             }
         }
         target.previous_light_block = Some(draw.frame.lights);
@@ -3949,19 +3950,19 @@ impl SharedGpuState {
                     } else {
                         CameraProjection::Perspective
                     },
-                    vertical_fov_degrees: draw.camera_component.vertical_fov,
+                    vertical_field_of_view_degrees: draw.camera_component.vertical_fov,
                     view_distance: draw.camera_component.far,
                 }
             });
         if let Some(current_camera) = camera_state {
             if let Some(previous_camera) = target.previous_camera_cut {
                 if is_camera_cut(&previous_camera, &current_camera) {
-                    flags.cut = true;
+                    flags.camera_cut = true;
                 }
             }
             target.previous_camera_cut = Some(current_camera);
         }
-        let reason = winning_reset(flags);
+        let reason = winning_reset_reason(flags);
         if let Some(reason) = reason {
             target.last_history_reset_reason = Some(reason.as_str().to_string());
             let surface = target.id.0;
@@ -4352,7 +4353,7 @@ impl SharedGpuState {
                     provider_host.record_provider_commands(shadow_encoder);
                 }
                 Err(error) => {
-                    if target.shadow_reported.changed(true) {
+                    if target.shadow_reported.record_if_changed(true) {
                         pill_core::warn!(
                             target: telemetry_target::RENDERING,
                             "ray traced shadows are off: {error}"
@@ -4642,7 +4643,10 @@ impl SharedGpuState {
         draw: &SurfaceDraw<'_>,
         plans: &SurfacePlans<'_>,
     ) {
-        match target.gbuffer_targets.ensure(&self.device, draw.size) {
+        match target
+            .gbuffer_targets
+            .ensure_channel_textures(&self.device, draw.size)
+        {
             Ok(created) => target.gbuffer_channels_created_this_frame = created,
             Err(error) => {
                 pill_core::warn!(
@@ -4670,7 +4674,7 @@ impl SharedGpuState {
             .gbuffer_debug_view
             .map(|view| view.name().to_string())
             .unwrap_or_else(|| "off".to_string());
-        if target.gbuffer_prepass_log.changed(mode.clone()) {
+        if target.gbuffer_prepass_log.record_if_changed(mode.clone()) {
             info!(
                 target: telemetry_target::RENDERING,
                 surface = target.id.0,
@@ -4685,13 +4689,13 @@ impl SharedGpuState {
         else {
             return;
         };
-        let Some(normals) = target.gbuffer_targets.normals.as_ref() else {
+        let Some(normals) = target.gbuffer_targets.normals_texture.as_ref() else {
             return;
         };
-        let Some(motion) = target.gbuffer_targets.motion.as_ref() else {
+        let Some(motion) = target.gbuffer_targets.motion_texture.as_ref() else {
             return;
         };
-        let Some(instance) = target.gbuffer_targets.instance.as_ref() else {
+        let Some(instance) = target.gbuffer_targets.instance_texture.as_ref() else {
             return;
         };
         let stride = gbuffer_draw_param_stride(&self.device);
@@ -4735,7 +4739,7 @@ impl SharedGpuState {
                     previous_model: previous_model.to_cols_array_2d(),
                     previous_view_projection,
                     previous_from_current: previous_from_current.to_cols_array_2d(),
-                    viewport: [
+                    viewport_offset_and_size: [
                         draw.viewport.x as f32,
                         draw.viewport.y as f32,
                         draw.viewport.width as f32,
@@ -4876,7 +4880,7 @@ impl SharedGpuState {
             surface_size: [draw.size.0, draw.size.1, 0, 0],
             viewport_offset: [draw.viewport.x, draw.viewport.y, 0, 0],
             words_per_pixel,
-            mode,
+            debug_mode: mode,
             pad: [0, 0],
         };
         self.queue
@@ -4906,7 +4910,7 @@ impl SharedGpuState {
         {
             if !self
                 .provider_host
-                .runs(crate::providers::ray_tracing::PROVIDER_NAME)
+                .provider_runs(crate::providers::ray_tracing::PROVIDER_NAME)
             {
                 return;
             }
@@ -4915,19 +4919,19 @@ impl SharedGpuState {
             else {
                 return;
             };
-            let Some(normals) = target.gbuffer_targets.normals.as_ref() else {
+            let Some(normals) = target.gbuffer_targets.normals_texture.as_ref() else {
                 return;
             };
-            let Some(motion) = target.gbuffer_targets.motion.as_ref() else {
+            let Some(motion) = target.gbuffer_targets.motion_texture.as_ref() else {
                 return;
             };
-            let Some(instance) = target.gbuffer_targets.instance.as_ref() else {
+            let Some(instance) = target.gbuffer_targets.instance_texture.as_ref() else {
                 return;
             };
             let Some(scene) = self.ray_tracing.as_ref() else {
                 return;
             };
-            let Some(instances) = scene.instance_buffer() else {
+            let Some(instances) = scene.traced_instance_buffer() else {
                 return;
             };
             let Some(camera) = self
@@ -4968,7 +4972,7 @@ impl SharedGpuState {
             };
             self.queue
                 .write_buffer(params_buffer, 0, bytemuck::bytes_of(&params));
-            self.gbuffer_renderer.record_pack(
+            self.gbuffer_renderer.record_pack_dispatch(
                 &self.device,
                 encoder,
                 params_buffer,
@@ -5069,7 +5073,10 @@ impl SharedGpuState {
         if pass.reads_engine_parameters {
             render_pass.set_bind_group(
                 ENGINE_PARAMETERS_BIND_GROUP_LAYOUT_INDEX,
-                &self.renderer_resource_storage.engine_parameters.bind_group,
+                &self
+                    .renderer_resource_storage
+                    .engine_parameters
+                    .engine_parameters_bind_group,
                 &[],
             );
         }
@@ -5307,7 +5314,7 @@ fn create_ray_tracing_scene(
     device: &wgpu::Device,
     instance: &wgpu::Instance,
 ) -> Option<crate::providers::ray_tracing::RayTracingScene> {
-    if !provider_host.runs(crate::providers::ray_tracing::PROVIDER_NAME) {
+    if !provider_host.provider_runs(crate::providers::ray_tracing::PROVIDER_NAME) {
         return None;
     }
     match crate::providers::ray_tracing::RayTracingScene::new(device, instance) {
@@ -5486,7 +5493,7 @@ fn draw_scene_snapshot(
         .state
         .renderer_resource_storage
         .engine_parameters
-        .lights_data;
+        .light_block;
     renderer
         .state
         .renderer_resource_storage

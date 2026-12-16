@@ -23,12 +23,12 @@ use pill_core::telemetry::telemetry_target;
 use pill_renderer_api::editor::{PreviewImage, SnapshotOutput, SnapshotRequest, SnapshotResult};
 
 // Current crate
-use crate::gpu::budgeted_cache::BudgetedCache;
+use crate::gpu::budgeted_cache::Cache;
 use crate::gpu::layout_entries::{float_texture_entry, sampler_entry, uniform_buffer_entry};
 use crate::gpu::readback::{MappedReadback, ReadbackOutcome};
 use crate::gpu::sampler::clamp_sampler;
 use crate::gpu::texture::{create_texture_with_view, upload_rgba8_texture};
-use crate::gpu::uniform_buffer::uniform_buffer;
+use crate::gpu::uniform_buffer::create_uniform_buffer;
 use crate::resources::Vertex;
 use crate::wgsl::camera_shader_source;
 
@@ -149,7 +149,7 @@ pub(super) struct SnapshotRenderer {
     /// The format of the colour target, which is the surface's own.
     colour_format: wgpu::TextureFormat,
     /// Texture views by path, with the modified time each was decoded from.
-    texture_sources: BudgetedCache<wgpu::TextureView>,
+    texture_sources: Cache<wgpu::TextureView>,
     /// Readbacks recorded, not answered yet.
     pending_readbacks: Vec<PendingReadback>,
     /// Answers ready to hand out.
@@ -267,7 +267,7 @@ impl SnapshotRenderer {
         // Step 3: The sampler a texture snapshot reads through, and the
         // background uniform that one pass rewrites.
         let texture_sampler = clamp_sampler(device, "snapshot_sampler", wgpu::FilterMode::Linear);
-        let background_buffer = uniform_buffer(device, "snapshot_background", 4 * 4);
+        let background_buffer = create_uniform_buffer(device, "snapshot_background", 4 * 4);
         Self {
             texture_bind_group_layout,
             texture_pipeline,
@@ -277,7 +277,7 @@ impl SnapshotRenderer {
             id_target: None,
             id_pipeline,
             colour_format,
-            texture_sources: BudgetedCache::new(TEXTURE_BUDGET_BYTES),
+            texture_sources: Cache::new(TEXTURE_BUDGET_BYTES),
             pending_readbacks: Vec::new(),
             finished_answers: Vec::new(),
         }
@@ -413,7 +413,7 @@ impl SnapshotRenderer {
         pill_core::info!(
             target: telemetry_target::RENDERING,
             dropped = dropped_paths.len(),
-            bytes = self.texture_sources.bytes,
+            bytes = self.texture_sources.held_bytes,
             cache = "snapshot",
             "snapshot cache trimmed"
         );
@@ -554,7 +554,7 @@ impl SnapshotRenderer {
     /// map before its copy is submitted makes the submission fail.
     pub(super) fn start_readback_maps(&mut self) {
         for pending_readback in &mut self.pending_readbacks {
-            pending_readback.readback.start();
+            pending_readback.readback.start_buffer_mapping();
         }
     }
 

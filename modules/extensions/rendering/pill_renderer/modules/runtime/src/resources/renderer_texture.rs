@@ -37,7 +37,7 @@ use crate::{
     assets::TextureType,
     error::{try_run_gpu_work_capturing_errors, Result},
     gpu::sampler::clamp_sampler,
-    gpu::texture::{create_texture_with_view, write_texture_level},
+    gpu::texture::{create_texture_with_view, write_texture_mip_level},
 };
 
 // =============================================================================
@@ -175,7 +175,7 @@ impl RendererTexture {
         .map_err(|detail| texture_failure(texture_name, "creation", detail))?;
 
         try_run_gpu_work_capturing_errors(device, || {
-            write_texture_level(
+            write_texture_mip_level(
                 queue,
                 &texture,
                 0,
@@ -189,7 +189,7 @@ impl RendererTexture {
 
         for (level_index, level) in mip_levels.iter().enumerate() {
             try_run_gpu_work_capturing_errors(device, || {
-                write_texture_level(
+                write_texture_mip_level(
                     queue,
                     &texture,
                     level_index as u32 + 1,

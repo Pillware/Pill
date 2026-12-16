@@ -738,7 +738,7 @@ impl GpuRenderingChain {
         }
         if !self
             .logged_rendering_chain_signature
-            .changed(rendering_chain_signature.clone())
+            .record_if_changed(rendering_chain_signature.clone())
         {
             return;
         }
@@ -950,7 +950,7 @@ fn build_pass(
         renderer_resource_storage,
         &renderer_resource_storage
             .engine_parameters
-            .bind_group_layout,
+            .engine_parameters_bind_group_layout,
         &rendering_chain_context.state.camera_bind_group_layout,
         pass,
         shader,

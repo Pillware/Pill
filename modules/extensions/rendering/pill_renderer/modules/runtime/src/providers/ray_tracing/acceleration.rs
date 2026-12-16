@@ -45,7 +45,7 @@ use crate::{
         indirect_pass::{self, IndirectDispatch},
         memory::{MemoryUse, RawBuffer},
         previous_transforms::PreviousTransforms,
-        reflection_pass::{self, ReflectionDispatch, ReflectionSky, SkyAppearance, TracedInstance},
+        reflection_pass::{self, ReflectionDispatch, SkyAppearance, TracedInstance, TracedSky},
         shadow_pass,
         trace_pipeline::{TraceFrameBlock, TraceViewBlock},
     },
@@ -94,7 +94,7 @@ pub(crate) const FRAMES_IN_FLIGHT: usize = 2;
 ///
 /// `PREFER_FAST_TRACE` spends more time on the build to make traversal faster,
 /// which suits structures that are read every frame.
-const BUILD_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
+const ACCELERATION_STRUCTURE_BUILD_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
     vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE;
 
 /// The mask an instance is built with: every ray hits it.
@@ -125,7 +125,7 @@ struct InstanceRecord {
     /// Every instance here uses record 0 with no flags.
     offset_and_flags: u32,
     /// The device address of the mesh's bottom-level structure.
-    acceleration_structure: u64,
+    acceleration_structure_address: u64,
 }
 
 impl InstanceRecord {
@@ -138,8 +138,8 @@ impl InstanceRecord {
         cull_disabled: bool,
     ) -> Self {
         let mut transform = [0.0_f32; 12];
-        for (row, values) in model_rows.iter().enumerate() {
-            transform[row * 4..row * 4 + 4].copy_from_slice(values);
+        for (row, model_row) in model_rows.iter().enumerate() {
+            transform[row * 4..row * 4 + 4].copy_from_slice(model_row);
         }
         Self {
             transform,
@@ -147,7 +147,7 @@ impl InstanceRecord {
             // The instance's flags sit in the top byte: bit 0 turns triangle
             // facing culling off for this instance.
             offset_and_flags: if cull_disabled { 1 << 24 } else { 0 },
-            acceleration_structure: mesh_address,
+            acceleration_structure_address: mesh_address,
         }
     }
 }
@@ -163,7 +163,7 @@ impl InstanceRecord {
 /// buffer bound for the mesh it hit and no material bind group, so the frame
 /// gives it both: a slice of a shared pool for the geometry, and the material
 /// values in the instance record.
-struct SceneTables {
+struct ReflectionSceneTables {
     /// The vertex pool: two `float4`s per vertex, the object-space position
     /// then the object-space normal. Every drawn mesh is appended in queue
     /// order.
@@ -177,7 +177,7 @@ struct SceneTables {
     instance_capacity: usize,
     /// Where each mesh's vertices start (in `float4`s) and its indices start
     /// (in indices).
-    mesh_slices: HashMap<RendererMeshHandle, (u32, u32)>,
+    mesh_slice_offsets: HashMap<RendererMeshHandle, (u32, u32)>,
 }
 
 // =============================================================================
@@ -204,7 +204,7 @@ struct MeshStructure {
     /// The memory the structure lives in.
     storage: RawBuffer,
     /// The address the top-level structure refers to it by.
-    address: vk::DeviceAddress,
+    acceleration_structure_address: vk::DeviceAddress,
     /// The vertex buffer the build read. It is held here, even though nothing
     /// reads it, so wgpu cannot free a replaced buffer the GPU still reads:
     /// wgpu does not see the raw build.
@@ -230,7 +230,7 @@ impl MeshStructure {
     unsafe fn destroy(self, raw: &RawDevice) {
         // SAFETY: forwarded from this function's contract.
         unsafe {
-            raw.structures()
+            raw.acceleration_structure_functions()
                 .destroy_acceleration_structure(self.structure, None);
             self.storage.destroy(raw);
         }
@@ -277,7 +277,7 @@ impl FrameStructure {
     /// Builds an empty slot sized for `instance_capacity` instances.
     fn new(raw: &RawDevice, instance_capacity: u32) -> Result<Self, String> {
         let clamped_capacity = instance_capacity.max(1);
-        let build_sizes = top_level_sizes(raw, clamped_capacity);
+        let build_sizes = top_level_structure_sizes(raw, clamped_capacity);
         let storage = RawBuffer::new(
             raw,
             build_sizes.acceleration_structure_size,
@@ -286,9 +286,9 @@ impl FrameStructure {
             "frame acceleration structure",
             MemoryUse::DeviceOnly,
         )?;
-        let structure = create_structure(
+        let structure = create_acceleration_structure(
             raw,
-            storage.handle(),
+            storage.buffer_handle(),
             build_sizes.acceleration_structure_size,
             vk::AccelerationStructureTypeKHR::TOP_LEVEL,
         )?;
@@ -345,7 +345,7 @@ impl FrameStructure {
     unsafe fn destroy(self, raw: &RawDevice) {
         // SAFETY: forwarded from this function's contract.
         unsafe {
-            raw.structures()
+            raw.acceleration_structure_functions()
                 .destroy_acceleration_structure(self.structure, None);
             self.storage.destroy(raw);
             self.scratch.destroy(raw);
@@ -401,7 +401,7 @@ pub(crate) struct RayTracingScene {
     /// The reflection tables: the pools a mesh's vertices and indices live in,
     /// and one entry per frame draw naming its slice and its material. Built by
     /// the first frame that traces reflections.
-    reflection_tables: Option<SceneTables>,
+    reflection_tables: Option<ReflectionSceneTables>,
     /// Which slot of the ring the current frame's structure lives in.
     current_slot: Option<usize>,
     /// The current frame's top-level structure, which the dispatch binds.
@@ -464,11 +464,11 @@ impl RayTracingScene {
             let view_block_keys: Vec<(usize, u32)> = self
                 .view_blocks
                 .keys()
-                .filter(|(_, set_surface)| *set_surface == surface)
+                .filter(|(_, view_block_surface)| *view_block_surface == surface)
                 .copied()
                 .collect();
-            for key in view_block_keys {
-                if let Some(view_block) = self.view_blocks.remove(&key) {
+            for view_block_key in view_block_keys {
+                if let Some(view_block) = self.view_blocks.remove(&view_block_key) {
                     view_block.destroy(&self.raw);
                 }
             }
@@ -554,19 +554,23 @@ impl RayTracingScene {
         // Step 3: Fill the frame's instance records from the structures that
         // exist and the ones about to be built.
         self.instance_records.clear();
-        for (index, (item, instance)) in queue_items.iter().zip(instances).enumerate() {
-            let address = match self.meshes.get(&item.mesh) {
-                Some(structure) => Some(structure.address),
+        for (draw_index, (item, instance)) in queue_items.iter().zip(instances).enumerate() {
+            let structure_address = match self.meshes.get(&item.mesh) {
+                Some(structure) => Some(structure.acceleration_structure_address),
                 None => pending_meshes
                     .iter()
                     .find(|pending_mesh| pending_mesh.mesh_handle == item.mesh)
-                    .map(|pending_mesh| pending_mesh.unbuilt_structure.address),
+                    .map(|pending_mesh| {
+                        pending_mesh
+                            .unbuilt_structure
+                            .acceleration_structure_address
+                    }),
             };
-            if let Some(address) = address {
+            if let Some(structure_address) = structure_address {
                 self.instance_records.push(InstanceRecord::new(
-                    index,
+                    draw_index,
                     instance.model_rows,
-                    address,
+                    structure_address,
                     item.cull_disabled,
                 ));
             }
@@ -630,9 +634,9 @@ impl RayTracingScene {
         // Step 6: Answer each drawn entity's previous model rows from last
         // frame, then remember this frame's rows for the next one.
         let current_rows: Vec<(pill_engine::Entity, [[f32; 4]; 3])> = (0..queue_items.len())
-            .map(|index| (entities[index], instances[index].model_rows))
+            .map(|draw_index| (entities[draw_index], instances[draw_index].model_rows))
             .collect();
-        let previous_rows = self.previous_transforms.take_frame(&current_rows);
+        let previous_rows = self.previous_transforms.take_previous_rows(&current_rows);
 
         // Step 7: Upload the tables the reflection closest-hit reads. A frame
         // that cannot upload them still draws: the reflection dispatch then
@@ -657,22 +661,23 @@ impl RayTracingScene {
         surface: u32,
         view: &TraceViewBlock,
     ) -> Result<vk::Buffer, String> {
-        let key = (slot, surface);
-        if !self.view_blocks.contains_key(&key) {
-            let buffer = RawBuffer::new(
+        let view_block_key = (slot, surface);
+        if !self.view_blocks.contains_key(&view_block_key) {
+            let new_view_block_buffer = RawBuffer::new(
                 &self.raw,
                 std::mem::size_of::<TraceViewBlock>() as vk::DeviceSize,
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
                 "traced view block",
                 MemoryUse::Upload,
             )?;
-            self.view_blocks.insert(key, buffer);
+            self.view_blocks
+                .insert(view_block_key, new_view_block_buffer);
         }
-        let Some(buffer) = self.view_blocks.get(&key) else {
+        let Some(view_block_buffer) = self.view_blocks.get(&view_block_key) else {
             return Err("the view block went missing".to_string());
         };
-        buffer.write(&self.raw, bytemuck::bytes_of(view))?;
-        Ok(buffer.handle())
+        view_block_buffer.write(&self.raw, bytemuck::bytes_of(view))?;
+        Ok(view_block_buffer.buffer_handle())
     }
 
     /// Records one surface's primary G-buffer dispatch into `encoder`.
@@ -685,7 +690,7 @@ impl RayTracingScene {
     /// # Errors
     ///
     /// The frame's traced instance table, when it was uploaded.
-    pub(crate) fn instance_buffer(&self) -> Option<&wgpu::Buffer> {
+    pub(crate) fn traced_instance_buffer(&self) -> Option<&wgpu::Buffer> {
         self.reflection_tables
             .as_ref()
             .map(|tables| &tables.instances)
@@ -715,14 +720,14 @@ impl RayTracingScene {
             .current_slot
             .ok_or_else(|| "this frame built no top-level structure".to_string())?;
         let view_block = self.view_block_handle(slot, surface, view)?;
-        let size = (view.size[0].max(1), view.size[1].max(1));
+        let view_size = (view.surface_size[0].max(1), view.surface_size[1].max(1));
         let top_level = self
             .current_top_level
             .ok_or_else(|| "this frame built no top-level structure".to_string())?;
         let frame_block = self
             .frames
             .get(slot)
-            .map(|frame| frame.frame_block.handle())
+            .map(|frame| frame.frame_block.buffer_handle())
             .ok_or_else(|| "this frame built no frame block".to_string())?;
         let Some(reflection_tables) = self.reflection_tables.as_ref() else {
             return Err("this frame uploaded no reflection tables".to_string());
@@ -792,19 +797,19 @@ impl RayTracingScene {
                 let dispatch = shadow_pass::ShadowDispatch {
                     mask: raw_mask,
                     instances: raw_instances,
-                    pool: raw_vertex_pool,
-                    pool_indices: raw_indices,
+                    instance_pool: raw_vertex_pool,
+                    instance_pool_indices: raw_indices,
                     top_level,
                     frame_block,
                     view_block,
                     gbuffer_geometry: raw_geometry,
                     gbuffer_surface: raw_surface,
-                    size,
+                    mask_size: view_size,
                     inverse_view_projection: view.inverse_view_projection,
-                    surface,
-                    slot,
+                    surface_index: surface,
+                    frame_slot_index: slot,
                 };
-                if let Err(error) = shadow_pass.record(raw, command_buffer, dispatch) {
+                if let Err(error) = shadow_pass.record_dispatch(raw, command_buffer, dispatch) {
                     failure = Some(error);
                     return;
                 }
@@ -838,7 +843,7 @@ impl RayTracingScene {
         encoder: &mut wgpu::CommandEncoder,
         surface: u32,
         colour: &wgpu::Buffer,
-        size: (u32, u32),
+        view_size: (u32, u32),
         gbuffer_geometry: &wgpu::Buffer,
         gbuffer_surface: &wgpu::Buffer,
         view: &TraceViewBlock,
@@ -854,7 +859,7 @@ impl RayTracingScene {
         let frame_block = self
             .frames
             .get(slot)
-            .map(|frame| frame.frame_block.handle())
+            .map(|frame| frame.frame_block.buffer_handle())
             .ok_or_else(|| "this frame built no frame block".to_string())?;
         let Some(reflection_tables) = self.reflection_tables.as_ref() else {
             return Err("this frame uploaded no reflection tables".to_string());
@@ -919,11 +924,11 @@ impl RayTracingScene {
             ),
             None => None,
         };
-        let reflection_sky = ReflectionSky {
-            texels: raw_sky,
-            appearance: sky
+        let reflection_sky = TracedSky {
+            panorama_texels: raw_sky,
+            sky_appearance: sky
                 .map(|sky| SkyAppearance {
-                    size: sky.panorama.texel_size(),
+                    panorama_size: sky.panorama.texel_size(),
                     exposure: sky.exposure,
                     tint: sky.tint,
                     rotation_degrees: sky.rotation_degrees,
@@ -950,20 +955,20 @@ impl RayTracingScene {
                 let dispatch = ReflectionDispatch {
                     colour: raw_colour,
                     instances: raw_instances,
-                    pool: raw_vertex_pool,
-                    pool_indices: raw_indices,
+                    instance_pool: raw_vertex_pool,
+                    instance_pool_indices: raw_indices,
                     top_level,
                     frame_block,
                     view_block,
                     gbuffer_geometry: raw_geometry,
                     gbuffer_surface: raw_surface,
-                    size,
+                    colour_buffer_size: view_size,
                     inverse_view_projection: view.inverse_view_projection,
-                    surface,
-                    slot,
+                    surface_index: surface,
+                    frame_slot_index: slot,
                     sky: reflection_sky,
                 };
-                if let Err(error) = reflection_pass.record(raw, command_buffer, dispatch) {
+                if let Err(error) = reflection_pass.record_dispatch(raw, command_buffer, dispatch) {
                     failure = Some(error);
                     return;
                 }
@@ -999,7 +1004,7 @@ impl RayTracingScene {
         surface: u32,
         diffuse: &wgpu::Buffer,
         occlusion: &wgpu::Buffer,
-        size: (u32, u32),
+        view_size: (u32, u32),
         gbuffer_geometry: &wgpu::Buffer,
         gbuffer_surface: &wgpu::Buffer,
         view: &TraceViewBlock,
@@ -1015,7 +1020,7 @@ impl RayTracingScene {
         let frame_block = self
             .frames
             .get(slot)
-            .map(|frame| frame.frame_block.handle())
+            .map(|frame| frame.frame_block.buffer_handle())
             .ok_or_else(|| "this frame built no frame block".to_string())?;
         let Some(reflection_tables) = self.reflection_tables.as_ref() else {
             return Err("this frame uploaded no reflection tables".to_string());
@@ -1087,11 +1092,11 @@ impl RayTracingScene {
             ),
             None => None,
         };
-        let indirect_sky = ReflectionSky {
-            texels: raw_sky,
-            appearance: sky
+        let indirect_sky = TracedSky {
+            panorama_texels: raw_sky,
+            sky_appearance: sky
                 .map(|sky| SkyAppearance {
-                    size: sky.panorama.texel_size(),
+                    panorama_size: sky.panorama.texel_size(),
                     exposure: sky.exposure,
                     tint: sky.tint,
                     rotation_degrees: sky.rotation_degrees,
@@ -1116,23 +1121,23 @@ impl RayTracingScene {
                 };
                 let command_buffer = hal_encoder.raw_handle();
                 let dispatch = IndirectDispatch {
-                    diffuse: raw_diffuse,
-                    occlusion: raw_occlusion,
+                    diffuse_buffer: raw_diffuse,
+                    occlusion_buffer: raw_occlusion,
                     instances: raw_instances,
-                    pool: raw_vertex_pool,
-                    pool_indices: raw_indices,
-                    top_level,
+                    instance_pool: raw_vertex_pool,
+                    instance_pool_indices: raw_indices,
+                    top_level_structure: top_level,
                     frame_block,
                     view_block,
                     gbuffer_geometry: raw_geometry,
                     gbuffer_surface: raw_surface,
-                    size,
+                    surface_size: view_size,
                     inverse_view_projection: view.inverse_view_projection,
-                    surface,
-                    slot,
+                    surface_index: surface,
+                    frame_slot_index: slot,
                     sky: indirect_sky,
                 };
-                if let Err(error) = indirect_pass.record(raw, command_buffer, dispatch) {
+                if let Err(error) = indirect_pass.record_dispatch(raw, command_buffer, dispatch) {
                     failure = Some(error);
                     return;
                 }
@@ -1181,14 +1186,16 @@ impl RayTracingScene {
             self.reflection_tables
                 .as_ref()
                 .is_none_or(|reflection_tables| {
-                    !drawn_meshes
-                        .iter()
-                        .all(|mesh_handle| reflection_tables.mesh_slices.contains_key(mesh_handle))
+                    !drawn_meshes.iter().all(|mesh_handle| {
+                        reflection_tables
+                            .mesh_slice_offsets
+                            .contains_key(mesh_handle)
+                    })
                 });
         if should_rebuild_pools {
             let mut vertices: Vec<[f32; 4]> = Vec::new();
             let mut indices: Vec<u32> = Vec::new();
-            let mut mesh_slice_offsets: Vec<(RendererMeshHandle, u32, u32)> = Vec::new();
+            let mut drawn_mesh_slice_offsets: Vec<(RendererMeshHandle, u32, u32)> = Vec::new();
             for mesh_handle in &drawn_meshes {
                 let Some(mesh) = storage.meshes.get(*mesh_handle) else {
                     continue;
@@ -1200,7 +1207,7 @@ impl RayTracingScene {
                 let index_offset = indices.len() as u32;
                 vertices.extend_from_slice(&mesh.reflection_vertices);
                 indices.extend_from_slice(&mesh.reflection_indices);
-                mesh_slice_offsets.push((*mesh_handle, vertex_offset, index_offset));
+                drawn_mesh_slice_offsets.push((*mesh_handle, vertex_offset, index_offset));
             }
             if vertices.is_empty() || indices.is_empty() {
                 return Err("no mesh in this frame carries reflection geometry".to_string());
@@ -1227,40 +1234,42 @@ impl RayTracingScene {
                     reflection_tables.instance_capacity,
                 ),
                 None => {
-                    let capacity = queue_items.len().max(1);
+                    let new_instance_capacity = queue_items.len().max(1);
                     let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("reflection_instances"),
-                        size: (capacity * std::mem::size_of::<TracedInstance>()) as u64,
+                        size: (new_instance_capacity * std::mem::size_of::<TracedInstance>())
+                            as u64,
                         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     });
-                    (instance_buffer, capacity)
+                    (instance_buffer, new_instance_capacity)
                 }
             };
-            let mesh_slices: HashMap<RendererMeshHandle, (u32, u32)> = mesh_slice_offsets
-                .into_iter()
-                .map(|(mesh_handle, vertex_offset, index_offset)| {
-                    (mesh_handle, (vertex_offset, index_offset))
-                })
-                .collect();
-            self.reflection_tables = Some(SceneTables {
+            let mesh_slice_offsets_by_mesh: HashMap<RendererMeshHandle, (u32, u32)> =
+                drawn_mesh_slice_offsets
+                    .into_iter()
+                    .map(|(mesh_handle, vertex_offset, index_offset)| {
+                        (mesh_handle, (vertex_offset, index_offset))
+                    })
+                    .collect();
+            self.reflection_tables = Some(ReflectionSceneTables {
                 vertices: vertex_buffer,
                 indices: index_buffer,
                 instances,
                 instance_capacity,
-                mesh_slices,
+                mesh_slice_offsets: mesh_slice_offsets_by_mesh,
             });
         }
 
         // Step 3: One entry per draw, in the frame's order, because the
         // top-level structure's custom index is the draw's index.
         let mut reflection_instances: Vec<TracedInstance> = Vec::with_capacity(queue_items.len());
-        for (index, item) in queue_items.iter().enumerate() {
+        for (draw_index, item) in queue_items.iter().enumerate() {
             let Some(reflection_tables) = self.reflection_tables.as_ref() else {
                 return Err("the reflection tables went missing".to_string());
             };
             let (vertex_offset, index_offset) = reflection_tables
-                .mesh_slices
+                .mesh_slice_offsets
                 .get(&item.mesh)
                 .copied()
                 .unwrap_or((0, 0));
@@ -1274,18 +1283,18 @@ impl RayTracingScene {
                         material.emissive,
                     )
                 });
-            let previous = previous_rows.get(index).copied().flatten();
+            let previous_model_rows = previous_rows.get(draw_index).copied().flatten();
             reflection_instances.push(TracedInstance {
                 vertex_offset,
                 index_offset,
                 padding: [0, 0],
                 base_color,
                 metallic_roughness: [metallic, roughness],
-                has_history: if previous.is_some() { 1 } else { 0 },
+                has_history: if previous_model_rows.is_some() { 1 } else { 0 },
                 reserved: 0,
                 emissive,
                 reserved_emissive: 0,
-                previous_rows: previous.unwrap_or([[0.0; 4]; 3]),
+                previous_rows: previous_model_rows.unwrap_or([[0.0; 4]; 3]),
             });
         }
 
@@ -1344,14 +1353,14 @@ impl RayTracingScene {
         }
         .ok_or_else(|| format!("mesh `{}` has no Vulkan index buffer", mesh.name))?;
         // SAFETY: both handles were just read from live buffers.
-        let vertex_address = unsafe { self.raw.buffer_address(vertex_handle) };
+        let vertex_address = unsafe { self.raw.buffer_device_address(vertex_handle) };
         // SAFETY: as above.
-        let index_address = unsafe { self.raw.buffer_address(index_handle) };
+        let index_address = unsafe { self.raw.buffer_device_address(index_handle) };
 
         // Step 2: Describe the one triangle geometry the build reads. The
         // position is the first field of the interleaved vertex, and the indices
         // are `u32`, which is what the mesh layout already is.
-        let triangles_data = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+        let triangles_description = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
             .vertex_format(vk::Format::R32G32B32_SFLOAT)
             .vertex_data(vk::DeviceOrHostAddressConstKHR {
                 device_address: vertex_address,
@@ -1362,10 +1371,10 @@ impl RayTracingScene {
             .index_data(vk::DeviceOrHostAddressConstKHR {
                 device_address: index_address,
             });
-        let geometry = vk::AccelerationStructureGeometryKHR::default()
+        let triangles_geometry = vk::AccelerationStructureGeometryKHR::default()
             .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
             .geometry(vk::AccelerationStructureGeometryDataKHR {
-                triangles: triangles_data,
+                triangles: triangles_description,
             })
             .flags(vk::GeometryFlagsKHR::OPAQUE);
         let triangle_count = mesh.index_count / 3;
@@ -1373,15 +1382,15 @@ impl RayTracingScene {
         // Step 3: Ask how much memory the structure and its build need.
         let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-            .flags(BUILD_FLAGS)
+            .flags(ACCELERATION_STRUCTURE_BUILD_FLAGS)
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-            .geometries(std::slice::from_ref(&geometry));
+            .geometries(std::slice::from_ref(&triangles_geometry));
         build_info.geometry_count = 1;
         let mut build_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         // SAFETY: the build info and the geometry outlive the call.
         unsafe {
             self.raw
-                .structures()
+                .acceleration_structure_functions()
                 .get_acceleration_structure_build_sizes(
                     vk::AccelerationStructureBuildTypeKHR::DEVICE,
                     &build_info,
@@ -1400,16 +1409,16 @@ impl RayTracingScene {
             "mesh acceleration structure",
             MemoryUse::DeviceOnly,
         )?;
-        let structure = create_structure(
+        let structure = create_acceleration_structure(
             &self.raw,
-            storage.handle(),
+            storage.buffer_handle(),
             build_sizes.acceleration_structure_size,
             vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
         )?;
         // SAFETY: the structure was just created on this device.
-        let address = unsafe {
+        let structure_address = unsafe {
             self.raw
-                .structures()
+                .acceleration_structure_functions()
                 .get_acceleration_structure_device_address(
                     &vk::AccelerationStructureDeviceAddressInfoKHR::default()
                         .acceleration_structure(structure),
@@ -1421,11 +1430,11 @@ impl RayTracingScene {
             unbuilt_structure: MeshStructure {
                 structure,
                 storage,
-                address,
+                acceleration_structure_address: structure_address,
                 vertex_buffer: mesh.vertex_buffer.clone(),
                 index_buffer: mesh.index_buffer.clone(),
             },
-            geometry,
+            geometry: triangles_geometry,
             triangle_count,
             scratch_size: build_sizes.build_scratch_size,
             scratch_offset: 0,
@@ -1496,15 +1505,15 @@ impl RayTracingScene {
         Ok(())
     }
 
-    /// Grows the shared mesh scratch memory to `size` bytes when it is too
-    /// small.
-    fn grow_mesh_scratch(&mut self, size: vk::DeviceSize) -> Result<(), String> {
-        if size <= self.mesh_scratch_size {
+    /// Grows the shared mesh scratch memory to `required_scratch_size` bytes
+    /// when it is too small.
+    fn grow_mesh_scratch(&mut self, required_scratch_size: vk::DeviceSize) -> Result<(), String> {
+        if required_scratch_size <= self.mesh_scratch_size {
             return Ok(());
         }
         let larger_scratch = RawBuffer::new(
             &self.raw,
-            size,
+            required_scratch_size,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             "acceleration structure build scratch",
             MemoryUse::DeviceOnly,
@@ -1531,8 +1540,8 @@ impl Drop for RayTracingScene {
         let indirect_pass = self.indirect_pass.take();
         // SAFETY: the scene is dropped before the device it was built on.
         unsafe {
-            for view_block in self.view_blocks.drain() {
-                view_block.1.destroy(&self.raw);
+            for view_block_entry in self.view_blocks.drain() {
+                view_block_entry.1.destroy(&self.raw);
             }
             if let Some(shadow_pass) = shadow_pass {
                 shadow_pass.destroy(&self.raw);
@@ -1628,11 +1637,11 @@ unsafe fn record_commands(
     // The mesh structures, one build per mesh.
     if !pending_meshes.is_empty() {
         let mut mesh_build_infos = Vec::with_capacity(pending_meshes.len());
-        let mut build_ranges = Vec::with_capacity(pending_meshes.len());
+        let mut mesh_build_ranges = Vec::with_capacity(pending_meshes.len());
         for pending_mesh in pending_meshes {
             let mut mesh_build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
                 .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-                .flags(BUILD_FLAGS)
+                .flags(ACCELERATION_STRUCTURE_BUILD_FLAGS)
                 .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
                 .dst_acceleration_structure(pending_mesh.unbuilt_structure.structure)
                 .geometries(std::slice::from_ref(&pending_mesh.geometry))
@@ -1641,20 +1650,21 @@ unsafe fn record_commands(
                 });
             mesh_build_info.geometry_count = 1;
             mesh_build_infos.push(mesh_build_info);
-            build_ranges.push(
+            mesh_build_ranges.push(
                 vk::AccelerationStructureBuildRangeInfoKHR::default()
                     .primitive_count(pending_mesh.triangle_count),
             );
         }
         let mesh_range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
-            build_ranges.iter().map(std::slice::from_ref).collect();
+            mesh_build_ranges.iter().map(std::slice::from_ref).collect();
         // SAFETY: every build names a live structure over readable geometry.
         unsafe {
-            raw.structures().cmd_build_acceleration_structures(
-                command_buffer,
-                &mesh_build_infos,
-                &mesh_range_slices,
-            );
+            raw.acceleration_structure_functions()
+                .cmd_build_acceleration_structures(
+                    command_buffer,
+                    &mesh_build_infos,
+                    &mesh_range_slices,
+                );
         }
         // The top-level build reads these, so it waits for them.
         // SAFETY: the command buffer is recording.
@@ -1672,23 +1682,23 @@ unsafe fn record_commands(
     }
 
     // The top-level structure over the frame's instances.
-    let instances_data = vk::AccelerationStructureGeometryInstancesDataKHR::default()
+    let instances_description = vk::AccelerationStructureGeometryInstancesDataKHR::default()
         .array_of_pointers(false)
         .data(vk::DeviceOrHostAddressConstKHR {
             device_address: instance_address,
         });
-    let geometry = vk::AccelerationStructureGeometryKHR::default()
+    let instances_geometry = vk::AccelerationStructureGeometryKHR::default()
         .geometry_type(vk::GeometryTypeKHR::INSTANCES)
         .geometry(vk::AccelerationStructureGeometryDataKHR {
-            instances: instances_data,
+            instances: instances_description,
         })
         .flags(vk::GeometryFlagsKHR::OPAQUE);
     let mut frame_build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
         .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-        .flags(BUILD_FLAGS)
+        .flags(ACCELERATION_STRUCTURE_BUILD_FLAGS)
         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
         .dst_acceleration_structure(frame_structure)
-        .geometries(std::slice::from_ref(&geometry))
+        .geometries(std::slice::from_ref(&instances_geometry))
         .scratch_data(vk::DeviceOrHostAddressKHR {
             device_address: frame_scratch_address,
         });
@@ -1700,11 +1710,12 @@ unsafe fn record_commands(
     // SAFETY: the structure and its instance buffer are alive, and the geometry
     // outlives the call.
     unsafe {
-        raw.structures().cmd_build_acceleration_structures(
-            command_buffer,
-            std::slice::from_ref(&frame_build_info),
-            &top_level_range_slices,
-        );
+        raw.acceleration_structure_functions()
+            .cmd_build_acceleration_structures(
+                command_buffer,
+                std::slice::from_ref(&frame_build_info),
+                &top_level_range_slices,
+            );
     }
 
     // The structures are ready for the shaders that read them next.
@@ -1733,7 +1744,7 @@ unsafe fn record_commands(
 ///
 /// `command_buffer` must be recording.
 unsafe fn record_visibility_barrier(raw: &RawDevice, command_buffer: vk::CommandBuffer) {
-    let to_fragment = vk::MemoryBarrier::default()
+    let mask_visibility_barrier = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::SHADER_WRITE)
         .dst_access_mask(vk::AccessFlags::SHADER_READ);
     // SAFETY: forwarded from this function's contract.
@@ -1743,7 +1754,7 @@ unsafe fn record_visibility_barrier(raw: &RawDevice, command_buffer: vk::Command
             vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
             vk::PipelineStageFlags::FRAGMENT_SHADER,
             vk::DependencyFlags::empty(),
-            &[to_fragment],
+            &[mask_visibility_barrier],
             &[],
             &[],
         );
@@ -1764,7 +1775,7 @@ unsafe fn record_visibility_barrier(raw: &RawDevice, command_buffer: vk::Command
 ///
 /// `command_buffer` must be recording.
 unsafe fn record_traced_output_barrier(raw: &RawDevice, command_buffer: vk::CommandBuffer) {
-    let after_trace = vk::MemoryBarrier::default()
+    let traced_output_barrier = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
         .dst_access_mask(
             vk::AccessFlags::SHADER_READ
@@ -1779,73 +1790,75 @@ unsafe fn record_traced_output_barrier(raw: &RawDevice, command_buffer: vk::Comm
             vk::PipelineStageFlags::ALL_COMMANDS,
             vk::PipelineStageFlags::ALL_COMMANDS,
             vk::DependencyFlags::empty(),
-            &[after_trace],
+            &[traced_output_barrier],
             &[],
             &[],
         );
     }
 }
 
-/// Rounds `value_to_align` up to the next multiple of `alignment`.
-fn align_up(value_to_align: vk::DeviceSize, alignment: vk::DeviceSize) -> vk::DeviceSize {
-    let clamped_alignment = alignment.max(1);
-    value_to_align.div_ceil(clamped_alignment) * clamped_alignment
+/// Rounds `offset_to_align` up to the next multiple of `byte_alignment`.
+fn align_up(offset_to_align: vk::DeviceSize, byte_alignment: vk::DeviceSize) -> vk::DeviceSize {
+    let clamped_alignment = byte_alignment.max(1);
+    offset_to_align.div_ceil(clamped_alignment) * clamped_alignment
 }
 
-/// How many bytes `capacity` instance records take.
-fn instance_records_size(capacity: u32) -> vk::DeviceSize {
+/// How many bytes `record_capacity` instance records take.
+fn instance_records_size(record_capacity: u32) -> vk::DeviceSize {
     let record_bytes =
-        capacity as vk::DeviceSize * std::mem::size_of::<InstanceRecord>() as vk::DeviceSize;
+        record_capacity as vk::DeviceSize * std::mem::size_of::<InstanceRecord>() as vk::DeviceSize;
     record_bytes.max(MINIMUM_BUFFER_SIZE)
 }
 
-/// Creates an acceleration structure over `size` bytes of `storage`.
-fn create_structure(
+/// Creates an acceleration structure over `storage_size` bytes of
+/// `storage_buffer`.
+fn create_acceleration_structure(
     raw: &RawDevice,
-    storage: vk::Buffer,
-    size: vk::DeviceSize,
+    storage_buffer: vk::Buffer,
+    storage_size: vk::DeviceSize,
     structure_type: vk::AccelerationStructureTypeKHR,
 ) -> Result<vk::AccelerationStructureKHR, String> {
     let create_info = vk::AccelerationStructureCreateInfoKHR::default()
-        .buffer(storage)
+        .buffer(storage_buffer)
         .offset(0)
-        .size(size.max(MINIMUM_BUFFER_SIZE))
+        .size(storage_size.max(MINIMUM_BUFFER_SIZE))
         .ty(structure_type);
-    // SAFETY: the storage is live and at least `size` bytes long.
+    // SAFETY: `storage_buffer` is live and at least `storage_size` bytes long.
     unsafe {
-        raw.structures()
+        raw.acceleration_structure_functions()
             .create_acceleration_structure(&create_info, None)
     }
     .map_err(|error| format!("acceleration structure: {error}"))
 }
 
-/// The sizes of a top-level structure holding `capacity` instances.
-fn top_level_sizes(
+/// The sizes of a top-level structure holding `instance_capacity` instances.
+fn top_level_structure_sizes(
     raw: &RawDevice,
-    capacity: u32,
+    instance_capacity: u32,
 ) -> vk::AccelerationStructureBuildSizesInfoKHR<'static> {
-    let instances_data = vk::AccelerationStructureGeometryInstancesDataKHR::default();
-    let geometry = vk::AccelerationStructureGeometryKHR::default()
+    let instances_description = vk::AccelerationStructureGeometryInstancesDataKHR::default();
+    let instances_geometry = vk::AccelerationStructureGeometryKHR::default()
         .geometry_type(vk::GeometryTypeKHR::INSTANCES)
         .geometry(vk::AccelerationStructureGeometryDataKHR {
-            instances: instances_data,
+            instances: instances_description,
         })
         .flags(vk::GeometryFlagsKHR::OPAQUE);
     let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
         .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-        .flags(BUILD_FLAGS)
+        .flags(ACCELERATION_STRUCTURE_BUILD_FLAGS)
         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-        .geometries(std::slice::from_ref(&geometry));
+        .geometries(std::slice::from_ref(&instances_geometry));
     build_info.geometry_count = 1;
     let mut build_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
     // SAFETY: the build info and the geometry outlive the call.
     unsafe {
-        raw.structures().get_acceleration_structure_build_sizes(
-            vk::AccelerationStructureBuildTypeKHR::DEVICE,
-            &build_info,
-            &[capacity],
-            &mut build_sizes,
-        );
+        raw.acceleration_structure_functions()
+            .get_acceleration_structure_build_sizes(
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                &build_info,
+                &[instance_capacity],
+                &mut build_sizes,
+            );
     }
     build_sizes
 }
@@ -1899,7 +1912,7 @@ mod tests {
         assert_eq!(record.custom_index_and_mask & 0x00FF_FFFF, 7);
         assert_eq!(record.custom_index_and_mask >> 24, INSTANCE_MASK);
         assert_eq!(record.offset_and_flags, 0);
-        assert_eq!(record.acceleration_structure, 0x1234_5678);
+        assert_eq!(record.acceleration_structure_address, 0x1234_5678);
     }
 
     #[test]

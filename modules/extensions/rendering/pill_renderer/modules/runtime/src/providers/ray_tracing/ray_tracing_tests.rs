@@ -88,7 +88,7 @@ const INSTANCE_CUSTOM_DATA: u32 = 7;
 
 /// The value the miss stage writes, which no other stage writes, so the
 /// readback can tell a miss the shader wrote from an untouched payload.
-const MISS_VALUE: f32 = 2.0;
+const MISS_STAGE_MARKER: f32 = 2.0;
 
 /// The device features the proofs need on top of what the renderer asks for.
 const PROOF_FEATURES: Features = Features::EXPERIMENTAL_RAY_QUERY
@@ -98,7 +98,7 @@ const PROOF_FEATURES: Features = Features::EXPERIMENTAL_RAY_QUERY
 
 /// The capability naga has no support for, which is what makes a safe pipeline
 /// of this renderer's stages impossible today.
-const REFUSAL_TOKEN: &str = "RayTracingKHR";
+const REFUSAL_CAPABILITY_TOKEN: &str = "RayTracingKHR";
 
 // =============================================================================
 // Free Functions
@@ -171,11 +171,11 @@ fn safe_pipeline_refuses_the_cooked_stages() {
         };
         eprintln!("the {stage_label} stage was refused: {refusal}");
         assert!(
-            refusal.contains(REFUSAL_TOKEN),
+            refusal.contains(REFUSAL_CAPABILITY_TOKEN),
             "the {stage_label} stage was refused for another reason: {refusal}"
         );
     }
-    eprintln!("all three cooked stages need {REFUSAL_TOKEN} support or a WGSL rewrite");
+    eprintln!("all three cooked stages need {REFUSAL_CAPABILITY_TOKEN} support or a WGSL rewrite");
 }
 
 // =============================================================================
@@ -206,8 +206,8 @@ fn open_tracing_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         }
     };
     if !adapter.features().contains(PROOF_FEATURES) {
-        let missing = adapter.features().difference(PROOF_FEATURES);
-        eprintln!("skipped: no ray tracing pipeline support here ({missing:?} missing)");
+        let missing_features = adapter.features().difference(PROOF_FEATURES);
+        eprintln!("skipped: no ray tracing pipeline support here ({missing_features:?} missing)");
         return None;
     }
 
@@ -238,7 +238,7 @@ fn open_tracing_device() -> Option<(wgpu::Device, wgpu::Queue)> {
 /// starts five units in front of the triangles and travels along `+Z`. The
 /// proof is about the pipeline, not about the renderer's camera maths, so it
 /// does not borrow that maths here.
-fn push_block() -> ShadowPushConstants {
+fn push_constant_block() -> ShadowPushConstants {
     let inverse_view_projection = [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
@@ -462,16 +462,17 @@ fn safe_pipeline_traces_a_mask() {
     });
 
     // Step 4: The pipeline, from the three WGSL stages.
-    let raygen = wgsl_module(&device, "ray tracing proof ray generation", WGSL_RAYGEN);
-    let miss = wgsl_module(&device, "ray tracing proof miss", WGSL_MISS);
-    let closest_hit = wgsl_module(&device, "ray tracing proof closest hit", WGSL_CLOSEST_HIT);
+    let raygen_module = wgsl_module(&device, "ray tracing proof ray generation", WGSL_RAYGEN);
+    let miss_module = wgsl_module(&device, "ray tracing proof miss", WGSL_MISS);
+    let closest_hit_module =
+        wgsl_module(&device, "ray tracing proof closest hit", WGSL_CLOSEST_HIT);
     let pipeline = device.create_ray_tracing_pipeline(&RayTracingPipelineDescriptor {
         label: Some("ray tracing proof pipeline"),
         layout: Some(&pipeline_layout),
-        ray_generation: stage(&raygen, "raygen_main"),
-        miss: stage(&miss, "miss_main"),
+        ray_generation: stage(&raygen_module, "raygen_main"),
+        miss: stage(&miss_module, "miss_main"),
         intersections: &[RayTracingIntersectionDescriptor::Triangle {
-            closest_hit: stage(&closest_hit, "closesthit_main"),
+            closest_hit: stage(&closest_hit_module, "closesthit_main"),
             any_hit: None,
         }],
         max_recursion_depth: 1,
@@ -481,7 +482,7 @@ fn safe_pipeline_traces_a_mask() {
     // Step 5: Build the structures, then dispatch and read the three buffers
     // back. The build goes in its own submission: a top level structure has to
     // be built before anything traces against it.
-    let push_constants = push_block();
+    let push_constants = push_constant_block();
     assert_eq!(
         std::mem::size_of::<ShadowPushConstants>(),
         IMMEDIATE_SIZE_BYTES as usize,
@@ -570,7 +571,7 @@ fn safe_pipeline_traces_a_mask() {
     );
     queue.submit(std::iter::once(dispatch_encoder.finish()));
 
-    let visibility: Vec<f32> = read_back_f32(&device, &mask_readback, pixel_count);
+    let pixel_visibilities: Vec<f32> = read_back_f32(&device, &mask_readback, pixel_count);
     let custom_data: Vec<u32> = read_back_u32(&device, &custom_data_readback, pixel_count);
     let instance_indices: Vec<u32> = read_back_u32(&device, &instance_readback, pixel_count);
 
@@ -583,27 +584,27 @@ fn safe_pipeline_traces_a_mask() {
     // and the miss path all run, but no ray reaches the triangles in either
     // structure. The test asserts that state, so a wgpu release that starts
     // reporting hits turns it red and tells the port it can go ahead.
-    let blocked_pixel_count = visibility
+    let blocked_pixel_count = pixel_visibilities
         .iter()
         .filter(|pixel_visibility| **pixel_visibility < 0.5)
         .count();
-    let missed_pixel_count = visibility
+    let missed_pixel_count = pixel_visibilities
         .iter()
-        .filter(|pixel_visibility| (**pixel_visibility - MISS_VALUE).abs() < f32::EPSILON)
+        .filter(|pixel_visibility| (**pixel_visibility - MISS_STAGE_MARKER).abs() < f32::EPSILON)
         .count();
     eprintln!(
         "the WGSL pipeline dispatched {} rays: {missed_pixel_count} wrote the miss value and \
          {blocked_pixel_count} were blocked",
-        visibility.len()
+        pixel_visibilities.len()
     );
     assert_eq!(
         missed_pixel_count,
-        visibility.len(),
-        "every ray reached the miss stage, so the dispatch and its table work: {visibility:?}"
+        pixel_visibilities.len(),
+        "every ray reached the miss stage, so the dispatch and its table work: {pixel_visibilities:?}"
     );
     assert_eq!(
         blocked_pixel_count, 0,
-        "a ray was blocked, so wgpu now hits the geometry and the port can go ahead: {visibility:?}"
+        "a ray was blocked, so wgpu now hits the geometry and the port can go ahead: {pixel_visibilities:?}"
     );
 
     // Step 7: Recorded for the item, not asserted: the hitting stage was never

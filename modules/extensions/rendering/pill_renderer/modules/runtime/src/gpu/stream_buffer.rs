@@ -26,19 +26,19 @@
 /// when the bytes do not fit.
 pub(crate) struct StreamBuffer {
     debug_label: &'static str,
-    usage: wgpu::BufferUsages,
+    buffer_usage: wgpu::BufferUsages,
     gpu_buffer: Option<wgpu::Buffer>,
     capacity_bytes: u64,
 }
 
 impl StreamBuffer {
-    /// Creates an empty stream for buffers of `usage` (`VERTEX`, `INDEX`, ...).
-    /// The first write allocates the GPU buffer, and adds `COPY_DST` to `usage`
+    /// Creates an empty stream for buffers of `buffer_usage` (`VERTEX`, `INDEX`, ...).
+    /// The first write allocates the GPU buffer, and adds `COPY_DST` to `buffer_usage`
     /// because every write copies bytes into it.
-    pub(crate) fn new(debug_label: &'static str, usage: wgpu::BufferUsages) -> Self {
+    pub(crate) fn new(debug_label: &'static str, buffer_usage: wgpu::BufferUsages) -> Self {
         Self {
             debug_label,
-            usage,
+            buffer_usage,
             gpu_buffer: None,
             capacity_bytes: 0,
         }
@@ -69,7 +69,7 @@ impl StreamBuffer {
             self.gpu_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(self.debug_label),
                 size: self.capacity_bytes,
-                usage: self.usage | wgpu::BufferUsages::COPY_DST,
+                usage: self.buffer_usage | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
         }

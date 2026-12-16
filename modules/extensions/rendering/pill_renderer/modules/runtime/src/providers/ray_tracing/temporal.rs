@@ -6,7 +6,7 @@
 //! - Name the packed history sizes the temporal pass allocates and test their
 //!   layout.
 //! - Decide which reset reason wins when several apply in one frame
-//!   ([`winning_reset`]).
+//!   ([`winning_reset_reason`]).
 //! - Test camera cuts ([`is_camera_cut`]) and light-block changes
 //!   ([`light_block_changed`]) against named thresholds.
 //! - Decide the reflection history feedback and its roughness-scaled spatial
@@ -83,8 +83,8 @@ pub(crate) const REFLECTION_ROUGH_ROUGHNESS: f32 = 0.6;
 /// mirror threshold, where the exact mirror ray keeps no history, and
 /// `temporal_feedback` for every roughness that samples the GGX lobe.
 pub(crate) fn reflection_history_feedback(roughness: f32, temporal_feedback: f32) -> f32 {
-    let roughness = roughness.clamp(0.0, 1.0);
-    if roughness <= REFLECTION_MIRROR_ROUGHNESS {
+    let clamped_roughness = roughness.clamp(0.0, 1.0);
+    if clamped_roughness <= REFLECTION_MIRROR_ROUGHNESS {
         return 1.0;
     }
     temporal_feedback.clamp(0.02, 1.0)
@@ -102,20 +102,20 @@ pub(crate) fn reflection_spatial_radius(
     if roughness <= REFLECTION_MIRROR_ROUGHNESS {
         return 0;
     }
-    let base = denoise_radius as i32;
-    if base <= 0 {
+    let base_radius = denoise_radius as i32;
+    if base_radius <= 0 {
         return 0;
     }
-    let widened = if history_length < 8 {
-        (base * 2 + 1).min(6)
+    let widened_radius = if history_length < 8 {
+        (base_radius * 2 + 1).min(6)
     } else {
-        base
+        base_radius
     };
-    let t = ((roughness - REFLECTION_MIRROR_ROUGHNESS)
+    let roughness_fraction = ((roughness - REFLECTION_MIRROR_ROUGHNESS)
         / (REFLECTION_ROUGH_ROUGHNESS - REFLECTION_MIRROR_ROUGHNESS))
         .clamp(0.0, 1.0)
         .sqrt();
-    ((widened as f32 * t).ceil() as i32).max(1)
+    ((widened_radius as f32 * roughness_fraction).ceil() as i32).max(1)
 }
 
 // =============================================================================
@@ -164,35 +164,35 @@ impl HistoryResetReason {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResetFlags {
     /// A renderer rebuild happened.
-    pub(crate) start: bool,
+    pub(crate) renderer_rebuilt: bool,
     /// The surface's size changed.
-    pub(crate) resize: bool,
+    pub(crate) surface_resized: bool,
     /// The camera cut.
-    pub(crate) cut: bool,
+    pub(crate) camera_cut: bool,
     /// The restore epoch moved.
-    pub(crate) restore: bool,
+    pub(crate) restore_epoch_moved: bool,
     /// A role was turned back on.
-    pub(crate) switch: bool,
+    pub(crate) role_switched: bool,
     /// The light block changed.
-    pub(crate) relight: bool,
+    pub(crate) light_block_changed: bool,
 }
 
 /// The one reset reason this frame uses, or `None` when history stays.
 ///
 /// A structural reset beats a partial one, and a rebuild beats everything:
 /// start, resize, restore, switch, cut, relight.
-pub(crate) fn winning_reset(flags: ResetFlags) -> Option<HistoryResetReason> {
-    if flags.start {
+pub(crate) fn winning_reset_reason(reset_flags: ResetFlags) -> Option<HistoryResetReason> {
+    if reset_flags.renderer_rebuilt {
         Some(HistoryResetReason::Start)
-    } else if flags.resize {
+    } else if reset_flags.surface_resized {
         Some(HistoryResetReason::Resize)
-    } else if flags.restore {
+    } else if reset_flags.restore_epoch_moved {
         Some(HistoryResetReason::Restore)
-    } else if flags.switch {
+    } else if reset_flags.role_switched {
         Some(HistoryResetReason::Switch)
-    } else if flags.cut {
+    } else if reset_flags.camera_cut {
         Some(HistoryResetReason::Cut)
-    } else if flags.relight {
+    } else if reset_flags.light_block_changed {
         Some(HistoryResetReason::Relight)
     } else {
         None
@@ -222,7 +222,7 @@ pub(crate) struct CameraCutState {
     /// The projection kind.
     pub(crate) projection: CameraProjection,
     /// Vertical field of view in degrees.
-    pub(crate) vertical_fov_degrees: f32,
+    pub(crate) vertical_field_of_view_degrees: f32,
     /// The distance the view reaches, which the jump threshold scales with.
     pub(crate) view_distance: f32,
 }
@@ -232,27 +232,36 @@ pub(crate) struct CameraCutState {
 /// A cut fires on a projection change, a field-of-view change past the named
 /// threshold, a turn past [`CAMERA_CUT_ANGLE_DEGREES`], or a jump farther than
 /// [`CAMERA_CUT_TRANSLATION_FRACTION`] of the previous view distance.
-pub(crate) fn is_camera_cut(previous: &CameraCutState, current: &CameraCutState) -> bool {
-    if previous.projection != current.projection {
+pub(crate) fn is_camera_cut(
+    previous_camera_state: &CameraCutState,
+    current_camera_state: &CameraCutState,
+) -> bool {
+    if previous_camera_state.projection != current_camera_state.projection {
         return true;
     }
-    if (previous.vertical_fov_degrees - current.vertical_fov_degrees).abs()
+    if (previous_camera_state.vertical_field_of_view_degrees
+        - current_camera_state.vertical_field_of_view_degrees)
+        .abs()
         > CAMERA_CUT_FIELD_OF_VIEW_DEGREES
     {
         return true;
     }
-    let turn = angle_between(previous.forward, current.forward);
-    if turn > CAMERA_CUT_ANGLE_DEGREES.to_radians() {
+    let turn_radians = angle_between(previous_camera_state.forward, current_camera_state.forward);
+    if turn_radians > CAMERA_CUT_ANGLE_DEGREES.to_radians() {
         return true;
     }
-    let delta = [
-        current.position[0] - previous.position[0],
-        current.position[1] - previous.position[1],
-        current.position[2] - previous.position[2],
+    let position_change = [
+        current_camera_state.position[0] - previous_camera_state.position[0],
+        current_camera_state.position[1] - previous_camera_state.position[1],
+        current_camera_state.position[2] - previous_camera_state.position[2],
     ];
-    let jump = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
-    let threshold = previous.view_distance.abs().max(1e-4) * CAMERA_CUT_TRANSLATION_FRACTION;
-    jump > threshold
+    let jump_distance = (position_change[0] * position_change[0]
+        + position_change[1] * position_change[1]
+        + position_change[2] * position_change[2])
+        .sqrt();
+    let jump_threshold =
+        previous_camera_state.view_distance.abs().max(1e-4) * CAMERA_CUT_TRANSLATION_FRACTION;
+    jump_distance > jump_threshold
 }
 
 /// Whether the light block changed enough to cap the history low.
@@ -260,33 +269,47 @@ pub(crate) fn is_camera_cut(previous: &CameraCutState, current: &CameraCutState)
 /// Fires when a live light's direction turns past [`RELIGHT_ANGLE_DEGREES`], or
 /// its intensity or a colour channel moves past [`RELIGHT_FRACTION`] of the
 /// previous value. A changed light count or ambient colour also fires.
-pub(crate) fn light_block_changed(previous: &LightBlock, current: &LightBlock) -> bool {
-    if previous.directional_count() != current.directional_count() {
+pub(crate) fn light_block_changed(
+    previous_light_block: &LightBlock,
+    current_light_block: &LightBlock,
+) -> bool {
+    if previous_light_block.directional_count() != current_light_block.directional_count() {
         return true;
     }
-    for channel in 0..3 {
-        if fraction_changed(previous.ambient[channel], current.ambient[channel]) {
+    for channel_index in 0..3 {
+        if fraction_changed(
+            previous_light_block.ambient[channel_index],
+            current_light_block.ambient[channel_index],
+        ) {
             return true;
         }
     }
-    if fraction_changed(previous.ambient[3], current.ambient[3]) {
+    if fraction_changed(
+        previous_light_block.ambient[3],
+        current_light_block.ambient[3],
+    ) {
         return true;
     }
-    for light_index in 0..previous.directional_count() {
-        let old = previous.directional[light_index];
-        let new = current.directional[light_index];
-        if angle_between(old.direction, new.direction) > RELIGHT_ANGLE_DEGREES.to_radians() {
+    for light_index in 0..previous_light_block.directional_count() {
+        let previous_light = previous_light_block.directional[light_index];
+        let current_light = current_light_block.directional[light_index];
+        if angle_between(previous_light.direction, current_light.direction)
+            > RELIGHT_ANGLE_DEGREES.to_radians()
+        {
             return true;
         }
-        if fraction_changed(old.intensity, new.intensity) {
+        if fraction_changed(previous_light.intensity, current_light.intensity) {
             return true;
         }
-        for channel in 0..3 {
-            if fraction_changed(old.colour[channel], new.colour[channel]) {
+        for channel_index in 0..3 {
+            if fraction_changed(
+                previous_light.colour[channel_index],
+                current_light.colour[channel_index],
+            ) {
                 return true;
             }
         }
-        if (old.casts_shadows - new.casts_shadows).abs() > 0.5 {
+        if (previous_light.casts_shadows - current_light.casts_shadows).abs() > 0.5 {
             return true;
         }
     }
@@ -296,21 +319,28 @@ pub(crate) fn light_block_changed(previous: &LightBlock, current: &LightBlock) -
 /// Whether `current` differs from `previous` by more than [`RELIGHT_FRACTION`]
 /// of the larger magnitude.
 fn fraction_changed(previous: f32, current: f32) -> bool {
-    let scale = previous.abs().max(current.abs()).max(1e-4);
-    (current - previous).abs() > scale * RELIGHT_FRACTION
+    let magnitude_scale = previous.abs().max(current.abs()).max(1e-4);
+    (current - previous).abs() > magnitude_scale * RELIGHT_FRACTION
 }
 
 /// The angle between two vectors, in radians.
-fn angle_between(first: [f32; 3], second: [f32; 3]) -> f32 {
-    let first_length = (first[0] * first[0] + first[1] * first[1] + first[2] * first[2]).sqrt();
-    let second_length =
-        (second[0] * second[0] + second[1] * second[1] + second[2] * second[2]).sqrt();
-    if first_length <= 0.0 || second_length <= 0.0 {
+fn angle_between(first_vector: [f32; 3], second_vector: [f32; 3]) -> f32 {
+    let first_vector_length = (first_vector[0] * first_vector[0]
+        + first_vector[1] * first_vector[1]
+        + first_vector[2] * first_vector[2])
+        .sqrt();
+    let second_vector_length = (second_vector[0] * second_vector[0]
+        + second_vector[1] * second_vector[1]
+        + second_vector[2] * second_vector[2])
+        .sqrt();
+    if first_vector_length <= 0.0 || second_vector_length <= 0.0 {
         return 0.0;
     }
-    let dot = (first[0] * second[0] + first[1] * second[1] + first[2] * second[2])
-        / (first_length * second_length);
-    dot.clamp(-1.0, 1.0).acos()
+    let dot_product = (first_vector[0] * second_vector[0]
+        + first_vector[1] * second_vector[1]
+        + first_vector[2] * second_vector[2])
+        / (first_vector_length * second_vector_length);
+    dot_product.clamp(-1.0, 1.0).acos()
 }
 
 // =============================================================================
@@ -319,12 +349,12 @@ fn angle_between(first: [f32; 3], second: [f32; 3]) -> f32 {
 
 /// The `index`-th point of the R2 low-discrepancy sequence in the unit square.
 pub(crate) fn r2_sequence(index: u32) -> [f32; 2] {
-    let first_step = 1.0 / R2_GOLDEN_RATIO;
-    let second_step = first_step * first_step;
-    let n = f64::from(index);
+    let first_coordinate_step = 1.0 / R2_GOLDEN_RATIO;
+    let second_coordinate_step = first_coordinate_step * first_coordinate_step;
+    let index_as_f64 = f64::from(index);
     [
-        (0.5 + n * first_step).fract() as f32,
-        (0.5 + n * second_step).fract() as f32,
+        (0.5 + index_as_f64 * first_coordinate_step).fract() as f32,
+        (0.5 + index_as_f64 * second_coordinate_step).fract() as f32,
     ]
 }
 
@@ -351,7 +381,7 @@ mod tests {
             position: [0.0, 0.0, 0.0],
             forward: [0.0, 0.0, -1.0],
             projection: CameraProjection::Perspective,
-            vertical_fov_degrees: 60.0,
+            vertical_field_of_view_degrees: 60.0,
             view_distance: 10.0,
         }
     }
@@ -382,95 +412,101 @@ mod tests {
     #[test]
     fn the_structural_reset_wins_over_a_partial_one() {
         let relight_only = ResetFlags {
-            relight: true,
+            light_block_changed: true,
             ..Default::default()
         };
         assert_eq!(
-            winning_reset(relight_only),
+            winning_reset_reason(relight_only),
             Some(HistoryResetReason::Relight)
         );
         let cut_and_relight = ResetFlags {
-            cut: true,
-            relight: true,
+            camera_cut: true,
+            light_block_changed: true,
             ..Default::default()
         };
         assert_eq!(
-            winning_reset(cut_and_relight),
+            winning_reset_reason(cut_and_relight),
             Some(HistoryResetReason::Cut)
         );
-        let all = ResetFlags {
-            start: true,
-            resize: true,
-            cut: true,
-            restore: true,
-            switch: true,
-            relight: true,
+        let all_reset_flags = ResetFlags {
+            renderer_rebuilt: true,
+            surface_resized: true,
+            camera_cut: true,
+            restore_epoch_moved: true,
+            role_switched: true,
+            light_block_changed: true,
         };
-        assert_eq!(winning_reset(all), Some(HistoryResetReason::Start));
-        let no_arms = ResetFlags {
-            start: true,
+        assert_eq!(
+            winning_reset_reason(all_reset_flags),
+            Some(HistoryResetReason::Start)
+        );
+        let start_only = ResetFlags {
+            renderer_rebuilt: true,
             ..Default::default()
         };
-        assert_eq!(winning_reset(no_arms), Some(HistoryResetReason::Start));
-        assert_eq!(winning_reset(ResetFlags::default()), None);
+        assert_eq!(
+            winning_reset_reason(start_only),
+            Some(HistoryResetReason::Start)
+        );
+        assert_eq!(winning_reset_reason(ResetFlags::default()), None);
     }
 
     /// A small orbit step is not a cut; a teleport, a field-of-view change and
     /// an orthographic toggle are.
     #[test]
-    fn a_small_step_is_not_a_cut_and_a_teleport_fov_or_projection_change_is() {
-        let base = camera();
+    fn a_small_step_is_not_a_cut_and_a_teleport_field_of_view_or_projection_change_is() {
+        let base_camera_state = camera();
         let small_step = CameraCutState {
             position: [0.5, 0.0, 0.0],
             forward: [0.0, 0.0, -1.0],
-            ..base
+            ..base_camera_state
         };
-        assert!(!is_camera_cut(&base, &small_step));
+        assert!(!is_camera_cut(&base_camera_state, &small_step));
         let teleport = CameraCutState {
             position: [5.0, 0.0, 0.0],
-            ..base
+            ..base_camera_state
         };
-        assert!(is_camera_cut(&base, &teleport));
-        let fov_change = CameraCutState {
-            vertical_fov_degrees: 75.0,
-            ..base
+        assert!(is_camera_cut(&base_camera_state, &teleport));
+        let field_of_view_change = CameraCutState {
+            vertical_field_of_view_degrees: 75.0,
+            ..base_camera_state
         };
-        assert!(is_camera_cut(&base, &fov_change));
+        assert!(is_camera_cut(&base_camera_state, &field_of_view_change));
         let orthographic = CameraCutState {
             projection: CameraProjection::Orthographic,
-            ..base
+            ..base_camera_state
         };
-        assert!(is_camera_cut(&base, &orthographic));
+        assert!(is_camera_cut(&base_camera_state, &orthographic));
     }
 
     /// A tiny drift is not a relight; a turn past the angle and an intensity
     /// step are.
     #[test]
     fn a_tiny_drift_is_not_a_relight_and_a_turn_or_intensity_step_is() {
-        let base = light(1.0);
+        let base_light_block = light(1.0);
         let drifted = light(1.02);
-        assert!(!light_block_changed(&base, &drifted));
+        assert!(!light_block_changed(&base_light_block, &drifted));
         let stepped = light(1.5);
-        assert!(light_block_changed(&base, &stepped));
-        let mut turned = base;
-        let angle = RELIGHT_ANGLE_DEGREES.to_radians() * 2.0;
-        turned.directional[0].direction = [angle.sin(), angle.cos(), 0.0];
-        assert!(light_block_changed(&base, &turned));
+        assert!(light_block_changed(&base_light_block, &stepped));
+        let mut turned = base_light_block;
+        let rotation_radians = RELIGHT_ANGLE_DEGREES.to_radians() * 2.0;
+        turned.directional[0].direction = [rotation_radians.sin(), rotation_radians.cos(), 0.0];
+        assert!(light_block_changed(&base_light_block, &turned));
     }
 
     /// The first R2 values are the published sequence, and each point lies in
     /// the unit square.
     #[test]
     fn the_r2_sequence_starts_with_the_published_values() {
-        let first = r2_sequence(0);
-        assert!((first[0] - 0.5).abs() < 1e-5);
-        assert!((first[1] - 0.5).abs() < 1e-5);
-        let second = r2_sequence(1);
-        assert!((second[0] - 0.254_877_7).abs() < 1e-4);
-        assert!((second[1] - 0.069_840_3).abs() < 1e-4);
-        let third = r2_sequence(2);
-        assert!((third[0] - 0.009_755_3).abs() < 1e-4);
-        assert!((third[1] - 0.639_680_6).abs() < 1e-4);
+        let first_point = r2_sequence(0);
+        assert!((first_point[0] - 0.5).abs() < 1e-5);
+        assert!((first_point[1] - 0.5).abs() < 1e-5);
+        let second_point = r2_sequence(1);
+        assert!((second_point[0] - 0.254_877_7).abs() < 1e-4);
+        assert!((second_point[1] - 0.069_840_3).abs() < 1e-4);
+        let third_point = r2_sequence(2);
+        assert!((third_point[0] - 0.009_755_3).abs() < 1e-4);
+        assert!((third_point[1] - 0.639_680_6).abs() < 1e-4);
         for index in 0..64 {
             let point = r2_sequence(index);
             assert!(point[0] >= 0.0 && point[0] < 1.0);
@@ -482,20 +518,20 @@ mod tests {
     /// accumulates with the configured temporal feedback.
     #[test]
     fn reflection_feedback_accumulates_every_ggx_roughness() {
-        let feedback = 0.1;
+        let temporal_feedback = 0.1;
         assert_eq!(
-            reflection_history_feedback(0.0, feedback),
+            reflection_history_feedback(0.0, temporal_feedback),
             1.0,
             "a mirror keeps no history"
         );
         assert_eq!(
-            reflection_history_feedback(REFLECTION_MIRROR_ROUGHNESS, feedback),
+            reflection_history_feedback(REFLECTION_MIRROR_ROUGHNESS, temporal_feedback),
             1.0
         );
         for roughness in [0.031, 0.05, 0.1, 0.3, 0.35, 0.6, 0.9] {
             assert_eq!(
-                reflection_history_feedback(roughness, feedback),
-                feedback,
+                reflection_history_feedback(roughness, temporal_feedback),
+                temporal_feedback,
                 "roughness {roughness} should accumulate at the temporal feedback"
             );
         }
@@ -507,25 +543,28 @@ mod tests {
     /// roughness to the configured radius, and widens on a short history.
     #[test]
     fn reflection_spatial_radius_scales_from_mirror_to_rough() {
-        let radius = 2;
-        assert_eq!(reflection_spatial_radius(0.0, radius, 64), 0);
+        let denoise_radius = 2;
+        assert_eq!(reflection_spatial_radius(0.0, denoise_radius, 64), 0);
         assert_eq!(
-            reflection_spatial_radius(REFLECTION_MIRROR_ROUGHNESS, radius, 64),
+            reflection_spatial_radius(REFLECTION_MIRROR_ROUGHNESS, denoise_radius, 64),
             0
         );
-        assert_eq!(reflection_spatial_radius(0.05, radius, 64), 1);
-        assert_eq!(reflection_spatial_radius(0.3, radius, 64), 2);
+        assert_eq!(reflection_spatial_radius(0.05, denoise_radius, 64), 1);
+        assert_eq!(reflection_spatial_radius(0.3, denoise_radius, 64), 2);
         assert_eq!(
-            reflection_spatial_radius(REFLECTION_ROUGH_ROUGHNESS, radius, 64),
+            reflection_spatial_radius(REFLECTION_ROUGH_ROUGHNESS, denoise_radius, 64),
             2
         );
-        assert_eq!(reflection_spatial_radius(0.6, radius, 0), 5);
+        assert_eq!(reflection_spatial_radius(0.6, denoise_radius, 0), 5);
         assert_eq!(reflection_spatial_radius(0.6, 0, 64), 0);
-        let mut previous = 0;
+        let mut previous_radius = 0;
         for roughness in [0.03, 0.05, 0.1, 0.2, 0.35, 0.5, 0.6, 0.9] {
-            let current = reflection_spatial_radius(roughness, radius, 64);
-            assert!(current >= previous, "radius fell at roughness {roughness}");
-            previous = current;
+            let current_radius = reflection_spatial_radius(roughness, denoise_radius, 64);
+            assert!(
+                current_radius >= previous_radius,
+                "radius fell at roughness {roughness}"
+            );
+            previous_radius = current_radius;
         }
     }
 

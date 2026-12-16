@@ -60,7 +60,7 @@ pub(super) fn build_surface_capture(
         .unwrap_or([0.0, 0.0, 0.0]);
     let provider_runs = state
         .provider_host
-        .runs(crate::providers::ray_tracing::PROVIDER_NAME);
+        .provider_runs(crate::providers::ray_tracing::PROVIDER_NAME);
     let provider_reason = state
         .provider_host
         .startup_decision(crate::providers::ray_tracing::PROVIDER_NAME)
@@ -120,9 +120,9 @@ pub(super) fn build_surface_capture(
     let mut ran_nodes: Vec<&ResolvedNode> = resolution
         .nodes
         .iter()
-        .filter(|node| matches!(node.state, RenderGraphNodeState::Ran { .. }))
+        .filter(|node| matches!(node.node_state, RenderGraphNodeState::Ran { .. }))
         .collect();
-    ran_nodes.sort_by_key(|node| match node.state {
+    ran_nodes.sort_by_key(|node| match node.node_state {
         RenderGraphNodeState::Ran { execution_order } => execution_order,
         RenderGraphNodeState::Dropped { .. } => usize::MAX,
     });
@@ -130,7 +130,7 @@ pub(super) fn build_surface_capture(
         let Some(action) = execution.actions.get(&node.name).copied() else {
             continue;
         };
-        let execution_order = match node.state {
+        let execution_order = match node.node_state {
             RenderGraphNodeState::Ran { execution_order } => execution_order,
             RenderGraphNodeState::Dropped { .. } => continue,
         };
@@ -591,7 +591,7 @@ fn build_attachments(
         }
         return attachments;
     }
-    for write in &node.writes {
+    for write in &node.write_resource_names {
         let is_buffer = resolution
             .resources
             .iter()
@@ -688,8 +688,8 @@ fn build_bindings(
                     .get(slot_name)
                     .map(|slot| (slot.texture_binding, Some(slot.sampler_binding)))
                     .unwrap_or((0, None));
-                let is_declared = node.reads.contains(&graph_resource)
-                    || node.writes.contains(&graph_resource)
+                let is_declared = node.read_resource_names.contains(&graph_resource)
+                    || node.write_resource_names.contains(&graph_resource)
                     || graph_resource == GRAPH_SURFACE;
                 bindings.push(BindingCapture {
                     group: 3,
@@ -753,7 +753,11 @@ fn build_bindings(
     }
 
     let mut graph_resources: BTreeSet<String> = BTreeSet::new();
-    for resource in node.reads.iter().chain(node.writes.iter()) {
+    for resource in node
+        .read_resource_names
+        .iter()
+        .chain(node.write_resource_names.iter())
+    {
         if bindings
             .iter()
             .any(|binding| binding.graph_resource.as_deref() == Some(resource.as_str()))
@@ -1016,7 +1020,7 @@ fn build_resource_captures(
             let declaration = &resource.resource;
             let name = declaration.name.clone();
             let is_external = declaration.external;
-            let is_history = declaration.previous_frame
+            let is_history = declaration.keeps_previous_frame
                 || matches!(
                     name.as_str(),
                     "traced.gbuffer.previous"

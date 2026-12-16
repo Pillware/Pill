@@ -37,7 +37,7 @@ use wgpu::util::DeviceExt;
 
 // Current crate
 use crate::components::{CameraComponent, TransformComponent};
-use crate::gpu::uniform_buffer::uniform_buffer_with_data;
+use crate::gpu::uniform_buffer::create_uniform_buffer_with_contents;
 
 // The camera values themselves, and the maths that fills them, are shared by
 // every renderer; only the GPU objects below belong to this one.
@@ -154,7 +154,7 @@ impl RendererCamera {
     pub fn new(device: &wgpu::Device, camera_bind_group_layout: wgpu::BindGroupLayout) -> Self {
         let parameters_data = CameraParameters::new();
 
-        let parameters_uniform_buffer = uniform_buffer_with_data(
+        let parameters_uniform_buffer = create_uniform_buffer_with_contents(
             device,
             "camera_parameters_buffer",
             bytemuck::cast_slice(&[parameters_data]),
@@ -163,7 +163,7 @@ impl RendererCamera {
         // The shadow parameters start with the pass off, so the lit shaders
         // shade as if no shadow mask were bound.
         let shadow_parameters = ShadowParametersData::off();
-        let shadow_parameters_uniform_buffer = uniform_buffer_with_data(
+        let shadow_parameters_uniform_buffer = create_uniform_buffer_with_contents(
             device,
             "shadow_parameters_buffer",
             bytemuck::bytes_of(&shadow_parameters),
@@ -178,7 +178,7 @@ impl RendererCamera {
 
         // The reflection values start with the pass off, for the same reason.
         let reflection_parameters = ReflectionParametersData::off();
-        let reflection_parameters_uniform_buffer = uniform_buffer_with_data(
+        let reflection_parameters_uniform_buffer = create_uniform_buffer_with_contents(
             device,
             "reflection_parameters_buffer",
             bytemuck::bytes_of(&reflection_parameters),
@@ -193,7 +193,7 @@ impl RendererCamera {
 
         // The occlusion values start with the pass off, for the same reason.
         let occlusion_parameters = OcclusionParametersData::off();
-        let occlusion_parameters_uniform_buffer = uniform_buffer_with_data(
+        let occlusion_parameters_uniform_buffer = create_uniform_buffer_with_contents(
             device,
             "occlusion_parameters_buffer",
             bytemuck::bytes_of(&occlusion_parameters),
@@ -207,7 +207,7 @@ impl RendererCamera {
 
         // The indirect-diffuse values start with the pass off too.
         let indirect_diffuse_parameters = IndirectDiffuseParametersData::off();
-        let indirect_diffuse_parameters_uniform_buffer = uniform_buffer_with_data(
+        let indirect_diffuse_parameters_uniform_buffer = create_uniform_buffer_with_contents(
             device,
             "indirect_diffuse_parameters_buffer",
             bytemuck::bytes_of(&indirect_diffuse_parameters),
@@ -222,7 +222,7 @@ impl RendererCamera {
 
         // The sky starts off: a block with no panorama and no average light, and
         // one zeroed texel for the binding to point at.
-        let sky_parameters_uniform_buffer = uniform_buffer_with_data(
+        let sky_parameters_uniform_buffer = create_uniform_buffer_with_contents(
             device,
             "sky_parameters_buffer",
             bytemuck::bytes_of(&SkyBlock::off()),

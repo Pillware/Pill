@@ -97,7 +97,7 @@ pub struct RenderGraphResource {
     /// so the per-pixel budget does not count it.
     pub external: bool,
     /// Whether the resource keeps the previous frame's contents.
-    pub previous_frame: bool,
+    pub keeps_previous_frame: bool,
     /// An optional alias group name; always `None` until aliasing lands.
     pub alias: Option<String>,
 }
@@ -111,7 +111,7 @@ impl RenderGraphResource {
         width: u32,
         height: u32,
         bytes_per_pixel: u64,
-        previous_frame: bool,
+        keeps_previous_frame: bool,
     ) -> Self {
         let bytes = u64::from(width) * u64::from(height) * bytes_per_pixel;
         Self {
@@ -123,7 +123,7 @@ impl RenderGraphResource {
             bytes,
             bytes_per_pixel,
             external: false,
-            previous_frame,
+            keeps_previous_frame,
             alias: None,
         }
     }
@@ -148,7 +148,7 @@ impl RenderGraphResource {
             bytes,
             bytes_per_pixel,
             external: true,
-            previous_frame: false,
+            keeps_previous_frame: false,
             alias: None,
         }
     }
@@ -169,7 +169,7 @@ impl RenderGraphResource {
             bytes,
             bytes_per_pixel: 0,
             external: false,
-            previous_frame: false,
+            keeps_previous_frame: false,
             alias: None,
         }
     }
@@ -230,11 +230,11 @@ pub struct RenderGraphNode {
     /// The node's declared order; ties keep insertion order.
     pub declared_order: usize,
     /// Whether the node runs once per frame rather than once per surface.
-    pub once_per_frame: bool,
+    pub runs_once_per_frame: bool,
     /// Resources the node reads.
-    pub reads: Vec<String>,
+    pub read_resource_names: Vec<String>,
     /// Resources the node writes.
-    pub writes: Vec<String>,
+    pub write_resource_names: Vec<String>,
 }
 
 impl RenderGraphNode {
@@ -244,27 +244,27 @@ impl RenderGraphNode {
             name: name.into(),
             kind,
             declared_order,
-            once_per_frame: false,
-            reads: Vec::new(),
-            writes: Vec::new(),
+            runs_once_per_frame: false,
+            read_resource_names: Vec::new(),
+            write_resource_names: Vec::new(),
         }
     }
 
     /// Marks the node as running once per frame.
     pub fn once_per_frame(mut self) -> Self {
-        self.once_per_frame = true;
+        self.runs_once_per_frame = true;
         self
     }
 
     /// Adds a resource the node reads.
-    pub fn read(mut self, resource: impl Into<String>) -> Self {
-        self.reads.push(resource.into());
+    pub fn read(mut self, resource_name: impl Into<String>) -> Self {
+        self.read_resource_names.push(resource_name.into());
         self
     }
 
     /// Adds a resource the node writes.
-    pub fn write(mut self, resource: impl Into<String>) -> Self {
-        self.writes.push(resource.into());
+    pub fn write(mut self, resource_name: impl Into<String>) -> Self {
+        self.write_resource_names.push(resource_name.into());
         self
     }
 }
@@ -349,13 +349,13 @@ pub struct ResolvedNode {
     /// Its declared order.
     pub declared_order: usize,
     /// Whether it runs once per frame.
-    pub once_per_frame: bool,
+    pub runs_once_per_frame: bool,
     /// Resources it reads.
-    pub reads: Vec<String>,
+    pub read_resource_names: Vec<String>,
     /// Resources it writes.
-    pub writes: Vec<String>,
+    pub write_resource_names: Vec<String>,
     /// Whether it ran and its execution position, or that it was dropped.
-    pub state: RenderGraphNodeState,
+    pub node_state: RenderGraphNodeState,
 }
 
 /// A resource after resolution: its declaration plus who produced and read it.
@@ -370,20 +370,20 @@ pub struct ResolvedResource {
     /// Every selected reader in execution order.
     pub readers: Vec<String>,
     /// First execution position that touches the resource.
-    pub first_use: Option<usize>,
+    pub first_use_index: Option<usize>,
     /// Last execution position that touches the resource.
-    pub last_use: Option<usize>,
+    pub last_use_index: Option<usize>,
 }
 
 /// One dependency edge between two selected nodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderGraphEdge {
     /// The node that must run first.
-    pub from: String,
-    /// The node that runs after `from`.
-    pub to: String,
+    pub from_node_name: String,
+    /// The node that runs after `from_node_name`.
+    pub to_node_name: String,
     /// The resource whose use created the edge.
-    pub resource: String,
+    pub resource_name: String,
     /// Whether the edge is a read dependency or a declared-order write edge.
     pub kind: RenderGraphEdgeKind,
 }
@@ -427,35 +427,38 @@ pub struct RenderGraphResolution {
 impl RenderGraphResolution {
     /// The selected nodes in execution order.
     pub fn execution_order(&self) -> Vec<&str> {
-        let mut ran: Vec<&ResolvedNode> = self
+        let mut ran_nodes: Vec<&ResolvedNode> = self
             .nodes
             .iter()
-            .filter(|node| matches!(node.state, RenderGraphNodeState::Ran { .. }))
+            .filter(|node| matches!(node.node_state, RenderGraphNodeState::Ran { .. }))
             .collect();
-        ran.sort_by_key(|node| match node.state {
+        ran_nodes.sort_by_key(|node| match node.node_state {
             RenderGraphNodeState::Ran { execution_order } => execution_order,
             RenderGraphNodeState::Dropped { .. } => usize::MAX,
         });
-        ran.into_iter().map(|node| node.name.as_str()).collect()
+        ran_nodes
+            .into_iter()
+            .map(|node| node.name.as_str())
+            .collect()
     }
 
     /// Whether a node ran.
     pub fn ran(&self, name: &str) -> bool {
         self.nodes
             .iter()
-            .any(|node| node.name == name && node.state.ran())
+            .any(|node| node.name == name && node.node_state.ran())
     }
 
     /// The dropped nodes, in declared order.
     pub fn dropped(&self) -> impl Iterator<Item = &ResolvedNode> {
-        self.nodes.iter().filter(|node| !node.state.ran())
+        self.nodes.iter().filter(|node| !node.node_state.ran())
     }
 
     /// Serializes this one surface's resolution as a complete JSON document.
     pub fn to_json(&self, surface_id: u32) -> String {
-        let mut report = RenderGraphReport::new();
-        report.insert_surface(surface_id, self.clone());
-        report.to_json()
+        let mut graph_report = RenderGraphReport::new();
+        graph_report.insert_surface(surface_id, self.clone());
+        graph_report.to_json()
     }
 
     /// Writes the surface object's fields (without the surrounding braces).
@@ -498,7 +501,7 @@ impl RenderGraphResolution {
                 capture
                     .resources
                     .iter()
-                    .find(|entry| entry.name == resource.resource.name)
+                    .find(|captured_resource| captured_resource.name == resource.resource.name)
             });
             write_resource_json(resource, captured, out);
         }
@@ -508,11 +511,11 @@ impl RenderGraphResolution {
                 out.push(',');
             }
             out.push_str("{\"from\":");
-            push_json_string(out, &edge.from);
+            push_json_string(out, &edge.from_node_name);
             out.push_str(",\"to\":");
-            push_json_string(out, &edge.to);
+            push_json_string(out, &edge.to_node_name);
             out.push_str(",\"resource\":");
-            push_json_string(out, &edge.resource);
+            push_json_string(out, &edge.resource_name);
             out.push_str(",\"kind\":");
             push_json_string(out, edge.kind.as_str());
             out.push('}');
@@ -521,7 +524,7 @@ impl RenderGraphResolution {
         let once_per_frame: Vec<String> = self
             .nodes
             .iter()
-            .filter(|node| node.once_per_frame && node.state.ran())
+            .filter(|node| node.runs_once_per_frame && node.node_state.ran())
             .map(|node| node.name.clone())
             .collect();
         push_string_array(out, &once_per_frame);
@@ -600,7 +603,7 @@ impl RenderGraphReport {
     }
 
     /// The surfaces in the report, sorted by surface id.
-    pub fn surfaces(&self) -> Vec<u32> {
+    pub fn surface_ids(&self) -> Vec<u32> {
         let mut ids: Vec<u32> = self.surfaces.iter().map(|(id, _)| *id).collect();
         ids.sort_unstable();
         ids
@@ -1227,12 +1230,12 @@ fn write_node_json(node: &ResolvedNode, out: &mut String) {
     let _ = write!(
         out,
         ",\"once_per_frame\":{},\"reads\":",
-        node.once_per_frame
+        node.runs_once_per_frame
     );
-    push_string_array(out, &node.reads);
+    push_string_array(out, &node.read_resource_names);
     out.push_str(",\"writes\":");
-    push_string_array(out, &node.writes);
-    match &node.state {
+    push_string_array(out, &node.write_resource_names);
+    match &node.node_state {
         RenderGraphNodeState::Ran { execution_order } => {
             let _ = write!(
                 out,
@@ -1248,50 +1251,53 @@ fn write_node_json(node: &ResolvedNode, out: &mut String) {
 }
 
 fn write_resource_json(
-    resource: &ResolvedResource,
+    resolved_resource: &ResolvedResource,
     capture: Option<&CapturedResource>,
     out: &mut String,
 ) {
-    let declaration = &resource.resource;
+    let resource_declaration = &resolved_resource.resource;
     out.push_str("{\"name\":");
-    push_json_string(out, &declaration.name);
+    push_json_string(out, &resource_declaration.name);
     out.push_str(",\"kind\":");
-    push_json_string(out, declaration.kind.as_str());
+    push_json_string(out, resource_declaration.kind.as_str());
     out.push_str(",\"format\":");
-    push_json_string(out, &declaration.format);
+    push_json_string(out, &resource_declaration.format);
     let _ = write!(
         out,
         ",\"width\":{},\"height\":{},\"bytes\":{},\"bytes_per_pixel\":{}",
-        declaration.width, declaration.height, declaration.bytes, declaration.bytes_per_pixel
+        resource_declaration.width,
+        resource_declaration.height,
+        resource_declaration.bytes,
+        resource_declaration.bytes_per_pixel
     );
     let _ = write!(
         out,
         ",\"external\":{},\"previous_frame\":{}",
-        declaration.external, declaration.previous_frame
+        resource_declaration.external, resource_declaration.keeps_previous_frame
     );
     out.push_str(",\"producer\":");
-    match &resource.producer {
+    match &resolved_resource.producer {
         Some(producer) => push_json_string(out, producer),
         None => out.push_str("null"),
     }
     out.push_str(",\"writers\":");
-    push_string_array(out, &resource.writers);
+    push_string_array(out, &resolved_resource.writers);
     out.push_str(",\"readers\":");
-    push_string_array(out, &resource.readers);
-    match resource.first_use {
-        Some(first_use) => {
-            let _ = write!(out, ",\"first_use\":{first_use}");
+    push_string_array(out, &resolved_resource.readers);
+    match resolved_resource.first_use_index {
+        Some(first_use_index) => {
+            let _ = write!(out, ",\"first_use\":{first_use_index}");
         }
         None => out.push_str(",\"first_use\":null"),
     }
-    match resource.last_use {
-        Some(last_use) => {
-            let _ = write!(out, ",\"last_use\":{last_use}");
+    match resolved_resource.last_use_index {
+        Some(last_use_index) => {
+            let _ = write!(out, ",\"last_use\":{last_use_index}");
         }
         None => out.push_str(",\"last_use\":null"),
     }
     out.push_str(",\"alias\":");
-    match &declaration.alias {
+    match &resource_declaration.alias {
         Some(alias) => push_json_string(out, alias),
         None => out.push_str("null"),
     }
@@ -1301,79 +1307,79 @@ fn write_resource_json(
     out.push('}');
 }
 
-fn bool_text(value: bool) -> &'static str {
-    if value {
+fn bool_text(is_true: bool) -> &'static str {
+    if is_true {
         "true"
     } else {
         "false"
     }
 }
 
-fn write_optional_string(out: &mut String, value: Option<&str>) {
-    match value {
-        Some(value) => push_json_string(out, value),
+fn write_optional_string(out: &mut String, text: Option<&str>) {
+    match text {
+        Some(text) => push_json_string(out, text),
         None => out.push_str("null"),
     }
 }
 
-fn write_optional_u64(out: &mut String, value: Option<u64>) {
-    match value {
-        Some(value) => {
-            let _ = write!(out, "{value}");
+fn write_optional_u64(out: &mut String, integer: Option<u64>) {
+    match integer {
+        Some(integer) => {
+            let _ = write!(out, "{integer}");
         }
         None => out.push_str("null"),
     }
 }
 
-fn write_u32_pair(out: &mut String, values: [u32; 2]) {
-    let _ = write!(out, "[{},{}]", values[0], values[1]);
+fn write_u32_pair(out: &mut String, pair: [u32; 2]) {
+    let _ = write!(out, "[{},{}]", pair[0], pair[1]);
 }
 
-fn write_u32_triple(out: &mut String, values: [u32; 3]) {
-    let _ = write!(out, "[{},{},{}]", values[0], values[1], values[2]);
+fn write_u32_triple(out: &mut String, triple: [u32; 3]) {
+    let _ = write!(out, "[{},{},{}]", triple[0], triple[1], triple[2]);
 }
 
-fn write_f32(out: &mut String, value: f32) {
-    if value.is_finite() {
-        let _ = write!(out, "{value}");
+fn write_f32(out: &mut String, number: f32) {
+    if number.is_finite() {
+        let _ = write!(out, "{number}");
     } else {
         out.push_str("null");
     }
 }
 
-fn write_f32_array(out: &mut String, values: &[f32]) {
+fn write_f32_array(out: &mut String, numbers: &[f32]) {
     out.push('[');
-    for (index, value) in values.iter().enumerate() {
+    for (index, number) in numbers.iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
-        write_f32(out, *value);
+        write_f32(out, *number);
     }
     out.push(']');
 }
 
-fn write_f64(out: &mut String, value: f64) {
-    if value.is_finite() {
-        let _ = write!(out, "{value}");
+fn write_f64(out: &mut String, number: f64) {
+    if number.is_finite() {
+        let _ = write!(out, "{number}");
     } else {
         out.push_str("null");
     }
 }
 
-fn push_string_array(out: &mut String, values: &[String]) {
+fn push_string_array(out: &mut String, strings: &[String]) {
     out.push('[');
-    for (index, value) in values.iter().enumerate() {
+    for (index, text) in strings.iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
-        push_json_string(out, value);
+        push_json_string(out, text);
     }
     out.push(']');
 }
 
-fn push_json_string(out: &mut String, value: &str) {
+fn push_json_string(out: &mut String, text: &str) {
     out.push('"');
-    for character in value.chars() {
+    for character in text.chars() {
         match character {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -1468,7 +1474,7 @@ impl RenderGraph {
         // Writers of each resource, in declared order.
         let mut writers_by_resource: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for &index in &declared_indices {
-            for write in &self.nodes[index].writes {
+            for write in &self.nodes[index].write_resource_names {
                 let writers = writers_by_resource.entry(write.as_str()).or_default();
                 if !writers.contains(&index) {
                     writers.push(index);
@@ -1478,29 +1484,29 @@ impl RenderGraph {
 
         // Liveness: walk backward from the roots. A read is fed by the nearest
         // writer declared before the reader.
-        let mut selected: BTreeSet<usize> = BTreeSet::new();
+        let mut selected_nodes: BTreeSet<usize> = BTreeSet::new();
         let mut worklist: Vec<usize> = Vec::new();
-        for root in roots {
-            if let Some(&index) = node_index_by_name.get(*root) {
-                if selected.insert(index) {
+        for root_name in roots {
+            if let Some(&index) = node_index_by_name.get(*root_name) {
+                if selected_nodes.insert(index) {
                     worklist.push(index);
                 }
             }
         }
         while let Some(index) = worklist.pop() {
             let reader_rank = declared_rank[&index];
-            for read in &self.nodes[index].reads {
-                let Some(writers) = writers_by_resource.get(read.as_str()) else {
+            for read in &self.nodes[index].read_resource_names {
+                let Some(resource_writers) = writers_by_resource.get(read.as_str()) else {
                     continue;
                 };
-                let producer = writers
+                let producer = resource_writers
                     .iter()
                     .rev()
                     .copied()
                     .find(|&writer| declared_rank[&writer] < reader_rank)
-                    .or_else(|| writers.first().copied());
+                    .or_else(|| resource_writers.first().copied());
                 if let Some(producer) = producer {
-                    if selected.insert(producer) {
+                    if selected_nodes.insert(producer) {
                         worklist.push(producer);
                     }
                 }
@@ -1510,38 +1516,39 @@ impl RenderGraph {
         // Dependency edges between selected nodes: reads and declared-order
         // write edges, deduplicated while preserving first insertion.
         let mut edges: Vec<RenderGraphEdge> = Vec::new();
-        let mut add_edge = |from: usize, to: usize, resource: &str, kind: RenderGraphEdgeKind| {
-            if from == to {
-                return;
-            }
-            let edge = RenderGraphEdge {
-                from: self.nodes[from].name.clone(),
-                to: self.nodes[to].name.clone(),
-                resource: resource.to_string(),
-                kind,
+        let mut add_edge =
+            |from_index: usize, to_index: usize, resource: &str, kind: RenderGraphEdgeKind| {
+                if from_index == to_index {
+                    return;
+                }
+                let edge = RenderGraphEdge {
+                    from_node_name: self.nodes[from_index].name.clone(),
+                    to_node_name: self.nodes[to_index].name.clone(),
+                    resource_name: resource.to_string(),
+                    kind,
+                };
+                if !edges.contains(&edge) {
+                    edges.push(edge);
+                }
             };
-            if !edges.contains(&edge) {
-                edges.push(edge);
-            }
-        };
         for &index in &declared_indices {
-            if !selected.contains(&index) {
+            if !selected_nodes.contains(&index) {
                 continue;
             }
             let reader_rank = declared_rank[&index];
-            for read in &self.nodes[index].reads {
-                let Some(writers) = writers_by_resource.get(read.as_str()) else {
+            for read in &self.nodes[index].read_resource_names {
+                let Some(resource_writers) = writers_by_resource.get(read.as_str()) else {
                     continue;
                 };
-                let producer = writers
+                let selected_producer = resource_writers
                     .iter()
                     .rev()
                     .copied()
                     .find(|&writer| declared_rank[&writer] < reader_rank)
-                    .or_else(|| writers.first().copied())
-                    .filter(|&writer| selected.contains(&writer));
-                if let Some(producer) = producer {
-                    add_edge(producer, index, read, RenderGraphEdgeKind::Read);
+                    .or_else(|| resource_writers.first().copied())
+                    .filter(|&writer| selected_nodes.contains(&writer));
+                if let Some(selected_producer) = selected_producer {
+                    add_edge(selected_producer, index, read, RenderGraphEdgeKind::Read);
                 }
             }
         }
@@ -1549,7 +1556,7 @@ impl RenderGraph {
             let selected_writers: Vec<usize> = writers
                 .iter()
                 .copied()
-                .filter(|index| selected.contains(index))
+                .filter(|index| selected_nodes.contains(index))
                 .collect();
             for pair in selected_writers.windows(2) {
                 add_edge(pair[0], pair[1], resource, RenderGraphEdgeKind::WriteOrder);
@@ -1558,37 +1565,46 @@ impl RenderGraph {
 
         // Deterministic topological order: among ready selected nodes, the one
         // with the lowest declared order (then insertion order) runs next.
-        let mut indegree: BTreeMap<usize, usize> =
-            selected.iter().map(|&index| (index, 0usize)).collect();
+        let mut indegree: BTreeMap<usize, usize> = selected_nodes
+            .iter()
+            .map(|&index| (index, 0usize))
+            .collect();
         let mut adjacency: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let edge_pairs: Vec<(usize, usize)> = edges
             .iter()
             .filter_map(|edge| {
-                let from = node_index_by_name.get(edge.from.as_str()).copied()?;
-                let to = node_index_by_name.get(edge.to.as_str()).copied()?;
-                Some((from, to))
+                let from_index = node_index_by_name
+                    .get(edge.from_node_name.as_str())
+                    .copied()?;
+                let to_index = node_index_by_name
+                    .get(edge.to_node_name.as_str())
+                    .copied()?;
+                Some((from_index, to_index))
             })
             .collect();
         let mut seen_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
-        for &(from, to) in &edge_pairs {
-            if !selected.contains(&from) || !selected.contains(&to) || from == to {
+        for &(from_index, to_index) in &edge_pairs {
+            if !selected_nodes.contains(&from_index)
+                || !selected_nodes.contains(&to_index)
+                || from_index == to_index
+            {
                 continue;
             }
-            if !seen_pairs.insert((from, to)) {
+            if !seen_pairs.insert((from_index, to_index)) {
                 continue;
             }
-            adjacency.entry(from).or_default().push(to);
-            *indegree.entry(to).or_insert(0) += 1;
+            adjacency.entry(from_index).or_default().push(to_index);
+            *indegree.entry(to_index).or_insert(0) += 1;
         }
-        let mut remaining: Vec<usize> = selected.iter().copied().collect();
-        let mut execution: Vec<usize> = Vec::with_capacity(remaining.len());
+        let mut remaining: Vec<usize> = selected_nodes.iter().copied().collect();
+        let mut ordered_nodes: Vec<usize> = Vec::with_capacity(remaining.len());
         while !remaining.is_empty() {
-            let ready = remaining
+            let ready_index = remaining
                 .iter()
                 .copied()
                 .filter(|index| indegree.get(index).copied().unwrap_or(0) == 0)
                 .min_by_key(|&index| (self.nodes[index].declared_order, index));
-            let Some(next) = ready else {
+            let Some(next_node_index) = ready_index else {
                 let mut cycle_nodes: Vec<(usize, String)> = remaining
                     .iter()
                     .map(|&index| (declared_rank[&index], self.nodes[index].name.clone()))
@@ -1598,17 +1614,17 @@ impl RenderGraph {
                     nodes: cycle_nodes.into_iter().map(|(_, name)| name).collect(),
                 });
             };
-            remaining.retain(|&index| index != next);
-            if let Some(neighbours) = adjacency.get(&next) {
+            remaining.retain(|&index| index != next_node_index);
+            if let Some(neighbours) = adjacency.get(&next_node_index) {
                 for &neighbour in neighbours {
                     if let Some(value) = indegree.get_mut(&neighbour) {
                         *value = value.saturating_sub(1);
                     }
                 }
             }
-            execution.push(next);
+            ordered_nodes.push(next_node_index);
         }
-        let execution_order_by_index: BTreeMap<usize, usize> = execution
+        let execution_order_by_index: BTreeMap<usize, usize> = ordered_nodes
             .iter()
             .enumerate()
             .map(|(order, &index)| (index, order))
@@ -1620,50 +1636,52 @@ impl RenderGraph {
             .resources
             .iter()
             .map(|resource| {
-                let mut writer_entries: Vec<(usize, usize)> = self
+                let mut ordered_writers: Vec<(usize, usize)> = self
                     .nodes
                     .iter()
                     .enumerate()
                     .filter(|(index, node)| {
-                        selected.contains(index) && node.writes.contains(&resource.name)
+                        selected_nodes.contains(index)
+                            && node.write_resource_names.contains(&resource.name)
                     })
                     .filter_map(|(index, _)| execution_rank(index).map(|order| (order, index)))
                     .collect();
-                writer_entries.sort_by_key(|(order, _)| *order);
-                let mut reader_entries: Vec<(usize, usize)> = self
+                ordered_writers.sort_by_key(|(order, _)| *order);
+                let mut ordered_readers: Vec<(usize, usize)> = self
                     .nodes
                     .iter()
                     .enumerate()
                     .filter(|(index, node)| {
-                        selected.contains(index) && node.reads.contains(&resource.name)
+                        selected_nodes.contains(index)
+                            && node.read_resource_names.contains(&resource.name)
                     })
                     .filter_map(|(index, _)| execution_rank(index).map(|order| (order, index)))
                     .collect();
-                reader_entries.sort_by_key(|(order, _)| *order);
-                let writers: Vec<String> = writer_entries
+                ordered_readers.sort_by_key(|(order, _)| *order);
+                let writers: Vec<String> = ordered_writers
                     .iter()
                     .map(|(_, index)| self.nodes[*index].name.clone())
                     .collect();
-                let readers: Vec<String> = reader_entries
+                let readers: Vec<String> = ordered_readers
                     .iter()
                     .map(|(_, index)| self.nodes[*index].name.clone())
                     .collect();
-                let producer = writer_entries
+                let producer = ordered_writers
                     .last()
                     .map(|(_, index)| self.nodes[*index].name.clone());
-                let mut uses: Vec<usize> = writer_entries
+                let mut use_orders: Vec<usize> = ordered_writers
                     .iter()
-                    .chain(reader_entries.iter())
+                    .chain(ordered_readers.iter())
                     .map(|(order, _)| *order)
                     .collect();
-                uses.sort_unstable();
+                use_orders.sort_unstable();
                 ResolvedResource {
                     resource: resource.clone(),
                     producer,
                     writers,
                     readers,
-                    first_use: uses.first().copied(),
-                    last_use: uses.last().copied(),
+                    first_use_index: use_orders.first().copied(),
+                    last_use_index: use_orders.last().copied(),
                 }
             })
             .collect();
@@ -1682,7 +1700,7 @@ impl RenderGraph {
             .iter()
             .enumerate()
             .map(|(index, node)| {
-                let state = match execution_order_by_index.get(&index) {
+                let node_state = match execution_order_by_index.get(&index) {
                     Some(&execution_order) => RenderGraphNodeState::Ran { execution_order },
                     None => RenderGraphNodeState::Dropped {
                         reason: drop_reason(node, &resources),
@@ -1692,10 +1710,10 @@ impl RenderGraph {
                     name: node.name.clone(),
                     kind: node.kind,
                     declared_order: node.declared_order,
-                    once_per_frame: node.once_per_frame,
-                    reads: node.reads.clone(),
-                    writes: node.writes.clone(),
-                    state,
+                    runs_once_per_frame: node.runs_once_per_frame,
+                    read_resource_names: node.read_resource_names.clone(),
+                    write_resource_names: node.write_resource_names.clone(),
+                    node_state,
                 }
             })
             .collect();
@@ -1722,11 +1740,15 @@ impl RenderGraph {
             if !node_names.insert(node.name.as_str()) {
                 return Err(RenderGraphError::DuplicateNode(node.name.clone()));
             }
-            for resource in node.reads.iter().chain(node.writes.iter()) {
-                if !resource_names.contains(resource.as_str()) {
+            for resource_name in node
+                .read_resource_names
+                .iter()
+                .chain(node.write_resource_names.iter())
+            {
+                if !resource_names.contains(resource_name.as_str()) {
                     return Err(RenderGraphError::UnknownResource {
                         node: node.name.clone(),
-                        resource: resource.clone(),
+                        resource: resource_name.clone(),
                     });
                 }
             }
@@ -1736,13 +1758,13 @@ impl RenderGraph {
 }
 
 fn drop_reason(node: &RenderGraphNode, resources: &[ResolvedResource]) -> String {
-    let output_read = node.writes.iter().any(|write| {
+    let output_is_read = node.write_resource_names.iter().any(|write| {
         resources
             .iter()
             .find(|resource| &resource.resource.name == write)
             .is_some_and(|resource| !resource.readers.is_empty())
     });
-    if output_read || node.writes.is_empty() {
+    if output_is_read || node.write_resource_names.is_empty() {
         "not needed by a root".to_string()
     } else {
         "output unread".to_string()

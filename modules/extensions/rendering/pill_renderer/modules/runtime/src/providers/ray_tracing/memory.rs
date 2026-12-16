@@ -50,9 +50,9 @@ pub(crate) enum MemoryUse {
 /// One raw buffer and the memory bound to it.
 pub(crate) struct RawBuffer {
     /// The buffer handle.
-    buffer: vk::Buffer,
+    buffer_handle: vk::Buffer,
     /// The memory the buffer is bound to.
-    memory: vk::DeviceMemory,
+    memory_handle: vk::DeviceMemory,
     /// How many bytes the buffer holds.
     size: vk::DeviceSize,
     /// What the buffer is for, named in every error message about it.
@@ -85,66 +85,72 @@ impl RawBuffer {
         // empty instance list is an ordinary frame, so the size is at least one
         // byte.
         let clamped_size = size.max(1);
-        let create_info = vk::BufferCreateInfo::default()
+        let buffer_create_info = vk::BufferCreateInfo::default()
             .size(clamped_size)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: the create info is valid and the device outlives the buffer.
-        let buffer = unsafe { raw.device().create_buffer(&create_info, None) }
+        let buffer_handle = unsafe { raw.device().create_buffer(&buffer_create_info, None) }
             .map_err(|error| format!("`{name}` buffer: {error}"))?;
-        // SAFETY: `buffer` was just created on this device.
-        let requirements = unsafe { raw.device().get_buffer_memory_requirements(buffer) };
+        // SAFETY: `buffer_handle` was just created on this device.
+        let memory_requirements =
+            unsafe { raw.device().get_buffer_memory_requirements(buffer_handle) };
 
         // Step 2: Allocate memory of its own, with the device-address flag the
         // buffers read through an address need.
         let Some(memory_type_index) =
-            find_memory_type_index(raw.memory_properties(), requirements, memory_use)
+            find_memory_type_index(raw.memory_properties(), memory_requirements, memory_use)
         else {
-            // SAFETY: `buffer` was created here and is not bound.
-            unsafe { raw.device().destroy_buffer(buffer, None) };
+            // SAFETY: `buffer_handle` was created here and is not bound.
+            unsafe { raw.device().destroy_buffer(buffer_handle, None) };
             return Err(format!("`{name}`: no memory type fits its requirements"));
         };
-        let mut dedicated_allocation = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-        let mut allocation_flags =
+        let mut dedicated_allocation_info =
+            vk::MemoryDedicatedAllocateInfo::default().buffer(buffer_handle);
+        let mut allocation_flags_info =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let allocate_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
+        let memory_allocate_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(memory_requirements.size)
             .memory_type_index(memory_type_index)
-            .push_next(&mut allocation_flags)
-            .push_next(&mut dedicated_allocation);
+            .push_next(&mut allocation_flags_info)
+            .push_next(&mut dedicated_allocation_info);
         // SAFETY: the allocate info outlives the call and names a live buffer.
-        let memory = match unsafe { raw.device().allocate_memory(&allocate_info, None) } {
-            Ok(memory) => memory,
-            Err(error) => {
-                // SAFETY: `buffer` was created here and is not bound.
-                unsafe { raw.device().destroy_buffer(buffer, None) };
-                return Err(format!("`{name}` memory: {error}"));
-            }
-        };
+        let memory_handle =
+            match unsafe { raw.device().allocate_memory(&memory_allocate_info, None) } {
+                Ok(memory_handle) => memory_handle,
+                Err(error) => {
+                    // SAFETY: `buffer_handle` was created here and is not bound.
+                    unsafe { raw.device().destroy_buffer(buffer_handle, None) };
+                    return Err(format!("`{name}` memory: {error}"));
+                }
+            };
 
         // Step 3: Bind it, or undo both.
         // SAFETY: both objects were created by this device, and the memory is at
         // least as large as the requirements read above.
-        if let Err(error) = unsafe { raw.device().bind_buffer_memory(buffer, memory, 0) } {
+        if let Err(error) = unsafe {
+            raw.device()
+                .bind_buffer_memory(buffer_handle, memory_handle, 0)
+        } {
             // SAFETY: both objects were created here and nothing uses them.
             unsafe {
-                raw.device().destroy_buffer(buffer, None);
-                raw.device().free_memory(memory, None);
+                raw.device().destroy_buffer(buffer_handle, None);
+                raw.device().free_memory(memory_handle, None);
             }
             return Err(format!("`{name}` bind: {error}"));
         }
 
         Ok(Self {
-            buffer,
-            memory,
+            buffer_handle,
+            memory_handle,
             size: clamped_size,
             name,
         })
     }
 
     /// The buffer handle.
-    pub(crate) fn handle(&self) -> vk::Buffer {
-        self.buffer
+    pub(crate) fn buffer_handle(&self) -> vk::Buffer {
+        self.buffer_handle
     }
 
     /// How many bytes the buffer holds.
@@ -161,7 +167,7 @@ impl RawBuffer {
     /// asks for that flag.
     pub(crate) unsafe fn address(&self, raw: &RawDevice) -> vk::DeviceAddress {
         // SAFETY: forwarded from this function's contract.
-        unsafe { raw.buffer_address(self.buffer) }
+        unsafe { raw.buffer_device_address(self.buffer_handle) }
     }
 
     /// Copies `bytes` into the start of the buffer.
@@ -181,16 +187,20 @@ impl RawBuffer {
             ));
         }
         // SAFETY: the memory was allocated here and is not mapped yet.
-        let pointer = unsafe {
-            raw.device()
-                .map_memory(self.memory, 0, self.size, vk::MemoryMapFlags::empty())
+        let mapped_pointer = unsafe {
+            raw.device().map_memory(
+                self.memory_handle,
+                0,
+                self.size,
+                vk::MemoryMapFlags::empty(),
+            )
         }
         .map_err(|error| format!("`{}` map: {error}", self.name))?;
-        // SAFETY: the pointer was just mapped, and the copy stays inside the
-        // buffer's size, checked above.
+        // SAFETY: the mapped pointer was just mapped, and the copy stays inside
+        // the buffer's size, checked above.
         unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len());
-            raw.device().unmap_memory(self.memory);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), mapped_pointer.cast::<u8>(), bytes.len());
+            raw.device().unmap_memory(self.memory_handle);
         }
         Ok(())
     }
@@ -204,8 +214,8 @@ impl RawBuffer {
     pub(crate) unsafe fn destroy(self, raw: &RawDevice) {
         // SAFETY: forwarded from this function's contract.
         unsafe {
-            raw.device().destroy_buffer(self.buffer, None);
-            raw.device().free_memory(self.memory, None);
+            raw.device().destroy_buffer(self.buffer_handle, None);
+            raw.device().free_memory(self.memory_handle, None);
         }
     }
 }
@@ -223,8 +233,8 @@ impl RawBuffer {
 /// driver did not offer for this buffer is not a candidate, whatever its flags
 /// say.
 fn find_memory_type_index(
-    properties: vk::PhysicalDeviceMemoryProperties,
-    requirements: vk::MemoryRequirements,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    memory_requirements: vk::MemoryRequirements,
     memory_use: MemoryUse,
 ) -> Option<u32> {
     let required_flags = match memory_use {
@@ -233,9 +243,9 @@ fn find_memory_type_index(
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
         }
     };
-    (0..properties.memory_type_count).find(|index| {
-        let supported = requirements.memory_type_bits & (1 << index) != 0;
-        let property_flags = properties.memory_types[*index as usize].property_flags;
+    (0..memory_properties.memory_type_count).find(|index| {
+        let supported = memory_requirements.memory_type_bits & (1 << index) != 0;
+        let property_flags = memory_properties.memory_types[*index as usize].property_flags;
         supported && property_flags.contains(required_flags)
     })
 }
@@ -251,14 +261,14 @@ mod tests {
     /// The memory types the test device offers: type 0 is device-local only and
     /// type 1 is host-visible coherent.
     fn two_memory_types() -> vk::PhysicalDeviceMemoryProperties {
-        let mut properties = vk::PhysicalDeviceMemoryProperties {
+        let mut memory_properties = vk::PhysicalDeviceMemoryProperties {
             memory_type_count: 2,
             ..Default::default()
         };
-        properties.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-        properties.memory_types[1].property_flags =
+        memory_properties.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        memory_properties.memory_types[1].property_flags =
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        properties
+        memory_properties
     }
 
     /// Requirements only a buffer in the first memory type accepts.
@@ -284,12 +294,12 @@ mod tests {
 
     #[test]
     fn upload_memory_is_taken_from_whatever_host_visible_type_is_allowed() {
-        let requirements = vk::MemoryRequirements {
+        let memory_requirements = vk::MemoryRequirements {
             memory_type_bits: 0b11,
             ..first_memory_type_only()
         };
         assert_eq!(
-            find_memory_type_index(two_memory_types(), requirements, MemoryUse::Upload),
+            find_memory_type_index(two_memory_types(), memory_requirements, MemoryUse::Upload),
             Some(1)
         );
     }

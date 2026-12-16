@@ -571,7 +571,7 @@ impl RenderingResourcesManager {
                 &state
                     .renderer_resource_storage
                     .engine_parameters
-                    .bind_group_layout,
+                    .engine_parameters_bind_group_layout,
                 &state.camera_bind_group_layout,
                 UniformGroupReads {
                     reads_engine_parameters: shader.pass_engine_parameters,
@@ -913,7 +913,7 @@ fn install_default_shader_and_material(
         &state
             .renderer_resource_storage
             .engine_parameters
-            .bind_group_layout,
+            .engine_parameters_bind_group_layout,
         &state.camera_bind_group_layout,
         UniformGroupReads {
             reads_engine_parameters: true,

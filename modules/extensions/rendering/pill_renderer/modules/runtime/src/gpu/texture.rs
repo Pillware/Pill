@@ -6,7 +6,7 @@
 //! - Create a single-sample 2D texture ([`create_texture_2d`]) and the same
 //!   with its default view ([`create_texture_with_view`]).
 //! - Write a whole image into one mip level of a 2D texture
-//!   ([`write_texture_level`]).
+//!   ([`write_texture_mip_level`]).
 //! - Create a texture and upload a packed `Rgba8UnormSrgb` image into it in
 //!   one step ([`upload_rgba8_texture`]).
 //!
@@ -69,7 +69,7 @@ pub(crate) fn create_texture_with_view(
 
 /// Writes `texels` into `mip_level` of a 2D texture `layer_count` layers deep,
 /// with tightly packed rows of `bytes_per_texel` bytes each.
-pub(crate) fn write_texture_level(
+pub(crate) fn write_texture_mip_level(
     queue: &Queue,
     texture: &Texture,
     mip_level: u32,
@@ -116,6 +116,6 @@ pub(crate) fn upload_rgba8_texture(
         TextureFormat::Rgba8UnormSrgb,
         TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
     );
-    write_texture_level(queue, &texture, 0, size, 1, 4, pixels);
+    write_texture_mip_level(queue, &texture, 0, size, 1, 4, pixels);
     (texture, view)
 }

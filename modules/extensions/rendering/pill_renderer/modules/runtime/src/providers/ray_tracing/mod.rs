@@ -89,7 +89,7 @@ pub(crate) use acceleration::RayTracingScene;
 // =============================================================================
 
 /// Whether this build carries the `ray_tracing` feature.
-pub(crate) const COMPILED: bool = cfg!(feature = "ray_tracing");
+pub(crate) const COMPILED_WITH_RAY_TRACING: bool = cfg!(feature = "ray_tracing");
 
 /// The provider's name, as its log line, its report row and the game's toggle use
 /// it.
@@ -104,27 +104,33 @@ pub(crate) const PROVIDER_NAME: &str = "ray_tracing";
 pub(crate) enum Decision {
     /// The path runs: the device is opened with the ray tracing features.
     On,
-    /// The path does not run: `gate` is the first gate that said no, and
-    /// `reason` is what the startup line prints.
+    /// The path does not run: `provider_gate` is the first gate that said no,
+    /// and `refusal_reason` is what the startup line prints.
     Off {
         /// The gate that refused the path.
-        gate: ProviderGate,
+        provider_gate: ProviderGate,
         /// The reason the startup line prints.
-        reason: &'static str,
+        refusal_reason: &'static str,
     },
 }
 
 impl Decision {
-    /// The decision that `gate` refused the path for `reason`.
-    fn off(gate: ProviderGate, reason: &'static str) -> Self {
-        Self::Off { gate, reason }
+    /// The decision that `provider_gate` refused the path for `refusal_reason`.
+    fn off(provider_gate: ProviderGate, refusal_reason: &'static str) -> Self {
+        Self::Off {
+            provider_gate,
+            refusal_reason,
+        }
     }
 
     /// The decision in the contract's own words, for the provider report.
     pub(crate) fn as_provider_decision(self) -> ProviderDecision {
         match self {
             Self::On => ProviderDecision::On,
-            Self::Off { gate, reason } => ProviderDecision::off(gate, reason),
+            Self::Off {
+                provider_gate,
+                refusal_reason,
+            } => ProviderDecision::off(provider_gate, refusal_reason),
         }
     }
 }
@@ -140,11 +146,11 @@ impl Decision {
 /// can change: compile the feature, use Vulkan, or run on a driver that
 /// supports the extension.
 pub(crate) fn decide(
-    compiled: bool,
+    compiled_with_ray_tracing: bool,
     backend: wgpu::Backend,
     adapter_features: Features,
 ) -> Decision {
-    if !compiled {
+    if !compiled_with_ray_tracing {
         return Decision::off(ProviderGate::Compile, "feature not compiled");
     }
     if backend != wgpu::Backend::Vulkan {
@@ -190,8 +196,9 @@ pub(crate) fn probe(
     adapter_features: Features,
 ) -> crate::providers::ProviderProbe {
     crate::providers::ProviderProbe {
-        declaration: declaration(),
-        decision: decide(COMPILED, backend, adapter_features).as_provider_decision(),
+        provider_declaration: declaration(),
+        provider_decision: decide(COMPILED_WITH_RAY_TRACING, backend, adapter_features)
+            .as_provider_decision(),
     }
 }
 
@@ -280,9 +287,9 @@ mod tests {
     #[test]
     fn the_decision_becomes_the_reports_own_words() {
         assert_eq!(Decision::On.as_provider_decision(), ProviderDecision::On);
-        let refused = Decision::off(ProviderGate::Device, "not the Vulkan backend");
+        let refused_decision = Decision::off(ProviderGate::Device, "not the Vulkan backend");
         assert_eq!(
-            refused.as_provider_decision(),
+            refused_decision.as_provider_decision(),
             ProviderDecision::off(ProviderGate::Device, "not the Vulkan backend")
         );
     }

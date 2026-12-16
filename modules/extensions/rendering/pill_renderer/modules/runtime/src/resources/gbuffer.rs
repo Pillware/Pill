@@ -77,7 +77,7 @@ pub(crate) struct GBufferDrawParams {
     /// Maps current world positions to last frame's world positions.
     pub previous_from_current: [[f32; 4]; 4],
     /// Viewport offset x/y and size width/height, in pixels.
-    pub viewport: [f32; 4],
+    pub viewport_offset_and_size: [f32; 4],
 }
 
 /// The per-shader G-buffer pipelines and layout, when its shader needs more
@@ -116,49 +116,53 @@ impl ShaderGBufferPrepass {
 #[derive(Default)]
 pub(crate) struct GBufferChannelTargets {
     /// The normals channel.
-    pub normals: Option<RendererTexture>,
+    pub normals_texture: Option<RendererTexture>,
     /// The motion channel.
-    pub motion: Option<RendererTexture>,
+    pub motion_texture: Option<RendererTexture>,
     /// The instance-id channel.
-    pub instance: Option<RendererTexture>,
-    /// The size the channels were last created for.
-    size: Option<(u32, u32)>,
+    pub instance_texture: Option<RendererTexture>,
+    /// The surface size the channels were last created for.
+    surface_size: Option<(u32, u32)>,
 }
 
 impl GBufferChannelTargets {
-    /// Creates the channel textures for `size`, rebuilding them if the surface
-    /// resized.
+    /// Creates the channel textures for `surface_size`, rebuilding them if the
+    /// surface resized.
     ///
     /// # Errors
     ///
     /// Returns [`RendererError::Other`] when the driver refuses a channel.
-    pub(crate) fn ensure(&mut self, device: &wgpu::Device, size: (u32, u32)) -> Result<bool> {
-        let size = (size.0.max(1), size.1.max(1));
-        if self.size == Some(size) {
+    pub(crate) fn ensure_channel_textures(
+        &mut self,
+        device: &wgpu::Device,
+        surface_size: (u32, u32),
+    ) -> Result<bool> {
+        let clamped_surface_size = (surface_size.0.max(1), surface_size.1.max(1));
+        if self.surface_size == Some(clamped_surface_size) {
             return Ok(false);
         }
-        self.normals = Some(RendererTexture::new_gbuffer_channel(
+        self.normals_texture = Some(RendererTexture::new_gbuffer_channel(
             device,
             "gbuffer.normals",
-            size.0,
-            size.1,
+            clamped_surface_size.0,
+            clamped_surface_size.1,
             GBUFFER_NORMALS_FORMAT,
         )?);
-        self.motion = Some(RendererTexture::new_gbuffer_channel(
+        self.motion_texture = Some(RendererTexture::new_gbuffer_channel(
             device,
             "gbuffer.motion",
-            size.0,
-            size.1,
+            clamped_surface_size.0,
+            clamped_surface_size.1,
             GBUFFER_MOTION_FORMAT,
         )?);
-        self.instance = Some(RendererTexture::new_gbuffer_channel(
+        self.instance_texture = Some(RendererTexture::new_gbuffer_channel(
             device,
             "gbuffer.instance",
-            size.0,
-            size.1,
+            clamped_surface_size.0,
+            clamped_surface_size.1,
             GBUFFER_INSTANCE_FORMAT,
         )?);
-        self.size = Some(size);
+        self.surface_size = Some(clamped_surface_size);
         Ok(true)
     }
 
@@ -166,9 +170,9 @@ impl GBufferChannelTargets {
     /// are not allocated.
     pub(crate) fn texture_for(&self, view: GBufferDebugView) -> Option<&RendererTexture> {
         match view {
-            GBufferDebugView::Normals => self.normals.as_ref(),
-            GBufferDebugView::Motion => self.motion.as_ref(),
-            GBufferDebugView::Instance => self.instance.as_ref(),
+            GBufferDebugView::Normals => self.normals_texture.as_ref(),
+            GBufferDebugView::Motion => self.motion_texture.as_ref(),
+            GBufferDebugView::Instance => self.instance_texture.as_ref(),
             _ => None,
         }
     }
@@ -197,7 +201,7 @@ const ENGINE_FRAGMENT: &str = include_str!("../../res/shaders/gbuffer/engine_fra
 // step. It is not used yet because raw Vulkan image layout transitions would
 // run behind wgpu's resource tracking and leave the channel textures in a
 // layout wgpu does not expect.
-const PACK_SHADER: &str = include_str!("../../res/shaders/gbuffer/pack_compute.wgsl");
+const PACK_COMPUTE_SHADER: &str = include_str!("../../res/shaders/gbuffer/pack_compute.wgsl");
 
 /// The uniform fields the parity comparison shader reads.
 #[repr(C)]
@@ -230,7 +234,7 @@ pub(crate) struct GBufferDebugParams {
     /// How many `u32` words one pixel takes in the values buffer.
     pub words_per_pixel: u32,
     /// Zero for shadow, one reflection, two indirect, three occlusion, four history.
-    pub mode: u32,
+    pub debug_mode: u32,
     /// Padding to the uniform's 16-byte alignment.
     pub pad: [u32; 2],
 }
@@ -367,7 +371,7 @@ impl GBufferRenderer {
     /// Records the raster-to-packed-record compute dispatch.
     #[cfg_attr(not(ray_tracing_enabled), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_pack(
+    pub(crate) fn record_pack_dispatch(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
@@ -377,9 +381,9 @@ impl GBufferRenderer {
         motion_view: &wgpu::TextureView,
         instance_view: &wgpu::TextureView,
         instances: &wgpu::Buffer,
-        geometry_out: &wgpu::Buffer,
-        surface_out: &wgpu::Buffer,
-        previous_out: &wgpu::Buffer,
+        geometry_output_buffer: &wgpu::Buffer,
+        surface_output_buffer: &wgpu::Buffer,
+        previous_output_buffer: &wgpu::Buffer,
         viewport_size: (u32, u32),
     ) {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -412,15 +416,15 @@ impl GBufferRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
-                    resource: geometry_out.as_entire_binding(),
+                    resource: geometry_output_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
-                    resource: surface_out.as_entire_binding(),
+                    resource: surface_output_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 8,
-                    resource: previous_out.as_entire_binding(),
+                    resource: previous_output_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -514,7 +518,7 @@ impl GBufferRenderer {
         view: GBufferDebugView,
         channel_texture: &RendererTexture,
     ) {
-        let (layout, pipeline) = match view {
+        let (bind_group_layout, debug_pipeline) = match view {
             GBufferDebugView::Depth => (&self.debug_depth_layout, &self.debug_depth),
             GBufferDebugView::Instance => (&self.debug_uint_layout, &self.debug_uint),
             GBufferDebugView::Normals | GBufferDebugView::Motion => {
@@ -524,7 +528,7 @@ impl GBufferRenderer {
         };
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gbuffer_debug_bind_group"),
-            layout,
+            layout: bind_group_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureView(&channel_texture.texture_view),
@@ -555,7 +559,7 @@ impl GBufferRenderer {
             1.0,
         );
         pass.set_scissor_rect(viewport.x, viewport.y, viewport.width, viewport.height);
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(debug_pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -566,7 +570,7 @@ impl GBufferRenderer {
 // =============================================================================
 
 fn pack_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    let buffer = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+    let buffer_entry = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Buffer {
@@ -576,16 +580,17 @@ fn pack_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         },
         count: None,
     };
-    let texture = |binding: u32, sample_type: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    };
+    let texture_entry =
+        |binding: u32, sample_type: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("gbuffer_pack_layout"),
         entries: &[
@@ -599,36 +604,36 @@ fn pack_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
-            texture(1, wgpu::TextureSampleType::Depth),
-            texture(2, wgpu::TextureSampleType::Float { filterable: false }),
-            texture(3, wgpu::TextureSampleType::Float { filterable: false }),
-            texture(4, wgpu::TextureSampleType::Uint),
-            buffer(5, true),
-            buffer(6, false),
-            buffer(7, false),
-            buffer(8, false),
+            texture_entry(1, wgpu::TextureSampleType::Depth),
+            texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
+            texture_entry(3, wgpu::TextureSampleType::Float { filterable: false }),
+            texture_entry(4, wgpu::TextureSampleType::Uint),
+            buffer_entry(5, true),
+            buffer_entry(6, false),
+            buffer_entry(7, false),
+            buffer_entry(8, false),
         ],
     })
 }
 
 fn build_pack_pipeline(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
+    pack_layout: &wgpu::BindGroupLayout,
 ) -> Result<wgpu::ComputePipeline> {
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("gbuffer_pack_pipeline_layout"),
-        bind_group_layouts: &[Some(layout)],
+        bind_group_layouts: &[Some(pack_layout)],
         immediate_size: 0,
     });
     let pipeline = try_run_gpu_work_capturing_errors(device, || {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gbuffer_pack_shader"),
-            source: wgpu::ShaderSource::Wgsl(PACK_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(PACK_COMPUTE_SHADER.into()),
         });
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("gbuffer_pack_pipeline"),
             layout: Some(&pipeline_layout),
-            module: &module,
+            module: &shader_module,
             entry_point: Some("cs_main"),
             compilation_options: Default::default(),
             cache: None,
@@ -670,7 +675,7 @@ fn build_prepass_pipeline(
         ],
         immediate_size: 0,
     });
-    let targets = [
+    let channel_targets = [
         Some(wgpu::ColorTargetState {
             format: GBUFFER_NORMALS_FORMAT,
             blend: Some(wgpu::BlendState::REPLACE),
@@ -703,7 +708,7 @@ fn build_prepass_pipeline(
             fragment: Some(wgpu::FragmentState {
                 module: &fragment_module,
                 entry_point: Some("fs_main"),
-                targets: &targets,
+                targets: &channel_targets,
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -1123,14 +1128,14 @@ mod tests {
     }
 
     fn gbuffer_test_attachments<'a>(
-        normals: &'a wgpu::TextureView,
-        motion: &'a wgpu::TextureView,
-        instance: &'a wgpu::TextureView,
+        normals_view: &'a wgpu::TextureView,
+        motion_view: &'a wgpu::TextureView,
+        instance_view: &'a wgpu::TextureView,
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> [Option<wgpu::RenderPassColorAttachment<'a>>; 3] {
         [
             Some(wgpu::RenderPassColorAttachment {
-                view: normals,
+                view: normals_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -1139,7 +1144,7 @@ mod tests {
                 },
             }),
             Some(wgpu::RenderPassColorAttachment {
-                view: motion,
+                view: motion_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -1148,7 +1153,7 @@ mod tests {
                 },
             }),
             Some(wgpu::RenderPassColorAttachment {
-                view: instance,
+                view: instance_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -1168,7 +1173,7 @@ mod tests {
             previous_model: identity_matrix(),
             previous_view_projection: identity_matrix(),
             previous_from_current,
-            viewport: [0.0, 0.0, 8.0, 8.0],
+            viewport_offset_and_size: [0.0, 0.0, 8.0, 8.0],
         }
     }
 
@@ -1178,13 +1183,13 @@ mod tests {
         texture: &wgpu::Texture,
         bytes_per_pixel: u32,
     ) -> Vec<u8> {
-        let width = 8u32;
-        let height = 8u32;
-        let unpadded = width * bytes_per_pixel;
-        let bytes_per_row = unpadded.div_ceil(256) * 256;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        let width_pixels = 8u32;
+        let height_pixels = 8u32;
+        let unpadded_row_bytes = width_pixels * bytes_per_pixel;
+        let bytes_per_row = unpadded_row_bytes.div_ceil(256) * 256;
+        let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gbuffer test readback"),
-            size: (bytes_per_row * height) as u64,
+            size: (bytes_per_row * height_pixels) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -1199,23 +1204,23 @@ mod tests {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
+                buffer: &readback_buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(height),
+                    rows_per_image: Some(height_pixels),
                 },
             },
             wgpu::Extent3d {
-                width,
-                height,
+                width: width_pixels,
+                height: height_pixels,
                 depth_or_array_layers: 1,
             },
         );
         queue.submit(Some(encoder.finish()));
-        let slice = buffer.slice(..);
+        let buffer_slice = readback_buffer.slice(..);
         let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
+        buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
         let _ = device.poll(wgpu::PollType::Wait {
@@ -1226,14 +1231,18 @@ mod tests {
             .recv()
             .expect("the readback callback runs")
             .expect("the readback buffer maps");
-        let mapped = slice.get_mapped_range().expect("the mapped range is valid");
-        let mut bytes = Vec::with_capacity((unpadded * height) as usize);
-        for row in 0..height {
-            let start = (row * bytes_per_row) as usize;
-            bytes.extend_from_slice(&mapped[start..start + unpadded as usize]);
+        let mapped_range = buffer_slice
+            .get_mapped_range()
+            .expect("the mapped range is valid");
+        let mut bytes = Vec::with_capacity((unpadded_row_bytes * height_pixels) as usize);
+        for row in 0..height_pixels {
+            let row_start_offset = (row * bytes_per_row) as usize;
+            bytes.extend_from_slice(
+                &mapped_range[row_start_offset..row_start_offset + unpadded_row_bytes as usize],
+            );
         }
-        drop(mapped);
-        buffer.unmap();
+        drop(mapped_range);
+        readback_buffer.unmap();
         bytes
     }
 
@@ -1248,17 +1257,23 @@ mod tests {
             source: wgpu::ShaderSource::Wgsl(ENGINE_FRAGMENT.into()),
         });
         if let Some(error) = engine_scope.pop().await {
-            let info = engine_module.get_compilation_info().await;
-            panic!("engine fragment: {error}\n{:#?}", info.messages);
+            let engine_compilation_info = engine_module.get_compilation_info().await;
+            panic!(
+                "engine fragment: {error}\n{:#?}",
+                engine_compilation_info.messages
+            );
         }
         let pack_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pack_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gbuffer_pack_shader"),
-            source: wgpu::ShaderSource::Wgsl(PACK_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(PACK_COMPUTE_SHADER.into()),
         });
         if let Some(error) = pack_scope.pop().await {
-            let info = pack_module.get_compilation_info().await;
-            panic!("pack shader: {error}\n{:#?}", info.messages);
+            let pack_compilation_info = pack_module.get_compilation_info().await;
+            panic!(
+                "pack shader: {error}\n{:#?}",
+                pack_compilation_info.messages
+            );
         }
         let pack_layout = pack_bind_group_layout(&device);
         build_pack_pipeline(&device, &pack_layout).expect("the pack shader compiles");
@@ -1347,7 +1362,7 @@ mod tests {
             });
             // Custom vertex path: one pass, one instance, rigid motion and
             // flat derivative normals.
-            let custom = build_shader_gbuffer_prepass(
+            let custom_vertex_prepass = build_shader_gbuffer_prepass(
                 &device,
                 GBufferPrepassPath::CustomVertex,
                 &vertex_module,
@@ -1360,32 +1375,36 @@ mod tests {
                 &[],
             )
             .expect("the custom-vertex prepass pipelines build");
-            let normals_texture = make_texture("custom normals", GBUFFER_NORMALS_FORMAT);
-            let motion_texture = make_texture("custom motion", GBUFFER_MOTION_FORMAT);
-            let instance_texture = make_texture("custom instance", GBUFFER_INSTANCE_FORMAT);
-            let depth_texture = make_texture("custom depth", depth_format);
-            let normals_view = normals_texture.create_view(&Default::default());
-            let motion_view = motion_texture.create_view(&Default::default());
-            let instance_view = instance_texture.create_view(&Default::default());
-            let depth_view = depth_texture.create_view(&Default::default());
-            let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            let custom_normals_texture = make_texture("custom normals", GBUFFER_NORMALS_FORMAT);
+            let custom_motion_texture = make_texture("custom motion", GBUFFER_MOTION_FORMAT);
+            let custom_instance_texture = make_texture("custom instance", GBUFFER_INSTANCE_FORMAT);
+            let custom_depth_texture = make_texture("custom depth", depth_format);
+            let custom_normals_view = custom_normals_texture.create_view(&Default::default());
+            let custom_motion_view = custom_motion_texture.create_view(&Default::default());
+            let custom_instance_view = custom_instance_texture.create_view(&Default::default());
+            let custom_depth_view = custom_depth_texture.create_view(&Default::default());
+            let custom_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("custom draw params"),
                 size: std::mem::size_of::<GBufferDrawParams>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            queue.write_buffer(&params_buffer, 0, bytemuck::bytes_of(&draw_params(7, 0.25)));
-            let draw_layout = custom
+            queue.write_buffer(
+                &custom_params_buffer,
+                0,
+                bytemuck::bytes_of(&draw_params(7, 0.25)),
+            );
+            let custom_draw_bind_group_layout = custom_vertex_prepass
                 .draw_bind_group_layout
                 .as_ref()
                 .expect("the custom path has a draw layout");
-            let draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let custom_draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("custom draw bind group"),
-                layout: draw_layout,
+                layout: custom_draw_bind_group_layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &params_buffer,
+                        buffer: &custom_params_buffer,
                         offset: 0,
                         size: std::num::NonZeroU64::new(
                             std::mem::size_of::<GBufferDrawParams>() as u64
@@ -1393,55 +1412,67 @@ mod tests {
                     }),
                 }],
             });
-            let attachments = gbuffer_test_attachments(
-                &normals_view,
-                &motion_view,
-                &instance_view,
+            let custom_attachments = gbuffer_test_attachments(
+                &custom_normals_view,
+                &custom_motion_view,
+                &custom_instance_view,
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
             );
-            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut custom_encoder = device.create_command_encoder(&Default::default());
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("custom prepass test"),
-                    color_attachments: &attachments,
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
+                let mut custom_pass =
+                    custom_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("custom prepass test"),
+                        color_attachments: &custom_attachments,
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &custom_depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
                         }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(custom.custom_vertex_pipeline.as_ref().expect("pipeline"));
-                pass.set_bind_group(1, &camera_bind_group, &[]);
-                pass.set_bind_group(2, &draw_bind_group, &[0]);
-                pass.draw(0..3, 0..1);
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                custom_pass.set_pipeline(
+                    custom_vertex_prepass
+                        .custom_vertex_pipeline
+                        .as_ref()
+                        .expect("pipeline"),
+                );
+                custom_pass.set_bind_group(1, &camera_bind_group, &[]);
+                custom_pass.set_bind_group(2, &custom_draw_bind_group, &[0]);
+                custom_pass.draw(0..3, 0..1);
             }
-            queue.submit(Some(encoder.finish()));
+            queue.submit(Some(custom_encoder.finish()));
 
-            let instance_bytes = read_texture(&device, &queue, &instance_texture, 4).await;
-            let pixel = (4 * 8 + 4) as usize;
-            let instance = u32::from_ne_bytes(
-                instance_bytes[pixel * 4..pixel * 4 + 4]
+            let custom_instance_bytes =
+                read_texture(&device, &queue, &custom_instance_texture, 4).await;
+            let pixel_index = (4 * 8 + 4) as usize;
+            let custom_instance_id = u32::from_ne_bytes(
+                custom_instance_bytes[pixel_index * 4..pixel_index * 4 + 4]
                     .try_into()
                     .expect("four bytes"),
             );
-            assert_eq!(instance, 7, "the custom path writes its instance id");
-            let normals_bytes = read_texture(&device, &queue, &normals_texture, 8).await;
-            let normal_pixel = &normals_bytes[pixel * 8..pixel * 8 + 8];
             assert_eq!(
-                &normal_pixel[0..4],
-                &normal_pixel[4..8],
+                custom_instance_id, 7,
+                "the custom path writes its instance id"
+            );
+            let custom_normals_bytes =
+                read_texture(&device, &queue, &custom_normals_texture, 8).await;
+            let normal_pixel_bytes = &custom_normals_bytes[pixel_index * 8..pixel_index * 8 + 8];
+            assert_eq!(
+                &normal_pixel_bytes[0..4],
+                &normal_pixel_bytes[4..8],
                 "shading and geometric normals are the same flat derivative normal"
             );
-            assert_ne!(&normal_pixel[0..2], &[0, 0]);
-            let motion_bytes = read_texture(&device, &queue, &motion_texture, 4).await;
+            assert_ne!(&normal_pixel_bytes[0..2], &[0, 0]);
+            let custom_motion_bytes =
+                read_texture(&device, &queue, &custom_motion_texture, 4).await;
             let motion_x_bits = u16::from_ne_bytes(
-                motion_bytes[pixel * 4..pixel * 4 + 2]
+                custom_motion_bytes[pixel_index * 4..pixel_index * 4 + 2]
                     .try_into()
                     .expect("two bytes"),
             );
@@ -1453,7 +1484,7 @@ mod tests {
 
             // Discard path: depth through the shader's own fragment, then
             // channels at equal depth.
-            let discard = build_shader_gbuffer_prepass(
+            let discard_prepass = build_shader_gbuffer_prepass(
                 &device,
                 GBufferPrepassPath::Discard,
                 &vertex_module,
@@ -1466,32 +1497,37 @@ mod tests {
                 &[],
             )
             .expect("the discard prepass pipelines build");
-            let normals_texture = make_texture("discard normals", GBUFFER_NORMALS_FORMAT);
-            let motion_texture = make_texture("discard motion", GBUFFER_MOTION_FORMAT);
-            let instance_texture = make_texture("discard instance", GBUFFER_INSTANCE_FORMAT);
-            let depth_texture = make_texture("discard depth", depth_format);
-            let normals_view = normals_texture.create_view(&Default::default());
-            let motion_view = motion_texture.create_view(&Default::default());
-            let instance_view = instance_texture.create_view(&Default::default());
-            let depth_view = depth_texture.create_view(&Default::default());
-            let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            let discard_normals_texture = make_texture("discard normals", GBUFFER_NORMALS_FORMAT);
+            let discard_motion_texture = make_texture("discard motion", GBUFFER_MOTION_FORMAT);
+            let discard_instance_texture =
+                make_texture("discard instance", GBUFFER_INSTANCE_FORMAT);
+            let discard_depth_texture = make_texture("discard depth", depth_format);
+            let discard_normals_view = discard_normals_texture.create_view(&Default::default());
+            let discard_motion_view = discard_motion_texture.create_view(&Default::default());
+            let discard_instance_view = discard_instance_texture.create_view(&Default::default());
+            let discard_depth_view = discard_depth_texture.create_view(&Default::default());
+            let discard_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("discard draw params"),
                 size: std::mem::size_of::<GBufferDrawParams>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            queue.write_buffer(&params_buffer, 0, bytemuck::bytes_of(&draw_params(9, 0.0)));
-            let draw_layout = discard
+            queue.write_buffer(
+                &discard_params_buffer,
+                0,
+                bytemuck::bytes_of(&draw_params(9, 0.0)),
+            );
+            let discard_draw_bind_group_layout = discard_prepass
                 .draw_bind_group_layout
                 .as_ref()
                 .expect("the discard path has a draw layout");
-            let draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let discard_draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("discard draw bind group"),
-                layout: draw_layout,
+                layout: discard_draw_bind_group_layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &params_buffer,
+                        buffer: &discard_params_buffer,
                         offset: 0,
                         size: std::num::NonZeroU64::new(
                             std::mem::size_of::<GBufferDrawParams>() as u64
@@ -1499,19 +1535,19 @@ mod tests {
                     }),
                 }],
             });
-            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut discard_encoder = device.create_command_encoder(&Default::default());
             {
-                let attachments = gbuffer_test_attachments(
-                    &normals_view,
-                    &motion_view,
-                    &instance_view,
+                let discard_clear_attachments = gbuffer_test_attachments(
+                    &discard_normals_view,
+                    &discard_motion_view,
+                    &discard_instance_view,
                     wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                 );
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let _clear_pass = discard_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("discard prepass clear"),
-                    color_attachments: &attachments,
+                    color_attachments: &discard_clear_attachments,
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
+                        view: &discard_depth_view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
@@ -1524,8 +1560,8 @@ mod tests {
                 });
             }
             {
-                let attachments = [Some(wgpu::RenderPassColorAttachment {
-                    view: &normals_view,
+                let discard_depth_attachments = [Some(wgpu::RenderPassColorAttachment {
+                    view: &discard_normals_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1533,86 +1569,99 @@ mod tests {
                         store: wgpu::StoreOp::Store,
                     },
                 })];
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("discard prepass depth"),
-                    color_attachments: &attachments,
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
+                let mut discard_depth_pass =
+                    discard_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("discard prepass depth"),
+                        color_attachments: &discard_depth_attachments,
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &discard_depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
                         }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(
-                    discard
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                discard_depth_pass.set_pipeline(
+                    discard_prepass
                         .discard_depth_pipeline
                         .as_ref()
                         .expect("discard depth pipeline"),
                 );
-                pass.set_bind_group(1, &camera_bind_group, &[]);
-                pass.draw(0..3, 0..1);
+                discard_depth_pass.set_bind_group(1, &camera_bind_group, &[]);
+                discard_depth_pass.draw(0..3, 0..1);
             }
             {
-                let attachments = gbuffer_test_attachments(
-                    &normals_view,
-                    &motion_view,
-                    &instance_view,
+                let discard_channel_attachments = gbuffer_test_attachments(
+                    &discard_normals_view,
+                    &discard_motion_view,
+                    &discard_instance_view,
                     wgpu::LoadOp::Load,
                 );
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("discard prepass channels"),
-                    color_attachments: &attachments,
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
+                let mut discard_channel_pass =
+                    discard_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("discard prepass channels"),
+                        color_attachments: &discard_channel_attachments,
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &discard_depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
                         }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(
-                    discard
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                discard_channel_pass.set_pipeline(
+                    discard_prepass
                         .discard_channel_pipeline
                         .as_ref()
                         .expect("discard channel pipeline"),
                 );
-                pass.set_bind_group(1, &camera_bind_group, &[]);
-                pass.set_bind_group(2, &draw_bind_group, &[0]);
-                pass.draw(0..3, 0..1);
+                discard_channel_pass.set_bind_group(1, &camera_bind_group, &[]);
+                discard_channel_pass.set_bind_group(2, &discard_draw_bind_group, &[0]);
+                discard_channel_pass.draw(0..3, 0..1);
             }
-            queue.submit(Some(encoder.finish()));
+            queue.submit(Some(discard_encoder.finish()));
 
-            let instance_bytes = read_texture(&device, &queue, &instance_texture, 4).await;
-            let discarded = (4 * 8 + 2) as usize;
-            let kept = (4 * 8 + 6) as usize;
-            let discarded_instance = u32::from_ne_bytes(
-                instance_bytes[discarded * 4..discarded * 4 + 4]
+            let discard_instance_bytes =
+                read_texture(&device, &queue, &discard_instance_texture, 4).await;
+            let discarded_pixel_index = (4 * 8 + 2) as usize;
+            let kept_pixel_index = (4 * 8 + 6) as usize;
+            let discarded_pixel_instance_id = u32::from_ne_bytes(
+                discard_instance_bytes[discarded_pixel_index * 4..discarded_pixel_index * 4 + 4]
                     .try_into()
                     .expect("four bytes"),
             );
-            let kept_instance = u32::from_ne_bytes(
-                instance_bytes[kept * 4..kept * 4 + 4]
+            let kept_pixel_instance_id = u32::from_ne_bytes(
+                discard_instance_bytes[kept_pixel_index * 4..kept_pixel_index * 4 + 4]
                     .try_into()
                     .expect("four bytes"),
             );
-            assert_eq!(discarded_instance, 0, "a discarded pixel keeps no channels");
-            assert_eq!(kept_instance, 9, "a kept pixel writes its channels");
-            let normals_bytes = read_texture(&device, &queue, &normals_texture, 8).await;
             assert_eq!(
-                &normals_bytes[discarded * 8..discarded * 8 + 8],
+                discarded_pixel_instance_id, 0,
+                "a discarded pixel keeps no channels"
+            );
+            assert_eq!(
+                kept_pixel_instance_id, 9,
+                "a kept pixel writes its channels"
+            );
+            let discard_normals_bytes =
+                read_texture(&device, &queue, &discard_normals_texture, 8).await;
+            assert_eq!(
+                &discard_normals_bytes[discarded_pixel_index * 8..discarded_pixel_index * 8 + 8],
                 &[0u8; 8],
                 "a discarded pixel leaves its normal channel clear"
             );
-            assert_ne!(&normals_bytes[kept * 8..kept * 8 + 2], &[0u8; 2]);
+            assert_ne!(
+                &discard_normals_bytes[kept_pixel_index * 8..kept_pixel_index * 8 + 2],
+                &[0u8; 2]
+            );
         });
     }
 }

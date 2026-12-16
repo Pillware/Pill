@@ -106,7 +106,9 @@ impl RawDevice {
     }
 
     /// The acceleration-structure functions.
-    pub(crate) fn structures(&self) -> &ash::khr::acceleration_structure::Device {
+    pub(crate) fn acceleration_structure_functions(
+        &self,
+    ) -> &ash::khr::acceleration_structure::Device {
         &self.acceleration_structure_functions
     }
 
@@ -130,7 +132,7 @@ impl RawDevice {
     ///
     /// `buffer` must be a live buffer of this device, created with
     /// `SHADER_DEVICE_ADDRESS`.
-    pub(crate) unsafe fn buffer_address(&self, buffer: vk::Buffer) -> vk::DeviceAddress {
+    pub(crate) unsafe fn buffer_device_address(&self, buffer: vk::Buffer) -> vk::DeviceAddress {
         let buffer_address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
         // SAFETY: forwarded from this function's contract.
         unsafe { self.device.get_buffer_device_address(&buffer_address_info) }

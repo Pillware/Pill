@@ -152,8 +152,8 @@ impl Surface {
                 gpu_backend,
                 adapter.features(),
             )]);
-        let mut wanted_features =
-            wgpu::Features::DEPTH_CLIP_CONTROL | provider_host.requirements().features;
+        let mut wanted_features = wgpu::Features::DEPTH_CLIP_CONTROL
+            | provider_host.device_requirements().device_features;
         // Added only when GPU profiling was asked for: the query features
         // change nothing until a query is recorded, and the renderer asks the
         // device only for what it uses. Occlusion queries need no feature,
@@ -187,7 +187,7 @@ impl Surface {
         }
         // One generic line per provider, beside the line above: the report a run
         // reads when it expected a provider and did not get it.
-        provider_host.log();
+        provider_host.log_provider_decisions();
         let mut required_limits = wgpu::Limits::default().using_resolution(adapter.limits());
         // The temporal accumulation dispatch binds eleven storage buffers in
         // its indirect stage; the default limit of eight would refuse it.
@@ -206,7 +206,10 @@ impl Surface {
                 // its own code is behind the `ray_tracing` feature, so the
                 // token is only taken when a provider asked for an experimental
                 // feature and can run.
-                experimental_features: if provider_host.requirements().has_experimental_feature {
+                experimental_features: if provider_host
+                    .device_requirements()
+                    .has_experimental_feature
+                {
                     // SAFETY: the opt-in token for wgpu's experimental features.
                     // The ray tracing path asked for it: the build carries the
                     // feature and the adapter reports the extensions.

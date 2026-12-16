@@ -47,7 +47,7 @@ use crate::gpu::layout_entries::{float_texture_entry, sampler_entry, uniform_buf
 use crate::gpu::sampler::clamp_sampler;
 use crate::gpu::stream_buffer::StreamBuffer;
 use crate::gpu::texture::{create_texture_with_view, upload_rgba8_texture};
-use crate::gpu::uniform_buffer::uniform_buffer;
+use crate::gpu::uniform_buffer::create_uniform_buffer;
 use crate::resources::Vertex;
 use crate::wgsl::camera_shader_source;
 use crate::Instance;
@@ -231,7 +231,7 @@ impl EditorDrawer {
                     uniform_buffer_entry(1, wgpu::ShaderStages::FRAGMENT),
                 ],
             });
-        let outline_parameters_buffer = uniform_buffer(
+        let outline_parameters_buffer = create_uniform_buffer(
             device,
             "overlay_outline",
             std::mem::size_of::<OutlineParameters>() as u64,
@@ -244,7 +244,7 @@ impl EditorDrawer {
                 label: Some("overlay_grid"),
                 entries: &[uniform_buffer_entry(0, wgpu::ShaderStages::FRAGMENT)],
             });
-        let grid_parameters_buffer = uniform_buffer(
+        let grid_parameters_buffer = create_uniform_buffer(
             device,
             "overlay_grid",
             std::mem::size_of::<GridParameters>() as u64,
@@ -577,7 +577,11 @@ impl EditorDrawer {
             icon_dimmed_vertex_count / 6,
             overlay_frame.surface as i32,
         );
-        if icon_quad_counts.0 > 0 && self.last_logged_icon_counts.changed(icon_quad_counts) {
+        if icon_quad_counts.0 > 0
+            && self
+                .last_logged_icon_counts
+                .record_if_changed(icon_quad_counts)
+        {
             let has_icon_sheet = self.icon_sheet.is_some();
             pill_core::info!(
                 target: telemetry_target::RENDERING,

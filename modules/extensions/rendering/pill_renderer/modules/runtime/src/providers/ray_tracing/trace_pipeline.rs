@@ -8,7 +8,7 @@
 //! - Hand out one descriptor set per (frame slot, surface), adding a pool when
 //!   the last one is full ([`TracePipeline::descriptor_set_for`]).
 //! - Record a dispatch: bind the pipeline and the set, push the dispatch's
-//!   constants and trace the rays ([`TracePipeline::record`]).
+//!   constants and trace the rays ([`TracePipeline::record_dispatch`]).
 //! - Destroy every raw object it owns, before the device it was made on
 //!   ([`TracePipeline::destroy`]).
 //!
@@ -71,9 +71,9 @@ const SETS_PER_POOL: u32 = 32;
 #[derive(Clone, Copy)]
 pub(crate) struct TraceStage {
     /// The cooked SPIR-V module, as the build wrote it.
-    pub(crate) bytes: &'static [u8],
+    pub(crate) spirv_bytes: &'static [u8],
     /// The stage the module's entry point runs at.
-    pub(crate) stage: vk::ShaderStageFlags,
+    pub(crate) stage_flags: vk::ShaderStageFlags,
     /// What the stage is called in an error message.
     pub(crate) label: &'static str,
 }
@@ -121,7 +121,7 @@ pub(super) struct PoolCapacity {
     /// How many sets one pool holds.
     sets_per_pool: u32,
     /// How many sets the last pool has handed out.
-    handed_out: u32,
+    handed_out_set_count: u32,
 }
 
 impl PoolCapacity {
@@ -129,22 +129,22 @@ impl PoolCapacity {
     pub(super) fn new(sets_per_pool: u32) -> Self {
         Self {
             sets_per_pool: sets_per_pool.max(1),
-            handed_out: 0,
+            handed_out_set_count: 0,
         }
     }
 
     /// Takes one set for the coming allocation, and returns whether a new pool
     /// has to be created first.
     pub(super) fn take(&mut self) -> bool {
-        if self.handed_out == 0 {
-            self.handed_out = 1;
+        if self.handed_out_set_count == 0 {
+            self.handed_out_set_count = 1;
             return true;
         }
-        if self.handed_out < self.sets_per_pool {
-            self.handed_out += 1;
+        if self.handed_out_set_count < self.sets_per_pool {
+            self.handed_out_set_count += 1;
             return false;
         }
-        self.handed_out = 1;
+        self.handed_out_set_count = 1;
         true
     }
 }
@@ -224,14 +224,14 @@ impl TracePipeline {
         let mut shader_modules = Vec::with_capacity(stages.len());
         let mut pipeline_stages = Vec::with_capacity(stages.len());
         for stage in stages {
-            let module = ShaderStage::new(raw, stage.bytes, stage.label)?;
+            let shader_stage = ShaderStage::new(raw, stage.spirv_bytes, stage.label)?;
             pipeline_stages.push(
                 vk::PipelineShaderStageCreateInfo::default()
-                    .stage(stage.stage)
-                    .module(module.module)
+                    .stage(stage.stage_flags)
+                    .module(shader_stage.shader_module)
                     .name(STAGE_ENTRY_POINT_NAME),
             );
-            shader_modules.push(module.module);
+            shader_modules.push(shader_stage.shader_module);
         }
 
         // Step 3: The layout of the set the dispatch binds, and the layout the
@@ -271,7 +271,7 @@ impl TracePipeline {
 
         // Step 4: The pipeline's shader groups, as the pass asked for them.
         let unused_shader_index = vk::SHADER_UNUSED_KHR;
-        let groups: Vec<vk::RayTracingShaderGroupCreateInfoKHR<'_>> = hit_groups
+        let shader_groups: Vec<vk::RayTracingShaderGroupCreateInfoKHR<'_>> = hit_groups
             .iter()
             .map(|hit_group| match *hit_group {
                 TraceHitGroup::General { shader_index } => {
@@ -294,7 +294,7 @@ impl TracePipeline {
             .collect();
         let pipeline_create_info = [vk::RayTracingPipelineCreateInfoKHR::default()
             .stages(&pipeline_stages)
-            .groups(&groups)
+            .groups(&shader_groups)
             .max_pipeline_ray_recursion_depth(MAXIMUM_RECURSION_DEPTH)
             .layout(pipeline_layout)];
         // SAFETY: every stage, group and layout was just created on this
@@ -319,7 +319,7 @@ impl TracePipeline {
         let shader_group_count = hit_groups.len() as u32;
         // SAFETY: the pipeline was just created with `shader_group_count`
         // groups, and the buffer is sized for all of their handles.
-        let handles = unsafe {
+        let shader_group_handles = unsafe {
             raw.ray_tracing_pipeline_functions()
                 .get_ray_tracing_shader_group_handles(
                     pipeline,
@@ -346,14 +346,15 @@ impl TracePipeline {
             "traced shader binding table",
             MemoryUse::Upload,
         )?;
-        let mut table = vec![0u8; table_size as usize];
+        let mut table_bytes = vec![0u8; table_size as usize];
         for (group, offset) in group_offsets.iter().enumerate() {
             let record_start = *offset as usize;
-            let group_handle =
-                &handles[group * handle_size as usize..(group + 1) * handle_size as usize];
-            table[record_start..record_start + group_handle.len()].copy_from_slice(group_handle);
+            let group_handle = &shader_group_handles
+                [group * handle_size as usize..(group + 1) * handle_size as usize];
+            table_bytes[record_start..record_start + group_handle.len()]
+                .copy_from_slice(group_handle);
         }
-        binding_table.write(raw, &table)?;
+        binding_table.write(raw, &table_bytes)?;
         // SAFETY: the table was just written and stays alive with the pipeline.
         let table_address = unsafe { binding_table.address(raw) };
         let binding_table_region = |offset: vk::DeviceSize| vk::StridedDeviceAddressRegionKHR {
@@ -406,14 +407,14 @@ impl TracePipeline {
         if self.pool_capacity.take() {
             self.add_descriptor_pool(raw)?;
         }
-        let mut descriptor_set = self.allocate_descriptor_set(raw);
-        if descriptor_set.is_err() {
+        let mut descriptor_set_allocation = self.allocate_descriptor_set(raw);
+        if descriptor_set_allocation.is_err() {
             // A pool that refused the set is full, whatever its bookkeeping
             // said: a fresh pool takes it.
             self.add_descriptor_pool(raw)?;
-            descriptor_set = self.allocate_descriptor_set(raw);
+            descriptor_set_allocation = self.allocate_descriptor_set(raw);
         }
-        let (descriptor_set, descriptor_pool) = descriptor_set?;
+        let (descriptor_set, descriptor_pool) = descriptor_set_allocation?;
         self.descriptor_sets
             .insert(descriptor_set_key, (descriptor_set, descriptor_pool));
         Ok(descriptor_set)
@@ -427,11 +428,12 @@ impl TracePipeline {
     ///
     /// No submitted command still reads a set of `surface`.
     pub(crate) unsafe fn release_surface(&mut self, raw: &RawDevice, surface: u32) {
-        let mut freed: HashMap<vk::DescriptorPool, Vec<vk::DescriptorSet>> = HashMap::new();
+        let mut sets_to_free_by_pool: HashMap<vk::DescriptorPool, Vec<vk::DescriptorSet>> =
+            HashMap::new();
         self.descriptor_sets
             .retain(|&(_, set_surface), &mut (set, pool)| {
                 if set_surface == surface {
-                    freed.entry(pool).or_default().push(set);
+                    sets_to_free_by_pool.entry(pool).or_default().push(set);
                     false
                 } else {
                     true
@@ -440,7 +442,7 @@ impl TracePipeline {
         // SAFETY: forwarded from this function's contract; every set was
         // allocated from the pool it is freed back to.
         unsafe {
-            for (pool, sets) in freed {
+            for (pool, sets) in sets_to_free_by_pool {
                 let _ = raw.device().free_descriptor_sets(pool, &sets);
             }
         }
@@ -516,7 +518,7 @@ impl TracePipeline {
     /// `push_constants` must be the pass's push block, and `descriptor_set`
     /// a set this pipeline handed out, already written with live objects of
     /// this device that outlive the command buffer.
-    pub(crate) unsafe fn record(
+    pub(crate) unsafe fn record_dispatch(
         &self,
         raw: &RawDevice,
         command_buffer: vk::CommandBuffer,
@@ -580,8 +582,8 @@ impl TracePipeline {
             }
             raw.device()
                 .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
-            for module in self.shader_modules.drain(..) {
-                raw.device().destroy_shader_module(module, None);
+            for shader_module in self.shader_modules.drain(..) {
+                raw.device().destroy_shader_module(shader_module, None);
             }
             self.binding_table.destroy(raw);
         }
@@ -604,7 +606,7 @@ pub(crate) struct TraceFrameBlock {
     /// The frame's lights, in the byte layout the shaders read.
     pub(crate) light_block: LightBlock,
     /// The ray tracing settings the shaders read this frame.
-    pub(crate) settings: TracedSettings,
+    pub(crate) traced_settings: TracedSettings,
     /// Which directional lights cast traced shadows, one bit per light.
     pub(crate) casting_mask: u32,
     /// How many directional lights cast traced shadows.
@@ -633,15 +635,15 @@ pub(crate) struct CastingLights {
 /// plus the ambient term's luminance, floored so a dark frame still clamps at a
 /// sensible scale.
 pub(crate) fn reference_radiance(light_block: &LightBlock) -> f32 {
-    let mut brightest = 0.0_f32;
+    let mut brightest_radiance = 0.0_f32;
     for light in &light_block.directional[..light_block.directional_count()] {
         let colour_max = light.colour[0].max(light.colour[1]).max(light.colour[2]);
-        brightest = brightest.max(light.intensity.max(0.0) * colour_max.max(0.0));
+        brightest_radiance = brightest_radiance.max(light.intensity.max(0.0) * colour_max.max(0.0));
     }
     let ambient_luminance = 0.2126 * light_block.ambient[0]
         + 0.7152 * light_block.ambient[1]
         + 0.0722 * light_block.ambient[2];
-    (brightest + ambient_luminance.max(0.0)).max(1.0)
+    (brightest_radiance + ambient_luminance.max(0.0)).max(1.0)
 }
 
 /// Which casting lights this frame traces, rotating through the casting mask
@@ -651,19 +653,20 @@ pub(crate) fn reference_radiance(light_block: &LightBlock) -> f32 {
 /// count traces every casting light. The rotation starts at the first casting
 /// light set above `frame_index` in the mask's light order.
 pub(crate) fn lights_traced_this_frame(casting_mask: u32, budget: u32, frame_index: u32) -> u32 {
-    let casting: Vec<u32> = (0..4u32)
+    let casting_light_indices: Vec<u32> = (0..4u32)
         .filter(|light_index| (casting_mask & (1 << light_index)) != 0)
         .collect();
-    if casting.is_empty() || budget == 0 {
+    if casting_light_indices.is_empty() || budget == 0 {
         return 0;
     }
-    if budget as usize >= casting.len() {
+    if budget as usize >= casting_light_indices.len() {
         return casting_mask;
     }
-    let start = (frame_index as usize) % casting.len();
+    let rotation_start_index = (frame_index as usize) % casting_light_indices.len();
     let mut traced_mask = 0;
     for step in 0..budget as usize {
-        let light_index = casting[(start + step) % casting.len()];
+        let light_index =
+            casting_light_indices[(rotation_start_index + step) % casting_light_indices.len()];
         traced_mask |= 1 << light_index;
     }
     traced_mask
@@ -704,20 +707,20 @@ pub(crate) fn casting_lights(light_block: &LightBlock) -> CastingLights {
 impl TraceFrameBlock {
     /// Builds the block for one frame's lights and settings.
     pub(crate) fn new(light_block: LightBlock, settings: &RayTracingSettings) -> Self {
-        let casting = casting_lights(&light_block);
-        let reference = reference_radiance(&light_block);
+        let frame_casting_lights = casting_lights(&light_block);
+        let frame_reference_radiance = reference_radiance(&light_block);
         Self {
             light_block,
-            settings: TracedSettings::from(settings),
-            casting_mask: casting.mask,
-            casting_count: casting.count,
+            traced_settings: TracedSettings::from(settings),
+            casting_mask: frame_casting_lights.mask,
+            casting_count: frame_casting_lights.count,
             frame_sequence: 0,
             traced_mask: lights_traced_this_frame(
-                casting.mask,
+                frame_casting_lights.mask,
                 settings.shadow_lights_per_frame,
                 0,
             ),
-            reference_radiance: reference,
+            reference_radiance: frame_reference_radiance,
             reserved_reference: [0; 3],
         }
     }
@@ -728,7 +731,7 @@ impl TraceFrameBlock {
         self.frame_sequence = sequence;
         self.traced_mask = lights_traced_this_frame(
             self.casting_mask,
-            self.settings.shadow_lights_per_frame,
+            self.traced_settings.shadow_lights_per_frame,
             sequence,
         );
         self
@@ -737,14 +740,14 @@ impl TraceFrameBlock {
     /// Writes the block's bytes in the order the shaders read them.
     pub(crate) fn write_bytes(&self, bytes: &mut Vec<u8>) {
         self.light_block.write_bytes(bytes);
-        bytes.extend_from_slice(bytemuck::bytes_of(&self.settings));
+        bytes.extend_from_slice(bytemuck::bytes_of(&self.traced_settings));
         bytes.extend_from_slice(&self.casting_mask.to_le_bytes());
         bytes.extend_from_slice(&self.casting_count.to_le_bytes());
         bytes.extend_from_slice(&self.frame_sequence.to_le_bytes());
         bytes.extend_from_slice(&self.traced_mask.to_le_bytes());
         bytes.extend_from_slice(&self.reference_radiance.to_le_bytes());
-        for value in self.reserved_reference {
-            bytes.extend_from_slice(&value.to_le_bytes());
+        for reserved_word in self.reserved_reference {
+            bytes.extend_from_slice(&reserved_word.to_le_bytes());
         }
     }
 }
@@ -765,7 +768,7 @@ pub(crate) struct TraceViewBlock {
     /// Last frame's camera position in world space.
     pub(crate) previous_camera_position: [f32; 4],
     /// The surface's width and height in pixels.
-    pub(crate) size: [u32; 2],
+    pub(crate) surface_size: [u32; 2],
     /// Padding so the block is a multiple of 16 bytes in the shader.
     pub(crate) reserved: [u32; 2],
 }
@@ -789,7 +792,7 @@ impl Default for TraceViewBlock {
                 [0.0, 0.0, 0.0, 1.0],
             ],
             previous_camera_position: [0.0; 4],
-            size: [0, 0],
+            surface_size: [0, 0],
             reserved: [0; 2],
         }
     }
@@ -845,7 +848,7 @@ impl From<&RayTracingSettings> for TracedSettings {
 /// One cooked stage: its module.
 struct ShaderStage {
     /// The module the device compiled.
-    module: vk::ShaderModule,
+    shader_module: vk::ShaderModule,
 }
 
 impl ShaderStage {
@@ -857,18 +860,18 @@ impl ShaderStage {
     ///
     /// Returns a message when the bytes are not a SPIR-V module, or when the
     /// device cannot create the shader module.
-    fn new(raw: &RawDevice, bytes: &[u8], label: &str) -> Result<Self, String> {
-        let mut reader = std::io::Cursor::new(bytes);
+    fn new(raw: &RawDevice, spirv_bytes: &[u8], label: &str) -> Result<Self, String> {
+        let mut reader = std::io::Cursor::new(spirv_bytes);
         let words = ash::util::read_spv(&mut reader)
             .map_err(|error| format!("{label} stage is not SPIR-V: {error}"))?;
         // SAFETY: the words are a whole SPIR-V module, read from the cook's own
         // output.
-        let module = unsafe {
+        let shader_module = unsafe {
             raw.device()
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
         }
         .map_err(|error| format!("{label} shader module: {error}"))?;
-        Ok(Self { module })
+        Ok(Self { shader_module })
     }
 }
 
@@ -958,8 +961,8 @@ mod tests {
             mem::offset_of!(TraceViewBlock, previous_camera_position),
             128
         );
-        assert_eq!(mem::offset_of!(TraceViewBlock, size), 144);
-        assert_eq!(TraceViewBlock::default().size, [0, 0]);
+        assert_eq!(mem::offset_of!(TraceViewBlock, surface_size), 144);
+        assert_eq!(TraceViewBlock::default().surface_size, [0, 0]);
     }
 
     /// Casting lights take turns when the frame budget is smaller than their
@@ -1005,7 +1008,7 @@ mod tests {
     fn the_frame_block_carries_the_light_block_at_its_start() {
         assert_eq!(mem::offset_of!(TraceFrameBlock, light_block), 0);
         assert_eq!(mem::size_of::<LightBlock>(), 160);
-        assert_eq!(mem::offset_of!(TraceFrameBlock, settings), 160);
+        assert_eq!(mem::offset_of!(TraceFrameBlock, traced_settings), 160);
         assert_eq!(mem::size_of::<TracedSettings>(), 48);
         assert_eq!(mem::offset_of!(TraceFrameBlock, casting_mask), 208);
         assert_eq!(mem::offset_of!(TraceFrameBlock, casting_count), 212);
@@ -1021,12 +1024,12 @@ mod tests {
             casts_shadows: 1.0,
         });
         let frame_block = TraceFrameBlock::new(light_block, &RayTracingSettings::default());
-        let mut bytes = Vec::new();
-        frame_block.write_bytes(&mut bytes);
+        let mut frame_block_bytes = Vec::new();
+        frame_block.write_bytes(&mut frame_block_bytes);
         let mut light_bytes = Vec::new();
         light_block.write_bytes(&mut light_bytes);
-        assert_eq!(&bytes[..160], light_bytes.as_slice());
-        assert_eq!(bytes.len(), 240);
+        assert_eq!(&frame_block_bytes[..160], light_bytes.as_slice());
+        assert_eq!(frame_block_bytes.len(), 240);
     }
 
     /// A block with no directional light has no casting light; a light with the

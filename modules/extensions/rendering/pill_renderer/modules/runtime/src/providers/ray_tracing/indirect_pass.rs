@@ -29,7 +29,7 @@ use pill_rendering_shaders::layouts::SkyBlock;
 use crate::providers::ray_tracing::{
     device::RawDevice,
     memory::{MemoryUse, RawBuffer},
-    reflection_pass::ReflectionSky,
+    reflection_pass::TracedSky,
     trace_pipeline::{TraceBinding, TraceFrameBlock, TraceHitGroup, TracePipeline, TraceStage},
 };
 
@@ -48,20 +48,20 @@ const CLOSEST_HIT_STAGE: &[u8] =
     include_bytes!("../../../res/shaders/raytracing/scene_closesthit.spv");
 
 /// The three stages, in the order the hit groups name them.
-const STAGES: [TraceStage; 3] = [
+const SHADER_STAGES: [TraceStage; 3] = [
     TraceStage {
-        bytes: RAYGEN_STAGE,
-        stage: vk::ShaderStageFlags::RAYGEN_KHR,
+        spirv_bytes: RAYGEN_STAGE,
+        stage_flags: vk::ShaderStageFlags::RAYGEN_KHR,
         label: "indirect ray generation",
     },
     TraceStage {
-        bytes: MISS_STAGE,
-        stage: vk::ShaderStageFlags::MISS_KHR,
+        spirv_bytes: MISS_STAGE,
+        stage_flags: vk::ShaderStageFlags::MISS_KHR,
         label: "indirect miss",
     },
     TraceStage {
-        bytes: CLOSEST_HIT_STAGE,
-        stage: vk::ShaderStageFlags::CLOSEST_HIT_KHR,
+        spirv_bytes: CLOSEST_HIT_STAGE,
+        stage_flags: vk::ShaderStageFlags::CLOSEST_HIT_KHR,
         label: "indirect closest hit",
     },
 ];
@@ -76,7 +76,7 @@ const HIT_GROUPS: [TraceHitGroup; 3] = [
 
 /// The set's bindings: the structure, the diffuse buffer, the three tables, the
 /// sky, the frame block and the occlusion buffer.
-fn bindings() -> [TraceBinding; 12] {
+fn descriptor_bindings() -> [TraceBinding; 12] {
     [
         TraceBinding {
             binding: 0,
@@ -165,18 +165,18 @@ pub(crate) struct IndirectPushConstants {
 /// What one surface's dispatch traces against and where its two outputs go.
 pub(crate) struct IndirectDispatch {
     /// The diffuse buffer the ray generation stage writes, as a Vulkan handle.
-    pub(crate) diffuse: vk::Buffer,
+    pub(crate) diffuse_buffer: vk::Buffer,
     /// The occlusion buffer the ray generation stage writes, as a Vulkan
     /// handle.
-    pub(crate) occlusion: vk::Buffer,
+    pub(crate) occlusion_buffer: vk::Buffer,
     /// The frame's instance table, as a Vulkan handle.
     pub(crate) instances: vk::Buffer,
     /// The pool the instances' vertices and normals live in.
-    pub(crate) pool: vk::Buffer,
+    pub(crate) instance_pool: vk::Buffer,
     /// The pool's indices.
-    pub(crate) pool_indices: vk::Buffer,
+    pub(crate) instance_pool_indices: vk::Buffer,
     /// The top-level structure the frame built.
-    pub(crate) top_level: vk::AccelerationStructureKHR,
+    pub(crate) top_level_structure: vk::AccelerationStructureKHR,
     /// The frame slot's frame block, as a Vulkan handle.
     pub(crate) frame_block: vk::Buffer,
     /// The view block for this frame slot and surface.
@@ -186,16 +186,16 @@ pub(crate) struct IndirectDispatch {
     /// The primary G-buffer surface record.
     pub(crate) gbuffer_surface: vk::Buffer,
     /// The surface buffers' width and height in pixels.
-    pub(crate) size: (u32, u32),
+    pub(crate) surface_size: (u32, u32),
     /// The surface camera's world-to-clip matrix, inverted.
     pub(crate) inverse_view_projection: [[f32; 4]; 4],
     /// The surface the dispatch fills, so two surfaces keep their own sets.
-    pub(crate) surface: u32,
+    pub(crate) surface_index: u32,
     /// Which slot of the frame ring the structure came from.
-    pub(crate) slot: usize,
+    pub(crate) frame_slot_index: usize,
     /// The panorama the rays that leave the scene return, as a Vulkan handle,
     /// and how the sky pass draws it.
-    pub(crate) sky: ReflectionSky,
+    pub(crate) sky: TracedSky,
 }
 
 // =============================================================================
@@ -226,9 +226,9 @@ impl IndirectPass {
         let pipeline = TracePipeline::new(
             raw,
             "indirect",
-            &STAGES,
+            &SHADER_STAGES,
             &HIT_GROUPS,
-            &bindings(),
+            &descriptor_bindings(),
             mem::size_of::<IndirectPushConstants>() as u32,
         )?;
         let sky_parameters = RawBuffer::new(
@@ -261,29 +261,31 @@ impl IndirectPass {
     ///
     /// Returns a message when the descriptor set for this dispatch cannot be
     /// allocated.
-    pub(crate) fn record(
+    pub(crate) fn record_dispatch(
         &mut self,
         raw: &RawDevice,
         command_buffer: vk::CommandBuffer,
         dispatch: IndirectDispatch,
     ) -> Result<(), String> {
-        let sky_block = dispatch.sky.appearance.sky_block();
+        let sky_block = dispatch.sky.sky_appearance.sky_block();
         self.sky_parameters
             .write(raw, bytemuck::bytes_of(&sky_block))?;
-        let descriptor_set =
-            self.pipeline
-                .descriptor_set_for(raw, dispatch.slot, dispatch.surface)?;
+        let descriptor_set = self.pipeline.descriptor_set_for(
+            raw,
+            dispatch.frame_slot_index,
+            dispatch.surface_index,
+        )?;
         self.write_bindings(raw, descriptor_set, &dispatch);
         let push_constants = IndirectPushConstants {
             inverse_view_projection: dispatch.inverse_view_projection,
-            width: dispatch.size.0.max(1),
-            height: dispatch.size.1.max(1),
+            width: dispatch.surface_size.0.max(1),
+            height: dispatch.surface_size.1.max(1),
         };
         // SAFETY: every handle bound here was created on this device and stays
         // alive for the submission this command buffer becomes, and the set is
         // this pipeline's own.
         unsafe {
-            self.pipeline.record(
+            self.pipeline.record_dispatch(
                 raw,
                 command_buffer,
                 descriptor_set,
@@ -304,67 +306,71 @@ impl IndirectPass {
         dispatch: &IndirectDispatch,
     ) {
         let mut acceleration_structure = vk::WriteDescriptorSetAccelerationStructureKHR::default()
-            .acceleration_structures(std::slice::from_ref(&dispatch.top_level));
-        let structure_write = vk::WriteDescriptorSet::default()
+            .acceleration_structures(std::slice::from_ref(&dispatch.top_level_structure));
+        let acceleration_structure_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(0)
             .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
             .descriptor_count(1)
             .push_next(&mut acceleration_structure);
-        let buffer_info = |buffer: vk::Buffer| {
+        let descriptor_buffer_info = |buffer: vk::Buffer| {
             [vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .offset(0)
                 .range(vk::WHOLE_SIZE)]
         };
-        let diffuse_info = buffer_info(dispatch.diffuse);
-        let occlusion_info = buffer_info(dispatch.occlusion);
-        let instance_info = buffer_info(dispatch.instances);
-        let pool_info = buffer_info(dispatch.pool);
-        let index_info = buffer_info(dispatch.pool_indices);
-        let sky_texel_buffer = dispatch.sky.texels.unwrap_or(self.sky_stand_in.handle());
-        let sky_texel_buffer_info = buffer_info(sky_texel_buffer);
-        let sky_parameters_info = [vk::DescriptorBufferInfo::default()
-            .buffer(self.sky_parameters.handle())
+        let diffuse_buffer_info = descriptor_buffer_info(dispatch.diffuse_buffer);
+        let occlusion_buffer_info = descriptor_buffer_info(dispatch.occlusion_buffer);
+        let instance_buffer_info = descriptor_buffer_info(dispatch.instances);
+        let instance_pool_buffer_info = descriptor_buffer_info(dispatch.instance_pool);
+        let instance_pool_indices_buffer_info =
+            descriptor_buffer_info(dispatch.instance_pool_indices);
+        let sky_texel_buffer = dispatch
+            .sky
+            .panorama_texels
+            .unwrap_or(self.sky_stand_in.buffer_handle());
+        let sky_texel_buffer_info = descriptor_buffer_info(sky_texel_buffer);
+        let sky_parameters_buffer_info = [vk::DescriptorBufferInfo::default()
+            .buffer(self.sky_parameters.buffer_handle())
             .offset(0)
             .range(mem::size_of::<SkyBlock>() as vk::DeviceSize)];
-        let frame_block_info = [vk::DescriptorBufferInfo::default()
+        let frame_block_buffer_info = [vk::DescriptorBufferInfo::default()
             .buffer(dispatch.frame_block)
             .offset(0)
             .range(mem::size_of::<TraceFrameBlock>() as vk::DeviceSize)];
-        let view_block_info = [vk::DescriptorBufferInfo::default()
+        let view_block_buffer_info = [vk::DescriptorBufferInfo::default()
             .buffer(dispatch.view_block)
             .offset(0)
             .range(
                 mem::size_of::<crate::providers::ray_tracing::trace_pipeline::TraceViewBlock>()
                     as vk::DeviceSize,
             )];
-        let geometry_info = buffer_info(dispatch.gbuffer_geometry);
-        let surface_info = buffer_info(dispatch.gbuffer_surface);
+        let geometry_buffer_info = descriptor_buffer_info(dispatch.gbuffer_geometry);
+        let surface_buffer_info = descriptor_buffer_info(dispatch.gbuffer_surface);
         let diffuse_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(1)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
-            .buffer_info(&diffuse_info);
+            .buffer_info(&diffuse_buffer_info);
         let instance_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(2)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
-            .buffer_info(&instance_info);
-        let pool_write = vk::WriteDescriptorSet::default()
+            .buffer_info(&instance_buffer_info);
+        let instance_pool_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(3)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
-            .buffer_info(&pool_info);
-        let index_write = vk::WriteDescriptorSet::default()
+            .buffer_info(&instance_pool_buffer_info);
+        let instance_pool_indices_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(4)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
-            .buffer_info(&index_info);
+            .buffer_info(&instance_pool_indices_buffer_info);
         let sky_texel_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(5)
@@ -376,43 +382,43 @@ impl IndirectPass {
             .dst_binding(6)
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
             .descriptor_count(1)
-            .buffer_info(&sky_parameters_info);
+            .buffer_info(&sky_parameters_buffer_info);
         let frame_block_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(7)
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
             .descriptor_count(1)
-            .buffer_info(&frame_block_info);
+            .buffer_info(&frame_block_buffer_info);
         let occlusion_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(8)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
-            .buffer_info(&occlusion_info);
+            .buffer_info(&occlusion_buffer_info);
         let view_block_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(9)
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
             .descriptor_count(1)
-            .buffer_info(&view_block_info);
+            .buffer_info(&view_block_buffer_info);
         let geometry_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(10)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
-            .buffer_info(&geometry_info);
+            .buffer_info(&geometry_buffer_info);
         let surface_write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_set)
             .dst_binding(11)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
-            .buffer_info(&surface_info);
-        let writes = [
-            structure_write,
+            .buffer_info(&surface_buffer_info);
+        let descriptor_writes = [
+            acceleration_structure_write,
             diffuse_write,
             instance_write,
-            pool_write,
-            index_write,
+            instance_pool_write,
+            instance_pool_indices_write,
             sky_texel_write,
             sky_parameters_write,
             frame_block_write,
@@ -424,7 +430,7 @@ impl IndirectPass {
         // SAFETY: the set belongs to this pipeline's pool, and every write
         // names a live object of this device.
         unsafe {
-            raw.device().update_descriptor_sets(&writes, &[]);
+            raw.device().update_descriptor_sets(&descriptor_writes, &[]);
         }
     }
 
@@ -474,7 +480,7 @@ mod tests {
     /// sky.
     #[test]
     fn a_dispatch_with_no_panorama_says_so() {
-        let sky_block = ReflectionSky::default().appearance.sky_block();
+        let sky_block = TracedSky::default().sky_appearance.sky_block();
         assert_eq!(sky_block.size_and_rotation[3], 0.0);
     }
 }

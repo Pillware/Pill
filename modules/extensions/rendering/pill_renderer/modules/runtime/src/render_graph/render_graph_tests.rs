@@ -59,15 +59,15 @@ fn same_target_writers_keep_declared_order() {
         vec!["chain.first", "chain.second", "overlay"]
     );
     assert!(resolution.edges.contains(&RenderGraphEdge {
-        from: "chain.first".to_string(),
-        to: "chain.second".to_string(),
-        resource: "surface".to_string(),
+        from_node_name: "chain.first".to_string(),
+        to_node_name: "chain.second".to_string(),
+        resource_name: "surface".to_string(),
         kind: RenderGraphEdgeKind::WriteOrder,
     }));
     assert!(resolution.edges.contains(&RenderGraphEdge {
-        from: "chain.second".to_string(),
-        to: "overlay".to_string(),
-        resource: "surface".to_string(),
+        from_node_name: "chain.second".to_string(),
+        to_node_name: "overlay".to_string(),
+        resource_name: "surface".to_string(),
         kind: RenderGraphEdgeKind::Read,
     }));
 }
@@ -99,9 +99,9 @@ fn a_reader_declared_before_its_producer_runs_after_it() {
         vec!["produce", "consume", "overlay"]
     );
     assert!(resolution.edges.contains(&RenderGraphEdge {
-        from: "produce".to_string(),
-        to: "consume".to_string(),
-        resource: "offscreen.lit".to_string(),
+        from_node_name: "produce".to_string(),
+        to_node_name: "consume".to_string(),
+        resource_name: "offscreen.lit".to_string(),
         kind: RenderGraphEdgeKind::Read,
     }));
 }
@@ -132,7 +132,7 @@ fn an_unread_output_is_dropped_with_its_reason() {
     assert_eq!(dropped.len(), 1);
     assert_eq!(dropped[0].name, "appended.unread");
     assert_eq!(
-        dropped[0].state,
+        dropped[0].node_state,
         RenderGraphNodeState::Dropped {
             reason: "output unread".to_string()
         }
@@ -231,9 +231,9 @@ fn resolution_records_resource_uses_liveness_and_budget() {
         .expect("traced resource is reported");
     assert_eq!(traced.producer.as_deref(), Some("provider"));
     assert_eq!(traced.readers, vec!["chain".to_string()]);
-    assert!(traced.resource.previous_frame);
-    assert_eq!(traced.first_use, Some(1));
-    assert_eq!(traced.last_use, Some(2));
+    assert!(traced.resource.keeps_previous_frame);
+    assert_eq!(traced.first_use_index, Some(1));
+    assert_eq!(traced.last_use_index, Some(2));
 
     let dropped = resolution
         .resources
@@ -300,7 +300,7 @@ fn the_json_summary_carries_the_per_surface_fields() {
     let mut report = RenderGraphReport::new();
     report.insert_surface(3, resolution.clone());
     report.insert_surface(1, resolution);
-    assert_eq!(report.surfaces(), vec![1, 3]);
+    assert_eq!(report.surface_ids(), vec![1, 3]);
     let report_json = report.to_json();
     assert!(report_json.starts_with("{\"schema_version\":2,\"timings\":{\"frame_sequence\":null},\"surfaces\":[{\"surface_id\":1,"));
     assert!(report_json.contains("{\"surface_id\":3,"));

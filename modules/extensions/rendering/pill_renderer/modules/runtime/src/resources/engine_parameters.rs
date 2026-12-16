@@ -26,7 +26,7 @@ use pill_renderer_api::lights::LightBlock;
 
 // Current crate
 use crate::gpu::layout_entries::uniform_buffer_entry;
-use crate::gpu::uniform_buffer::uniform_buffer_with_data;
+use crate::gpu::uniform_buffer::create_uniform_buffer_with_contents;
 
 /// The engine-wide uniform block a pass may read, in its GPU layout.
 ///
@@ -58,8 +58,8 @@ pub struct EngineParameters {
     /// of the group below.
     pub parameters_uniform_buffer: wgpu::Buffer,
     /// The frame's lights, kept CPU-side so `update` can rewrite their buffer.
-    pub lights_data: LightBlock,
-    /// The bytes of `lights_data`, written by the block itself. They are kept
+    pub light_block: LightBlock,
+    /// The bytes of `light_block`, written by the block itself. They are kept
     /// between frames so the buffer is not allocated again.
     light_block_bytes: Vec<u8>,
     /// Uniform buffer holding one `LightBlock`, bound at binding 1 of the group
@@ -73,9 +73,9 @@ pub struct EngineParameters {
     pub fog_uniform_buffer: wgpu::Buffer,
     /// The bind group layout a pipeline must declare for the engine group, so
     /// the one group below works for every pass that reads these values.
-    pub bind_group_layout: wgpu::BindGroupLayout,
+    pub engine_parameters_bind_group_layout: wgpu::BindGroupLayout,
     /// The group binding every buffer, built from the layout above.
-    pub bind_group: wgpu::BindGroup,
+    pub engine_parameters_bind_group: wgpu::BindGroup,
 }
 
 impl EngineParameters {
@@ -83,23 +83,23 @@ impl EngineParameters {
     /// all holding zero values.
     ///
     /// A pipeline that reads engine parameters must be built against
-    /// [`bind_group_layout`](EngineParameters::bind_group_layout), which is
-    /// what makes this one group bindable by every pass.
+    /// [`engine_parameters_bind_group_layout`](EngineParameters::engine_parameters_bind_group_layout),
+    /// which is what makes this one group bindable by every pass.
     pub fn new(device: &wgpu::Device) -> Self {
         let parameters_data = EngineParametersData::new();
-        let lights_data = LightBlock::new();
+        let light_block = LightBlock::new();
         let fog_data = FogParametersData::new();
 
-        let parameters_uniform_buffer = uniform_buffer_with_data(
+        let parameters_uniform_buffer = create_uniform_buffer_with_contents(
             device,
             "engine_parameters_buffer",
             bytemuck::cast_slice(&[parameters_data]),
         );
         let mut light_block_bytes = Vec::new();
-        lights_data.write_bytes(&mut light_block_bytes);
+        light_block.write_bytes(&mut light_block_bytes);
         let lights_uniform_buffer =
-            uniform_buffer_with_data(device, "engine_lights_buffer", &light_block_bytes);
-        let fog_uniform_buffer = uniform_buffer_with_data(
+            create_uniform_buffer_with_contents(device, "engine_lights_buffer", &light_block_bytes);
+        let fog_uniform_buffer = create_uniform_buffer_with_contents(
             device,
             "engine_fog_buffer",
             bytemuck::cast_slice(&[fog_data]),
@@ -111,17 +111,18 @@ impl EngineParameters {
                 wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
             )
         };
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("engine_parameters_bind_group_layout"),
-            entries: &[
-                uniform_binding_entry(0), // (set = 0, binding = 0): the engine values
-                uniform_binding_entry(1), // (set = 0, binding = 1): the frame's lights
-                uniform_binding_entry(2), // (set = 0, binding = 2): the frame's fog
-            ],
-        });
+        let engine_parameters_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("engine_parameters_bind_group_layout"),
+                entries: &[
+                    uniform_binding_entry(0), // (set = 0, binding = 0): the engine values
+                    uniform_binding_entry(1), // (set = 0, binding = 1): the frame's lights
+                    uniform_binding_entry(2), // (set = 0, binding = 2): the frame's fog
+                ],
+            });
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &bind_group_layout,
+        let engine_parameters_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &engine_parameters_bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -142,13 +143,13 @@ impl EngineParameters {
         Self {
             parameters_data,
             parameters_uniform_buffer,
-            lights_data,
+            light_block,
             light_block_bytes: Vec::new(),
             lights_uniform_buffer,
             fog_data,
             fog_uniform_buffer,
-            bind_group_layout,
-            bind_group,
+            engine_parameters_bind_group_layout,
+            engine_parameters_bind_group,
         }
     }
 
@@ -173,8 +174,8 @@ impl EngineParameters {
             0,
             bytemuck::cast_slice(&[self.parameters_data]),
         );
-        self.lights_data = *lights;
-        self.lights_data.write_bytes(&mut self.light_block_bytes);
+        self.light_block = *lights;
+        self.light_block.write_bytes(&mut self.light_block_bytes);
         queue.write_buffer(&self.lights_uniform_buffer, 0, &self.light_block_bytes);
         self.fog_data = FogParametersData::with_color_and_density(fog_color, fog_density);
         queue.write_buffer(
