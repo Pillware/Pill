@@ -825,6 +825,10 @@ pub fn update_frame(
         .surface_cameras
         .map(pill_renderer_api::editor::editor_view_surfaces)
         .unwrap_or_default();
+    frame.gbuffer_debug_view = frame_input
+        .surface_cameras
+        .filter(|_| !frame.editor_views.is_empty())
+        .and_then(|surface_cameras| surface_cameras.gbuffer_debug_view);
     drop(cameras_zone);
 
     // Step 4: Publish the frame's UI.

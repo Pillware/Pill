@@ -61,7 +61,6 @@ pub(crate) mod previous_transforms;
 /// The primary G-buffer pass: the raw pipeline that traces the camera ray once
 /// per pixel.
 #[cfg(ray_tracing_enabled)]
-pub(crate) mod primary_pass;
 /// The reflection pass: the raw pipeline its dispatch is recorded with.
 #[cfg(ray_tracing_enabled)]
 pub(crate) mod reflection_pass;

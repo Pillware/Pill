@@ -4,11 +4,13 @@ Moved verbatim from `test_editor_egui.py`; the tools it reads through come
 from `editor_step_support`, the log vocabulary from `editor_log_tokens`.
 """
 
+import json
 import re
 
 from core import log_layout
 from core.editor_log_tokens import (
     ACTIVE_VIEWPORT_TOKEN,
+    RENDER_GRAPH_TOKEN,
     APPEND_PASSES_PATTERN,
     CAMERA_GESTURE_TOKEN,
     CAMERA_ZOOM_TOKEN,
@@ -215,6 +217,108 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
         "the appended pass drew on the game's own surface: {}".format(game_passes)
     )
     print_ok("the appended pass never draws on the game's surface")
+
+    # The G-buffer debug view: a scripted channel selection reaches the
+    # renderer's frame through the surface cameras, and the dump line reports
+    # the selected channel with the scene surfaces it draws on. Selecting Off
+    # returns the normal picture.
+    begin = session.length()
+    session.send("gbuffer normals")
+    session.send("dump gbuffer")
+    session.wait(
+        r'\[test\] gbuffer debug view[^\n]*view="?normals"?[^\n]*surfaces=[0-9,]+',
+        30,
+        "the G-buffer normals view selected and dumped with its surfaces",
+        begin,
+    )
+    begin = session.length()
+    session.send("dump render_graph")
+    session.wait(
+        re.escape(RENDER_GRAPH_TOKEN),
+        30,
+        "the G-buffer render graph dumped",
+        begin,
+    )
+    report_path = state.session.editor_state_directory / "render_graph.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    debug_surfaces = [
+        surface
+        for surface in report["surfaces"]
+        if any(node["name"] == "gbuffer.debug_view" for node in surface["nodes"])
+    ]
+    assert debug_surfaces, "no surface graph carried the G-buffer debug view node"
+    debug_surface = debug_surfaces[0]
+    nodes = {node["name"]: node for node in debug_surface["nodes"]}
+    assert nodes["gbuffer.debug_view"]["state"] == "ran", nodes["gbuffer.debug_view"]
+    assert nodes["gbuffer.prepass"]["state"] == "ran", nodes["gbuffer.prepass"]
+    assert (
+        nodes["gbuffer.prepass"]["execution_order"]
+        < nodes["gbuffer.debug_view"]["execution_order"]
+    ), "the G-buffer prepass did not run before the debug view"
+    begin = session.length()
+    session.send("gbuffer off")
+    session.send("dump gbuffer")
+    session.wait(
+        r'\[test\] gbuffer debug view[^\n]*view="?off"?',
+        30,
+        "the G-buffer debug view switched off",
+        begin,
+    )
+    print_ok("the G-buffer debug view switches channels and runs the prepass")
+
+    # Role, history and graph-summary debug views: each selected mode reaches
+    # the renderer and the graph JSON names what that view reads.
+    role_checks = (
+        ("shadow", "role_tree", "role.shadow_visibility"),
+        ("history", "history_tree", "traced.history_lengths"),
+        ("graph", "graph_overlay", None),
+    )
+    for mode, readback, expected_read in role_checks:
+        begin = session.length()
+        session.send("gbuffer " + mode)
+        session.send("dump gbuffer")
+        session.wait(
+            r'\[test\] gbuffer debug view[^\n]*view="?'
+            + re.escape(mode)
+            + r'"?[^\n]*readback="?'
+            + re.escape(readback)
+            + r'"?',
+            30,
+            "the G-buffer " + mode + " debug view dumped",
+            begin,
+        )
+        graph_begin = session.length()
+        session.send("dump render_graph")
+        session.wait(
+            re.escape(RENDER_GRAPH_TOKEN),
+            30,
+            "the debug graph dumped",
+            graph_begin,
+        )
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        debug_nodes = [
+            node
+            for surface in report["surfaces"]
+            for node in surface["nodes"]
+            if node["name"] == "gbuffer.debug_view"
+        ]
+        assert debug_nodes, f"no gbuffer.debug_view node for {mode}"
+        assert debug_nodes[0]["state"] == "ran", debug_nodes[0]
+        if expected_read is not None:
+            assert expected_read in debug_nodes[0]["reads"], debug_nodes[0]["reads"]
+        assert "GPU error" not in session.read_since(begin), (
+            "the G-buffer debug view produced a GPU error"
+        )
+    begin = session.length()
+    session.send("gbuffer off")
+    session.send("dump gbuffer")
+    session.wait(
+        r'\[test\] gbuffer debug view[^\n]*view="?off"?',
+        30,
+        "the G-buffer debug views switched off",
+        begin,
+    )
+    print_ok("role, history and graph-summary debug views select and run")
 
     # Step 4f: the floating toolbox - the gizmo's tools, its
     # space and its snapping as a panel over the scene viewport. A row

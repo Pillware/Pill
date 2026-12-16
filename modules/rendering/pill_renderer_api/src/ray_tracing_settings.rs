@@ -53,10 +53,10 @@ impl Default for RayTracingSettings {
             shadow_rays_per_light: 1,
             shadow_lights_per_frame: 1,
             indirect_rays_per_pixel: 2,
-            reflection_rays_per_pixel: 1,
+            reflection_rays_per_pixel: 2,
             ray_bias: 1.0,
             temporal_feedback: 0.1,
-            firefly_clamp: 4.0,
+            firefly_clamp: 1.0,
             denoise_radius: 2,
         }
     }
@@ -156,10 +156,10 @@ mod tests {
         assert_eq!(settings.shadow_rays_per_light, 1);
         assert_eq!(settings.shadow_lights_per_frame, 1);
         assert_eq!(settings.indirect_rays_per_pixel, 2);
-        assert_eq!(settings.reflection_rays_per_pixel, 1);
+        assert_eq!(settings.reflection_rays_per_pixel, 2);
         assert_eq!(settings.ray_bias, 1.0);
         assert_eq!(settings.temporal_feedback, 0.1);
-        assert_eq!(settings.firefly_clamp, 4.0);
+        assert_eq!(settings.firefly_clamp, 1.0);
         assert_eq!(settings.denoise_radius, 2);
         let (sanitized, changed) = settings.sanitized();
         assert_eq!(sanitized, settings);

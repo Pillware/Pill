@@ -192,6 +192,32 @@ pub(super) fn apply(
             Ok(CommandOutcome::plain())
         }
 
+        EditorCommand::SetGBufferDebugView { view } => {
+            let world = engine.world_mut();
+            if world
+                .get_resource::<pill_renderer_api::SurfaceCameras>()
+                .is_none()
+            {
+                world.insert_resource(pill_renderer_api::SurfaceCameras::default());
+            }
+            let Some(surface_cameras) =
+                world.get_resource_mut::<pill_renderer_api::SurfaceCameras>()
+            else {
+                return Err(format!(
+                    "{command:?}: the surface cameras could not be claimed"
+                ));
+            };
+            if surface_cameras.gbuffer_debug_view != *view {
+                surface_cameras.gbuffer_debug_view = *view;
+                pill_core::info!(
+                    target: telemetry_target::EDITOR,
+                    view = view.map(|view| view.name()).unwrap_or("off"),
+                    "gbuffer debug view"
+                );
+            }
+            Ok(CommandOutcome::plain())
+        }
+
         EditorCommand::SetGizmos { enabled } => {
             let world = engine.world_mut();
             let Some(gizmo_registry) = world.get_resource_mut::<GizmoRegistry>() else {

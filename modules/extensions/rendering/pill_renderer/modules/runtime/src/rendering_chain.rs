@@ -36,7 +36,7 @@ use std::{
 use pill_core::telemetry::telemetry_target;
 use pill_core::{debug, info, warn};
 use pill_engine::AssetManager;
-use pill_renderer_api::AssetKey;
+use pill_renderer_api::{AssetKey, DEPTH_INPUT};
 
 // Current crate
 use crate::{
@@ -153,8 +153,13 @@ pub(crate) enum PassPlan<'a> {
         render_queue: &'a [QueuedDraw],
         ranges: Vec<DrawRange>,
         outputs: Vec<PassOutput<'a>>,
+        /// Target names this pass samples, as the graph declares them.
+        reads: Vec<&'a str>,
         /// Whether this pass opens the targets it writes.
         clear: bool,
+        /// Whether this pass writes the shared depth and does not blend, so
+        /// the G-buffer prepass draws the same instances.
+        opaque: bool,
         /// Index of the pass's own built object in the rendering chain's pass list, when
         /// there is one. `None` leaves each instance to the pipeline its
         /// material's shader carries.
@@ -165,6 +170,8 @@ pub(crate) enum PassPlan<'a> {
         label: &'a str,
         pass_index: usize,
         outputs: Vec<PassOutput<'a>>,
+        /// Target names this pass samples, as the graph declares them.
+        reads: Vec<&'a str>,
         /// Whether this pass opens the targets it writes.
         clear: bool,
         /// Whether the triangle is tested against the depth buffer: a sky
@@ -192,6 +199,13 @@ impl PassPlan<'_> {
     pub(crate) fn outputs(&self) -> &[PassOutput<'_>] {
         match self {
             PassPlan::Geometry { outputs, .. } | PassPlan::Fullscreen { outputs, .. } => outputs,
+        }
+    }
+
+    /// The target names this pass samples, depth included when the pass tests it.
+    pub(crate) fn reads(&self) -> &[&str] {
+        match self {
+            PassPlan::Geometry { reads, .. } | PassPlan::Fullscreen { reads, .. } => reads,
         }
     }
 
@@ -492,6 +506,17 @@ impl GpuRenderingChain {
                     PassTarget::Offscreen(name) => PassOutput::Offscreen(name.as_str()),
                 })
                 .collect();
+            let tests_depth = pass.settings.kind == PassKind::Sky;
+            let mut reads: Vec<&str> = Vec::new();
+            for input in pass.inputs.values() {
+                if !reads.contains(&input.as_str()) {
+                    reads.push(input.as_str());
+                }
+            }
+            let reads_depth = pass.settings.kind == PassKind::Geometry || tests_depth;
+            if reads_depth && !reads.contains(&DEPTH_INPUT) {
+                reads.push(DEPTH_INPUT);
+            }
 
             match pass.settings.kind {
                 PassKind::Geometry => {
@@ -573,7 +598,9 @@ impl GpuRenderingChain {
                         render_queue,
                         ranges,
                         outputs,
+                        reads,
                         clear: plan.is_empty(),
+                        opaque: pass.settings.depth_write && !pass.settings.blend,
                         pass_index,
                     });
                 }
@@ -604,6 +631,7 @@ impl GpuRenderingChain {
                         label: pass.name.as_str(),
                         pass_index: index,
                         outputs,
+                        reads,
                         clear: plan.is_empty(),
                         tests_depth: is_sky,
                         // A sky pass draws the scene's sky material; any other
@@ -639,7 +667,9 @@ impl GpuRenderingChain {
                 render_queue,
                 ranges: Vec::new(),
                 outputs: vec![PassOutput::Surface],
+                reads: vec![DEPTH_INPUT],
                 clear: true,
+                opaque: false,
                 pass_index: None,
             });
         }
@@ -760,6 +790,37 @@ fn scaled_target_refusal_reason(pass: &ResolvedPass) -> Option<String> {
     ))
 }
 
+/// Why a pass cannot name a reserved target, or `None` when it names none.
+fn reserved_target_refusal_reason(pass: &ResolvedPass) -> Option<String> {
+    std::iter::once(&pass.settings.target)
+        .chain(pass.settings.extra_targets.iter())
+        .find_map(|target| match target {
+            PassTarget::Surface => None,
+            PassTarget::Offscreen(name) if pill_renderer_api::is_reserved_target_name(name) => {
+                Some(format!(
+                    "it writes target '{name}', which uses the reserved gbuffer. or role. prefix"
+                ))
+            }
+            PassTarget::Offscreen(_) => None,
+        })
+}
+
+/// Why a pass reads an unknown G-buffer channel, or `None` when every G-buffer
+/// input names a channel the engine produces.
+fn unknown_gbuffer_input_refusal_reason(pass: &ResolvedPass) -> Option<String> {
+    pass.inputs.values().find_map(|input| {
+        if input.starts_with(pill_renderer_api::GBUFFER_PREFIX)
+            && pill_renderer_api::GBufferChannel::from_name(input).is_none()
+        {
+            Some(format!(
+                "it reads '{input}', which names no G-buffer channel"
+            ))
+        } else {
+            None
+        }
+    })
+}
+
 /// Why a pass with no shader of its own cannot draw into the targets it names,
 /// or `None` when it can.
 ///
@@ -800,6 +861,12 @@ fn build_pass(
     // write a smaller target. Checked before the shader lookup: a geometry pass
     // with no shader of its own attaches the same buffer.
     if let Some(reason) = scaled_target_refusal_reason(pass) {
+        return PassSlot::Unsupported(reason);
+    }
+    if let Some(reason) = reserved_target_refusal_reason(pass) {
+        return PassSlot::Unsupported(reason);
+    }
+    if let Some(reason) = unknown_gbuffer_input_refusal_reason(pass) {
         return PassSlot::Unsupported(reason);
     }
     // A geometry pass with no shader of its own draws through each material's
@@ -1004,6 +1071,9 @@ fn ensure_offscreen_targets(
             let PassTarget::Offscreen(name) = target else {
                 continue;
             };
+            if pill_renderer_api::is_reserved_target_name(name) {
+                continue;
+            }
             if offscreen_targets.contains_key(name) {
                 continue;
             }
@@ -1068,6 +1138,7 @@ mod tests {
             label: "post",
             pass_index: 0,
             outputs: vec![PassOutput::Surface],
+            reads: Vec::new(),
             clear: true,
             tests_depth: false,
             material: Some(PassMaterial {
@@ -1096,7 +1167,9 @@ mod tests {
             render_queue: &[],
             ranges: Vec::new(),
             outputs: vec![PassOutput::Surface],
+            reads: Vec::new(),
             clear: true,
+            opaque: true,
             pass_index: None,
         };
         assert!(
@@ -1363,6 +1436,30 @@ mod tests {
         let ranges = whole_queue_ranges(&[item_of_shader(0)]);
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0], 0..1);
+    }
+
+    #[test]
+    fn reserved_and_unknown_gbuffer_names_are_refused() {
+        let reserved = pass(
+            PassKind::Geometry,
+            PassTarget::Offscreen("gbuffer.depth".to_owned()),
+        );
+        assert!(reserved_target_refusal_reason(&reserved).is_some());
+        let role = pass(
+            PassKind::Geometry,
+            PassTarget::Offscreen("role.reflection_colour".to_owned()),
+        );
+        assert!(reserved_target_refusal_reason(&role).is_some());
+
+        let mut reading = pass(PassKind::Fullscreen, PassTarget::Surface);
+        reading
+            .inputs
+            .insert("depth".to_owned(), "gbuffer.unknown".to_owned());
+        assert!(unknown_gbuffer_input_refusal_reason(&reading).is_some());
+        reading
+            .inputs
+            .insert("depth".to_owned(), "gbuffer.normals".to_owned());
+        assert!(unknown_gbuffer_input_refusal_reason(&reading).is_none());
     }
 
     #[test]

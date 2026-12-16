@@ -16,6 +16,9 @@
 
 mod engine_parameters;
 
+/// The universal G-buffer's raster prepass and editor debug view.
+mod gbuffer;
+
 /// The GPU objects that mirror the asset store, refreshed one asset type at a
 /// time.
 pub(crate) mod manager;
@@ -40,6 +43,12 @@ pub(crate) mod texel_buffer;
 // --- Use ---
 
 pub use engine_parameters::EngineParameters;
+#[cfg(ray_tracing_enabled)]
+pub(crate) use gbuffer::GBufferParityParams;
+pub(crate) use gbuffer::{
+    build_shader_gbuffer_prepass, GBufferChannelTargets, GBufferDebugParams, GBufferDrawParams,
+    GBufferPrepassPath, GBufferRenderer, ShaderGBufferPrepass,
+};
 pub use renderer_camera::RendererCamera;
 pub use renderer_material::RendererMaterial;
 pub use renderer_mesh::{RendererMesh, Vertex};

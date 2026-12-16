@@ -72,6 +72,7 @@
 
 pub use egui;
 pub use egui_dock;
+pub use pill_renderer_api::editor::GBufferDebugView;
 
 /// The UI kit: the theme-to-egui translator, the font installer, the scoped
 /// style variants and the themed widgets stock egui cannot draw. Re-exported

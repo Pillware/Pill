@@ -525,6 +525,10 @@ pub struct RenderFrame {
     /// are the same view-bound surfaces that carry the editor's other drawing.
     /// One surface list therefore serves both.
     pub grid_cell_size: Option<f32>,
+    /// Which G-buffer channel the editor's scene views show this frame, or
+    /// `None` for the normal picture. The renderer draws it only on
+    /// [`Self::editor_views`].
+    pub gbuffer_debug_view: Option<crate::editor::GBufferDebugView>,
     /// The surfaces this frame marks as editor views, in ascending order.
     ///
     /// A surface bound to a view camera is an editor's own viewport. It draws
@@ -605,6 +609,7 @@ impl Default for RenderFrame {
             outlines: crate::editor::SelectionOutlines::default(),
             provider_toggles: crate::providers::ProviderToggles::new(),
             grid_cell_size: None,
+            gbuffer_debug_view: None,
             editor_views: Vec::new(),
             snapshot_requests: Vec::new(),
             icon_sheet: None,

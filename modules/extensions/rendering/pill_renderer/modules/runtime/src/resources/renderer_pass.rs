@@ -182,7 +182,10 @@ impl RendererPass {
                     // A translucent pass reads depth without writing it, so the
                     // draws that come after it are not hidden by it.
                     depth_write_enabled: Some(resolved_pass.settings.depth_write),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    // After the G-buffer prepass wrote this surface's depth, a
+                    // covered forward draw passes at equal depth; before it, the
+                    // buffer is cleared, so the same test only lets new pixels in.
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),

@@ -85,8 +85,12 @@ void raygen_main()
             float2 sequence = r2_sequence(
                 frame_lights.frame_sequence * 16u + ray_index
             );
-            float2 sample = frac(
-                sequence + float2(rotation / 6.28318530718, 0.6180339887)
+            // The per-pixel rotation shifts the sample's azimuth, not its
+            // radius, so neighbouring pixels draw different directions from
+            // the same lobe and the temporal sequence moves every frame.
+            float2 sample = float2(
+                sequence.x,
+                frac(sequence.y + rotation / 6.28318530718)
             );
             float3 half_vector = roughness <= MIRROR_ROUGHNESS_THRESHOLD
                 ? normal

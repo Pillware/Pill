@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Hold the WGSL declaration of the `Camera` uniform block once
+//! - Load the shared WGSL declaration of the `Camera` uniform block once
 //!   ([`CAMERA_STRUCT_WGSL`]).
 //! - Build a shader's source with that declaration prepended
 //!   ([`camera_shader_source`]).
@@ -12,22 +12,15 @@
 //! WGSL has no include, and the renderer's own shaders that bind the camera
 //! uniform block in the layout of `CameraParameters` - the editor grid, the
 //! editor outline and the snapshot pick - each need the same declaration. It
-//! is written here once and prepended to the shader body, so the struct
-//! cannot drift between the shaders that read it.
+//! lives in `res/shaders/shared/camera.wgsl` and is prepended to the shader
+//! body, so the struct cannot drift between the shaders that read it.
 
 // =============================================================================
 // Camera Struct
 // =============================================================================
 
 /// The `Camera` uniform block, in the layout of `CameraParameters`.
-pub(crate) const CAMERA_STRUCT_WGSL: &str = "\
-// The camera uniform, in the layout of `CameraParameters`.
-struct Camera {
-    position: vec4<f32>,
-    view_projection: mat4x4<f32>,
-    inverse_view_projection: mat4x4<f32>,
-};
-";
+pub(crate) const CAMERA_STRUCT_WGSL: &str = include_str!("../res/shaders/shared/camera.wgsl");
 
 /// A shader's source: [`CAMERA_STRUCT_WGSL`] followed by `shader_body`.
 pub(crate) fn camera_shader_source(shader_body: &str) -> String {
@@ -44,14 +37,17 @@ mod tests {
 
     /// The shader bodies that read the shared camera block, by file name.
     const CAMERA_SHADER_BODIES: [(&str, &str); 3] = [
-        ("editor_grid.wgsl", include_str!("overlay/editor_grid.wgsl")),
+        (
+            "editor_grid.wgsl",
+            include_str!("../res/shaders/overlay/editor_grid.wgsl"),
+        ),
         (
             "editor_outlines.wgsl",
-            include_str!("overlay/editor_outlines.wgsl"),
+            include_str!("../res/shaders/overlay/editor_outlines.wgsl"),
         ),
         (
             "snapshot_pick.wgsl",
-            include_str!("snapshot/snapshot_pick.wgsl"),
+            include_str!("../res/shaders/snapshot/snapshot_pick.wgsl"),
         ),
     ];
 
@@ -60,7 +56,7 @@ mod tests {
         for (file_name, shader_body) in CAMERA_SHADER_BODIES {
             assert!(
                 !shader_body.contains("struct Camera"),
-                "{file_name} declares its own Camera struct; it belongs in wgsl.rs"
+                "{file_name} declares its own Camera struct; it belongs in res/shaders/shared/camera.wgsl"
             );
             let source = camera_shader_source(shader_body);
             assert_eq!(

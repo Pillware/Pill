@@ -186,6 +186,12 @@ pub enum EditorCommand {
         /// The grid's new state.
         enabled: bool,
     },
+    /// Select one G-buffer channel for the editor's scene views, or `None` to
+    /// return them to the normal picture.
+    SetGBufferDebugView {
+        /// The channel to show, or `None` for the normal picture.
+        view: Option<pill_renderer_api::editor::GBufferDebugView>,
+    },
     /// Turn the engine's component gizmos on or off. Every component that
     /// declares a gizmo stops drawing while this is off, which is the toolbox
     /// row's switch.
@@ -708,6 +714,7 @@ impl EditorCommand {
             | EditorCommand::ExitPlay
             | EditorCommand::SetGizmoTool { .. }
             | EditorCommand::SetGrid { .. }
+            | EditorCommand::SetGBufferDebugView { .. }
             | EditorCommand::SetGizmos { .. }
             | EditorCommand::SetTool { .. }
             | EditorCommand::SetGizmoTypeVisible { .. }
@@ -815,6 +822,7 @@ impl EditorCommand {
             | EditorCommand::ExitPlay
             | EditorCommand::SetGizmoTool { .. }
             | EditorCommand::SetGrid { .. }
+            | EditorCommand::SetGBufferDebugView { .. }
             | EditorCommand::SetGizmos { .. }
             | EditorCommand::SetTool { .. }
             | EditorCommand::SetGizmoTypeVisible { .. }
@@ -875,6 +883,7 @@ impl EditorCommand {
             | EditorCommand::SetPaused { .. }
             | EditorCommand::SetGizmoTool { .. }
             | EditorCommand::SetGrid { .. }
+            | EditorCommand::SetGBufferDebugView { .. }
             | EditorCommand::SetGizmos { .. }
             | EditorCommand::SetTool { .. }
             | EditorCommand::SetGizmoTypeVisible { .. }

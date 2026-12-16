@@ -68,4 +68,21 @@ fn main() {
     if ray_tracing_feature && target_arch != "wasm32" {
         println!("cargo:rustc-cfg=ray_tracing_enabled");
     }
+
+    // Step 5: Bake the measurement-only forced prepass switch into the build,
+    // the way a shipping build bakes its settings, while a running host still
+    // reads the variable once at startup.
+    println!("cargo:rerun-if-env-changed=PILL_FORCE_DEPTH_PREPASS");
+    let force_depth_prepass = std::env::var("PILL_FORCE_DEPTH_PREPASS")
+        .map(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(false);
+    println!(
+        "cargo:rustc-env=PILL_FORCE_DEPTH_PREPASS_BAKED={}",
+        if force_depth_prepass { "1" } else { "0" }
+    );
 }

@@ -171,5 +171,23 @@ pub fn scene_context_menu(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui) {
             pending.push(vec![toolbox::ToolboxItem::Grid.command(&state)]);
             ui.close();
         }
+        ui.separator();
+        // Step 5: the G-buffer debug channel submenu. The editor's scene
+        // views show one channel at a time; Off returns the normal picture.
+        ui.menu_button("G-Buffer", |ui| {
+            let mut choose =
+                |ui: &mut egui::Ui,
+                 label: &str,
+                 view: Option<pill_editor_core::GBufferDebugView>| {
+                    if ui.button(label).clicked() {
+                        pending.push(vec![EditorCommand::SetGBufferDebugView { view }]);
+                        ui.close();
+                    }
+                };
+            choose(ui, "Off", None);
+            for view in pill_editor_core::GBufferDebugView::ALL {
+                choose(ui, view.name(), Some(view));
+            }
+        });
     });
 }

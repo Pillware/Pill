@@ -66,11 +66,15 @@ pub mod selection_outlines;
 /// The surfaces an editor draws its own views through.
 pub mod views;
 
+/// The editor's G-buffer channel debug view.
+pub mod gbuffer;
+
 // =============================================================================
 // Re-exports
 // =============================================================================
 
 pub use defaults::{ensure_editor_resources, DefaultShader};
+pub use gbuffer::GBufferDebugView;
 pub use grid::{frame_grid, SceneGrid};
 pub use picking::{PickHit, PickRequest, PickRequests, PickResult, PickResults};
 pub use preview::{

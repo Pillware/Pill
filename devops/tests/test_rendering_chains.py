@@ -86,6 +86,9 @@ APPEND_TOKEN = "append passes"
 APPEND_PATTERN = re.compile(r'append passes\s*\|\s+surface=(?P<surface>\d+)\s+passes="(?P<passes>[^"]*)"')
 APPEND_FIXTURE_PASS = "append_depth_probe.render_pass"
 
+CUSTOM_VERTEX_SHADER = "shaders/gbuffer_custom_vertex_fragment.hlsl"
+DISCARD_SHADER = "shaders/gbuffer_discard_fragment.hlsl"
+
 # The host builds the project DLL on its first run; a cold one is slow.
 RENDERING_CHAIN_TIMEOUT_SECONDS = 240
 
@@ -182,6 +185,41 @@ def check(text: str) -> list:
                 if match.group("surface") == "0"
             ),
             "the fixture's append pass stays off the game's surface",
+        )
+    )
+    path_lines = [line for line in text.splitlines() if "gbuffer prepass path" in line]
+    custom_path = [
+        line
+        for line in path_lines
+        if CUSTOM_VERTEX_SHADER in line and 'path="custom-vertex"' in line
+    ]
+    discard_path = [
+        line
+        for line in path_lines
+        if DISCARD_SHADER in line and 'path="discard"' in line
+    ]
+    checks.append(
+        (
+            len(custom_path) == 1,
+            "the custom-vertex shader is named once on the custom-vertex prepass path",
+        )
+    )
+    checks.append(
+        (
+            len(discard_path) == 1,
+            "the discard shader is named once on the discard prepass path",
+        )
+    )
+    warnings = [
+        line
+        for line in text.splitlines()
+        if "gbuffer custom vertex position is not invariant" in line
+        and CUSTOM_VERTEX_SHADER in line
+    ]
+    checks.append(
+        (
+            len(warnings) == 1,
+            "the custom-vertex shader without an invariant position warns once",
         )
     )
     return checks

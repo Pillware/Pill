@@ -306,6 +306,46 @@ impl RendererTexture {
         })
     }
 
+    /// Creates one G-buffer channel texture: a render target that the debug
+    /// view reads with a nearest sampler, whatever its numeric format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::RendererError::Other`] naming the channel when
+    /// the driver refuses the texture or its sampler.
+    pub fn new_gbuffer_channel(
+        device: &wgpu::Device,
+        channel_label: &str,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self> {
+        let (texture, texture_view) = try_run_gpu_work_capturing_errors(device, || {
+            create_texture_with_view(
+                device,
+                channel_label,
+                (width.max(1), height.max(1)),
+                format,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            )
+        })
+        .map_err(|detail| crate::error::RendererError::Other {
+            detail: format!("G-buffer channel `{channel_label}` texture: {detail}"),
+        })?;
+        let sampler = try_run_gpu_work_capturing_errors(device, || {
+            clamp_sampler(device, "gbuffer_channel_sampler", wgpu::FilterMode::Nearest)
+        })
+        .map_err(|detail| crate::error::RendererError::Other {
+            detail: format!("G-buffer channel `{channel_label}` sampler: {detail}"),
+        })?;
+        Ok(Self {
+            texture,
+            texture_view,
+            sampler,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        })
+    }
+
     /// Creates the depth buffer for a surface of `size` texels, with a sampler
     /// for reading it.
     ///

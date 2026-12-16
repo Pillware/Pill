@@ -62,6 +62,9 @@ pub mod frame;
 /// drawn, the registry an editor reads, and the pass that runs them.
 pub mod gizmos;
 
+/// The universal G-buffer vocabulary: channel names and the active channel set.
+pub mod gbuffer;
+
 /// Whether the game asks for the frame's indirect light to come from the
 /// declared ambient lights, from traced rays, or from both.
 pub mod indirect_lighting;
@@ -109,6 +112,10 @@ pub use frame::{
     AppendPass, AssetKey, CullMode, FogView, MaterialParameter, PassKind, PassSettings,
     PassSurfaces, PassTarget, RenderFrame, RenderInstance, RenderingChainSource, ResolvedPass,
     SkyView, DEFAULT_BACKGROUND, DEPTH_INPUT,
+};
+pub use gbuffer::{
+    by_short_name, is_reserved_target_name, GBuffer, GBufferChannel, GBUFFER_DEPTH,
+    GBUFFER_INSTANCE, GBUFFER_MOTION, GBUFFER_NORMALS, GBUFFER_PREFIX, ROLE_PREFIX,
 };
 pub use gizmos::{
     GizmoContext, GizmoDeclaration, GizmoDraw, GizmoDrawEntry, GizmoDrawing, GizmoEntry,

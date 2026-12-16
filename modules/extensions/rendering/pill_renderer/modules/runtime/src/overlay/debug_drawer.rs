@@ -153,7 +153,9 @@ impl DebugDrawer {
         // Step 1: Create the shader module and the camera's pipeline layout.
         let debug_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay_debug_primitives"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("debug_primitives.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../res/shaders/overlay/debug_primitives.wgsl").into(),
+            ),
         });
         let camera_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

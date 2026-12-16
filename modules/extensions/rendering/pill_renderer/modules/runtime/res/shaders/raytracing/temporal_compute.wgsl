@@ -1,4 +1,5 @@
-// Temporal accumulation for the traced shadows and indirect light.
+// Temporal accumulation for the traced shadows, indirect light and
+// reflections, and the edge-aware spatial filter for each.
 //
 // One invocation per pixel, reprojecting the previous frame's packed history
 // through the motion vector the primary G-buffer pass wrote. History is
@@ -29,6 +30,8 @@ const NO_HISTORY_MOTION_BITS: u32 = 0x7FFF7FFFu;
 const HISTORY_LENGTH_MAXIMUM: u32 = 64u;
 const DEPTH_RELATIVE_THRESHOLD: f32 = 0.1;
 const NORMAL_DOT_THRESHOLD: f32 = 0.9;
+const REFLECTION_MIRROR_ROUGHNESS: f32 = 0.03;
+const REFLECTION_ROUGH_ROUGHNESS: f32 = 0.6;
 
 fn decode_octahedral(packed: u32) -> vec3<f32> {
     let encoded = unpack2x16float(packed);
@@ -246,16 +249,10 @@ fn indirect_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
 @group(0) @binding(42) var<storage, read_write> reflection_history_out: array<vec2<u32>>;
 
 fn reflection_feedback(roughness: f32) -> f32 {
-    let mirror_roughness = 0.03;
-    let rough_roughness = 0.6;
-    if (roughness <= mirror_roughness) {
+    if (roughness <= REFLECTION_MIRROR_ROUGHNESS) {
         return 1.0;
     }
-    if (roughness >= rough_roughness) {
-        return clamp(params.feedback, 0.02, 1.0);
-    }
-    let t = (roughness - mirror_roughness) / (rough_roughness - mirror_roughness);
-    return mix(1.0, clamp(params.feedback, 0.02, 1.0), t);
+    return clamp(params.feedback, 0.02, 1.0);
 }
 
 @compute @workgroup_size(8, 8)
@@ -269,7 +266,6 @@ fn reflection_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let roughness = unpack2x16float(surface.z).x;
     let raw = get_radiance(reflection_raw[index]);
     let feedback = reflection_feedback(roughness);
-    let previous_length = history_length(lengths_prev[index], 2u);
     var colour = raw.xyz;
     var new_length = 0u;
     if (feedback < 0.999) {
@@ -277,32 +273,35 @@ fn reflection_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
         let current_distance = bitcast<f32>(surface.x);
         let current_normal = decode_octahedral(gbuffer_geometry[index].x);
         let previous_pixel = history_pixel(pixel, current_distance, current_normal);
-        if (previous_pixel.x >= 0 && previous_length > 0u) {
+        if (previous_pixel.x >= 0) {
             let previous_index = flat_index(previous_pixel);
-            let previous_history = get_radiance(reflection_history_prev[previous_index]);
-            var sum = vec3<f32>(0.0);
-            var sum_square = vec3<f32>(0.0);
-            for (var dy = -1; dy <= 1; dy++) {
-                for (var dx = -1; dx <= 1; dx++) {
-                    let sample_pixel = clamp(pixel + vec2<i32>(dx, dy),
-                        vec2<i32>(0, 0), vec2<i32>(i32(params.width) - 1, i32(params.height) - 1));
-                    let sample = get_radiance(reflection_raw[flat_index(sample_pixel)]).xyz;
-                    sum += sample;
-                    sum_square += sample * sample;
+            let previous_length = history_length(lengths_prev[previous_index], 2u);
+            if (previous_length > 0u) {
+                let previous_history = get_radiance(reflection_history_prev[previous_index]);
+                var sum = vec3<f32>(0.0);
+                var sum_square = vec3<f32>(0.0);
+                for (var dy = -1; dy <= 1; dy++) {
+                    for (var dx = -1; dx <= 1; dx++) {
+                        let sample_pixel = clamp(pixel + vec2<i32>(dx, dy),
+                            vec2<i32>(0, 0), vec2<i32>(i32(params.width) - 1, i32(params.height) - 1));
+                        let sample = get_radiance(reflection_raw[flat_index(sample_pixel)]).xyz;
+                        sum += sample;
+                        sum_square += sample * sample;
+                    }
                 }
+                let mean = sum / 9.0;
+                let variance = max(sum_square / 9.0 - mean * mean, vec3<f32>(0.0));
+                let deviation = sqrt(variance);
+                let effective_length = min(previous_length, HISTORY_LENGTH_MAXIMUM);
+                let weight = max(feedback, 1.0 / f32(effective_length + 1u));
+                let clamped_history = clamp(
+                    previous_history.xyz,
+                    mean - 2.0 * deviation,
+                    mean + 2.0 * deviation
+                );
+                colour = mix(clamped_history, raw.xyz, weight);
+                new_length = min(effective_length + 1u, HISTORY_LENGTH_MAXIMUM);
             }
-            let mean = sum / 9.0;
-            let variance = max(sum_square / 9.0 - mean * mean, vec3<f32>(0.0));
-            let deviation = sqrt(variance);
-            let effective_length = min(previous_length, HISTORY_LENGTH_MAXIMUM);
-            let weight = max(feedback, 1.0 / f32(effective_length + 1u));
-            let clamped_history = clamp(
-                previous_history.xyz,
-                mean - 2.0 * deviation,
-                mean + 2.0 * deviation
-            );
-            colour = mix(clamped_history, raw.xyz, weight);
-            new_length = min(effective_length + 1u, HISTORY_LENGTH_MAXIMUM);
         }
     }
     reflection_history_out[index] = vec2<u32>(
@@ -438,5 +437,82 @@ fn spatial_indirect_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     indirect_spatial_result[index] = vec2<u32>(
         pack2x16float(vec2<f32>(accumulated.x, accumulated.y)),
         pack2x16float(vec2<f32>(accumulated.z, accumulated.w))
+    );
+}
+
+fn reflection_spatial_radius(roughness: f32, history_length: u32) -> i32 {
+    if (roughness <= REFLECTION_MIRROR_ROUGHNESS) {
+        return 0;
+    }
+    let base = i32(params.denoise_radius);
+    if (base <= 0) {
+        return 0;
+    }
+    var widened = base;
+    if (history_length < 8u) {
+        widened = min(base * 2 + 1, 6);
+    }
+    let t = sqrt(clamp(
+        (roughness - REFLECTION_MIRROR_ROUGHNESS)
+            / (REFLECTION_ROUGH_ROUGHNESS - REFLECTION_MIRROR_ROUGHNESS),
+        0.0,
+        1.0
+    ));
+    return max(i32(ceil(f32(widened) * t)), 1);
+}
+
+@group(0) @binding(50) var<storage, read> reflection_spatial_geometry: array<vec2<u32>>;
+@group(0) @binding(51) var<storage, read> reflection_spatial_surface: array<vec4<u32>>;
+@group(0) @binding(52) var<storage, read> reflection_spatial_in: array<vec2<u32>>;
+@group(0) @binding(53) var<storage, read_write> reflection_spatial_out: array<vec2<u32>>;
+@group(0) @binding(54) var<storage, read> reflection_spatial_lengths: array<u32>;
+
+@compute @workgroup_size(8, 8)
+fn spatial_reflection_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let pixel = vec2<i32>(i32(invocation.x), i32(invocation.y));
+    if (pixel.x >= i32(params.width) || pixel.y >= i32(params.height)) {
+        return;
+    }
+    let index = flat_index(pixel);
+    let centre_distance = bitcast<f32>(reflection_spatial_surface[index].x);
+    let roughness = unpack2x16float(reflection_spatial_surface[index].z).x;
+    let radius = reflection_spatial_radius(
+        roughness,
+        history_length(reflection_spatial_lengths[index], 2u)
+    );
+    let centre = get_radiance(reflection_spatial_in[index]);
+    var filtered = centre;
+    if (centre_distance >= 0.0 && radius > 0) {
+        let centre_normal = decode_octahedral(reflection_spatial_geometry[index].x);
+        var sum = vec3<f32>(0.0);
+        var total_weight = 0.0;
+        for (var dy = -radius; dy <= radius; dy++) {
+            for (var dx = -radius; dx <= radius; dx++) {
+                let sample_pixel = pixel + vec2<i32>(dx, dy);
+                if (sample_pixel.x < 0 || sample_pixel.y < 0
+                    || sample_pixel.x >= i32(params.width) || sample_pixel.y >= i32(params.height)) {
+                    continue;
+                }
+                let sample_index = flat_index(sample_pixel);
+                let sample_distance = bitcast<f32>(reflection_spatial_surface[sample_index].x);
+                if (sample_distance < 0.0) {
+                    continue;
+                }
+                let sample_normal = decode_octahedral(reflection_spatial_geometry[sample_index].x);
+                let normal_agreement = max(dot(centre_normal, sample_normal), 0.0);
+                let depth_difference = abs(sample_distance - centre_distance)
+                    / max(centre_distance, 0.001);
+                let weight = pow(normal_agreement, 16.0) / (1.0 + depth_difference * 32.0);
+                sum += get_radiance(reflection_spatial_in[sample_index]).xyz * weight;
+                total_weight += weight;
+            }
+        }
+        if (total_weight > 1e-6) {
+            filtered = vec4<f32>(sum / total_weight, centre.w);
+        }
+    }
+    reflection_spatial_out[index] = vec2<u32>(
+        pack2x16float(vec2<f32>(filtered.x, filtered.y)),
+        pack2x16float(vec2<f32>(filtered.z, filtered.w))
     );
 }

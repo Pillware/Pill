@@ -195,6 +195,25 @@ impl Rule for HlslToWgsl {
                 ),
             });
         }
+
+        // Step 4: Keep the vertex position bit-identical between the prepass
+        // and the forward pass on every driver. slangc writes the builtin
+        // without `@invariant`, so the cook marks it in the cooked WGSL.
+        if stage == "vertex" {
+            let wgsl = std::fs::read_to_string(output).map_err(|error| CookError::Rule {
+                rule: self.name(),
+                input: input.to_owned(),
+                detail: format!("cannot read cooked vertex output: {error}"),
+            })?;
+            let marked = mark_vertex_position_invariant(&wgsl);
+            if marked != wgsl {
+                std::fs::write(output, marked).map_err(|error| CookError::Rule {
+                    rule: self.name(),
+                    input: input.to_owned(),
+                    detail: format!("cannot write invariant vertex output: {error}"),
+                })?;
+            }
+        }
         Ok(())
     }
 }
@@ -402,6 +421,24 @@ fn file_name_ends_with(file: &Path, suffix: &str) -> bool {
         .is_some_and(|name| name.ends_with(suffix))
 }
 
+/// Marks a vertex stage's `@builtin(position)` output `@invariant`.
+///
+/// A line that already carries `@invariant` is left alone, so cooking the
+/// same source twice cannot double the attribute.
+fn mark_vertex_position_invariant(wgsl: &str) -> String {
+    wgsl.lines()
+        .map(|line| {
+            if line.contains("@builtin(position)") && !line.contains("@invariant") {
+                line.replace("@builtin(position)", "@builtin(position) @invariant")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<String>>()
+        .join("\n")
+        + if wgsl.ends_with('\n') { "\n" } else { "" }
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -456,6 +493,16 @@ mod tests {
         let refused = entry_and_stage_for(Path::new("shaders/helpers.hlsl"));
 
         assert!(matches!(refused, Err(CookError::Rule { .. })));
+    }
+
+    #[test]
+    fn the_cook_marks_the_vertex_position_invariant() {
+        let cooked = "struct Output {\n    @builtin(position) position_0 : vec4<f32>,\n};\n";
+
+        let marked = mark_vertex_position_invariant(cooked);
+
+        assert!(marked.contains("@builtin(position) @invariant position_0"));
+        assert_eq!(mark_vertex_position_invariant(&marked), marked);
     }
 
     /// A compiler pinned to a path that does not exist fails the cook with the

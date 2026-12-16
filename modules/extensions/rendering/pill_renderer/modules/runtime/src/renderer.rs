@@ -33,7 +33,7 @@
 //! in and out.
 
 // Standard library
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 // External crates
 use pill_core::info;
@@ -65,15 +65,27 @@ use crate::{
     gpu::readback::read_buffers_blocking,
     overlay::{self, Overlay, OverlayFrame, OverlayTargets},
     profiler::GpuProfiler,
+    render_graph::{
+        RenderGraph, RenderGraphNode, RenderGraphNodeKind, RenderGraphNodeState, RenderGraphReport,
+        RenderGraphResolution, RenderGraphResource, RenderGraphResourceKind, ResolvedNode,
+        ResolvedResource, SurfaceCapture,
+    },
     rendering_chain::{GpuRenderingChain, PassOutput, PassPlan, PassSlot},
     resources::{
-        manager::RenderingResourcesManager, RendererCamera, RendererCameraHandle,
-        RendererMaterialHandle, RendererResourceStorage, RendererTexture,
+        manager::{GpuObjectColumn, RenderingResourcesManager},
+        GBufferChannelTargets, GBufferDebugParams, GBufferDrawParams, GBufferPrepassPath,
+        GBufferRenderer, RendererCamera, RendererCameraHandle, RendererMaterialHandle,
+        RendererResourceStorage, RendererShaderHandle, RendererTexture,
     },
     surface::Surface,
     ui::UiRenderer,
     Instance,
 };
+
+mod capture;
+
+#[cfg(ray_tracing_enabled)]
+use crate::resources::GBufferParityParams;
 
 // =============================================================================
 // Constants
@@ -194,6 +206,46 @@ const INDIRECT_DIFFUSE_BYTES_PER_PIXEL: u64 = 8;
 /// feature.
 const GBUFFER_SURFACE_BYTES_FOR_EVIDENCE: u64 = 16;
 
+/// The per-pixel memory budget the render graph checks its live resources
+/// against: depth, offscreen targets and every traced buffer the graph owns.
+const RENDER_GRAPH_BUDGET_BYTES_PER_PIXEL: u64 = 256;
+
+/// Graph resource names for the render graph declarations.
+const GRAPH_SURFACE: &str = "surface";
+const GRAPH_DEPTH: &str = pill_renderer_api::GBUFFER_DEPTH;
+const GRAPH_GBUFFER_NORMALS: &str = pill_renderer_api::GBUFFER_NORMALS;
+const GRAPH_GBUFFER_MOTION: &str = pill_renderer_api::GBUFFER_MOTION;
+const GRAPH_GBUFFER_INSTANCE: &str = pill_renderer_api::GBUFFER_INSTANCE;
+const GRAPH_FRAME_ACCELERATION: &str = "frame.acceleration_structures";
+const GRAPH_FRAME_PROVIDER_STATE: &str = "frame.provider_state";
+const GRAPH_FRAME_PROVIDER_TOGGLES: &str = "frame.provider_toggles";
+const GRAPH_GBUFFER_GEOMETRY: &str = "traced.gbuffer.geometry";
+const GRAPH_GBUFFER_SURFACE: &str = "traced.gbuffer.surface";
+const GRAPH_GBUFFER_PREVIOUS: &str = "traced.gbuffer.previous";
+const GRAPH_SHADOW_MASK: &str = "traced.shadow_mask";
+const GRAPH_REFLECTION_COLOUR: &str = "traced.reflection_colour";
+const GRAPH_INDIRECT_DIFFUSE: &str = "traced.indirect_diffuse";
+const GRAPH_SHADOW_HISTORY: &str = "traced.shadow_history";
+const GRAPH_INDIRECT_HISTORY: &str = "traced.indirect_history";
+const GRAPH_REFLECTION_HISTORY: &str = "traced.reflection_history";
+const GRAPH_HISTORY_LENGTHS: &str = "traced.history_lengths";
+const GRAPH_TEMPORAL_PARAMS: &str = "traced.params";
+const GRAPH_ROLE_SHADOW: &str = "role.shadow_visibility";
+const GRAPH_ROLE_REFLECTION: &str = "role.reflection_colour";
+const GRAPH_ROLE_INDIRECT: &str = "role.indirect_diffuse";
+const GRAPH_ROLE_OCCLUSION: &str = "role.ambient_occlusion";
+const GRAPH_NODE_FRAME_ACCELERATION: &str = "frame.acceleration_structures";
+const GRAPH_NODE_FRAME_PROVIDER_GATE: &str = "frame.provider_gate";
+const GRAPH_NODE_GBUFFER_PREPASS: &str = "gbuffer.prepass";
+const GRAPH_NODE_GBUFFER_PACK: &str = "gbuffer.pack";
+const GRAPH_NODE_GBUFFER_DEBUG: &str = "gbuffer.debug_view";
+const GRAPH_NODE_PROVIDER_SHADOWS: &str = "provider.shadows";
+const GRAPH_NODE_PROVIDER_REFLECTIONS: &str = "provider.reflections";
+const GRAPH_NODE_PROVIDER_INDIRECT: &str = "provider.indirect";
+const GRAPH_NODE_TEMPORAL: &str = "temporal.accumulate";
+const GRAPH_NODE_SPATIAL: &str = "spatial.filter";
+const GRAPH_NODE_OVERLAY: &str = "overlay";
+
 // =============================================================================
 // Renderer
 // =============================================================================
@@ -222,6 +274,8 @@ pub struct Renderer {
     /// Every surface this renderer draws, by id: the one it was built on under
     /// [`SurfaceId::PRIMARY`], and each one attached since.
     surface_targets: BTreeMap<u32, SurfaceTarget>,
+    /// The render graph summary of the last frame, one entry per drawn surface.
+    render_graph_report: RenderGraphReport,
 }
 
 // =============================================================================
@@ -242,6 +296,26 @@ pub(crate) struct SurfaceTarget {
     surface: Surface,
     /// Its depth buffer, sized to it.
     depth_texture: RendererTexture,
+    /// The universal G-buffer channel textures, created only while the prepass
+    /// runs.
+    gbuffer_targets: GBufferChannelTargets,
+    /// The per-surface uniform buffer a role/history debug view reads.
+    gbuffer_debug_params: Option<wgpu::Buffer>,
+    /// The per-surface pack parameters.
+    gbuffer_pack_params: Option<wgpu::Buffer>,
+    /// The per-surface dynamic draw uniform buffer shared by custom-vertex
+    /// and discard channel draws.
+    gbuffer_draw_params: Option<wgpu::Buffer>,
+    /// How many draw parameter slots `gbuffer_draw_params` holds.
+    gbuffer_draw_capacity: usize,
+    /// The surface's resolved graph from this frame, used by the graph-summary
+    /// debug overlay.
+    last_graph_resolution: Option<RenderGraphResolution>,
+    /// The signature of the last graph-change line this surface logged.
+    graph_change_log: ChangeLog<String>,
+    /// Whether this frame's prepass already cleared and wrote the shared depth,
+    /// so the forward geometry passes keep it.
+    gbuffer_prepass_ran: bool,
     /// Its offscreen targets, sized to it.
     offscreen_targets: HashMap<String, RendererTexture>,
     /// The rendering chain's pass objects bound to this surface's targets.
@@ -332,6 +406,21 @@ pub(crate) struct SurfaceTarget {
     primary_last_line: ChangeLog<String>,
     /// The last `traced buffers` line logged, so a change is logged once.
     traced_buffers_line: ChangeLog<String>,
+    /// The resolved graph cache and the inputs it was built from.
+    render_graph_cache: Option<SurfaceGraphCache>,
+    /// The dropped chain/appended passes last logged for this surface.
+    dropped_passes_log: ChangeLog<String>,
+    /// The G-buffer debug mode the prepass last reported, so a change logs
+    /// once.
+    gbuffer_prepass_log: ChangeLog<String>,
+    /// Whether the temporal node prepared this frame's temporal state, so the
+    /// spatial node knows to record after it.
+    temporal_ready_this_frame: bool,
+    /// Last traced-history reset reason, kept for a capture's history record.
+    last_history_reset_reason: Option<String>,
+    /// Whether the G-buffer channel textures were created this frame, for a
+    /// capture's resource lifetime record.
+    gbuffer_channels_created_this_frame: bool,
     /// The per-surface temporal parameters uniform buffer.
     temporal_params: Option<wgpu::Buffer>,
     /// The ping-pong shadow histories, packed `uint2` per pixel.
@@ -496,7 +585,6 @@ impl SurfaceTarget {
 
     /// Remembers the camera this frame drew with, so the next frame can
     /// reproject its hits.
-    #[cfg(ray_tracing_enabled)]
     fn remember_view(&mut self, camera: &RendererCamera) {
         let parameters = &camera.parameters_data;
         self.previous_view_projection = parameters.view_projection_matrix.to_cols_array_2d();
@@ -551,6 +639,138 @@ struct SurfacePlans<'a> {
     appended_passes: &'a [PassPlan<'a>],
 }
 
+/// Which traced roles the graph treats as wanted this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GraphRoleToggles {
+    /// Ray-traced shadows are wanted and the provider runs.
+    shadow: bool,
+    /// Ray-traced reflections are wanted and the provider runs.
+    reflection: bool,
+    /// Ray-traced indirect light is wanted and the provider runs.
+    indirect: bool,
+}
+
+impl GraphRoleToggles {
+    /// Whether any traced role is wanted.
+    fn any(self) -> bool {
+        self.shadow || self.reflection || self.indirect
+    }
+
+    /// The role resources a rendering pass reads while these roles are on.
+    fn role_resources(self) -> Vec<&'static str> {
+        let mut resources = Vec::new();
+        if self.shadow {
+            resources.push(GRAPH_ROLE_SHADOW);
+        }
+        if self.reflection {
+            resources.push(GRAPH_ROLE_REFLECTION);
+        }
+        if self.indirect {
+            resources.push(GRAPH_ROLE_INDIRECT);
+            resources.push(GRAPH_ROLE_OCCLUSION);
+        }
+        resources
+    }
+}
+
+/// The graph signature of one planned pass: what changes its node declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PassGraphInput {
+    label: String,
+    outputs: Vec<String>,
+    reads: Vec<String>,
+    clear: bool,
+}
+
+/// Everything a surface's resolved graph depends on; an equal key reuses it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SurfaceGraphInputKey {
+    rendering_chain_generation: u64,
+    size: (u32, u32),
+    provider_runs: bool,
+    roles: GraphRoleToggles,
+    gbuffer_debug_view: Option<pill_renderer_api::editor::GBufferDebugView>,
+    toggles: Vec<(String, bool)>,
+    chain_passes: Vec<PassGraphInput>,
+    appended_passes: Vec<PassGraphInput>,
+}
+
+/// What one resolved node executes in the renderer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderGraphAction {
+    FrameWide,
+    GBufferPrepass,
+    GBufferPack,
+    GBufferDebugView,
+    ProviderShadows,
+    ProviderReflections,
+    ProviderIndirect,
+    TemporalAccumulation,
+    SpatialFilter,
+    RenderingChainPass(usize),
+    AppendedPass(usize),
+    OverlayAndUi,
+}
+
+/// What one surface's render returns: whether it presented, and its resolution
+/// with an optional capture payload.
+type SurfaceRenderOutcome = (
+    bool,
+    Option<(RenderGraphResolution, Option<SurfaceCapture>)>,
+);
+
+/// A resolved graph and the action every declared node maps to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SurfaceGraphExecution {
+    resolution: RenderGraphResolution,
+    actions: BTreeMap<String, RenderGraphAction>,
+    roles: GraphRoleToggles,
+    cache_hit: bool,
+    changed_fields: Vec<String>,
+}
+
+impl SurfaceGraphInputKey {
+    /// Names of the key fields that differ from `previous`, for a capture's
+    /// rebuild record. A first resolution reports `initial`.
+    fn changed_fields(&self, previous: Option<&Self>) -> Vec<String> {
+        let Some(previous) = previous else {
+            return vec!["initial".to_string()];
+        };
+        let mut changed = Vec::new();
+        if self.rendering_chain_generation != previous.rendering_chain_generation {
+            changed.push("rendering_chain_generation".to_string());
+        }
+        if self.size != previous.size {
+            changed.push("size".to_string());
+        }
+        if self.provider_runs != previous.provider_runs {
+            changed.push("provider_runs".to_string());
+        }
+        if self.roles != previous.roles {
+            changed.push("roles".to_string());
+        }
+        if self.gbuffer_debug_view != previous.gbuffer_debug_view {
+            changed.push("gbuffer_debug_view".to_string());
+        }
+        if self.toggles != previous.toggles {
+            changed.push("toggles".to_string());
+        }
+        if self.chain_passes != previous.chain_passes {
+            changed.push("chain_passes".to_string());
+        }
+        if self.appended_passes != previous.appended_passes {
+            changed.push("appended_passes".to_string());
+        }
+        changed
+    }
+}
+
+/// The cached graph of one surface and the inputs it was resolved from.
+struct SurfaceGraphCache {
+    key: SurfaceGraphInputKey,
+    execution: SurfaceGraphExecution,
+}
+
 /// The passes owners appended after the rendering chain of surface `surface_id`, ready to
 /// plan.
 ///
@@ -571,8 +791,656 @@ fn appended_passes_for(frame: &RenderFrame, surface_id: SurfaceId) -> Vec<Resolv
         .collect()
 }
 
+/// Which traced roles the graph treats as wanted this frame: the game's toggle
+/// and the provider's update gate both have to agree.
+fn graph_role_toggles(
+    provider_host: &crate::providers::ProviderHost,
+    frame: &RenderFrame,
+) -> GraphRoleToggles {
+    if !provider_host.runs(crate::providers::ray_tracing::PROVIDER_NAME) {
+        return GraphRoleToggles::default();
+    }
+    GraphRoleToggles {
+        shadow: frame
+            .provider_toggles
+            .resolves(Role::ShadowVisibility.name(), true),
+        reflection: frame
+            .provider_toggles
+            .resolves(Role::ReflectionColour.name(), true),
+        indirect: frame
+            .provider_toggles
+            .resolves(Role::IndirectDiffuse.name(), true),
+    }
+}
+
+/// The graph resource name one pass input target refers to.
+fn graph_resource_name_for_input(input: &str) -> String {
+    if input == pill_renderer_api::DEPTH_INPUT {
+        GRAPH_DEPTH.to_string()
+    } else if input.starts_with(pill_renderer_api::GBUFFER_PREFIX) {
+        input.to_string()
+    } else {
+        format!("offscreen.{input}")
+    }
+}
+
+/// The graph resource name one pass output writes.
+fn graph_output_resource_name(output: &PassOutput<'_>) -> String {
+    match output {
+        PassOutput::Surface => GRAPH_SURFACE.to_string(),
+        PassOutput::Offscreen(name) => format!("offscreen.{name}"),
+    }
+}
+
+/// The graph signature of one planned pass.
+fn pass_graph_input(entry: &PassPlan<'_>, roles: GraphRoleToggles) -> PassGraphInput {
+    let outputs: Vec<String> = entry
+        .outputs()
+        .iter()
+        .map(graph_output_resource_name)
+        .collect();
+    let mut reads: Vec<String> = entry
+        .reads()
+        .iter()
+        .map(|input| graph_resource_name_for_input(input))
+        .collect();
+    reads.extend(roles.role_resources().into_iter().map(str::to_string));
+    if !entry.clears() {
+        for output in &outputs {
+            if !reads.contains(output) {
+                reads.push(output.clone());
+            }
+        }
+    }
+    let mut deduplicated_reads: Vec<String> = Vec::with_capacity(reads.len());
+    for read in reads {
+        if !deduplicated_reads.contains(&read) {
+            deduplicated_reads.push(read);
+        }
+    }
+    PassGraphInput {
+        label: entry.label().to_string(),
+        outputs,
+        reads: deduplicated_reads,
+        clear: entry.clears(),
+    }
+}
+
+/// The cache key of a surface's render graph.
+fn surface_graph_input_key(
+    state: &SharedGpuState,
+    draw: &SurfaceDraw<'_>,
+    roles: GraphRoleToggles,
+    gbuffer_debug_view: Option<pill_renderer_api::editor::GBufferDebugView>,
+    chain_passes: &[PassGraphInput],
+    appended_passes: &[PassGraphInput],
+) -> SurfaceGraphInputKey {
+    SurfaceGraphInputKey {
+        rendering_chain_generation: draw.frame.rendering_chain_generation,
+        size: (draw.size.0.max(1), draw.size.1.max(1)),
+        provider_runs: state
+            .provider_host
+            .runs(crate::providers::ray_tracing::PROVIDER_NAME),
+        roles,
+        gbuffer_debug_view,
+        toggles: draw
+            .frame
+            .provider_toggles
+            .iter()
+            .map(|(role, enabled)| (role.to_string(), enabled))
+            .collect(),
+        chain_passes: chain_passes.to_vec(),
+        appended_passes: appended_passes.to_vec(),
+    }
+}
+
+/// Whether a resource name belongs to an offscreen target, returning its target
+/// name.
+fn offscreen_target_name(resource: &str) -> Option<&str> {
+    resource.strip_prefix("offscreen.")
+}
+
+/// One offscreen target's size and format, as the graph reports it.
+type GraphOffscreenTarget = (String, u32, u32, wgpu::TextureFormat);
+
+/// The offscreen targets the planned passes name, with their actual size and
+/// format when the rendering chain has built them.
+fn graph_offscreen_targets(
+    target: &SurfaceTarget,
+    size: (u32, u32),
+    chain_passes: &[PassGraphInput],
+    appended_passes: &[PassGraphInput],
+) -> Vec<GraphOffscreenTarget> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for input in chain_passes.iter().chain(appended_passes.iter()) {
+        for name in input.outputs.iter().chain(input.reads.iter()) {
+            if let Some(target_name) = offscreen_target_name(name) {
+                if !pill_renderer_api::is_reserved_target_name(target_name) {
+                    names.insert(target_name.to_string());
+                }
+            }
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            let (width, height, format) = target
+                .offscreen_targets
+                .get(&name)
+                .map(|texture| {
+                    (
+                        texture.texture.width(),
+                        texture.texture.height(),
+                        texture.texture.format(),
+                    )
+                })
+                .unwrap_or((size.0, size.1, wgpu::TextureFormat::Rgba16Float));
+            (name, width, height, format)
+        })
+        .collect()
+}
+
+fn texture_format_bytes_per_pixel(format: wgpu::TextureFormat) -> u64 {
+    match format {
+        wgpu::TextureFormat::Rgba16Float => 8,
+        wgpu::TextureFormat::Rgba32Float => 16,
+        wgpu::TextureFormat::Rg8Unorm => 2,
+        wgpu::TextureFormat::R8Unorm => 1,
+        _ => 4,
+    }
+}
+
+/// Declares one surface's render graph and the action each node maps to.
+#[allow(clippy::too_many_arguments)]
+fn declare_surface_render_graph(
+    surface_format: wgpu::TextureFormat,
+    size: (u32, u32),
+    offscreen_targets: &[GraphOffscreenTarget],
+    chain_inputs: &[PassGraphInput],
+    appended_inputs: &[PassGraphInput],
+    roles: GraphRoleToggles,
+    gbuffer_debug_view: Option<pill_renderer_api::editor::GBufferDebugView>,
+    force_depth_prepass: bool,
+) -> (RenderGraph, BTreeMap<String, RenderGraphAction>) {
+    let mut graph = RenderGraph::new(RENDER_GRAPH_BUDGET_BYTES_PER_PIXEL);
+    let mut actions: BTreeMap<String, RenderGraphAction> = BTreeMap::new();
+
+    graph
+        .add_resource(RenderGraphResource::external_per_pixel(
+            GRAPH_SURFACE,
+            RenderGraphResourceKind::Texture,
+            format!("{surface_format:?}"),
+            size.0,
+            size.1,
+            texture_format_bytes_per_pixel(surface_format),
+        ))
+        .add_resource(RenderGraphResource::per_pixel(
+            GRAPH_DEPTH,
+            RenderGraphResourceKind::Texture,
+            "depth32float",
+            size.0,
+            size.1,
+            4,
+            true,
+        ))
+        .add_resource(RenderGraphResource::per_pixel(
+            GRAPH_GBUFFER_NORMALS,
+            RenderGraphResourceKind::Texture,
+            "rgba16float",
+            size.0,
+            size.1,
+            8,
+            true,
+        ))
+        .add_resource(RenderGraphResource::per_pixel(
+            GRAPH_GBUFFER_MOTION,
+            RenderGraphResourceKind::Texture,
+            "rg16float",
+            size.0,
+            size.1,
+            4,
+            false,
+        ))
+        .add_resource(RenderGraphResource::per_pixel(
+            GRAPH_GBUFFER_INSTANCE,
+            RenderGraphResourceKind::Texture,
+            "r32uint",
+            size.0,
+            size.1,
+            4,
+            false,
+        ))
+        .add_resource(RenderGraphResource::frame_wide(
+            GRAPH_FRAME_ACCELERATION,
+            RenderGraphResourceKind::Buffer,
+            "acceleration structures",
+            0,
+        ))
+        .add_resource(RenderGraphResource::frame_wide(
+            GRAPH_FRAME_PROVIDER_STATE,
+            RenderGraphResourceKind::Buffer,
+            "provider gate state",
+            0,
+        ))
+        .add_resource(RenderGraphResource::frame_wide(
+            GRAPH_FRAME_PROVIDER_TOGGLES,
+            RenderGraphResourceKind::Buffer,
+            "provider role toggles",
+            0,
+        ));
+
+    for (name, width, height, format) in offscreen_targets {
+        graph.add_resource(RenderGraphResource::per_pixel(
+            format!("offscreen.{name}"),
+            RenderGraphResourceKind::Texture,
+            format!("{format:?}"),
+            *width,
+            *height,
+            texture_format_bytes_per_pixel(*format),
+            false,
+        ));
+    }
+
+    for (name, bytes_per_pixel, format, previous_frame) in [
+        (GRAPH_GBUFFER_GEOMETRY, 8, "packed uint2", false),
+        (GRAPH_GBUFFER_SURFACE, 16, "packed uint4", false),
+        (GRAPH_GBUFFER_PREVIOUS, 16, "two packed uint2", true),
+        (GRAPH_SHADOW_MASK, 8, "packed uint2 f16 visibility", false),
+        (GRAPH_REFLECTION_COLOUR, 8, "packed uint2", false),
+        (GRAPH_INDIRECT_DIFFUSE, 8, "packed uint2", false),
+        (GRAPH_SHADOW_HISTORY, 16, "two packed uint2", true),
+        (GRAPH_INDIRECT_HISTORY, 16, "two packed uint2", true),
+        (GRAPH_REFLECTION_HISTORY, 16, "two packed uint2", true),
+        (GRAPH_HISTORY_LENGTHS, 8, "two packed u32", true),
+    ] {
+        graph.add_resource(RenderGraphResource::per_pixel(
+            name,
+            RenderGraphResourceKind::Buffer,
+            format,
+            size.0,
+            size.1,
+            bytes_per_pixel,
+            previous_frame,
+        ));
+    }
+    graph.add_resource(RenderGraphResource::frame_wide(
+        GRAPH_TEMPORAL_PARAMS,
+        RenderGraphResourceKind::Buffer,
+        "temporal parameters",
+        32,
+    ));
+    for role_resource in [
+        GRAPH_ROLE_SHADOW,
+        GRAPH_ROLE_REFLECTION,
+        GRAPH_ROLE_INDIRECT,
+        GRAPH_ROLE_OCCLUSION,
+    ] {
+        graph.add_resource(RenderGraphResource::external_per_pixel(
+            role_resource,
+            RenderGraphResourceKind::Buffer,
+            "role binding",
+            size.0,
+            size.1,
+            0,
+        ));
+    }
+
+    graph.add_node(
+        RenderGraphNode::new(GRAPH_NODE_FRAME_ACCELERATION, RenderGraphNodeKind::Frame, 0)
+            .once_per_frame()
+            .write(GRAPH_FRAME_ACCELERATION),
+    );
+    graph.add_node(
+        RenderGraphNode::new(
+            GRAPH_NODE_FRAME_PROVIDER_GATE,
+            RenderGraphNodeKind::Frame,
+            1,
+        )
+        .once_per_frame()
+        .read(GRAPH_FRAME_PROVIDER_TOGGLES)
+        .write(GRAPH_FRAME_PROVIDER_STATE),
+    );
+    actions.insert(
+        GRAPH_NODE_FRAME_ACCELERATION.to_string(),
+        RenderGraphAction::FrameWide,
+    );
+    actions.insert(
+        GRAPH_NODE_FRAME_PROVIDER_GATE.to_string(),
+        RenderGraphAction::FrameWide,
+    );
+
+    let gbuffer_prepass_needed = gbuffer_debug_view.and_then(|view| view.channel()).is_some()
+        || roles.any()
+        || force_depth_prepass;
+    if gbuffer_prepass_needed {
+        graph.add_node(
+            RenderGraphNode::new(GRAPH_NODE_GBUFFER_PREPASS, RenderGraphNodeKind::GBuffer, 5)
+                .write(GRAPH_DEPTH)
+                .write(GRAPH_GBUFFER_NORMALS)
+                .write(GRAPH_GBUFFER_MOTION)
+                .write(GRAPH_GBUFFER_INSTANCE),
+        );
+        actions.insert(
+            GRAPH_NODE_GBUFFER_PREPASS.to_string(),
+            RenderGraphAction::GBufferPrepass,
+        );
+    }
+    if roles.any() {
+        graph.add_node(
+            RenderGraphNode::new(GRAPH_NODE_GBUFFER_PACK, RenderGraphNodeKind::GBuffer, 6)
+                .read(GRAPH_FRAME_ACCELERATION)
+                .read(GRAPH_DEPTH)
+                .read(GRAPH_GBUFFER_NORMALS)
+                .read(GRAPH_GBUFFER_MOTION)
+                .read(GRAPH_GBUFFER_INSTANCE)
+                .write(GRAPH_GBUFFER_GEOMETRY)
+                .write(GRAPH_GBUFFER_SURFACE)
+                .write(GRAPH_GBUFFER_PREVIOUS),
+        );
+        actions.insert(
+            GRAPH_NODE_GBUFFER_PACK.to_string(),
+            RenderGraphAction::GBufferPack,
+        );
+    }
+
+    let provider_reads = [GRAPH_FRAME_ACCELERATION, GRAPH_FRAME_PROVIDER_STATE];
+
+    let mut shadows = RenderGraphNode::new(
+        GRAPH_NODE_PROVIDER_SHADOWS,
+        RenderGraphNodeKind::Provider,
+        11,
+    );
+    for read in provider_reads {
+        shadows = shadows.read(read);
+    }
+    graph.add_node(
+        shadows
+            .read(GRAPH_GBUFFER_GEOMETRY)
+            .read(GRAPH_GBUFFER_SURFACE)
+            .write(GRAPH_SHADOW_MASK),
+    );
+    actions.insert(
+        GRAPH_NODE_PROVIDER_SHADOWS.to_string(),
+        RenderGraphAction::ProviderShadows,
+    );
+
+    let mut reflections = RenderGraphNode::new(
+        GRAPH_NODE_PROVIDER_REFLECTIONS,
+        RenderGraphNodeKind::Provider,
+        12,
+    );
+    for read in provider_reads {
+        reflections = reflections.read(read);
+    }
+    graph.add_node(
+        reflections
+            .read(GRAPH_GBUFFER_GEOMETRY)
+            .read(GRAPH_GBUFFER_SURFACE)
+            .write(GRAPH_REFLECTION_COLOUR),
+    );
+    actions.insert(
+        GRAPH_NODE_PROVIDER_REFLECTIONS.to_string(),
+        RenderGraphAction::ProviderReflections,
+    );
+
+    let mut indirect = RenderGraphNode::new(
+        GRAPH_NODE_PROVIDER_INDIRECT,
+        RenderGraphNodeKind::Provider,
+        13,
+    );
+    for read in provider_reads {
+        indirect = indirect.read(read);
+    }
+    graph.add_node(
+        indirect
+            .read(GRAPH_GBUFFER_GEOMETRY)
+            .read(GRAPH_GBUFFER_SURFACE)
+            .write(GRAPH_INDIRECT_DIFFUSE),
+    );
+    actions.insert(
+        GRAPH_NODE_PROVIDER_INDIRECT.to_string(),
+        RenderGraphAction::ProviderIndirect,
+    );
+
+    let mut temporal = RenderGraphNode::new(GRAPH_NODE_TEMPORAL, RenderGraphNodeKind::Temporal, 14);
+    if roles.any() {
+        temporal = temporal
+            .read(GRAPH_GBUFFER_GEOMETRY)
+            .read(GRAPH_GBUFFER_SURFACE)
+            .read(GRAPH_GBUFFER_PREVIOUS)
+            .read(GRAPH_HISTORY_LENGTHS)
+            .write(GRAPH_HISTORY_LENGTHS)
+            .write(GRAPH_TEMPORAL_PARAMS);
+        if roles.shadow {
+            temporal = temporal.read(GRAPH_SHADOW_MASK).write(GRAPH_SHADOW_HISTORY);
+        }
+        if roles.reflection {
+            temporal = temporal
+                .read(GRAPH_REFLECTION_COLOUR)
+                .write(GRAPH_REFLECTION_HISTORY);
+        }
+        if roles.indirect {
+            temporal = temporal
+                .read(GRAPH_INDIRECT_DIFFUSE)
+                .write(GRAPH_INDIRECT_HISTORY);
+        }
+    }
+    graph.add_node(temporal);
+    actions.insert(
+        GRAPH_NODE_TEMPORAL.to_string(),
+        RenderGraphAction::TemporalAccumulation,
+    );
+
+    let mut spatial = RenderGraphNode::new(GRAPH_NODE_SPATIAL, RenderGraphNodeKind::Spatial, 15);
+    if roles.any() {
+        spatial = spatial
+            .read(GRAPH_GBUFFER_GEOMETRY)
+            .read(GRAPH_GBUFFER_SURFACE)
+            .read(GRAPH_HISTORY_LENGTHS);
+        if roles.shadow {
+            spatial = spatial
+                .read(GRAPH_SHADOW_HISTORY)
+                .write(GRAPH_SHADOW_MASK)
+                .write(GRAPH_ROLE_SHADOW);
+        }
+        if roles.reflection {
+            spatial = spatial
+                .read(GRAPH_REFLECTION_HISTORY)
+                .write(GRAPH_REFLECTION_COLOUR)
+                .write(GRAPH_ROLE_REFLECTION);
+        }
+        if roles.indirect {
+            spatial = spatial
+                .read(GRAPH_INDIRECT_HISTORY)
+                .write(GRAPH_INDIRECT_DIFFUSE)
+                .write(GRAPH_ROLE_INDIRECT)
+                .write(GRAPH_ROLE_OCCLUSION);
+        }
+    }
+    graph.add_node(spatial);
+    actions.insert(
+        GRAPH_NODE_SPATIAL.to_string(),
+        RenderGraphAction::SpatialFilter,
+    );
+
+    for (index, input) in chain_inputs.iter().enumerate() {
+        let name = format!("chain.{index}.{}", input.label);
+        let mut node = RenderGraphNode::new(
+            name.clone(),
+            RenderGraphNodeKind::RenderingChain,
+            100 + index,
+        );
+        for read in &input.reads {
+            node = node.read(read.clone());
+        }
+        for output in &input.outputs {
+            node = node.write(output.clone());
+        }
+        graph.add_node(node);
+        actions.insert(name, RenderGraphAction::RenderingChainPass(index));
+    }
+    for (index, input) in appended_inputs.iter().enumerate() {
+        let name = format!("appended.{index}.{}", input.label);
+        let mut node =
+            RenderGraphNode::new(name.clone(), RenderGraphNodeKind::Appended, 1000 + index);
+        for read in &input.reads {
+            node = node.read(read.clone());
+        }
+        for output in &input.outputs {
+            node = node.write(output.clone());
+        }
+        graph.add_node(node);
+        actions.insert(name, RenderGraphAction::AppendedPass(index));
+    }
+
+    if let Some(debug_view) = gbuffer_debug_view {
+        let mut debug_node = RenderGraphNode::new(
+            GRAPH_NODE_GBUFFER_DEBUG,
+            RenderGraphNodeKind::DebugView,
+            5_000,
+        )
+        .read(GRAPH_SURFACE)
+        .write(GRAPH_SURFACE);
+        if let Some(channel) = debug_view.channel() {
+            debug_node = debug_node.read(channel.resource_name());
+        } else {
+            let resource = match debug_view {
+                pill_renderer_api::editor::GBufferDebugView::Shadow => Some(GRAPH_ROLE_SHADOW),
+                pill_renderer_api::editor::GBufferDebugView::Reflection => {
+                    Some(GRAPH_ROLE_REFLECTION)
+                }
+                pill_renderer_api::editor::GBufferDebugView::Indirect => Some(GRAPH_ROLE_INDIRECT),
+                pill_renderer_api::editor::GBufferDebugView::Occlusion => {
+                    Some(GRAPH_ROLE_OCCLUSION)
+                }
+                pill_renderer_api::editor::GBufferDebugView::History => Some(GRAPH_HISTORY_LENGTHS),
+                pill_renderer_api::editor::GBufferDebugView::GraphSummary => None,
+                _ => None,
+            };
+            if let Some(resource) = resource {
+                debug_node = debug_node.read(resource);
+            }
+        }
+        graph.add_node(debug_node);
+        actions.insert(
+            GRAPH_NODE_GBUFFER_DEBUG.to_string(),
+            RenderGraphAction::GBufferDebugView,
+        );
+    }
+
+    graph.add_node(
+        RenderGraphNode::new(GRAPH_NODE_OVERLAY, RenderGraphNodeKind::Overlay, 10_000)
+            .read(GRAPH_SURFACE)
+            .read(GRAPH_DEPTH)
+            .write(GRAPH_SURFACE),
+    );
+    actions.insert(
+        GRAPH_NODE_OVERLAY.to_string(),
+        RenderGraphAction::OverlayAndUi,
+    );
+
+    (graph, actions)
+}
+
+/// A declared-order resolution used when a game's pass graph contains a
+/// dependency cycle: it runs every node as declared, which is what the renderer
+/// did before the graph existed.
+fn linear_graph_resolution(graph: &RenderGraph) -> RenderGraphResolution {
+    let mut nodes: Vec<ResolvedNode> = graph
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(execution_order, node)| ResolvedNode {
+            name: node.name.clone(),
+            kind: node.kind,
+            declared_order: node.declared_order,
+            once_per_frame: node.once_per_frame,
+            reads: node.reads.clone(),
+            writes: node.writes.clone(),
+            state: RenderGraphNodeState::Ran { execution_order },
+        })
+        .collect();
+    nodes.sort_by_key(|node| node.declared_order);
+    let resources: Vec<ResolvedResource> = graph
+        .resources()
+        .iter()
+        .map(|resource| ResolvedResource {
+            resource: resource.clone(),
+            producer: None,
+            writers: Vec::new(),
+            readers: Vec::new(),
+            first_use: None,
+            last_use: None,
+        })
+        .collect();
+    RenderGraphResolution {
+        budget_bytes_per_pixel: RENDER_GRAPH_BUDGET_BYTES_PER_PIXEL,
+        bytes_per_pixel: 0,
+        nodes,
+        resources,
+        edges: Vec::new(),
+    }
+}
+
+/// Builds the debug labels that draw one surface's resolved graph summary over
+/// the scene view.
+fn graph_summary_debug_frame(
+    frame: &RenderFrame,
+    surface_id: u32,
+    resolution: Option<&RenderGraphResolution>,
+    viewport: crate::components::RenderViewport,
+) -> pill_renderer_api::DebugFrame {
+    use pill_renderer_api::{DebugDepth, DebugLabel, LabelAlign, LabelAnchor};
+
+    let mut debug = frame.debug.clone();
+    let mut lines = vec![format!("GRAPH SURFACE {surface_id}")];
+    if let Some(resolution) = resolution {
+        for node in &resolution.nodes {
+            lines.push(match &node.state {
+                RenderGraphNodeState::Ran { .. } => format!("RAN {}", node.name),
+                RenderGraphNodeState::Dropped { reason } => {
+                    format!("DROP {} {}", node.name, reason)
+                }
+            });
+        }
+        let channels: Vec<&str> = resolution
+            .resources
+            .iter()
+            .filter(|resource| {
+                resource
+                    .resource
+                    .name
+                    .starts_with(pill_renderer_api::GBUFFER_PREFIX)
+                    && resource.producer.is_some()
+            })
+            .map(|resource| resource.resource.name.as_str())
+            .collect();
+        lines.push(if channels.is_empty() {
+            "CHANNELS none".to_string()
+        } else {
+            format!("CHANNELS {}", channels.join(" "))
+        });
+    }
+    for (index, text) in lines.into_iter().enumerate() {
+        debug.labels.push(DebugLabel {
+            anchor: LabelAnchor::Screen {
+                x: viewport.x as f32 + 8.0,
+                y: viewport.y as f32 + 8.0 + index as f32 * 12.0,
+            },
+            text,
+            color: [0.9, 0.95, 1.0, 1.0],
+            depth: DebugDepth::OnTop,
+            editor_only: true,
+            scale: 0.8,
+            align: LabelAlign::Left,
+            background: Some([0.0, 0.0, 0.0, 0.65]),
+        });
+    }
+    debug
+}
+
 impl Renderer {
-    /// Logs one surface's append passes when the set changed.
+    /// Logs one surface's appended passes when the set changed.
     ///
     /// The line names the surface and every pass that ran on it, so a suite can
     /// read where an appended pass drew instead of inferring it from pixels.
@@ -645,6 +1513,7 @@ impl Renderer {
             metrics: RenderMetrics::default(),
             queued_instances: Vec::new(),
             surface_targets: BTreeMap::from([(primary.id.0, primary)]),
+            render_graph_report: RenderGraphReport::new(),
         })
     }
 
@@ -758,6 +1627,26 @@ impl PillRenderer for Renderer {
         self.metrics
     }
 
+    fn render_graph_json(&self) -> Option<String> {
+        if self.render_graph_report.surface_count() == 0 {
+            None
+        } else {
+            Some(self.render_graph_report.to_json())
+        }
+    }
+
+    fn request_render_graph_capture(&mut self, frames: u32) {
+        self.state.request_render_graph_capture(frames);
+    }
+
+    fn render_graph_capture_json(&self) -> Option<String> {
+        if self.render_graph_report.has_capture() {
+            Some(self.render_graph_report.to_json())
+        } else {
+            None
+        }
+    }
+
     fn render(
         &mut self,
         frame: &RenderFrame,
@@ -766,6 +1655,8 @@ impl PillRenderer for Renderer {
         // One zone for the whole rendering operation, so the frame's steps
         // appear as its subscopes instead of as siblings of each other.
         let _frame_zone = pill_core::profile_scope!("renderer: frame");
+        self.render_graph_report = RenderGraphReport::new();
+        let capture_this_frame = self.state.render_graph_capture_frames_remaining > 0;
         // Step 1: Apply the frame's UI textures. They belong to the update,
         // not to a surface, so they are applied here once, before any surface
         // is looked at. A frame that draws nothing keeps them for the next
@@ -844,6 +1735,27 @@ impl PillRenderer for Renderer {
             &frame.ray_tracing_settings,
             frame.sequence as u32,
         );
+        // Ask the provider update gate once per frame, before any surface's
+        // render graph decides which provider nodes run.
+        self.state.provider_host.ask_update_gate(
+            crate::providers::ray_tracing::PROVIDER_NAME,
+            &frame.provider_toggles,
+        );
+        let gbuffer_prepass_needed = self.state.force_depth_prepass
+            || frame
+                .gbuffer_debug_view
+                .and_then(|view| view.channel())
+                .is_some()
+            || graph_role_toggles(&self.state.provider_host, frame).any();
+        if gbuffer_prepass_needed {
+            self.state.prepare_gbuffer_motion(
+                &render_queue,
+                &frame.instances,
+                &self.queued_instances,
+            );
+        } else {
+            self.state.gbuffer_motion_rows.clear();
+        }
         self.metrics.prepare_micros = prepare_started_at.elapsed().as_micros() as u64;
         self.metrics.instance_bytes = (render_queue.len() * std::mem::size_of::<Instance>()) as u64;
 
@@ -1006,21 +1918,28 @@ impl PillRenderer for Renderer {
                 view_camera,
                 view_transform,
                 &render_queue,
+                self.rendering_resources_manager.shader_handles(),
+                capture_this_frame,
             );
             match surface_render {
-                Ok(true) => {
-                    any_presented = true;
-                    if !target.presented {
-                        target.presented = true;
-                        info!(
-                            target: telemetry_target::RENDERING,
-                            "surface {id} first frame presented"
-                        );
+                Ok((presented, graph)) => {
+                    if let Some((resolution, capture)) = graph {
+                        self.render_graph_report.insert_surface(id, resolution);
+                        if let Some(capture) = capture {
+                            self.render_graph_report.insert_capture(id, capture);
+                        }
+                    }
+                    if presented {
+                        any_presented = true;
+                        if !target.presented {
+                            target.presented = true;
+                            info!(
+                                target: telemetry_target::RENDERING,
+                                "surface {id} first frame presented"
+                            );
+                        }
                     }
                 }
-                // A surface that skipped its frame - a swapchain image that
-                // was not ready - draws nothing and changes nothing.
-                Ok(false) => {}
                 // One surface failing - a lost swapchain on a window that is
                 // closing - never stops the others drawing. The primary's
                 // failure ends the frame: without it there is nothing left to
@@ -1034,6 +1953,37 @@ impl PillRenderer for Renderer {
         }
         drop(submit_zone);
         self.metrics.submit_micros = submit_started_at.elapsed().as_micros() as u64;
+        if capture_this_frame && self.render_graph_report.has_capture() {
+            self.render_graph_report.set_timings_frame_sequence(
+                self.state
+                    .gpu_profiler
+                    .as_ref()
+                    .and_then(|profiler| profiler.latest_timing_frame_sequence()),
+            );
+            self.state.render_graph_capture_frames_remaining = self
+                .state
+                .render_graph_capture_frames_remaining
+                .saturating_sub(1);
+            if self.state.render_graph_capture_frames_remaining == 0 {
+                if let Some(path) = self.state.render_graph_capture_output_path.clone() {
+                    let json = self.render_graph_report.to_json();
+                    match std::fs::write(&path, json.as_bytes()) {
+                        Ok(()) => info!(
+                            target: telemetry_target::RENDERING,
+                            path = path.as_str(),
+                            bytes = json.len(),
+                            "render graph capture written"
+                        ),
+                        Err(error) => pill_core::warn!(
+                            target: telemetry_target::RENDERING,
+                            path = path.as_str(),
+                            error = %error,
+                            "render graph capture unwritten"
+                        ),
+                    }
+                }
+            }
+        }
         // Step 5: Record the frame's snapshots. Each has its own encoder and
         // submission, after the frame's surfaces, so a preview never delays a
         // presented frame.
@@ -1052,6 +2002,7 @@ impl PillRenderer for Renderer {
         self.rendering_resources_manager.invalidate();
         for target in self.surface_targets.values_mut() {
             target.rendering_chain.invalidate_passes();
+            target.render_graph_cache = None;
         }
     }
 
@@ -1106,6 +2057,14 @@ impl PillRenderer for Renderer {
             id,
             surface,
             depth_texture,
+            gbuffer_targets: GBufferChannelTargets::default(),
+            gbuffer_debug_params: None,
+            gbuffer_pack_params: None,
+            gbuffer_draw_params: None,
+            gbuffer_draw_capacity: 0,
+            last_graph_resolution: None,
+            graph_change_log: ChangeLog::new(),
+            gbuffer_prepass_ran: false,
             offscreen_targets: HashMap::new(),
             rendering_chain: GpuRenderingChain::new(),
             appended_rendering_chain: GpuRenderingChain::new(),
@@ -1141,6 +2100,12 @@ impl PillRenderer for Renderer {
             primary_frame_count: 0,
             primary_last_line: ChangeLog::new(),
             traced_buffers_line: ChangeLog::new(),
+            render_graph_cache: None,
+            dropped_passes_log: ChangeLog::new(),
+            gbuffer_prepass_log: ChangeLog::new(),
+            temporal_ready_this_frame: false,
+            last_history_reset_reason: None,
+            gbuffer_channels_created_this_frame: false,
             temporal_params: None,
             shadow_history: [None, None],
             indirect_history: [None, None],
@@ -1178,6 +2143,7 @@ impl PillRenderer for Renderer {
         let Some(target) = self.surface_targets.remove(&id.0) else {
             return;
         };
+        self.render_graph_report.remove_surface(id.0);
         // Wait for the GPU before the swapchain goes: a frame still in flight
         // may be presenting into it.
         if let Err(error) = self.state.device.poll(wgpu::PollType::Wait {
@@ -1263,6 +2229,8 @@ impl PillRenderer for Renderer {
 /// shared GPU objects have one home and the asset caches stay separate.
 /// Nothing sized to a single surface lives here; that belongs to
 /// [`SurfaceTarget`], one per surface.
+type GBufferMotionRow = ([[f32; 4]; 3], [[f32; 4]; 3]);
+
 pub struct SharedGpuState {
     /// The per-type cache of every GPU resource - shaders, textures, meshes,
     /// materials and cameras - and the engine parameters table.
@@ -1292,6 +2260,14 @@ pub struct SharedGpuState {
     pub(crate) surface_format: wgpu::TextureFormat,
     /// The device every GPU object in this module is created from.
     pub(crate) device: wgpu::Device,
+    /// The G-buffer prepass and debug-view pipelines shared by every surface.
+    gbuffer_renderer: GBufferRenderer,
+    /// Whether `PILL_FORCE_DEPTH_PREPASS` forces the prepass every frame.
+    force_depth_prepass: bool,
+    /// Current and previous model rows for each queue position this frame.
+    gbuffer_motion_rows: Vec<GBufferMotionRow>,
+    /// Last frame's model rows per entity, for the custom-vertex motion channel.
+    gbuffer_previous_rows: HashMap<pill_engine::Entity, [[f32; 4]; 3]>,
     /// The queue every upload and frame submission goes through.
     pub(crate) queue: wgpu::Queue,
     /// Format of the depth buffer each surface owns, and of every geometry
@@ -1304,6 +2280,11 @@ pub struct SharedGpuState {
     gpu_profiler: Option<GpuProfiler>,
     /// Frames rendered since the GPU profiler last logged its numbers.
     frames_since_gpu_report: u32,
+    /// How many more drawn frames request a full render graph capture. Zero on
+    /// an ordinary frame, so the capture path allocates nothing.
+    render_graph_capture_frames_remaining: u32,
+    /// Path a game-run capture writes to, from `PILL_RENDER_GRAPH_CAPTURE`.
+    render_graph_capture_output_path: Option<String>,
     /// Layout every camera bind group is built from.
     pub(crate) camera_bind_group_layout: wgpu::BindGroupLayout,
     /// The instance the surfaces were created from; a surface attached later
@@ -1334,6 +2315,11 @@ pub struct SharedGpuState {
 }
 
 impl SharedGpuState {
+    /// Asks the next `frames` drawn frames to build a full render graph capture.
+    fn request_render_graph_capture(&mut self, frames: u32) {
+        self.render_graph_capture_frames_remaining = frames.max(1);
+    }
+
     /// The shared state, beside the primary surface's target.
     ///
     /// The surface is one of the surfaces the state draws rather than part of
@@ -1427,6 +2413,8 @@ impl SharedGpuState {
         let mut renderer_resource_storage = RendererResourceStorage::new(&device, &queue)?;
         let mesh_drawer = MeshDrawer::new(&device, INSTANCE_BUFFER_GROWTH_STEP);
         let gpu_profiler = create_gpu_profiler(&device, &queue, surface.gpu_backend());
+        let (render_graph_capture_frames_remaining, render_graph_capture_output_path) =
+            render_graph_capture_request_from_environment();
         let snapshot = crate::snapshot::SnapshotRenderer::new(
             &device,
             surface_format,
@@ -1453,6 +2441,14 @@ impl SharedGpuState {
             id: SurfaceId::PRIMARY,
             surface,
             depth_texture,
+            gbuffer_targets: GBufferChannelTargets::default(),
+            gbuffer_debug_params: None,
+            gbuffer_pack_params: None,
+            gbuffer_draw_params: None,
+            gbuffer_draw_capacity: 0,
+            last_graph_resolution: None,
+            graph_change_log: ChangeLog::new(),
+            gbuffer_prepass_ran: false,
             offscreen_targets: HashMap::new(),
             rendering_chain: GpuRenderingChain::new(),
             appended_rendering_chain: GpuRenderingChain::new(),
@@ -1488,6 +2484,12 @@ impl SharedGpuState {
             primary_frame_count: 0,
             primary_last_line: ChangeLog::new(),
             traced_buffers_line: ChangeLog::new(),
+            render_graph_cache: None,
+            dropped_passes_log: ChangeLog::new(),
+            gbuffer_prepass_log: ChangeLog::new(),
+            temporal_ready_this_frame: false,
+            last_history_reset_reason: None,
+            gbuffer_channels_created_this_frame: false,
             temporal_params: None,
             shadow_history: [None, None],
             indirect_history: [None, None],
@@ -1503,8 +2505,28 @@ impl SharedGpuState {
             #[cfg(ray_tracing_enabled)]
             previous_camera_cut: None,
         };
+        let gbuffer_renderer = GBufferRenderer::new(
+            &device,
+            &renderer_resource_storage
+                .engine_parameters
+                .bind_group_layout,
+            &camera_bind_group_layout,
+            depth_format,
+            surface_format,
+        )?;
+        let force_depth_prepass = force_depth_prepass_enabled();
+        if force_depth_prepass {
+            info!(
+                target: telemetry_target::RENDERING,
+                "forced depth prepass enabled"
+            );
+        }
         let state = Self {
             renderer_resource_storage,
+            gbuffer_renderer,
+            force_depth_prepass,
+            gbuffer_motion_rows: Vec::new(),
+            gbuffer_previous_rows: HashMap::new(),
             #[cfg(ray_tracing_enabled)]
             ray_tracing: create_ray_tracing_scene(&provider_host, &device, &instance),
             provider_host,
@@ -1515,6 +2537,8 @@ impl SharedGpuState {
             mesh_drawer,
             gpu_profiler,
             frames_since_gpu_report: 0,
+            render_graph_capture_frames_remaining,
+            render_graph_capture_output_path,
             camera_bind_group_layout,
             instance,
             adapter,
@@ -1527,6 +2551,40 @@ impl SharedGpuState {
             temporal_pipelines: None,
         };
         Ok((state, primary))
+    }
+
+    /// Records each queued draw's current and previous model rows for the
+    /// G-buffer custom-vertex motion channel.
+    fn prepare_gbuffer_motion(
+        &mut self,
+        render_queue: &[QueuedDraw],
+        frame_instances: &[pill_renderer_api::RenderInstance],
+        queued_instances: &[Instance],
+    ) {
+        self.gbuffer_motion_rows.clear();
+        self.gbuffer_motion_rows.reserve(render_queue.len());
+        let mut next_rows = HashMap::with_capacity(self.gbuffer_previous_rows.len());
+        for (position, item) in render_queue.iter().enumerate() {
+            let model_rows = queued_instances
+                .get(position)
+                .map(|instance| instance.model_rows);
+            let entity = frame_instances
+                .get(item.frame_instance_index as usize)
+                .map(|instance| instance.entity);
+            let (Some(current), Some(entity)) = (model_rows, entity) else {
+                self.gbuffer_motion_rows
+                    .push(([[0.0; 4]; 3], [[0.0; 4]; 3]));
+                continue;
+            };
+            let previous = self
+                .gbuffer_previous_rows
+                .get(&entity)
+                .copied()
+                .unwrap_or(current);
+            self.gbuffer_motion_rows.push((current, previous));
+            next_rows.insert(entity, current);
+        }
+        self.gbuffer_previous_rows = next_rows;
     }
 
     /// Draw the debug labels and the frame's UI for `surface_id`.
@@ -1592,6 +2650,7 @@ impl SharedGpuState {
     /// Returns the error when the surface's image cannot be acquired, when the
     /// device was lost, or when wgpu refuses the frame's commands at
     /// submission.
+    #[allow(clippy::too_many_arguments)]
     fn render(
         &mut self,
         target: &mut SurfaceTarget,
@@ -1600,62 +2659,382 @@ impl SharedGpuState {
         camera: &CameraComponent,
         transform: &TransformComponent,
         render_queue: &[QueuedDraw],
-    ) -> Result<bool> {
+        shader_handles: &GpuObjectColumn<RendererShaderHandle>,
+        capture: bool,
+    ) -> Result<SurfaceRenderOutcome> {
         // Step 1: Acquire the image and prepare everything the passes read.
         let Some(draw) =
             self.begin_surface_frame(target, frame, camera, transform, render_queue)?
         else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("render_encoder"),
             });
-        // Step 1b: Ask the update gate once, before anything is traced. The
-        // frame carries the game's answer per role, and the provider runs while any
-        // role it provides is wanted.
-        self.provider_host.ask_update_gate(
-            crate::providers::ray_tracing::PROVIDER_NAME,
-            &frame.provider_toggles,
-        );
-        // Step 2: Trace this surface's primary G-buffer when any traced role
-        // runs, before the passes that read what it wrote.
-        self.trace_surface_primary(target, &draw);
-        // Step 2a: Trace this surface's shadows when the frame asked for them,
-        // before the passes that read the mask the dispatch writes.
-        self.trace_surface_shadows(target, &draw);
-        // Step 2b: Report the reflection switch, then trace this surface's
-        // reflections, before the passes whose shaders read what it writes.
-        self.report_reflection_switch(target, &draw);
-        self.trace_surface_reflections(target, &draw);
-        // Step 2c: Report the indirect lighting switch, then trace this
-        // surface's bounced light and occlusion, before the passes whose
-        // shaders read what it writes.
-        self.report_indirect_switch(target, &draw);
-        self.trace_surface_indirect(target, &draw);
-        // Step 2d: Accumulate the shadows and indirect light over frames into
-        // their histories, after the raw dispatches and before the raster
-        // passes that read the result.
-        self.record_temporal_pass(&mut encoder, target, &draw);
-        // Step 3: Record one wgpu render pass per pass of the rendering chain, into the
-        // same encoder. The first pass clears the targets it writes. The rest
-        // add to what is there.
-        for entry in plans.rendering_chain_passes {
-            self.record_pass(&mut encoder, entry, target, &draw);
+        // Step 2: Resolve this surface's render graph from its inputs (or reuse
+        // the cached one), then run the nodes it selected in graph order.
+        let graph_execution = self.ensure_surface_render_graph(target, &plans, &draw);
+        self.report_graph_change(target, &graph_execution.resolution);
+        self.report_dropped_graph_passes(target, &graph_execution.resolution);
+        target.temporal_ready_this_frame = false;
+        for node in graph_execution.resolution.dropped() {
+            if let Some(action) = graph_execution.actions.get(&node.name) {
+                self.cleanup_dropped_render_graph_node(target, &draw, *action);
+            }
         }
-        // Step 3b: The passes owners appended after the rendering chain, over the picture
-        // it produced and under the overlay. A surface the append list leaves
-        // out records none.
-        for entry in plans.appended_passes {
-            self.record_pass(&mut encoder, entry, target, &draw);
+        target.gbuffer_prepass_ran = false;
+        target.gbuffer_channels_created_this_frame = false;
+        target.last_graph_resolution = Some(graph_execution.resolution.clone());
+        let mut ran_nodes: Vec<&ResolvedNode> = graph_execution
+            .resolution
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.state, RenderGraphNodeState::Ran { .. }))
+            .collect();
+        ran_nodes.sort_by_key(|node| match node.state {
+            RenderGraphNodeState::Ran { execution_order } => execution_order,
+            RenderGraphNodeState::Dropped { .. } => usize::MAX,
+        });
+        let mut capture_costs: BTreeMap<String, f64> = BTreeMap::new();
+        for node in ran_nodes {
+            if let Some(action) = graph_execution.actions.get(&node.name) {
+                let record_started = capture.then(Instant::now);
+                self.execute_render_graph_action(&mut encoder, target, &draw, &plans, *action);
+                if let Some(record_started) = record_started {
+                    capture_costs.insert(
+                        node.name.clone(),
+                        record_started.elapsed().as_secs_f64() * 1000.0,
+                    );
+                }
+            }
         }
-        // Step 4: Draw the overlay and the UI over the rendering chain's picture.
-        self.record_overlay_and_ui(&mut encoder, target, &draw);
-        // Step 5: Resolve the profiler's queries, submit the commands and
+        let capture_payload = capture.then(|| {
+            capture::build_surface_capture(
+                self,
+                shader_handles,
+                target,
+                &draw,
+                &plans,
+                &graph_execution,
+                &capture_costs,
+            )
+        });
+        // Step 3: Resolve the profiler's queries, submit the commands and
         // present the image.
         self.finish_surface_frame(encoder, draw)?;
-        Ok(true)
+        Ok((true, Some((graph_execution.resolution, capture_payload))))
+    }
+
+    /// Logs one line per graph change: the nodes that ran, the nodes that were
+    /// dropped and the G-buffer channels produced.
+    fn report_graph_change(&self, target: &mut SurfaceTarget, resolution: &RenderGraphResolution) {
+        let ran: Vec<&str> = resolution
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.state, RenderGraphNodeState::Ran { .. }))
+            .map(|node| node.name.as_str())
+            .collect();
+        let dropped: Vec<&str> = resolution
+            .dropped()
+            .map(|node| node.name.as_str())
+            .collect();
+        let channels: Vec<&str> = resolution
+            .resources
+            .iter()
+            .filter(|resource| {
+                resource.producer.is_some() && resource.resource.name.starts_with("gbuffer.")
+            })
+            .map(|resource| resource.resource.name.as_str())
+            .collect();
+        let signature = format!(
+            "{}|{}|{}",
+            ran.join(","),
+            dropped.join(","),
+            channels.join(",")
+        );
+        if !target.graph_change_log.changed(signature) {
+            return;
+        }
+        let ran_text = ran.join(",");
+        let dropped_text = dropped.join(",");
+        let channels_text = channels.join(",");
+        info!(
+            target: telemetry_target::RENDERING,
+            surface = target.id.0,
+            ran = ran_text.as_str(),
+            dropped = dropped_text.as_str(),
+            channels = channels_text.as_str(),
+            "render graph change"
+        );
+    }
+
+    /// Reports the chain and appended passes the graph dropped, once per
+    /// changed dropped set.
+    fn report_dropped_graph_passes(
+        &self,
+        target: &mut SurfaceTarget,
+        resolution: &RenderGraphResolution,
+    ) {
+        let dropped: Vec<String> = resolution
+            .dropped()
+            .filter(|node| {
+                matches!(
+                    node.kind,
+                    RenderGraphNodeKind::RenderingChain | RenderGraphNodeKind::Appended
+                )
+            })
+            .map(|node| node.name.clone())
+            .collect();
+        let signature = dropped.join(", ");
+        if !target.dropped_passes_log.changed(signature) || dropped.is_empty() {
+            return;
+        }
+        let surface = target.id.0;
+        let passes = dropped.join(", ");
+        info!(
+            target: telemetry_target::RENDERING,
+            surface,
+            passes = passes.as_str(),
+            "render graph dropped passes"
+        );
+    }
+
+    /// Executes one selected graph node's GPU work.
+    fn execute_render_graph_action(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &mut SurfaceTarget,
+        draw: &SurfaceDraw<'_>,
+        plans: &SurfacePlans<'_>,
+        action: RenderGraphAction,
+    ) {
+        match action {
+            RenderGraphAction::FrameWide => {}
+            RenderGraphAction::GBufferPrepass => {
+                self.record_gbuffer_prepass(encoder, target, draw, plans);
+            }
+            RenderGraphAction::GBufferPack => {
+                self.record_gbuffer_pack(encoder, target, draw);
+            }
+            RenderGraphAction::GBufferDebugView => {
+                self.record_gbuffer_debug(encoder, target, draw);
+            }
+            RenderGraphAction::ProviderShadows => self.trace_surface_shadows(target, draw),
+            RenderGraphAction::ProviderReflections => {
+                self.report_reflection_switch(target, draw);
+                self.trace_surface_reflections(target, draw);
+            }
+            RenderGraphAction::ProviderIndirect => {
+                self.report_indirect_switch(target, draw);
+                self.trace_surface_indirect(target, draw);
+            }
+            RenderGraphAction::TemporalAccumulation => {
+                self.record_temporal_accumulation(encoder, target, draw);
+            }
+            RenderGraphAction::SpatialFilter => {
+                self.record_spatial_filter(encoder, target, draw);
+            }
+            RenderGraphAction::RenderingChainPass(index) => {
+                if let Some(entry) = plans.rendering_chain_passes.get(index) {
+                    self.record_pass(encoder, entry, target, draw);
+                }
+            }
+            RenderGraphAction::AppendedPass(index) => {
+                if let Some(entry) = plans.appended_passes.get(index) {
+                    self.record_pass(encoder, entry, target, draw);
+                }
+            }
+            RenderGraphAction::OverlayAndUi => {
+                self.record_overlay_and_ui(encoder, target, draw);
+            }
+        }
+    }
+
+    /// Cleans up after a graph node whose output was unread this frame, so a
+    /// disabled provider still unbinds its role and logs its switch once.
+    fn cleanup_dropped_render_graph_node(
+        &mut self,
+        target: &mut SurfaceTarget,
+        draw: &SurfaceDraw<'_>,
+        action: RenderGraphAction,
+    ) {
+        match action {
+            RenderGraphAction::GBufferPack => {
+                target.gbuffer_geometry = None;
+                target.gbuffer_surface = None;
+                target.gbuffer_previous = [None, None];
+                target.primary_frame_count = 0;
+            }
+            RenderGraphAction::ProviderShadows => {
+                if self.prepare_shadow_mask(target, draw).is_some() {
+                    target.shadow_mask = None;
+                    target.shadow_reported.reset();
+                    target.shadow_frame_count = 0;
+                    if let Some(camera) = self
+                        .renderer_resource_storage
+                        .cameras
+                        .get_mut(draw.camera_handle)
+                    {
+                        camera.bind_role(
+                            &self.device,
+                            &self.queue,
+                            Role::ShadowVisibility,
+                            None,
+                            (0, 0),
+                        );
+                    }
+                }
+            }
+            RenderGraphAction::ProviderReflections => {
+                self.report_reflection_switch(target, draw);
+                if target.reflection_traced {
+                    let _ = self.prepare_reflection_colour(target, draw);
+                    target.reflection_colour = None;
+                    target.reflection_frame_count = 0;
+                    if let Some(camera) = self
+                        .renderer_resource_storage
+                        .cameras
+                        .get_mut(draw.camera_handle)
+                    {
+                        camera.bind_role(
+                            &self.device,
+                            &self.queue,
+                            Role::ReflectionColour,
+                            None,
+                            (0, 0),
+                        );
+                    }
+                } else {
+                    self.trace_surface_reflections(target, draw);
+                }
+            }
+            RenderGraphAction::ProviderIndirect => {
+                self.report_indirect_switch(target, draw);
+                if target.indirect_traced {
+                    let _ = self.prepare_indirect_buffers(target, draw);
+                    target.indirect_diffuse = None;
+                    target.indirect_frame_count = 0;
+                    if let Some(camera) = self
+                        .renderer_resource_storage
+                        .cameras
+                        .get_mut(draw.camera_handle)
+                    {
+                        camera.bind_role(
+                            &self.device,
+                            &self.queue,
+                            Role::IndirectDiffuse,
+                            None,
+                            (0, 0),
+                        );
+                        camera.bind_role(
+                            &self.device,
+                            &self.queue,
+                            Role::AmbientOcclusion,
+                            None,
+                            (0, 0),
+                        );
+                    }
+                } else {
+                    self.trace_surface_indirect(target, draw);
+                }
+            }
+            RenderGraphAction::TemporalAccumulation
+            | RenderGraphAction::SpatialFilter
+            | RenderGraphAction::RenderingChainPass(_)
+            | RenderGraphAction::AppendedPass(_)
+            | RenderGraphAction::OverlayAndUi
+            | RenderGraphAction::FrameWide
+            | RenderGraphAction::GBufferPrepass
+            | RenderGraphAction::GBufferDebugView => {}
+        }
+    }
+
+    /// Returns the surface's resolved render graph, rebuilding it only when an
+    /// input changed.
+    fn ensure_surface_render_graph(
+        &mut self,
+        target: &mut SurfaceTarget,
+        plans: &SurfacePlans<'_>,
+        draw: &SurfaceDraw<'_>,
+    ) -> SurfaceGraphExecution {
+        let roles = graph_role_toggles(&self.provider_host, draw.frame);
+        let chain_inputs: Vec<PassGraphInput> = plans
+            .rendering_chain_passes
+            .iter()
+            .map(|entry| pass_graph_input(entry, roles))
+            .collect();
+        let appended_inputs: Vec<PassGraphInput> = plans
+            .appended_passes
+            .iter()
+            .map(|entry| pass_graph_input(entry, roles))
+            .collect();
+        let gbuffer_debug_view = draw
+            .frame
+            .gbuffer_debug_view
+            .filter(|_| draw.frame.editor_views.contains(&SurfaceId(target.id.0)));
+        let key = surface_graph_input_key(
+            self,
+            draw,
+            roles,
+            gbuffer_debug_view,
+            &chain_inputs,
+            &appended_inputs,
+        );
+        if let Some(cache) = target
+            .render_graph_cache
+            .as_ref()
+            .filter(|cache| cache.key == key)
+        {
+            let mut execution = cache.execution.clone();
+            execution.cache_hit = true;
+            execution.changed_fields.clear();
+            return execution;
+        }
+        let changed_fields =
+            key.changed_fields(target.render_graph_cache.as_ref().map(|cache| &cache.key));
+        let size = (draw.size.0.max(1), draw.size.1.max(1));
+        let offscreen_targets =
+            graph_offscreen_targets(target, size, &chain_inputs, &appended_inputs);
+        let (graph, actions) = declare_surface_render_graph(
+            target.surface.render_format(),
+            size,
+            &offscreen_targets,
+            &chain_inputs,
+            &appended_inputs,
+            roles,
+            gbuffer_debug_view,
+            self.force_depth_prepass,
+        );
+        let roots = [
+            GRAPH_NODE_OVERLAY,
+            GRAPH_NODE_FRAME_ACCELERATION,
+            GRAPH_NODE_FRAME_PROVIDER_GATE,
+        ];
+        let resolution = match graph.resolve(&roots) {
+            Ok(resolution) => resolution,
+            Err(error) => {
+                pill_core::warn!(
+                    target: telemetry_target::RENDERING,
+                    surface = target.id.0,
+                    "the render graph could not be ordered: {error}; running its declared order"
+                );
+                linear_graph_resolution(&graph)
+            }
+        };
+        let execution = SurfaceGraphExecution {
+            resolution,
+            actions,
+            roles,
+            cache_hit: false,
+            changed_fields,
+        };
+        target.render_graph_cache = Some(SurfaceGraphCache {
+            key,
+            execution: execution.clone(),
+        });
+        execution
     }
 
     /// Makes this surface's mask match the frame: a pixel per surface pixel
@@ -1828,8 +3207,9 @@ impl SharedGpuState {
 
     /// Makes this surface's reflection raw buffer match the frame: one packed
     /// `uint2` per surface pixel while the pass runs, and none while it does
-    /// not. The reflection history accumulates it into the role buffer the lit
-    /// shaders read.
+    /// not. The reflection dispatch writes the raw value, the temporal pass
+    /// accumulates it and the spatial filter writes the denoised value back;
+    /// the role binds that buffer.
     ///
     /// Returns the buffer to trace into, or `None` when the frame asked for no
     /// ray-traced reflections.
@@ -2008,8 +3388,9 @@ impl SharedGpuState {
                     return;
                 }
             }
-            // The lit pass reads the accumulated history buffer, which the
-            // temporal pass writes after the raw dispatch and binds.
+            // The lit pass reads the denoised value the temporal and spatial
+            // passes write back into this buffer after the raw dispatch and
+            // bind here.
         }
         // The evidence line is read back from colours the GPU has finished
         // writing: a few frames have to pass after the switch before the count
@@ -2301,6 +3682,7 @@ impl SharedGpuState {
 
     /// Prepares the surface's G-buffer buffers when any traced role runs, and
     /// reports the surface's total traced-buffer allocation.
+    #[cfg_attr(not(ray_tracing_enabled), allow(dead_code))]
     fn prepare_primary_buffers(
         &mut self,
         target: &mut SurfaceTarget,
@@ -2405,7 +3787,7 @@ impl SharedGpuState {
             } else {
                 previous_1
             };
-            return Some((geometry, surface_buffer, previous, size));
+            Some((geometry, surface_buffer, previous, size))
         }
         #[cfg(not(ray_tracing_enabled))]
         {
@@ -2413,119 +3795,14 @@ impl SharedGpuState {
         }
     }
 
-    /// Logs the surface's traced-buffer total when it changes, against the
-    /// named budget.
-    #[cfg(ray_tracing_enabled)]
-    fn report_traced_buffers(&self, target: &mut SurfaceTarget, size: (u32, u32)) {
-        use crate::providers::ray_tracing::gbuffer::{
-            GBUFFER_GEOMETRY_BYTES_PER_PIXEL, GBUFFER_PREVIOUS_BYTES_PER_PIXEL,
-            GBUFFER_SURFACE_BYTES_PER_PIXEL, TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL,
-        };
-        use crate::providers::ray_tracing::temporal::HISTORY_BYTES_PER_PIXEL;
-        let mut bytes_per_pixel = GBUFFER_GEOMETRY_BYTES_PER_PIXEL
-            + GBUFFER_SURFACE_BYTES_PER_PIXEL
-            + GBUFFER_PREVIOUS_BYTES_PER_PIXEL * 2;
-        if target.shadow_mask.is_some() {
-            bytes_per_pixel += SHADOW_BYTES_PER_PIXEL;
-        }
-        if target.reflection_colour.is_some() {
-            bytes_per_pixel += REFLECTION_BYTES_PER_PIXEL;
-        }
-        if target.indirect_diffuse.is_some() {
-            bytes_per_pixel += INDIRECT_DIFFUSE_BYTES_PER_PIXEL;
-        }
-        if target.temporal_size.is_some() {
-            bytes_per_pixel += HISTORY_BYTES_PER_PIXEL;
-        }
-        let bytes = u64::from(size.0) * u64::from(size.1) * bytes_per_pixel;
-        let signature = format!("{bytes_per_pixel}:{bytes}");
-        if !target.traced_buffers_line.changed(signature) {
-            return;
-        }
-        let surface = target.id.0;
-        pill_core::info!(
-            target: telemetry_target::RENDERING,
-            surface,
-            bytes_per_pixel,
-            bytes,
-            budget = TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL,
-            "traced buffers"
-        );
-    }
-
-    /// Does nothing in a build without the ray tracing feature.
-    #[cfg(not(ray_tracing_enabled))]
+    /// The packed-record allocation is owned by the pack node now; no traced
+    /// per-surface buffer report is emitted.
     fn report_traced_buffers(&self, _target: &mut SurfaceTarget, _size: (u32, u32)) {}
 
-    /// Reads the G-buffer back and logs how many pixels hit, moved and are
-    /// fresh, on the first frame and then on a cadence, whenever the counts
-    /// change.
+    /// Records the temporal accumulation for this surface's traced signals and
+    /// prepares the ping-pong buffers the spatial filter reads next.
     #[cfg(ray_tracing_enabled)]
-    fn report_primary_evidence(&self, target: &mut SurfaceTarget) {
-        // The readback sees the buffer the previously submitted frame filled:
-        // frame 1 is read on frame 2, and the rest on a cadence.
-        let frame_count = target.primary_frame_count;
-        if frame_count != 2 && frame_count % 30 != 0 {
-            return;
-        }
-        let Some(surface) = target.gbuffer_surface.as_ref() else {
-            return;
-        };
-        let byte_count = surface
-            .byte_count(crate::providers::ray_tracing::gbuffer::GBUFFER_SURFACE_BYTES_PER_PIXEL);
-        let Some((hits, moving, fresh)) = read_buffers_blocking(
-            &self.device,
-            &self.queue,
-            "gbuffer evidence",
-            &[(&surface.buffer, byte_count)],
-            |readbacks| {
-                let words: &[u32] = bytemuck::cast_slice(readbacks[0]);
-                let mut hits = 0usize;
-                let mut moving = 0usize;
-                let mut fresh = 0usize;
-                for pixel in words.chunks_exact(4) {
-                    let distance = f32::from_bits(pixel[0]);
-                    if distance >= 0.0 {
-                        hits += 1;
-                    }
-                    let motion = pixel[3];
-                    if motion == crate::providers::ray_tracing::gbuffer::NO_HISTORY_MOTION_BITS {
-                        fresh += 1;
-                    } else {
-                        let (motion_x, motion_y) =
-                            crate::providers::ray_tracing::gbuffer::unpack_half_pair(motion);
-                        if (motion_x.abs() >= 0.05 || motion_y.abs() >= 0.05)
-                            && motion_x.is_finite()
-                            && motion_y.is_finite()
-                        {
-                            moving += 1;
-                        }
-                    }
-                }
-                (hits, moving, fresh)
-            },
-        ) else {
-            return;
-        };
-        let line = format!("hits={hits} moving={moving} fresh={fresh}");
-        if !target.primary_last_line.changed(line) {
-            return;
-        }
-        let surface_id = target.id.0;
-        pill_core::info!(
-            target: telemetry_target::RENDERING,
-            surface = surface_id,
-            hits,
-            moving,
-            fresh,
-            "traced primary"
-        );
-    }
-
-    /// Records the temporal accumulation for this surface's shadows and
-    /// indirect light, and logs any history reset.
-    #[cfg(ray_tracing_enabled)]
-    fn record_temporal_pass(
+    fn record_temporal_accumulation(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         target: &mut SurfaceTarget,
@@ -2539,6 +3816,7 @@ impl SharedGpuState {
             TemporalParams, TemporalPipelines, RESET_MODE_FULL, RESET_MODE_NONE, RESET_MODE_RELIGHT,
         };
 
+        target.temporal_ready_this_frame = false;
         if !target.shadow_traced && !target.indirect_traced && !target.reflection_traced {
             return;
         }
@@ -2554,10 +3832,10 @@ impl SharedGpuState {
             if target.temporal_params.is_none() {
                 target.temporal_params = Some(TemporalPipelines::create_params_buffer(device));
             }
-            let mut prepare_pair = |pair: &mut [Option<SurfaceBuffer>; 2],
-                                    bytes_per_pixel: u64,
-                                    first_label: &'static str,
-                                    second_label: &'static str| {
+            let prepare_pair = |pair: &mut [Option<SurfaceBuffer>; 2],
+                                bytes_per_pixel: u64,
+                                first_label: &'static str,
+                                second_label: &'static str| {
                 SurfaceBuffer::prepare(
                     device,
                     queue,
@@ -2685,6 +3963,7 @@ impl SharedGpuState {
         }
         let reason = winning_reset(flags);
         if let Some(reason) = reason {
+            target.last_history_reset_reason = Some(reason.as_str().to_string());
             let surface = target.id.0;
             pill_core::info!(
                 target: telemetry_target::RENDERING,
@@ -2787,6 +4066,7 @@ impl SharedGpuState {
         let Some(pipelines) = self.temporal_pipelines.as_ref() else {
             return;
         };
+        target.temporal_ready_this_frame = true;
         let device = &self.device;
         if let (Some(shadow_current), Some(shadow_history_prev), Some(shadow_history_out)) = (
             shadow_current,
@@ -2806,16 +4086,6 @@ impl SharedGpuState {
                 &shadow_history_out,
             );
             pipelines.record_shadow(encoder, &bind_group, size);
-            let spatial_bind_group = pipelines.spatial_shadow_bind_group(
-                device,
-                params_buffer,
-                &gbuffer_geometry,
-                &gbuffer_surface,
-                &shadow_history_out,
-                &shadow_current,
-                &lengths_out,
-            );
-            pipelines.record_spatial_shadow(encoder, &spatial_bind_group, size);
         }
         if let (Some(raw_indirect), Some(history_prev), Some(history_out)) =
             (indirect_raw, indirect_history_prev, indirect_history_out)
@@ -2833,18 +4103,7 @@ impl SharedGpuState {
                 &history_out,
             );
             pipelines.record_indirect(encoder, &bind_group, size);
-            let spatial_bind_group = pipelines.spatial_indirect_bind_group(
-                device,
-                params_buffer,
-                &gbuffer_geometry,
-                &gbuffer_surface,
-                &history_out,
-                &raw_indirect,
-                &lengths_out,
-            );
-            pipelines.record_spatial_indirect(encoder, &spatial_bind_group, size);
         }
-        let mut role_reflection = None;
         if let (Some(raw_reflection), Some(history_prev), Some(history_out)) = (
             reflection_raw,
             reflection_history_prev,
@@ -2863,7 +4122,120 @@ impl SharedGpuState {
                 &history_out,
             );
             pipelines.record_reflection(encoder, &bind_group, size);
-            role_reflection = Some(history_out);
+        }
+    }
+
+    /// Records the edge-aware spatial filter for this surface's traced signals
+    /// over the histories the temporal node wrote, then binds the reflection
+    /// role and advances the ping-pong index.
+    #[cfg(ray_tracing_enabled)]
+    fn record_spatial_filter(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &mut SurfaceTarget,
+        draw: &SurfaceDraw<'_>,
+    ) {
+        if !target.temporal_ready_this_frame {
+            return;
+        }
+        target.temporal_ready_this_frame = false;
+        if !target.shadow_traced && !target.indirect_traced && !target.reflection_traced {
+            return;
+        }
+        let size = (draw.size.0.max(1), draw.size.1.max(1));
+        let previous_index = target.history_index;
+        let next_index = 1 - previous_index;
+        let Some(params_buffer) = target.temporal_params.as_ref() else {
+            return;
+        };
+        let Some((gbuffer_geometry, gbuffer_surface)) = primary_gbuffer_buffers(target) else {
+            return;
+        };
+        let Some(lengths_out) = target.history_lengths[next_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone())
+        else {
+            return;
+        };
+        let shadow_current = target
+            .shadow_mask
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let shadow_history_prev = target.shadow_history[previous_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let shadow_history_out = target.shadow_history[next_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let indirect_raw = target
+            .indirect_diffuse
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let indirect_history_prev = target.indirect_history[previous_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let indirect_history_out = target.indirect_history[next_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let reflection_raw = target
+            .reflection_colour
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let reflection_history_prev = target.reflection_history[previous_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let reflection_history_out = target.reflection_history[next_index]
+            .as_ref()
+            .map(|buffer| buffer.buffer.clone());
+        let Some(pipelines) = self.temporal_pipelines.as_ref() else {
+            return;
+        };
+        let device = &self.device;
+        if let (Some(shadow_current), Some(_shadow_history_prev), Some(shadow_history_out)) =
+            (shadow_current, shadow_history_prev, shadow_history_out)
+        {
+            let spatial_bind_group = pipelines.spatial_shadow_bind_group(
+                device,
+                params_buffer,
+                &gbuffer_geometry,
+                &gbuffer_surface,
+                &shadow_history_out,
+                &shadow_current,
+                &lengths_out,
+            );
+            pipelines.record_spatial_shadow(encoder, &spatial_bind_group, size);
+        }
+        if let (Some(raw_indirect), Some(_history_prev), Some(history_out)) =
+            (indirect_raw, indirect_history_prev, indirect_history_out)
+        {
+            let spatial_bind_group = pipelines.spatial_indirect_bind_group(
+                device,
+                params_buffer,
+                &gbuffer_geometry,
+                &gbuffer_surface,
+                &history_out,
+                &raw_indirect,
+                &lengths_out,
+            );
+            pipelines.record_spatial_indirect(encoder, &spatial_bind_group, size);
+        }
+        let mut role_reflection = None;
+        if let (Some(raw_reflection), Some(_history_prev), Some(history_out)) = (
+            reflection_raw,
+            reflection_history_prev,
+            reflection_history_out,
+        ) {
+            let spatial_bind_group = pipelines.spatial_reflection_bind_group(
+                device,
+                params_buffer,
+                &gbuffer_geometry,
+                &gbuffer_surface,
+                &history_out,
+                &raw_reflection,
+                &lengths_out,
+            );
+            pipelines.record_spatial_reflection(encoder, &spatial_bind_group, size);
+            role_reflection = Some(raw_reflection);
         }
         if let Some(history_out) = role_reflection {
             let SharedGpuState {
@@ -2890,74 +4262,23 @@ impl SharedGpuState {
 
     /// Does nothing in a build without the ray tracing feature.
     #[cfg(not(ray_tracing_enabled))]
-    fn record_temporal_pass(
+    fn record_temporal_accumulation(
+        &mut self,
+        _encoder: &mut wgpu::CommandEncoder,
+        target: &mut SurfaceTarget,
+        _draw: &SurfaceDraw<'_>,
+    ) {
+        target.temporal_ready_this_frame = false;
+    }
+
+    /// Does nothing in a build without the ray tracing feature.
+    #[cfg(not(ray_tracing_enabled))]
+    fn record_spatial_filter(
         &mut self,
         _encoder: &mut wgpu::CommandEncoder,
         _target: &mut SurfaceTarget,
         _draw: &SurfaceDraw<'_>,
     ) {
-    }
-
-    /// Records one surface's primary G-buffer dispatch and remembers the view
-    /// it drew with.
-    fn trace_surface_primary(&mut self, target: &mut SurfaceTarget, draw: &SurfaceDraw<'_>) {
-        #[cfg_attr(not(ray_tracing_enabled), allow(unused_variables))]
-        let Some((geometry, surface_buffer, previous, size)) =
-            self.prepare_primary_buffers(target, draw)
-        else {
-            return;
-        };
-        #[cfg(ray_tracing_enabled)]
-        {
-            let SharedGpuState {
-                ray_tracing,
-                device,
-                renderer_resource_storage,
-                provider_host,
-                ..
-            } = self;
-            let Some(scene) = ray_tracing.as_mut() else {
-                target.gbuffer_geometry = None;
-                target.gbuffer_surface = None;
-                return;
-            };
-            let Some(camera) = renderer_resource_storage.cameras.get(draw.camera_handle) else {
-                return;
-            };
-            let view = target.trace_view(camera, size);
-            let mut primary_encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("primary pass"),
-                });
-            let outcome = scene.trace_primary(
-                &mut primary_encoder,
-                target.id.0,
-                &geometry,
-                &surface_buffer,
-                &previous,
-                &view,
-            );
-            match outcome {
-                Ok(()) => {
-                    provider_host.record_provider_commands(primary_encoder);
-                }
-                Err(error) => {
-                    if target.primary_frame_count == 0 {
-                        pill_core::warn!(
-                            target: telemetry_target::RENDERING,
-                            "the traced primary pass is off: {error}"
-                        );
-                    }
-                    target.gbuffer_geometry = None;
-                    target.gbuffer_surface = None;
-                    return;
-                }
-            }
-            target.remember_view(camera);
-            target.gbuffer_previous_index = 1 - target.gbuffer_previous_index;
-            target.primary_frame_count = target.primary_frame_count.saturating_add(1);
-            self.report_primary_evidence(target);
-        }
     }
 
     /// Records one surface's shadow dispatch and points its lit shaders at the
@@ -3147,7 +4468,7 @@ impl SharedGpuState {
         });
         renderer_camera.bind_sky(&self.device, &self.queue, sky);
         if let Some(profiler) = &mut self.gpu_profiler {
-            profiler.begin_frame(&self.device, &self.queue);
+            profiler.begin_frame(&self.device, &self.queue, frame.sequence);
         }
         Ok(Some(SurfaceDraw {
             surface_id: target.id.0,
@@ -3299,7 +4620,10 @@ impl SharedGpuState {
             label,
             pass_pipeline,
             color_attachments,
-            depth_attachment(&target.depth_texture.texture_view, clear),
+            depth_attachment(
+                &target.depth_texture.texture_view,
+                clear && !target.gbuffer_prepass_ran,
+            ),
             camera,
             render_queue,
             ranges,
@@ -3307,6 +4631,361 @@ impl SharedGpuState {
             self.gpu_profiler.as_ref(),
         );
         timed
+    }
+
+    /// Records this frame's raster G-buffer prepass: the opaque geometry passes
+    /// into the channel textures and shared depth.
+    fn record_gbuffer_prepass(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &mut SurfaceTarget,
+        draw: &SurfaceDraw<'_>,
+        plans: &SurfacePlans<'_>,
+    ) {
+        match target.gbuffer_targets.ensure(&self.device, draw.size) {
+            Ok(created) => target.gbuffer_channels_created_this_frame = created,
+            Err(error) => {
+                pill_core::warn!(
+                    target: telemetry_target::RENDERING,
+                    surface = target.id.0,
+                    "G-buffer channels unavailable: {error}"
+                );
+                return;
+            }
+        }
+        let ranges: Vec<crate::rendering_chain::DrawRange> = plans
+            .rendering_chain_passes
+            .iter()
+            .filter_map(|entry| match entry {
+                PassPlan::Geometry { ranges, opaque, .. } if *opaque => Some(ranges.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if ranges.is_empty() {
+            return;
+        }
+        let mode = draw
+            .frame
+            .gbuffer_debug_view
+            .map(|view| view.name().to_string())
+            .unwrap_or_else(|| "off".to_string());
+        if target.gbuffer_prepass_log.changed(mode.clone()) {
+            info!(
+                target: telemetry_target::RENDERING,
+                surface = target.id.0,
+                mode = mode.as_str(),
+                "gbuffer prepass"
+            );
+        }
+        let Some(camera) = self
+            .renderer_resource_storage
+            .cameras
+            .get(draw.camera_handle)
+        else {
+            return;
+        };
+        let Some(normals) = target.gbuffer_targets.normals.as_ref() else {
+            return;
+        };
+        let Some(motion) = target.gbuffer_targets.motion.as_ref() else {
+            return;
+        };
+        let Some(instance) = target.gbuffer_targets.instance.as_ref() else {
+            return;
+        };
+        let stride = gbuffer_draw_param_stride(&self.device);
+        let mut draw_param_slots = vec![u32::MAX; draw.render_queue.len()];
+        let mut draw_params: Vec<GBufferDrawParams> = Vec::new();
+        for range in &ranges {
+            for (offset, item) in draw.render_queue
+                [range.queue_range.start as usize..range.queue_range.end as usize]
+                .iter()
+                .enumerate()
+            {
+                let queue_index = range.queue_range.start + offset as u32;
+                let Some(shader) = self.renderer_resource_storage.shaders.get(item.shader) else {
+                    continue;
+                };
+                if shader.gbuffer_path() == GBufferPrepassPath::Default
+                    || draw_param_slots[queue_index as usize] != u32::MAX
+                {
+                    continue;
+                }
+                let (current_rows, previous_rows) = self
+                    .gbuffer_motion_rows
+                    .get(queue_index as usize)
+                    .copied()
+                    .unwrap_or(([[0.0; 4]; 3], [[0.0; 4]; 3]));
+                let current_model = gbuffer_model_matrix(current_rows);
+                let previous_model = gbuffer_model_matrix(previous_rows);
+                let previous_from_current = previous_model * current_model.inverse();
+                let previous_view_projection = if target.has_previous_view {
+                    target.previous_view_projection
+                } else {
+                    camera
+                        .parameters_data
+                        .view_projection_matrix
+                        .to_cols_array_2d()
+                };
+                let slot = draw_params.len() as u32;
+                draw_params.push(GBufferDrawParams {
+                    instance_id: [queue_index, 0, 0, 0],
+                    current_model: current_model.to_cols_array_2d(),
+                    previous_model: previous_model.to_cols_array_2d(),
+                    previous_view_projection,
+                    previous_from_current: previous_from_current.to_cols_array_2d(),
+                    viewport: [
+                        draw.viewport.x as f32,
+                        draw.viewport.y as f32,
+                        draw.viewport.width as f32,
+                        draw.viewport.height as f32,
+                    ],
+                });
+                draw_param_slots[queue_index as usize] = slot;
+            }
+        }
+        if !draw_params.is_empty() {
+            if target.gbuffer_draw_capacity < draw_params.len()
+                || target.gbuffer_draw_params.is_none()
+            {
+                let capacity = draw_params.len().max(16);
+                target.gbuffer_draw_params =
+                    Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gbuffer_draw_params"),
+                        size: (capacity * stride as usize) as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                target.gbuffer_draw_capacity = capacity;
+            }
+            if let Some(buffer) = target.gbuffer_draw_params.as_ref() {
+                let mut bytes = vec![0u8; draw_params.len() * stride as usize];
+                let struct_size = std::mem::size_of::<GBufferDrawParams>();
+                for (index, params) in draw_params.iter().enumerate() {
+                    let offset = index * stride as usize;
+                    bytes[offset..offset + struct_size].copy_from_slice(bytemuck::bytes_of(params));
+                }
+                self.queue.write_buffer(buffer, 0, &bytes);
+            }
+        }
+        self.mesh_drawer.record_gbuffer_prepass_draws(
+            &self.device,
+            encoder,
+            &self.renderer_resource_storage,
+            self.gbuffer_renderer.prepass_pipeline(),
+            &normals.texture_view,
+            &motion.texture_view,
+            &instance.texture_view,
+            &target.depth_texture.texture_view,
+            camera,
+            draw.render_queue,
+            &ranges,
+            draw.viewport,
+            target.gbuffer_draw_params.as_ref(),
+            &draw_param_slots,
+            stride,
+        );
+        target.remember_view(camera);
+        target.gbuffer_prepass_ran = true;
+    }
+
+    /// Records the editor's G-buffer channel debug view over the surface.
+    fn record_gbuffer_debug(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &mut SurfaceTarget,
+        draw: &SurfaceDraw<'_>,
+    ) {
+        use pill_renderer_api::editor::GBufferDebugView;
+
+        let Some(view) = draw.frame.gbuffer_debug_view else {
+            return;
+        };
+        if view.channel().is_some() {
+            let channel_texture = match view {
+                GBufferDebugView::Depth => Some(&target.depth_texture),
+                _ => target.gbuffer_targets.texture_for(view),
+            };
+            let Some(channel_texture) = channel_texture else {
+                return;
+            };
+            self.gbuffer_renderer.record_debug_view(
+                &self.device,
+                encoder,
+                &draw.view,
+                draw.viewport,
+                view,
+                channel_texture,
+            );
+            return;
+        }
+        let (buffer, words_per_pixel, mode) = match view {
+            GBufferDebugView::Shadow => (
+                target.shadow_mask.as_ref().map(|buffer| &buffer.buffer),
+                2,
+                0u32,
+            ),
+            GBufferDebugView::Reflection => (
+                target
+                    .reflection_colour
+                    .as_ref()
+                    .map(|buffer| &buffer.buffer),
+                2,
+                1u32,
+            ),
+            GBufferDebugView::Indirect => (
+                target
+                    .indirect_diffuse
+                    .as_ref()
+                    .map(|buffer| &buffer.buffer),
+                2,
+                2u32,
+            ),
+            GBufferDebugView::Occlusion => (
+                target
+                    .indirect_diffuse
+                    .as_ref()
+                    .map(|buffer| &buffer.buffer),
+                2,
+                3u32,
+            ),
+            GBufferDebugView::History => (
+                target.history_lengths[target.history_index]
+                    .as_ref()
+                    .map(|buffer| &buffer.buffer),
+                1,
+                4u32,
+            ),
+            GBufferDebugView::GraphSummary => return,
+            _ => return,
+        };
+        if target.gbuffer_debug_params.is_none() {
+            target.gbuffer_debug_params =
+                Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gbuffer_debug_params"),
+                    size: std::mem::size_of::<GBufferDebugParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+        }
+        let Some(params_buffer) = target.gbuffer_debug_params.as_ref() else {
+            return;
+        };
+        let params = GBufferDebugParams {
+            surface_size: [draw.size.0, draw.size.1, 0, 0],
+            viewport_offset: [draw.viewport.x, draw.viewport.y, 0, 0],
+            words_per_pixel,
+            mode,
+            pad: [0, 0],
+        };
+        self.queue
+            .write_buffer(params_buffer, 0, bytemuck::bytes_of(&params));
+        self.gbuffer_renderer.record_storage_debug(
+            &self.device,
+            encoder,
+            &draw.view,
+            draw.viewport,
+            params_buffer,
+            buffer.unwrap_or_else(|| self.gbuffer_renderer.fallback_storage()),
+        );
+    }
+
+    /// Records the raster-to-packed-record pack dispatch.
+    fn record_gbuffer_pack(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &mut SurfaceTarget,
+        draw: &SurfaceDraw<'_>,
+    ) {
+        #[cfg(not(ray_tracing_enabled))]
+        {
+            let _ = (encoder, target, draw);
+        }
+        #[cfg(ray_tracing_enabled)]
+        {
+            if !self
+                .provider_host
+                .runs(crate::providers::ray_tracing::PROVIDER_NAME)
+            {
+                return;
+            }
+            let Some((geometry, surface_buffer, previous, _size)) =
+                self.prepare_primary_buffers(target, draw)
+            else {
+                return;
+            };
+            let Some(normals) = target.gbuffer_targets.normals.as_ref() else {
+                return;
+            };
+            let Some(motion) = target.gbuffer_targets.motion.as_ref() else {
+                return;
+            };
+            let Some(instance) = target.gbuffer_targets.instance.as_ref() else {
+                return;
+            };
+            let Some(scene) = self.ray_tracing.as_ref() else {
+                return;
+            };
+            let Some(instances) = scene.instance_buffer() else {
+                return;
+            };
+            let Some(camera) = self
+                .renderer_resource_storage
+                .cameras
+                .get(draw.camera_handle)
+            else {
+                return;
+            };
+            if target.gbuffer_pack_params.is_none() {
+                target.gbuffer_pack_params =
+                    Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gbuffer_pack_params"),
+                        size: std::mem::size_of::<GBufferParityParams>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+            }
+            let Some(params_buffer) = target.gbuffer_pack_params.as_ref() else {
+                return;
+            };
+            let parameters = &camera.parameters_data;
+            let params = GBufferParityParams {
+                inverse_view_projection: parameters
+                    .inverse_view_projection_matrix
+                    .to_cols_array_2d(),
+                camera_position: [
+                    parameters.camera_position.x,
+                    parameters.camera_position.y,
+                    parameters.camera_position.z,
+                    parameters.camera_position.w,
+                ],
+                surface_size: [draw.size.0, draw.size.1],
+                viewport_offset: [draw.viewport.x, draw.viewport.y],
+                viewport_size: [draw.viewport.width, draw.viewport.height],
+                pad0: [0, 0],
+                pad1: [0, 0, 0, 0],
+            };
+            self.queue
+                .write_buffer(params_buffer, 0, bytemuck::bytes_of(&params));
+            self.gbuffer_renderer.record_pack(
+                &self.device,
+                encoder,
+                params_buffer,
+                &target.depth_texture.texture_view,
+                &normals.texture_view,
+                &motion.texture_view,
+                &instance.texture_view,
+                instances,
+                &geometry,
+                &surface_buffer,
+                &previous,
+                (draw.viewport.width, draw.viewport.height),
+            );
+            target.remember_view(camera);
+            target.gbuffer_previous_index = 1 - target.gbuffer_previous_index;
+            target.primary_frame_count = target.primary_frame_count.saturating_add(1);
+        }
     }
 
     /// Record a fullscreen pass: its single triangle over the whole target,
@@ -3461,8 +5140,23 @@ impl SharedGpuState {
             .frame
             .editor_views
             .contains(&pill_renderer_api::SurfaceId(draw.surface_id));
+        let graph_summary_debug;
+        let debug_for_labels = if is_editor_view
+            && draw.frame.gbuffer_debug_view
+                == Some(pill_renderer_api::editor::GBufferDebugView::GraphSummary)
+        {
+            graph_summary_debug = graph_summary_debug_frame(
+                draw.frame,
+                draw.surface_id,
+                target.last_graph_resolution.as_ref(),
+                draw.viewport,
+            );
+            &graph_summary_debug
+        } else {
+            &draw.frame.debug
+        };
         let labels = overlay::label_list(
-            &draw.frame.debug,
+            debug_for_labels,
             &camera.parameters_data.view_projection_matrix,
             draw.viewport,
             is_editor_view,
@@ -4007,6 +5701,80 @@ fn write_gpu_timestamp(
 /// A pass that opens the frame's targets clears it to the far plane, so
 /// geometry drawn afterwards passes the depth test wherever nothing has been
 /// written yet; every later pass keeps what is there.
+fn force_depth_prepass_enabled() -> bool {
+    if let Some(value) = std::env::var_os("PILL_FORCE_DEPTH_PREPASS") {
+        let value = value.to_string_lossy();
+        return !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        );
+    }
+    env!("PILL_FORCE_DEPTH_PREPASS_BAKED") == "1"
+}
+
+/// The game-run render graph capture request from the environment.
+///
+/// `PILL_RENDER_GRAPH_CAPTURE` names the output path, or `1` for
+/// `render_graph_capture.json` in the process working directory.
+/// `PILL_RENDER_GRAPH_CAPTURE_FRAMES` extends the capture to N consecutive
+/// drawn frames; it defaults to one.
+fn render_graph_capture_request_from_environment() -> (u32, Option<String>) {
+    let Some(value) = std::env::var_os("PILL_RENDER_GRAPH_CAPTURE") else {
+        return (0, None);
+    };
+    let text = value.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    {
+        return (0, None);
+    }
+    let path = if trimmed == "1" {
+        "render_graph_capture.json".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let frames = std::env::var("PILL_RENDER_GRAPH_CAPTURE_FRAMES")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|frames| *frames > 0)
+        .unwrap_or(1);
+    info!(
+        target: telemetry_target::RENDERING,
+        path = path.as_str(),
+        frames,
+        "render graph capture armed"
+    );
+    (frames, Some(path))
+}
+
+fn gbuffer_model_matrix(rows: [[f32; 4]; 3]) -> pill_core::math::Matrix4f {
+    use pill_core::math::{Matrix4f, Vector4f};
+    let column = |index: usize| {
+        [
+            rows[0][index],
+            rows[1][index],
+            rows[2][index],
+            if index == 3 { 1.0 } else { 0.0 },
+        ]
+    };
+    Matrix4f::from_cols(
+        Vector4f::from(column(0)),
+        Vector4f::from(column(1)),
+        Vector4f::from(column(2)),
+        Vector4f::from(column(3)),
+    )
+}
+
+fn gbuffer_draw_param_stride(device: &wgpu::Device) -> u32 {
+    let alignment = device.limits().min_uniform_buffer_offset_alignment.max(1);
+    let size = std::mem::size_of::<GBufferDrawParams>() as u32;
+    size.div_ceil(alignment) * alignment
+}
+
 fn depth_attachment(
     view: &wgpu::TextureView,
     clear: bool,
@@ -4207,6 +5975,310 @@ mod tests {
         assert!(
             !source.contains(concat!("(inst", "ances, render", "_queue)")),
             "the per-surface path takes the queue only, not the instances"
+        );
+    }
+
+    fn graph_test_pass(
+        label: &'static str,
+        outputs: Vec<PassOutput<'static>>,
+        reads: Vec<&'static str>,
+        clear: bool,
+        tests_depth: bool,
+    ) -> PassPlan<'static> {
+        PassPlan::Fullscreen {
+            label,
+            pass_index: 0,
+            outputs,
+            reads,
+            clear,
+            tests_depth,
+            material: None,
+        }
+    }
+
+    #[test]
+    fn a_planned_pass_becomes_graph_reads_and_writes() {
+        let geometry = PassPlan::Geometry {
+            label: "opaque",
+            render_queue: &[],
+            ranges: Vec::new(),
+            outputs: vec![PassOutput::Surface],
+            reads: vec!["depth"],
+            clear: true,
+            opaque: true,
+            pass_index: None,
+        };
+        let geometry_input = pass_graph_input(&geometry, GraphRoleToggles::default());
+        assert_eq!(geometry_input.outputs, vec!["surface".to_string()]);
+        assert_eq!(geometry_input.reads, vec![GRAPH_DEPTH.to_string()]);
+        assert!(geometry_input.clear);
+
+        let post = graph_test_pass(
+            "post",
+            vec![PassOutput::Offscreen("lit")],
+            vec!["depth", "bloom"],
+            false,
+            false,
+        );
+        let roles = GraphRoleToggles {
+            shadow: false,
+            reflection: true,
+            indirect: false,
+        };
+        let post_input = pass_graph_input(&post, roles);
+        assert_eq!(post_input.outputs, vec!["offscreen.lit".to_string()]);
+        assert_eq!(
+            post_input.reads,
+            vec![
+                GRAPH_DEPTH.to_string(),
+                "offscreen.bloom".to_string(),
+                GRAPH_ROLE_REFLECTION.to_string(),
+                "offscreen.lit".to_string(),
+            ],
+            "a loading pass reads its own target and the enabled role"
+        );
+    }
+
+    #[test]
+    fn the_declared_graph_drops_unread_passes_and_orders_dependencies() {
+        let chain_inputs = vec![
+            PassGraphInput {
+                label: "opaque".to_string(),
+                outputs: vec!["surface".to_string()],
+                reads: vec![GRAPH_DEPTH.to_string()],
+                clear: true,
+            },
+            PassGraphInput {
+                label: "bloom".to_string(),
+                outputs: vec!["offscreen.lit".to_string()],
+                reads: vec![GRAPH_DEPTH.to_string()],
+                clear: true,
+            },
+            PassGraphInput {
+                label: "post".to_string(),
+                outputs: vec!["surface".to_string()],
+                reads: vec![
+                    GRAPH_DEPTH.to_string(),
+                    "offscreen.lit".to_string(),
+                    "surface".to_string(),
+                ],
+                clear: false,
+            },
+            PassGraphInput {
+                label: "unused".to_string(),
+                outputs: vec!["offscreen.unused".to_string()],
+                reads: vec![GRAPH_DEPTH.to_string()],
+                clear: true,
+            },
+        ];
+        let offscreen_targets = [
+            ("lit".to_string(), 16, 16, wgpu::TextureFormat::Rgba16Float),
+            (
+                "unused".to_string(),
+                16,
+                16,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+        ];
+        let (graph, _actions) = declare_surface_render_graph(
+            wgpu::TextureFormat::Bgra8Unorm,
+            (16, 16),
+            &offscreen_targets,
+            &chain_inputs,
+            &[],
+            GraphRoleToggles::default(),
+            None,
+            false,
+        );
+        let resolution = graph
+            .resolve(&[
+                GRAPH_NODE_OVERLAY,
+                GRAPH_NODE_FRAME_ACCELERATION,
+                GRAPH_NODE_FRAME_PROVIDER_GATE,
+            ])
+            .expect("the declared surface graph resolves");
+        assert_eq!(
+            resolution.execution_order(),
+            vec![
+                GRAPH_NODE_FRAME_ACCELERATION,
+                GRAPH_NODE_FRAME_PROVIDER_GATE,
+                "chain.0.opaque",
+                "chain.1.bloom",
+                "chain.2.post",
+                GRAPH_NODE_OVERLAY,
+            ]
+        );
+        let dropped: Vec<&str> = resolution
+            .dropped()
+            .map(|node| node.name.as_str())
+            .collect();
+        assert!(dropped.contains(&"chain.3.unused"), "{dropped:?}");
+        assert!(resolution.ran(GRAPH_NODE_OVERLAY));
+        assert!(!resolution.ran(GRAPH_NODE_PROVIDER_SHADOWS));
+    }
+
+    #[test]
+    fn the_gbuffer_prepass_runs_only_when_a_debug_view_reads_a_channel() {
+        let chain_inputs = vec![PassGraphInput {
+            label: "opaque".to_string(),
+            outputs: vec!["surface".to_string()],
+            reads: vec![GRAPH_DEPTH.to_string()],
+            clear: true,
+        }];
+        let (graph, _actions) = declare_surface_render_graph(
+            wgpu::TextureFormat::Bgra8Unorm,
+            (16, 16),
+            &[],
+            &chain_inputs,
+            &[],
+            GraphRoleToggles::default(),
+            None,
+            false,
+        );
+        let resolution = graph
+            .resolve(&[
+                GRAPH_NODE_OVERLAY,
+                GRAPH_NODE_FRAME_ACCELERATION,
+                GRAPH_NODE_FRAME_PROVIDER_GATE,
+            ])
+            .expect("the graph without a debug view resolves");
+        assert!(
+            !resolution.ran(GRAPH_NODE_GBUFFER_PREPASS),
+            "no consumer means no prepass"
+        );
+
+        let (graph, actions) = declare_surface_render_graph(
+            wgpu::TextureFormat::Bgra8Unorm,
+            (16, 16),
+            &[],
+            &chain_inputs,
+            &[],
+            GraphRoleToggles::default(),
+            Some(pill_renderer_api::editor::GBufferDebugView::Normals),
+            false,
+        );
+        let resolution = graph
+            .resolve(&[
+                GRAPH_NODE_OVERLAY,
+                GRAPH_NODE_FRAME_ACCELERATION,
+                GRAPH_NODE_FRAME_PROVIDER_GATE,
+            ])
+            .expect("the debug-view graph resolves");
+        assert!(resolution.ran(GRAPH_NODE_GBUFFER_PREPASS));
+        assert!(resolution.ran(GRAPH_NODE_GBUFFER_DEBUG));
+        let order = resolution.execution_order();
+        let prepass = order
+            .iter()
+            .position(|name| *name == GRAPH_NODE_GBUFFER_PREPASS)
+            .expect("prepass runs");
+        let chain = order
+            .iter()
+            .position(|name| *name == "chain.0.opaque")
+            .expect("chain runs");
+        let debug = order
+            .iter()
+            .position(|name| *name == GRAPH_NODE_GBUFFER_DEBUG)
+            .expect("debug view runs");
+        let overlay = order
+            .iter()
+            .position(|name| *name == GRAPH_NODE_OVERLAY)
+            .expect("overlay runs");
+        assert!(
+            prepass < chain && chain < debug && debug < overlay,
+            "{order:?}"
+        );
+        assert_eq!(
+            actions.get(GRAPH_NODE_GBUFFER_PREPASS),
+            Some(&RenderGraphAction::GBufferPrepass)
+        );
+        assert_eq!(
+            actions.get(GRAPH_NODE_GBUFFER_DEBUG),
+            Some(&RenderGraphAction::GBufferDebugView)
+        );
+    }
+
+    #[test]
+    fn enabled_roles_select_the_provider_and_temporal_chain() {
+        let chain_inputs = vec![PassGraphInput {
+            label: "opaque".to_string(),
+            outputs: vec!["surface".to_string()],
+            reads: vec![GRAPH_DEPTH.to_string(), GRAPH_ROLE_SHADOW.to_string()],
+            clear: true,
+        }];
+        let (graph, actions) = declare_surface_render_graph(
+            wgpu::TextureFormat::Bgra8Unorm,
+            (16, 16),
+            &[],
+            &chain_inputs,
+            &[],
+            GraphRoleToggles {
+                shadow: true,
+                reflection: false,
+                indirect: false,
+            },
+            None,
+            false,
+        );
+        let resolution = graph
+            .resolve(&[
+                GRAPH_NODE_OVERLAY,
+                GRAPH_NODE_FRAME_ACCELERATION,
+                GRAPH_NODE_FRAME_PROVIDER_GATE,
+            ])
+            .expect("the role graph resolves");
+        for node in [
+            GRAPH_NODE_GBUFFER_PREPASS,
+            GRAPH_NODE_GBUFFER_PACK,
+            GRAPH_NODE_PROVIDER_SHADOWS,
+            GRAPH_NODE_TEMPORAL,
+            GRAPH_NODE_SPATIAL,
+            GRAPH_NODE_OVERLAY,
+        ] {
+            assert!(resolution.ran(node), "{node} should run");
+        }
+        assert!(!resolution.ran(GRAPH_NODE_PROVIDER_REFLECTIONS));
+        assert!(!resolution.ran(GRAPH_NODE_PROVIDER_INDIRECT));
+        assert_eq!(resolution.bytes_per_pixel, 92);
+        assert!(resolution.bytes_per_pixel <= resolution.budget_bytes_per_pixel);
+        assert_eq!(
+            actions.get(GRAPH_NODE_SPATIAL),
+            Some(&RenderGraphAction::SpatialFilter)
+        );
+    }
+
+    #[test]
+    fn the_forced_prepass_runs_without_a_debug_view_or_role() {
+        let chain_inputs = vec![PassGraphInput {
+            label: "opaque".to_string(),
+            outputs: vec!["surface".to_string()],
+            reads: vec![GRAPH_DEPTH.to_string()],
+            clear: true,
+        }];
+        let (graph, actions) = declare_surface_render_graph(
+            wgpu::TextureFormat::Bgra8Unorm,
+            (16, 16),
+            &[],
+            &chain_inputs,
+            &[],
+            GraphRoleToggles::default(),
+            None,
+            true,
+        );
+        let resolution = graph
+            .resolve(&[
+                GRAPH_NODE_OVERLAY,
+                GRAPH_NODE_FRAME_ACCELERATION,
+                GRAPH_NODE_FRAME_PROVIDER_GATE,
+            ])
+            .expect("the forced graph resolves");
+        assert!(resolution.ran(GRAPH_NODE_GBUFFER_PREPASS));
+        assert_eq!(
+            actions.get(GRAPH_NODE_GBUFFER_PREPASS),
+            Some(&RenderGraphAction::GBufferPrepass)
+        );
+        assert_eq!(
+            resolution.execution_order().last().copied(),
+            Some(GRAPH_NODE_OVERLAY)
         );
     }
 }

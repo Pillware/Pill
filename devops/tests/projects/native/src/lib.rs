@@ -100,6 +100,13 @@ const APPEND_PASS_ORDER: i32 = 1000;
 /// build script are.
 const PROBE_SHADER_PATH: &str = "shaders/reload_probe_fragment.hlsl";
 
+/// The shader fixtures that exercise the G-buffer prepass's custom-vertex
+/// path and its discard path.
+const GBUFFER_FIXTURE_SHADERS: [&str; 2] = [
+    "shaders/gbuffer_custom_vertex_fragment.hlsl",
+    "shaders/gbuffer_discard_fragment.hlsl",
+];
+
 /// Wall-clock delta between frames, shared by every system that steps on time.
 ///
 /// Public so a hot patch can name it: a patched system's signature must be
@@ -274,20 +281,34 @@ pub fn init(engine: &mut Engine) -> u32 {
     // that loads no renderer cannot cook it. The probe exists to give the
     // shader-recompile suite a subject, and that suite loads the renderer, so
     // every other run carries on without it.
-    if let Err(message) = import_probe_shader(engine.world_mut()) {
-        if !message.contains("common_shaders/default_vertex.wgsl") {
+    let probe_shader_imported = match import_probe_shader(engine.world_mut()) {
+        Ok(()) => true,
+        Err(message) => {
+            if !message.contains("common_shaders/default_vertex.wgsl") {
+                pill_engine::tracing::error!(
+                    target: "project",
+                    error = message.as_str(),
+                    "[project] probe shader not imported"
+                );
+                return 1;
+            }
+            pill_engine::tracing::warn!(
+                target: "project",
+                error = message.as_str(),
+                "[project] probe shader skipped; this run loads no renderer to cook its vertex stage"
+            );
+            false
+        }
+    };
+    if probe_shader_imported {
+        if let Err(message) = import_gbuffer_fixture_shaders(engine.world_mut()) {
             pill_engine::tracing::error!(
                 target: "project",
                 error = message.as_str(),
-                "[project] probe shader not imported"
+                "[project] gbuffer fixture shader not imported"
             );
             return 1;
         }
-        pill_engine::tracing::warn!(
-            target: "project",
-            error = message.as_str(),
-            "[project] probe shader skipped; this run loads no renderer to cook its vertex stage"
-        );
     }
     let (mesh, scene_material, ball_materials, sample_material) = {
         let assets = engine
@@ -593,6 +614,24 @@ fn import_probe_shader(world: &mut World) -> Result<(), String> {
         ))
         .map(|_imported| ())
         .map_err(|error| format!("`{PROBE_SHADER_PATH}` did not load: {error}"))
+}
+
+/// Imports the shader fixtures that take the custom-vertex and discard prepass
+/// paths.
+///
+/// # Errors
+///
+/// A message naming the file when it will not load.
+fn import_gbuffer_fixture_shaders(world: &mut World) -> Result<(), String> {
+    let assets = world
+        .get_resource_mut::<AssetManager>()
+        .expect("Engine always owns an AssetManager");
+    for path in GBUFFER_FIXTURE_SHADERS {
+        assets
+            .import::<Shader>(AssetImport::new(path, MetadataPolicy::ReadIfPresent))
+            .map_err(|error| format!("`{path}` did not load: {error}"))?;
+    }
+    Ok(())
 }
 
 /// Import the frame this project runs: its pass first, then the rendering chain that

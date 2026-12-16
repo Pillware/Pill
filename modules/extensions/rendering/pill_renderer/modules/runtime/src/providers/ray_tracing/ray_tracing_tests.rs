@@ -65,11 +65,13 @@ const CLOSEST_HIT_STAGE: &[u8] =
     include_bytes!("../../../res/shaders/raytracing/scene_closesthit.spv");
 
 /// The WGSL ray generation stage the tracing proof runs.
-const WGSL_RAYGEN: &str = include_str!("wgsl/spike_shadow_raygen.wgsl");
+const WGSL_RAYGEN: &str =
+    include_str!("../../../res/shaders/raytracing/wgsl/spike_shadow_raygen.wgsl");
 /// The WGSL miss stage the tracing proof runs.
-const WGSL_MISS: &str = include_str!("wgsl/spike_shadow_miss.wgsl");
+const WGSL_MISS: &str = include_str!("../../../res/shaders/raytracing/wgsl/spike_shadow_miss.wgsl");
 /// The WGSL closest-hit stage the tracing proof runs.
-const WGSL_CLOSEST_HIT: &str = include_str!("wgsl/spike_shadow_closesthit.wgsl");
+const WGSL_CLOSEST_HIT: &str =
+    include_str!("../../../res/shaders/raytracing/wgsl/spike_shadow_closesthit.wgsl");
 
 /// The mask's width: the camera sees the triangle across most of it.
 const MASK_WIDTH_PIXELS: u32 = 8;

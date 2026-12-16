@@ -40,8 +40,8 @@ use crate::{
     frame::render_queue::QueuedDraw,
     profiler::GpuProfiler,
     resources::{
-        RendererCamera, RendererMaterialHandle, RendererMeshHandle, RendererResourceStorage,
-        RendererShader, RendererShaderHandle,
+        GBufferPrepassPath, RendererCamera, RendererMaterialHandle, RendererMeshHandle,
+        RendererResourceStorage, RendererShader, RendererShaderHandle,
     },
     Instance,
 };
@@ -334,6 +334,289 @@ impl MeshDrawer {
         }
     }
 
+    /// Records the G-buffer prepass draws for every instance in `draw_ranges`.
+    ///
+    /// Default-path draws use the shared prepass pipeline. Custom-vertex draws
+    /// run their own vertex stage with the engine fragment; discard draws write
+    /// depth through their own stages first, then channels at equal depth.
+    ///
+    /// The prepass pipelines expect the engine group at 0 and the camera group
+    /// at 1, so both are bound once per pass. The depth attachment is the
+    /// surface's shared depth buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gbuffer_prepass_draws(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        renderer_resource_storage: &RendererResourceStorage,
+        prepass_pipeline: &wgpu::RenderPipeline,
+        normals_view: &wgpu::TextureView,
+        motion_view: &wgpu::TextureView,
+        instance_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        camera: &RendererCamera,
+        render_queue: &[QueuedDraw],
+        draw_ranges: &[crate::rendering_chain::DrawRange],
+        viewport: crate::components::RenderViewport,
+        draw_params_buffer: Option<&wgpu::Buffer>,
+        draw_param_slots: &[u32],
+        draw_param_stride: u32,
+    ) {
+        let entries: Vec<(u32, QueuedDraw)> = draw_ranges
+            .iter()
+            .flat_map(|draw_range| {
+                let start = draw_range.queue_range.start;
+                render_queue[start as usize..draw_range.queue_range.end as usize]
+                    .iter()
+                    .enumerate()
+                    .map(move |(offset, item)| (start + offset as u32, *item))
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+
+        let color_attachments = |load: wgpu::LoadOp<wgpu::Color>| {
+            [
+                Some(wgpu::RenderPassColorAttachment {
+                    view: normals_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: motion_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: instance_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ]
+        };
+
+        // Pass 1: default and custom-vertex draws into cleared channels and depth.
+        {
+            let attachments = color_attachments(wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gbuffer prepass"),
+                color_attachments: &attachments,
+                depth_stencil_attachment: Some(depth_attachment(depth_view, true)),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            configure_gbuffer_pass(
+                &mut render_pass,
+                renderer_resource_storage,
+                camera,
+                &self.instance_buffer,
+                viewport,
+            );
+            let mut default_run: Option<(RendererMeshHandle, Range<u32>)> = None;
+            let mut bound_default_mesh: Option<(RendererMeshHandle, u32)> = None;
+            let mut default_pipeline_bound = false;
+            for (queue_index, item) in &entries {
+                let Some(shader) = renderer_resource_storage.shaders.get(item.shader) else {
+                    continue;
+                };
+                match shader.gbuffer_path() {
+                    GBufferPrepassPath::Default => {
+                        if !default_pipeline_bound {
+                            render_pass.set_pipeline(prepass_pipeline);
+                            default_pipeline_bound = true;
+                        }
+                        let continues = default_run.as_ref().is_some_and(|(mesh, run)| {
+                            *mesh == item.mesh && run.end == *queue_index
+                        });
+                        if continues {
+                            if let Some((_, run)) = default_run.as_mut() {
+                                run.end = *queue_index + 1;
+                            }
+                        } else {
+                            flush_default_run(
+                                &mut render_pass,
+                                renderer_resource_storage,
+                                &mut default_run,
+                                &mut bound_default_mesh,
+                            );
+                            default_run = Some((item.mesh, *queue_index..*queue_index + 1));
+                        }
+                    }
+                    GBufferPrepassPath::CustomVertex => {
+                        flush_default_run(
+                            &mut render_pass,
+                            renderer_resource_storage,
+                            &mut default_run,
+                            &mut bound_default_mesh,
+                        );
+                        default_pipeline_bound = false;
+                        let Some(pipeline) = shader.gbuffer_custom_vertex_pipeline() else {
+                            continue;
+                        };
+                        let Some(slot) = draw_param_slots.get(*queue_index as usize).copied()
+                        else {
+                            continue;
+                        };
+                        if slot == u32::MAX {
+                            continue;
+                        }
+                        render_pass.set_pipeline(pipeline);
+                        bind_material_groups(
+                            &mut render_pass,
+                            renderer_resource_storage,
+                            item.material,
+                        );
+                        bind_draw_params(
+                            &mut render_pass,
+                            device,
+                            shader,
+                            draw_params_buffer,
+                            slot,
+                            draw_param_stride,
+                        );
+                        draw_one_instance(
+                            &mut render_pass,
+                            renderer_resource_storage,
+                            item.mesh,
+                            *queue_index,
+                        );
+                    }
+                    GBufferPrepassPath::Discard => {}
+                }
+            }
+            flush_default_run(
+                &mut render_pass,
+                renderer_resource_storage,
+                &mut default_run,
+                &mut bound_default_mesh,
+            );
+        }
+
+        let has_discard = entries.iter().any(|(_, item)| {
+            renderer_resource_storage
+                .shaders
+                .get(item.shader)
+                .is_some_and(|shader| shader.gbuffer_path() == GBufferPrepassPath::Discard)
+        });
+        if !has_discard {
+            return;
+        }
+
+        // Pass 2: discarding shaders write depth through their own fragment stage.
+        {
+            let attachments = [Some(wgpu::RenderPassColorAttachment {
+                view: normals_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })];
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gbuffer prepass discard depth"),
+                color_attachments: &attachments,
+                depth_stencil_attachment: Some(depth_attachment(depth_view, false)),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            configure_gbuffer_pass(
+                &mut render_pass,
+                renderer_resource_storage,
+                camera,
+                &self.instance_buffer,
+                viewport,
+            );
+            for (queue_index, item) in &entries {
+                let Some(shader) = renderer_resource_storage.shaders.get(item.shader) else {
+                    continue;
+                };
+                if shader.gbuffer_path() != GBufferPrepassPath::Discard {
+                    continue;
+                }
+                let Some(pipeline) = shader.gbuffer_discard_depth_pipeline() else {
+                    continue;
+                };
+                render_pass.set_pipeline(pipeline);
+                bind_material_groups(&mut render_pass, renderer_resource_storage, item.material);
+                draw_one_instance(
+                    &mut render_pass,
+                    renderer_resource_storage,
+                    item.mesh,
+                    *queue_index,
+                );
+            }
+        }
+
+        // Pass 3: channels land only where the depth pass kept the pixel.
+        {
+            let attachments = color_attachments(wgpu::LoadOp::Load);
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gbuffer prepass discard channels"),
+                color_attachments: &attachments,
+                depth_stencil_attachment: Some(depth_attachment(depth_view, false)),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            configure_gbuffer_pass(
+                &mut render_pass,
+                renderer_resource_storage,
+                camera,
+                &self.instance_buffer,
+                viewport,
+            );
+            for (queue_index, item) in &entries {
+                let Some(shader) = renderer_resource_storage.shaders.get(item.shader) else {
+                    continue;
+                };
+                if shader.gbuffer_path() != GBufferPrepassPath::Discard {
+                    continue;
+                }
+                let Some(pipeline) = shader.gbuffer_discard_channel_pipeline() else {
+                    continue;
+                };
+                let Some(slot) = draw_param_slots.get(*queue_index as usize).copied() else {
+                    continue;
+                };
+                if slot == u32::MAX {
+                    continue;
+                }
+                render_pass.set_pipeline(pipeline);
+                bind_material_groups(&mut render_pass, renderer_resource_storage, item.material);
+                bind_draw_params(
+                    &mut render_pass,
+                    device,
+                    shader,
+                    draw_params_buffer,
+                    slot,
+                    draw_param_stride,
+                );
+                draw_one_instance(
+                    &mut render_pass,
+                    renderer_resource_storage,
+                    item.mesh,
+                    *queue_index,
+                );
+            }
+        }
+    }
+
     /// Opens a render pass on `encoder`, records the draws for the queue
     /// positions in `draw_ranges`, and ends the pass before returning.
     ///
@@ -490,6 +773,124 @@ impl MeshDrawer {
         // caller can finish the encoder.
         drop(render_pass);
     }
+}
+
+fn depth_attachment(
+    view: &wgpu::TextureView,
+    clear: bool,
+) -> wgpu::RenderPassDepthStencilAttachment<'_> {
+    wgpu::RenderPassDepthStencilAttachment {
+        view,
+        depth_ops: Some(wgpu::Operations {
+            load: if clear {
+                wgpu::LoadOp::Clear(1.0)
+            } else {
+                wgpu::LoadOp::Load
+            },
+            store: wgpu::StoreOp::Store,
+        }),
+        stencil_ops: None,
+    }
+}
+
+fn configure_gbuffer_pass(
+    render_pass: &mut wgpu::RenderPass<'_>,
+    renderer_resource_storage: &RendererResourceStorage,
+    camera: &RendererCamera,
+    instance_buffer: &wgpu::Buffer,
+    viewport: crate::components::RenderViewport,
+) {
+    render_pass.set_viewport(
+        viewport.x as f32,
+        viewport.y as f32,
+        viewport.width as f32,
+        viewport.height as f32,
+        0.0,
+        1.0,
+    );
+    render_pass.set_scissor_rect(viewport.x, viewport.y, viewport.width, viewport.height);
+    render_pass.set_bind_group(
+        ENGINE_PARAMETERS_BIND_GROUP_LAYOUT_INDEX,
+        &renderer_resource_storage.engine_parameters.bind_group,
+        &[],
+    );
+    render_pass.set_bind_group(
+        CAMERA_PARAMETERS_BIND_GROUP_LAYOUT_INDEX,
+        &camera.bind_group,
+        &[],
+    );
+    render_pass.set_vertex_buffer(1, instance_buffer.slice(..));
+}
+
+fn flush_default_run(
+    render_pass: &mut wgpu::RenderPass<'_>,
+    renderer_resource_storage: &RendererResourceStorage,
+    run: &mut Option<(RendererMeshHandle, Range<u32>)>,
+    bound_mesh: &mut Option<(RendererMeshHandle, u32)>,
+) {
+    let Some((mesh_handle, instance_range)) = run.take() else {
+        return;
+    };
+    if bound_mesh.is_none_or(|(bound, _)| bound != mesh_handle) {
+        let Some(mesh) = renderer_resource_storage.meshes.get(mesh_handle) else {
+            *bound_mesh = None;
+            return;
+        };
+        render_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        render_pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        *bound_mesh = Some((mesh_handle, mesh.index_count));
+    }
+    if let Some((_, index_count)) = *bound_mesh {
+        render_pass.draw_indexed(0..index_count, 0, instance_range);
+    }
+}
+
+fn bind_material_groups(
+    render_pass: &mut wgpu::RenderPass<'_>,
+    renderer_resource_storage: &RendererResourceStorage,
+    material_handle: RendererMaterialHandle,
+) {
+    let Some(material) = renderer_resource_storage.materials.get(material_handle) else {
+        return;
+    };
+    if let Some(parameters) = &material.parameters_bind_group {
+        render_pass.set_bind_group(MATERIAL_PARAMETERS_BIND_GROUP_LAYOUT_INDEX, parameters, &[]);
+    }
+    if let Some(textures) = &material.textures_bind_group {
+        render_pass.set_bind_group(MATERIAL_TEXTURES_BIND_GROUP_LAYOUT_INDEX, textures, &[]);
+    }
+}
+
+fn bind_draw_params(
+    render_pass: &mut wgpu::RenderPass<'_>,
+    device: &wgpu::Device,
+    shader: &RendererShader,
+    draw_params_buffer: Option<&wgpu::Buffer>,
+    slot: u32,
+    stride: u32,
+) {
+    let Some(buffer) = draw_params_buffer else {
+        return;
+    };
+    let Some(bind_group) = shader.create_gbuffer_draw_bind_group(device, buffer) else {
+        return;
+    };
+    let offset = slot.saturating_mul(stride);
+    render_pass.set_bind_group(2, &bind_group, &[offset]);
+}
+
+fn draw_one_instance(
+    render_pass: &mut wgpu::RenderPass<'_>,
+    renderer_resource_storage: &RendererResourceStorage,
+    mesh_handle: RendererMeshHandle,
+    instance_index: u32,
+) {
+    let Some(mesh) = renderer_resource_storage.meshes.get(mesh_handle) else {
+        return;
+    };
+    render_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+    render_pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+    render_pass.draw_indexed(0..mesh.index_count, 0, instance_index..instance_index + 1);
 }
 
 /// Draws the meshes at `(mesh_handle, instance_index)` as instanced draws,

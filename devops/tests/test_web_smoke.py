@@ -146,12 +146,14 @@ PLAY_RESTORED_TOKEN = "restore_epoch=1"
 # The editor page's own frame report, which stands in for the game posture's
 # project statistics line in the frame check.
 EDITOR_FRAME_TOKEN = "web frame"
+EDITOR_GRAPH_TOKEN = "[test] render graph"
 EDITOR_PLAY_LINES = (
     "dump play",
     "command editor.play",
     "dump play",
     "command editor.stop",
     "dump play",
+    "dump render_graph",
 )
 EDITOR_STEP_SECONDS = 1.5
 # How long an editor run watches the page: the wasm boots, then the five lines
@@ -530,6 +532,8 @@ def run_smoke_test(
             failures.append("Play never switched the run mode")
         if PLAY_RESTORED_TOKEN not in console:
             failures.append("Stop never restored the world (no restore_epoch=1)")
+        if console.count(EDITOR_GRAPH_TOKEN) < 1 or '"schema_version":2' not in console:
+            failures.append("the editor never logged the web render graph JSON")
     pack_path = web_build_directory / ASSET_PACK_FILE_NAME
     if not pack_path.is_file():
         failures.append(f"the page has no {ASSET_PACK_FILE_NAME} beside it to fetch")
@@ -572,6 +576,7 @@ def run_smoke_test(
         print(
             f"  [OK] one session entered and left ({console.count(PLAY_DUMP_TOKEN)} dumps)"
         )
+        print("  [OK] dump render_graph logged the web render graph JSON")
     elif checks_input:
         print("  [OK] keyboard, wheel and mouse button input reached the game")
     else:

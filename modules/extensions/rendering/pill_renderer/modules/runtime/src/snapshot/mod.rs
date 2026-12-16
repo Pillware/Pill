@@ -169,7 +169,9 @@ impl SnapshotRenderer {
         // and reads the texture, the sampler and the request's background.
         let texture_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("snapshot_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("snapshot.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../res/shaders/snapshot/snapshot.wgsl").into(),
+            ),
         });
         let texture_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -217,7 +219,10 @@ impl SnapshotRenderer {
         let id_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("snapshot_id_shader"),
             source: wgpu::ShaderSource::Wgsl(
-                camera_shader_source(include_str!("snapshot_pick.wgsl")).into(),
+                camera_shader_source(include_str!(
+                    "../../res/shaders/snapshot/snapshot_pick.wgsl"
+                ))
+                .into(),
             ),
         });
         let id_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

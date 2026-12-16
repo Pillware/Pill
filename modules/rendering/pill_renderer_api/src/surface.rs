@@ -118,6 +118,10 @@ pub struct SurfaceCameras {
     /// The scene grid drawn on surfaces bound to a view camera
     /// ([`CameraBinding::View`]). It is off until a frontend turns it on.
     pub grid: crate::editor::SceneGrid,
+    /// Which G-buffer channel the editor's scene views show, or `None` for the
+    /// normal picture. The debug view is editor vocabulary and draws only on
+    /// surfaces in [`RenderFrame::editor_views`](crate::RenderFrame).
+    pub gbuffer_debug_view: Option<crate::editor::GBufferDebugView>,
 }
 
 impl SurfaceCameras {

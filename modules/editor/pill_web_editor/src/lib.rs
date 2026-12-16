@@ -383,10 +383,12 @@ impl WebEditorApplication {
         // page scripted. The marker is permanent: a static build never unloads
         // an image, so there is nothing to invalidate.
         sync_hooks(driver.engine_mut().world_mut(), &self.hook_liveness);
+        let render_graph_json = driver.render_graph_json();
         apply_pending_commands(
             driver.engine_mut(),
             now.duration_since(self.started_at),
             &scripted_lines,
+            render_graph_json.as_deref(),
         );
         let scale_factor = self
             .ui_window
@@ -550,9 +552,10 @@ fn apply_pending_commands(
     engine: &mut pill_engine_core::Engine,
     elapsed_since_start: std::time::Duration,
     scripted_lines: &[String],
+    render_graph_json: Option<&str>,
 ) {
     // Step 1: run the scripted lines the page appended.
-    run_scripted_lines(engine, scripted_lines);
+    run_scripted_lines(engine, scripted_lines, render_graph_json);
     // Step 2: apply everything the shell queued, recording history the way
     // the desktop editor does.
     let now_millis = elapsed_since_start.as_millis() as u64;
@@ -615,10 +618,14 @@ fn publish_hook_notices(engine: &mut pill_engine_core::Engine) {
 /// A line the grammar refuses is logged with the same `[editor] scripted
 /// command rejected` message the desktop editor's channel uses, so a suite that
 /// drives the page sees a refusal at once instead of waiting for an answer.
-fn run_scripted_lines(engine: &mut pill_engine_core::Engine, lines: &[String]) {
+fn run_scripted_lines(
+    engine: &mut pill_engine_core::Engine,
+    lines: &[String],
+    render_graph_json: Option<&str>,
+) {
     for line in lines {
         match ScriptedCommand::parse(line) {
-            Ok(command) => run_scripted_command(engine, line, command),
+            Ok(command) => run_scripted_command(engine, line, command, render_graph_json),
             Err(error) => warn!(
                 target: telemetry_target::EDITOR,
                 command = line.as_str(),
@@ -638,6 +645,7 @@ fn run_scripted_command(
     engine: &mut pill_engine_core::Engine,
     line: &str,
     command: ScriptedCommand,
+    render_graph_json: Option<&str>,
 ) {
     match command {
         ScriptedCommand::Undo => {
@@ -754,6 +762,13 @@ fn run_scripted_command(
         }
         // The page's data channel: the entity and system counts that the
         // shell's tabs list.
+        ScriptedCommand::Dump(Dump::RenderGraph) => {
+            info!(
+                target: telemetry_target::EDITOR,
+                "[test] render graph {}",
+                render_graph_json.unwrap_or("null")
+            );
+        }
         ScriptedCommand::Dump(Dump::Tabs) => {
             let (entities, systems) = engine
                 .world()
@@ -825,6 +840,7 @@ fn scripted_name(command: &ScriptedCommand) -> &'static str {
         ScriptedCommand::GizmoPress { .. } => "gizmo press",
         ScriptedCommand::GizmoRelease => "gizmo release",
         ScriptedCommand::GizmoTool(_) => "gizmo",
+        ScriptedCommand::GBuffer(_) => "gbuffer",
         // The page drives the gizmo from its own rows and loads no tool
         // layer, so a named tool has nothing to activate here.
         ScriptedCommand::Tool(_) => "tool",

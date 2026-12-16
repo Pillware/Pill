@@ -2,8 +2,9 @@
 //!
 //! # Responsibilities
 //!
-//! - Build the two wgpu compute pipelines (shadow and indirect) from the WGSL
-//!   accumulation shader and their bind group layouts ([`TemporalPipelines`]).
+//! - Build the wgpu compute pipelines (shadow, indirect and reflection
+//!   accumulation and their spatial filters) from the WGSL shader and their
+//!   bind group layouts ([`TemporalPipelines`]).
 //! - Define [`TemporalParams`], the uniform block one dispatch reads.
 //! - Name the reset modes the uniform carries.
 //!
@@ -25,7 +26,7 @@ use crate::gpu::uniform_buffer::uniform_buffer_with_data;
 // =============================================================================
 
 /// The temporal compute shader.
-const TEMPORAL_SHADER: &str = include_str!("temporal_compute.wgsl");
+const TEMPORAL_SHADER: &str = include_str!("../../../res/shaders/raytracing/temporal_compute.wgsl");
 
 /// The reset mode that leaves history alone.
 pub(crate) const RESET_MODE_NONE: u32 = 0;
@@ -35,6 +36,7 @@ pub(crate) const RESET_MODE_FULL: u32 = 1;
 pub(crate) const RESET_MODE_RELIGHT: u32 = 2;
 
 /// The longest history a converged pixel keeps.
+#[allow(dead_code)]
 pub(crate) const HISTORY_LENGTH_MAXIMUM: u32 = 64;
 /// The history cap after a relight.
 pub(crate) const HISTORY_LENGTH_RELIGHT_CAP: u32 = 4;
@@ -120,6 +122,10 @@ pub(crate) struct TemporalPipelines {
     reflection_layout: wgpu::BindGroupLayout,
     /// The reflection history pipeline.
     reflection_pipeline: wgpu::ComputePipeline,
+    /// The reflection spatial filter layout.
+    spatial_reflection_layout: wgpu::BindGroupLayout,
+    /// The reflection spatial filter pipeline.
+    spatial_reflection_pipeline: wgpu::ComputePipeline,
 }
 
 impl TemporalPipelines {
@@ -293,6 +299,34 @@ impl TemporalPipelines {
                 cache: None,
             });
 
+        let spatial_reflection_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("spatial_reflection_layout"),
+                entries: &[
+                    uniform_entry(0),
+                    storage_entry(50, true),
+                    storage_entry(51, true),
+                    storage_entry(52, true),
+                    storage_entry(53, false),
+                    storage_entry(54, true),
+                ],
+            });
+        let spatial_reflection_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("spatial_reflection_pipeline_layout"),
+                bind_group_layouts: &[Some(&spatial_reflection_layout)],
+                immediate_size: 0,
+            });
+        let spatial_reflection_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("spatial_reflection_pipeline"),
+                layout: Some(&spatial_reflection_pipeline_layout),
+                module: &module,
+                entry_point: Some("spatial_reflection_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+
         Ok(Self {
             shadow_layout,
             indirect_layout,
@@ -304,6 +338,8 @@ impl TemporalPipelines {
             spatial_indirect_pipeline,
             reflection_layout,
             reflection_pipeline,
+            spatial_reflection_layout,
+            spatial_reflection_pipeline,
         })
     }
 
@@ -571,6 +607,56 @@ impl TemporalPipelines {
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.spatial_indirect_pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
+    }
+
+    /// Creates the reflection spatial filter's bind group.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spatial_reflection_bind_group(
+        &self,
+        device: &wgpu::Device,
+        params: &wgpu::Buffer,
+        geometry: &wgpu::Buffer,
+        surface: &wgpu::Buffer,
+        history_in: &wgpu::Buffer,
+        reflection_out: &wgpu::Buffer,
+        lengths: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        fn entry<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            }
+        }
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("spatial_reflection_bind_group"),
+            layout: &self.spatial_reflection_layout,
+            entries: &[
+                entry(0, params),
+                entry(50, geometry),
+                entry(51, surface),
+                entry(52, history_in),
+                entry(53, reflection_out),
+                entry(54, lengths),
+            ],
+        })
+    }
+
+    /// Records the reflection spatial filter dispatch into `encoder`.
+    pub(crate) fn record_spatial_reflection(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        bind_group: &wgpu::BindGroup,
+        size: (u32, u32),
+    ) {
+        let workgroups_x = size.0.max(1).div_ceil(8);
+        let workgroups_y = size.1.max(1).div_ceil(8);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("spatial reflection pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.spatial_reflection_pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
     }

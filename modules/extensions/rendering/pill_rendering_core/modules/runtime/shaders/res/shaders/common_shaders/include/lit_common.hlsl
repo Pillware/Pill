@@ -27,6 +27,39 @@ struct LitVaryings
     float4 sv_position : SV_POSITION;
 };
 
+// Inverse of a 3x3 matrix, falling back to identity when it is singular.
+float3x3 inverse_mat3(float3x3 m)
+{
+    float m00 = m[0][0]; float m01 = m[0][1]; float m02 = m[0][2];
+    float m10 = m[1][0]; float m11 = m[1][1]; float m12 = m[1][2];
+    float m20 = m[2][0]; float m21 = m[2][1]; float m22 = m[2][2];
+
+    float det = m00 * (m11 * m22 - m12 * m21)
+              - m01 * (m10 * m22 - m12 * m20)
+              + m02 * (m10 * m21 - m11 * m20);
+
+    if (abs(det) < 1e-6)
+    {
+        return float3x3(1, 0, 0,
+                        0, 1, 0,
+                        0, 0, 1);
+    }
+
+    float invDet = 1.0 / det;
+
+    float3x3 inv;
+    inv[0][0] =  (m11 * m22 - m12 * m21) * invDet;
+    inv[0][1] = -(m01 * m22 - m02 * m21) * invDet;
+    inv[0][2] =  (m01 * m12 - m02 * m11) * invDet;
+    inv[1][0] = -(m10 * m22 - m12 * m20) * invDet;
+    inv[1][1] =  (m00 * m22 - m02 * m20) * invDet;
+    inv[1][2] = -(m00 * m12 - m02 * m10) * invDet;
+    inv[2][0] =  (m10 * m21 - m11 * m20) * invDet;
+    inv[2][1] = -(m00 * m21 - m01 * m20) * invDet;
+    inv[2][2] =  (m00 * m11 - m01 * m10) * invDet;
+    return inv;
+}
+
 // Exponential-squared depth fog, the same in every lit stage.
 //
 // `fog.density` of 0 leaves the colour bit-identical, which is what a project

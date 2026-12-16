@@ -40,6 +40,9 @@ pub mod frame;
 /// from.
 mod rendering_chain;
 
+/// The render graph's declaration, resolution and JSON summary.
+pub mod render_graph;
+
 /// General GPU helpers the renderer's own modules share.
 mod gpu;
 

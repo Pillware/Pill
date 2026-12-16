@@ -4,6 +4,7 @@ Moved verbatim from `test_editor_egui.py`; the tools it reads through come
 from `editor_step_support`, the log vocabulary from `editor_log_tokens`.
 """
 
+import json
 import re
 import time
 
@@ -17,6 +18,7 @@ from core.editor_log_tokens import (
     PICK_ENTITY_PATTERN,
     PICK_NOTHING_PATTERN,
     PICK_PROBE_TIMEOUT,
+    RENDER_GRAPH_TOKEN,
     ROWS_PATTERN,
     SCENE_DEFAULT_PLACEMENT_TOKEN,
     SCENE_RECT_PATTERN,
@@ -77,6 +79,117 @@ def run_startup_and_hover_steps(state: StepState) -> None:
     match = re.search(r"entities=(\d+)\s+systems=(\d+)", rows)
     assert match and int(match.group(1)) > 0, f"no entities in the rows: {rows}"
     print_ok(f"shell loaded, {rows}")
+
+    # The render graph dump: the editor writes the renderer's last resolved
+    # graph summary to its state directory and logs the line naming the file.
+    graph_begin = session.length()
+    session.send("dump render_graph")
+    session.wait(re.escape(RENDER_GRAPH_TOKEN), 30, "the render graph dumped", graph_begin)
+    graph_line = session.find(re.escape(RENDER_GRAPH_TOKEN), graph_begin)
+    assert graph_line, session.read_since(graph_begin)[-400:]
+    report_path = state.session.editor_state_directory / "render_graph.json"
+    assert report_path.exists(), f"the render graph file was not written: {report_path}"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report.get("schema_version") == 2, report
+    assert isinstance(report.get("timings"), dict), report
+    surfaces = report.get("surfaces") or []
+    assert surfaces, f"the render graph report has no surfaces: {report}"
+    primary_graph = next(
+        (surface for surface in surfaces if surface.get("surface_id") == 0),
+        surfaces[0],
+    )
+    assert primary_graph["budget_bytes_per_pixel"] > 0, primary_graph
+    assert primary_graph.get("captured") is True, primary_graph
+    frame_context = primary_graph.get("frame_context") or {}
+    assert isinstance(frame_context.get("frame_sequence"), int), frame_context
+    assert frame_context.get("surface_kind") in ("editor", "game"), frame_context
+    camera = frame_context.get("camera") or {}
+    assert {"position", "near", "far", "projection"} <= camera.keys(), camera
+    node_names = {node["name"] for node in primary_graph["nodes"]}
+    assert "overlay" in node_names, node_names
+    assert any(name.startswith("chain.") for name in node_names), node_names
+    resource_names = {resource["name"] for resource in primary_graph["resources"]}
+    assert "surface" in resource_names and "gbuffer.depth" in resource_names, resource_names
+    change_match = session.find(r"render graph change[^\n]*", 0)
+    assert change_match, "the renderer logged no render graph change line"
+    change_line = change_match.group(0)
+    for field in ("ran=", "dropped=", "channels="):
+        assert field in change_line, change_line
+    for node in primary_graph["nodes"]:
+        assert {
+            "name",
+            "kind",
+            "order",
+            "reads",
+            "writes",
+            "state",
+            "reason",
+            "once_per_frame",
+        } <= node.keys(), node
+    for resource in primary_graph["resources"]:
+        assert {
+            "name",
+            "kind",
+            "format",
+            "width",
+            "height",
+            "bytes",
+            "bytes_per_pixel",
+            "producer",
+            "writers",
+            "readers",
+            "first_use",
+            "last_use",
+            "previous_frame",
+            "allocation",
+            "this_frame",
+            "history",
+        } <= resource.keys(), resource
+        allocation = resource.get("allocation") or {}
+        assert {"label", "usage", "bytes", "mip_levels", "layers"} <= allocation.keys(), allocation
+    assert isinstance(primary_graph["edges"], list), primary_graph["edges"]
+    assert isinstance(primary_graph["once_per_frame"], list), primary_graph
+    passes = primary_graph.get("passes") or []
+    assert passes, primary_graph
+    nodes_by_name = {node["name"]: node for node in primary_graph["nodes"]}
+    dropped_names = {
+        node["name"]
+        for node in primary_graph["nodes"]
+        if node.get("state") == "dropped"
+    }
+    execution_orders = []
+    for pass_entry in passes:
+        assert pass_entry["node"] not in dropped_names, pass_entry
+        assert {"node", "kind", "execution_order", "shader", "pipeline", "attachments", "bindings", "work", "cost"} <= pass_entry.keys(), pass_entry
+        execution_orders.append(pass_entry["execution_order"])
+        assert pass_entry["shader"].get("asset_path"), pass_entry
+        assert pass_entry["shader"].get("stages"), pass_entry
+        assert pass_entry["attachments"], pass_entry
+        assert pass_entry["bindings"], pass_entry
+        assert isinstance(pass_entry["cost"].get("cpu_record_ms"), (int, float)), pass_entry
+        declared = set(nodes_by_name[pass_entry["node"]].get("reads", [])) | set(
+            nodes_by_name[pass_entry["node"]].get("writes", [])
+        )
+        for binding in pass_entry["bindings"]:
+            graph_resource = binding.get("graph_resource")
+            if graph_resource:
+                assert graph_resource in declared, (pass_entry["node"], graph_resource, declared)
+    assert execution_orders == sorted(execution_orders), execution_orders
+    for edge in primary_graph["edges"]:
+        source = nodes_by_name.get(edge["from"], {})
+        target = nodes_by_name.get(edge["to"], {})
+        resource = edge["resource"]
+        if edge["kind"] == "read":
+            assert resource in source.get("writes", []), edge
+            assert resource in target.get("reads", []), edge
+        else:
+            assert resource in source.get("writes", []), edge
+            assert resource in target.get("writes", []), edge
+    print_ok(
+        "dump render_graph wrote {} node(s) and {} resource(s) for surface 0".format(
+            len(primary_graph["nodes"]), len(primary_graph["resources"])
+        )
+    )
 
     # A scene view is placed only where the dock says its tab's body is. The
     # default layout's rectangle is the fallback posture's placement alone, so

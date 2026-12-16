@@ -314,6 +314,9 @@ pub(super) struct EditorWindow {
     pub(super) test_channel: Option<TestChannel>,
     /// A scripted left-button drag in progress, when one is.
     pub(super) scripted_drag: Option<ScriptedDrag>,
+    /// Whether a `dump render_graph` asked for a capture and is waiting for the
+    /// next drawn frame to write it.
+    pub(super) pending_render_graph_dump: bool,
     /// The scene title last reported, so the log names each state the
     /// document went through once instead of every frame.
     pub(super) scene_title: String,
@@ -925,6 +928,7 @@ impl EditorWindow {
             last_cursor: egui::CursorIcon::Default,
             test_channel: TestChannel::from_environment(),
             scripted_drag: None,
+            pending_render_graph_dump: false,
             scene_title: "untitled".to_string(),
             test_seconds: test_channel::seconds_from_environment(),
             quit: false,

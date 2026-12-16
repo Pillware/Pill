@@ -522,6 +522,11 @@ impl AttachedRenderer {
         self.renderer.as_ref()
     }
 
+    /// Mutable access to the current backend for a control request.
+    pub fn renderer_mut(&mut self) -> &mut dyn PillRenderer {
+        self.renderer.as_mut()
+    }
+
     /// The primary window's handles as data.
     pub fn window_data(&self) -> RawWindowData {
         self.primary_surface.window_data
@@ -756,6 +761,27 @@ impl RenderingRuntime {
     /// Mutable engine access for frame-boundary work.
     pub fn engine_mut(&mut self) -> &mut Engine {
         self.runtime.engine_mut()
+    }
+
+    /// The last drawn frame's render graph summary as JSON, when the linked
+    /// renderer builds a graph.
+    pub fn render_graph_json(&self) -> Option<String> {
+        self.attached_renderer.renderer().render_graph_json()
+    }
+
+    /// Requests a full render graph capture for the next drawn frames.
+    pub fn request_render_graph_capture(&mut self, frames: u32) {
+        self.attached_renderer
+            .renderer_mut()
+            .request_render_graph_capture(frames);
+    }
+
+    /// Returns the captured render graph JSON when the latest drawn frame was
+    /// a requested capture.
+    pub fn render_graph_capture_json(&self) -> Option<String> {
+        self.attached_renderer
+            .renderer()
+            .render_graph_capture_json()
     }
 }
 

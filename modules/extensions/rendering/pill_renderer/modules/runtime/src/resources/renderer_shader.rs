@@ -33,12 +33,16 @@
 use indexmap::IndexMap;
 use pill_core::debug;
 use pill_core::telemetry::telemetry_target;
+use pill_core::{info, warn};
 
 // Current crate
 use crate::{
     assets::{ShaderParameterSlot, ShaderTextureKind, ShaderTextureSlot},
     error::{RendererError, Result},
     gpu::layout_entries::{sampler_entry_of_type, texture_entry, uniform_buffer_entry},
+    resources::{
+        build_shader_gbuffer_prepass, GBufferDrawParams, GBufferPrepassPath, ShaderGBufferPrepass,
+    },
 };
 
 // =============================================================================
@@ -83,6 +87,9 @@ pub struct RendererShader {
     /// Whether the shader reads the camera's parameters, in which case a
     /// drawer binds that group before the draw.
     pub reads_camera_parameters: bool,
+
+    /// The G-buffer prepass path and the extra pipelines it needs.
+    gbuffer_prepass: ShaderGBufferPrepass,
 }
 
 impl RendererShader {
@@ -273,9 +280,10 @@ impl RendererShader {
             depth_stencil: depth_format.map(|format| wgpu::DepthStencilState {
                 format,
                 depth_write_enabled: Some(true),
-                // Keep a new pixel only when it is closer than the one already
-                // drawn there.
-                depth_compare: Some(wgpu::CompareFunction::Less),
+                // Keep a new pixel when it is at least as close as the depth
+                // already there: the G-buffer prepass may have written the same
+                // depth, and the forward pass still draws that pixel.
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -296,7 +304,50 @@ impl RendererShader {
         })
         .map_err(|detail| RendererError::Other { detail })?;
 
-        // Step 4: Record the shader, then log what it declares.
+        // Step 4: Pick the G-buffer prepass path and build its pipelines. A
+        // custom vertex stage is any vertex source other than the engine's
+        // own; a discard is any `discard` in the fragment WGSL.
+        let custom_vertex = vertex_wgsl != pill_rendering_shaders::DEFAULT_VERTEX.source;
+        let fragment_discards = wgsl_has_discard(fragment_wgsl);
+        let gbuffer_path = if fragment_discards {
+            GBufferPrepassPath::Discard
+        } else if custom_vertex {
+            GBufferPrepassPath::CustomVertex
+        } else {
+            GBufferPrepassPath::Default
+        };
+        if gbuffer_path != GBufferPrepassPath::Default {
+            info!(
+                target: telemetry_target::RENDERING,
+                shader = name,
+                path = gbuffer_path.name(),
+                "gbuffer prepass path"
+            );
+        }
+        if custom_vertex && !wgsl_vertex_position_is_invariant(vertex_wgsl) {
+            warn!(
+                target: telemetry_target::RENDERING,
+                shader = name,
+                "gbuffer custom vertex position is not invariant"
+            );
+        }
+        let gbuffer_prepass = match depth_format {
+            Some(depth_format) => build_shader_gbuffer_prepass(
+                device,
+                gbuffer_path,
+                &vertex_shader_module,
+                &fragment_shader_module,
+                engine_bind_group_layout,
+                camera_bind_group_layout,
+                textures_bind_group_layout.as_ref(),
+                &pipeline_layout,
+                depth_format,
+                vertex_layouts,
+            )?,
+            None => ShaderGBufferPrepass::default_path(),
+        };
+
+        // Step 5: Record the shader, then log what it declares.
         let renderer_shader = Self {
             name: name.to_string(),
             render_pipeline,
@@ -306,6 +357,7 @@ impl RendererShader {
             parameters_bind_group_layout,
             reads_engine_parameters: uniform_groups.reads_engine_parameters,
             reads_camera_parameters: uniform_groups.reads_camera_parameters,
+            gbuffer_prepass,
         };
 
         // One line per shader, hidden unless `engine::rendering` is at debug:
@@ -329,6 +381,49 @@ impl RendererShader {
 
         Ok(renderer_shader)
     }
+
+    /// Which G-buffer prepass path this shader takes.
+    pub(crate) fn gbuffer_path(&self) -> GBufferPrepassPath {
+        self.gbuffer_prepass.path
+    }
+
+    /// The custom-vertex single prepass pipeline, when the shader takes that path.
+    pub(crate) fn gbuffer_custom_vertex_pipeline(&self) -> Option<&wgpu::RenderPipeline> {
+        self.gbuffer_prepass.custom_vertex_pipeline.as_ref()
+    }
+
+    /// The depth-only prepass pipeline a discarding shader draws first.
+    pub(crate) fn gbuffer_discard_depth_pipeline(&self) -> Option<&wgpu::RenderPipeline> {
+        self.gbuffer_prepass.discard_depth_pipeline.as_ref()
+    }
+
+    /// The channel prepass pipeline a discarding shader draws at equal depth.
+    pub(crate) fn gbuffer_discard_channel_pipeline(&self) -> Option<&wgpu::RenderPipeline> {
+        self.gbuffer_prepass.discard_channel_pipeline.as_ref()
+    }
+
+    /// Builds the dynamic per-draw bind group for a custom-vertex or discard
+    /// channel draw.
+    pub(crate) fn create_gbuffer_draw_bind_group(
+        &self,
+        device: &wgpu::Device,
+        params_buffer: &wgpu::Buffer,
+    ) -> Option<wgpu::BindGroup> {
+        let layout = self.gbuffer_prepass.draw_bind_group_layout.as_ref()?;
+        let size = std::num::NonZeroU64::new(std::mem::size_of::<GBufferDrawParams>() as u64)?;
+        Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gbuffer_draw_params_bind_group"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: params_buffer,
+                    offset: 0,
+                    size: Some(size),
+                }),
+            }],
+        }))
+    }
 }
 
 // =============================================================================
@@ -351,6 +446,59 @@ pub struct UniformGroupReads {
 // =============================================================================
 // Free Functions
 // =============================================================================
+
+/// Whether a cooked WGSL fragment stage contains a `discard` keyword outside
+/// comments. WGSL reserves `discard`, so an exact identifier token is always
+/// the statement keyword.
+fn wgsl_has_discard(wgsl: &str) -> bool {
+    let bytes = wgsl.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let next = bytes.get(index + 1).copied();
+        if byte == b'/' && next == Some(b'/') {
+            index += 2;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+        } else if byte == b'/' && next == Some(b'*') {
+            index += 2;
+            let mut depth = 1_u32;
+            while index < bytes.len() && depth > 0 {
+                if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+                    depth += 1;
+                    index += 2;
+                } else if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+        } else if byte.is_ascii_alphabetic() || byte == b'_' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            if &wgsl[start..index] == "discard" {
+                return true;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    false
+}
+
+/// Whether the cooked vertex stage marks its position output `@invariant`.
+fn wgsl_vertex_position_is_invariant(vertex_wgsl: &str) -> bool {
+    vertex_wgsl
+        .lines()
+        .any(|line| line.contains("@builtin(position)") && line.contains("@invariant"))
+}
 
 /// Returns the view shape a texture slot of `kind` binds. A cubemap slot takes
 /// a cube view, and every other kind takes a 2D image, depth included.
@@ -390,4 +538,31 @@ pub(crate) fn check_slot_shape(
             texture.view_dimension
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_discard_in_a_branch_is_detected() {
+        let wgsl = include_str!("../../res/shaders/tests/discard_branch_fragment.wgsl");
+        assert!(wgsl_has_discard(wgsl));
+        assert!(!wgsl_has_discard(include_str!(
+            "../../res/shaders/tests/no_discard_fragment.wgsl"
+        )));
+        assert!(!wgsl_has_discard(include_str!(
+            "../../res/shaders/tests/comment_discard_fragment.wgsl"
+        )));
+    }
+
+    #[test]
+    fn an_invariant_position_must_carry_the_attribute() {
+        assert!(wgsl_vertex_position_is_invariant(
+            "@builtin(position) @invariant sv_position: vec4<f32>"
+        ));
+        assert!(!wgsl_vertex_position_is_invariant(
+            "@builtin(position) sv_position: vec4<f32>"
+        ));
+    }
 }

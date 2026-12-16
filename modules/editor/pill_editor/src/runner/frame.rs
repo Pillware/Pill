@@ -387,6 +387,7 @@ impl EditorWindow {
         // Step 9: the scripted channel, then the auto-quit deadline set by
         // `PILL_EDITOR_TEST_SECONDS`.
         self.poll_test_channel();
+        self.write_pending_render_graph_dump();
         if let Some(seconds) = self.test_seconds {
             if self.started.elapsed().as_secs_f64() >= seconds {
                 info!(

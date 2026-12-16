@@ -127,6 +127,10 @@ pub struct GpuProfiler {
     latest_statistics: Vec<GpuStatistics>,
     // One sample count per occlusion query read back, in pass order.
     latest_occlusion_samples: Vec<u64>,
+    // The render frame sequence being recorded this frame.
+    current_frame_sequence: u64,
+    // The render frame sequence the latest read-back timings belong to.
+    latest_timing_frame_sequence: Option<u64>,
 }
 
 impl GpuProfiler {
@@ -250,6 +254,8 @@ impl GpuProfiler {
             latest_section_timings: Vec::new(),
             latest_statistics: Vec::new(),
             latest_occlusion_samples: Vec::new(),
+            current_frame_sequence: 0,
+            latest_timing_frame_sequence: None,
         }
     }
 
@@ -323,7 +329,8 @@ impl GpuProfiler {
     /// When this frame's ring slot is still waiting for its readback, the GPU
     /// is further behind than the ring is deep. The frame then records no
     /// queries, rather than overwrite results nobody has read yet.
-    pub fn begin_frame(&mut self, device: &Device, queue: &Queue) {
+    pub fn begin_frame(&mut self, device: &Device, queue: &Queue, frame_sequence: u64) {
+        self.current_frame_sequence = frame_sequence;
         // Step 1: Run the map callbacks for whatever the GPU finished, without
         // waiting, and collect the results that are ready.
         let _ = device.poll(PollType::Poll);
@@ -362,6 +369,7 @@ impl GpuProfiler {
                 .as_ref()
                 .map(|resolve_slot| &resolve_slot.readback);
             let record = &mut self.frame_records[frame_slot_index];
+            record.frame_sequence = self.current_frame_sequence;
             record.timestamp_names = self.timestamp_query_names.clone();
             record.timestamp_count = timestamp_count;
             record.statistics_count = statistics_count;
@@ -431,6 +439,7 @@ impl GpuProfiler {
                 }
                 if !section_timings.is_empty() {
                     self.latest_section_timings = section_timings;
+                    self.latest_timing_frame_sequence = Some(record.frame_sequence);
                 }
             }
 
@@ -566,6 +575,22 @@ impl GpuProfiler {
             );
             info!(target: telemetry_target::RENDERING, "{}", log_block("GPU pipeline statistics", statistics_lines));
         }
+    }
+
+    /// The most recently read-back GPU section timings, asynchronously
+    /// collected from earlier frames.
+    pub fn latest_section_timings(&self) -> &[(String, f32)] {
+        &self.latest_section_timings
+    }
+
+    /// The most recently read-back pipeline statistics.
+    pub fn latest_statistics(&self) -> &[GpuStatistics] {
+        &self.latest_statistics
+    }
+
+    /// The render frame sequence the latest read-back timings belong to.
+    pub fn latest_timing_frame_sequence(&self) -> Option<u64> {
+        self.latest_timing_frame_sequence
     }
 
     // --- Timestamps ---
@@ -844,6 +869,8 @@ impl GpuProfiler {
 /// collected, which never blocks the frame.
 #[derive(Default)]
 struct FrameRecord {
+    /// The render frame sequence this record belongs to.
+    frame_sequence: u64,
     /// The Tracy zone for each timestamp pair, or `None` when there was no
     /// timeline, or Tracy had no room for the zone, when the pair began.
     spans: Vec<Option<GpuTimelineSpan>>,

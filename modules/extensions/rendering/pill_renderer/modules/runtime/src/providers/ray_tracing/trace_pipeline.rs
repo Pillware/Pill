@@ -634,8 +634,7 @@ pub(crate) struct CastingLights {
 /// sensible scale.
 pub(crate) fn reference_radiance(light_block: &LightBlock) -> f32 {
     let mut brightest = 0.0_f32;
-    for light_index in 0..light_block.directional_count() {
-        let light = &light_block.directional[light_index];
+    for light in &light_block.directional[..light_block.directional_count()] {
         let colour_max = light.colour[0].max(light.colour[1]).max(light.colour[2]);
         brightest = brightest.max(light.intensity.max(0.0) * colour_max.max(0.0));
     }
@@ -672,6 +671,7 @@ pub(crate) fn lights_traced_this_frame(casting_mask: u32, budget: u32, frame_ind
 
 /// The cosine of the half-angle of a directional light's disc, from its
 /// angular radius in degrees clamped to the setting's 0–5° range.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sun_disc_cos_theta_max(sun_angular_radius_degrees: f32) -> f32 {
     let clamped_radius = if sun_angular_radius_degrees.is_nan() {
         0.0
@@ -689,8 +689,11 @@ pub(crate) fn sun_disc_cos_theta_max(sun_angular_radius_degrees: f32) -> f32 {
 pub(crate) fn casting_lights(light_block: &LightBlock) -> CastingLights {
     let mut mask = 0u32;
     let mut count = 0u32;
-    for light_index in 0..light_block.directional_count() {
-        if light_block.directional[light_index].casts_shadows > 0.5 {
+    for (light_index, light) in light_block.directional[..light_block.directional_count()]
+        .iter()
+        .enumerate()
+    {
+        if light.casts_shadows > 0.5 {
             mask |= 1 << light_index;
             count += 1;
         }

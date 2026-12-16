@@ -9,6 +9,9 @@
 //!   ([`winning_reset`]).
 //! - Test camera cuts ([`is_camera_cut`]) and light-block changes
 //!   ([`light_block_changed`]) against named thresholds.
+//! - Decide the reflection history feedback and its roughness-scaled spatial
+//!   filter radius ([`reflection_history_feedback`],
+//!   [`reflection_spatial_radius`]).
 //! - Provide the R2 sequence and the interleaved gradient rotation the bounce
 //!   sampling uses ([`r2_sequence`], [`interleaved_gradient_rotation`]).
 //!
@@ -17,6 +20,8 @@
 //! These are plain functions over plain data, so they are unit-tested without
 //! a device or a shader. The temporal compute pass reads the same values; the
 //! shader mirrors the sequence and the rotation.
+
+#![cfg_attr(not(test), allow(dead_code))]
 
 // Standard library
 use core::f32::consts::TAU;
@@ -29,17 +34,21 @@ use pill_renderer_api::LightBlock;
 // =============================================================================
 
 /// Bytes per pixel of one shadow history buffer: four 16-bit visibilities.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const SHADOW_HISTORY_BYTES_PER_PIXEL: u64 = 8;
 /// Bytes per pixel of one indirect history buffer: bounced radiance and sky
 /// visibility packed in 16-bit halves.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const INDIRECT_HISTORY_BYTES_PER_PIXEL: u64 = 8;
 /// Bytes per pixel of one reflection history buffer: reflected colour and
 /// reached flag packed in 16-bit halves.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const REFLECTION_HISTORY_BYTES_PER_PIXEL: u64 = 8;
 /// Bytes per pixel of the ping-pong history lengths: one packed `u32` per
 /// buffer, holding the three histories' lengths as 8-bit fields.
 pub(crate) const HISTORY_LENGTHS_BYTES_PER_PIXEL: u64 = 8;
 /// Bytes per pixel the histories add: two buffers per signal plus the lengths.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const HISTORY_BYTES_PER_PIXEL: u64 = SHADOW_HISTORY_BYTES_PER_PIXEL * 2
     + INDIRECT_HISTORY_BYTES_PER_PIXEL * 2
     + REFLECTION_HISTORY_BYTES_PER_PIXEL * 2
@@ -66,25 +75,47 @@ const R2_GOLDEN_RATIO: f64 = 1.324_717_957_244_746;
 /// Roughness at and below which a reflection stays the exact mirror direction
 /// and keeps no history.
 pub(crate) const REFLECTION_MIRROR_ROUGHNESS: f32 = 0.03;
-/// Roughness at and above which a reflection's history uses the full temporal
-/// feedback.
+/// Roughness at and above which a reflection's spatial filter uses the full
+/// `denoise_radius`.
 pub(crate) const REFLECTION_ROUGH_ROUGHNESS: f32 = 0.6;
 
 /// The weight of the new frame in a reflection history: 1 at and below the
-/// mirror threshold (no history), falling monotonically to `temporal_feedback`
-/// at and above the rough end.
+/// mirror threshold, where the exact mirror ray keeps no history, and
+/// `temporal_feedback` for every roughness that samples the GGX lobe.
 pub(crate) fn reflection_history_feedback(roughness: f32, temporal_feedback: f32) -> f32 {
     let roughness = roughness.clamp(0.0, 1.0);
     if roughness <= REFLECTION_MIRROR_ROUGHNESS {
         return 1.0;
     }
-    if roughness >= REFLECTION_ROUGH_ROUGHNESS {
-        return temporal_feedback.clamp(0.02, 1.0);
+    temporal_feedback.clamp(0.02, 1.0)
+}
+
+/// The spatial filter radius in pixels for a reflection pixel: none at or
+/// below the mirror threshold, widening with roughness to `denoise_radius`
+/// at and above [`REFLECTION_ROUGH_ROUGHNESS`], and to the widened radius
+/// while the history is short.
+pub(crate) fn reflection_spatial_radius(
+    roughness: f32,
+    denoise_radius: u32,
+    history_length: u32,
+) -> i32 {
+    if roughness <= REFLECTION_MIRROR_ROUGHNESS {
+        return 0;
     }
-    let t = (roughness - REFLECTION_MIRROR_ROUGHNESS)
-        / (REFLECTION_ROUGH_ROUGHNESS - REFLECTION_MIRROR_ROUGHNESS);
-    let rough_feedback = temporal_feedback.clamp(0.02, 1.0);
-    1.0 - t * (1.0 - rough_feedback)
+    let base = denoise_radius as i32;
+    if base <= 0 {
+        return 0;
+    }
+    let widened = if history_length < 8 {
+        (base * 2 + 1).min(6)
+    } else {
+        base
+    };
+    let t = ((roughness - REFLECTION_MIRROR_ROUGHNESS)
+        / (REFLECTION_ROUGH_ROUGHNESS - REFLECTION_MIRROR_ROUGHNESS))
+        .clamp(0.0, 1.0)
+        .sqrt();
+    ((widened as f32 * t).ceil() as i32).max(1)
 }
 
 // =============================================================================
@@ -299,6 +330,7 @@ pub(crate) fn r2_sequence(index: u32) -> [f32; 2] {
 
 /// The per-pixel rotation in radians: interleaved gradient noise of the pixel
 /// shifted by the frame index, turned into a full turn.
+#[allow(clippy::approx_constant)]
 pub(crate) fn interleaved_gradient_rotation(pixel: [u32; 2], frame_index: u32) -> f32 {
     let x = pixel[0] as f32 + (frame_index % 64) as f32 * 5.588_238;
     let y = pixel[1] as f32 + (frame_index % 64) as f32 * 3.141_593;
@@ -446,10 +478,10 @@ mod tests {
         }
     }
 
-    /// The reflection feedback is 1 at the mirror end, the temporal feedback at
-    /// the rough end, and monotonic between them.
+    /// Only the exact mirror path keeps no history; every GGX lobe path
+    /// accumulates with the configured temporal feedback.
     #[test]
-    fn reflection_feedback_falls_monotonically_from_mirror_to_rough() {
+    fn reflection_feedback_accumulates_every_ggx_roughness() {
         let feedback = 0.1;
         assert_eq!(
             reflection_history_feedback(0.0, feedback),
@@ -460,17 +492,40 @@ mod tests {
             reflection_history_feedback(REFLECTION_MIRROR_ROUGHNESS, feedback),
             1.0
         );
+        for roughness in [0.031, 0.05, 0.1, 0.3, 0.35, 0.6, 0.9] {
+            assert_eq!(
+                reflection_history_feedback(roughness, feedback),
+                feedback,
+                "roughness {roughness} should accumulate at the temporal feedback"
+            );
+        }
+        assert_eq!(reflection_history_feedback(0.3, 0.02), 0.02);
+        assert_eq!(reflection_history_feedback(0.3, 1.0), 1.0);
+    }
+
+    /// The reflection spatial radius is none for a mirror, grows with
+    /// roughness to the configured radius, and widens on a short history.
+    #[test]
+    fn reflection_spatial_radius_scales_from_mirror_to_rough() {
+        let radius = 2;
+        assert_eq!(reflection_spatial_radius(0.0, radius, 64), 0);
         assert_eq!(
-            reflection_history_feedback(REFLECTION_ROUGH_ROUGHNESS, feedback),
-            feedback
+            reflection_spatial_radius(REFLECTION_MIRROR_ROUGHNESS, radius, 64),
+            0
         );
-        assert_eq!(reflection_history_feedback(0.9, feedback), feedback);
-        let mut previous = 1.0;
-        for roughness in [0.05, 0.1, 0.2, 0.35, 0.5, 0.59] {
-            let value = reflection_history_feedback(roughness, feedback);
-            assert!(value <= previous, "feedback rose at roughness {roughness}");
-            assert!(value >= feedback);
-            previous = value;
+        assert_eq!(reflection_spatial_radius(0.05, radius, 64), 1);
+        assert_eq!(reflection_spatial_radius(0.3, radius, 64), 2);
+        assert_eq!(
+            reflection_spatial_radius(REFLECTION_ROUGH_ROUGHNESS, radius, 64),
+            2
+        );
+        assert_eq!(reflection_spatial_radius(0.6, radius, 0), 5);
+        assert_eq!(reflection_spatial_radius(0.6, 0, 64), 0);
+        let mut previous = 0;
+        for roughness in [0.03, 0.05, 0.1, 0.2, 0.35, 0.5, 0.6, 0.9] {
+            let current = reflection_spatial_radius(roughness, radius, 64);
+            assert!(current >= previous, "radius fell at roughness {roughness}");
+            previous = current;
         }
     }
 
@@ -479,7 +534,7 @@ mod tests {
     #[test]
     fn the_gradient_rotation_is_a_full_turn_and_changes_with_pixel_and_frame() {
         let rotation = interleaved_gradient_rotation([3, 7], 1);
-        assert!(rotation >= 0.0 && rotation <= TAU);
+        assert!((0.0..=TAU).contains(&rotation));
         assert_ne!(rotation, interleaved_gradient_rotation([4, 7], 1));
         assert_ne!(rotation, interleaved_gradient_rotation([3, 7], 2));
     }

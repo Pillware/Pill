@@ -18,6 +18,8 @@
 //! shaders write exactly these words; this module mirrors them so the renderer
 //! can read the buffers back without guessing.
 
+#![cfg_attr(not(test), allow(dead_code))]
+
 // Current crate
 use crate::renderer::{f16_bits_to_f32, f32_to_f16_bits};
 
@@ -32,6 +34,7 @@ pub(crate) const GBUFFER_SURFACE_BYTES_PER_PIXEL: u64 = 16;
 /// Bytes per pixel of the previous G-buffer record.
 pub(crate) const GBUFFER_PREVIOUS_BYTES_PER_PIXEL: u64 = 8;
 /// Bytes per pixel the three G-buffer records take together.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const GBUFFER_BYTES_PER_PIXEL: u64 = GBUFFER_GEOMETRY_BYTES_PER_PIXEL
     + GBUFFER_SURFACE_BYTES_PER_PIXEL
     + GBUFFER_PREVIOUS_BYTES_PER_PIXEL;
@@ -39,6 +42,7 @@ pub(crate) const GBUFFER_BYTES_PER_PIXEL: u64 = GBUFFER_GEOMETRY_BYTES_PER_PIXEL
 /// The per-pixel traced-buffer budget the renderer logs its allocation
 /// against: the 40-byte ping-pong G-buffer, the three 8-byte role buffers and
 /// the 56-byte packed histories and lengths.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL: u64 = 120;
 
 /// The two-half word an instance without history writes into the motion
@@ -127,7 +131,9 @@ mod tests {
         assert_eq!(GBUFFER_SURFACE_BYTES_PER_PIXEL, 16);
         assert_eq!(GBUFFER_PREVIOUS_BYTES_PER_PIXEL, 8);
         assert_eq!(GBUFFER_BYTES_PER_PIXEL, 32);
-        assert!(GBUFFER_BYTES_PER_PIXEL <= TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL);
+        const {
+            assert!(GBUFFER_BYTES_PER_PIXEL <= TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL);
+        }
     }
 
     /// The resident layout sums to the named budget: two previous G-buffers,

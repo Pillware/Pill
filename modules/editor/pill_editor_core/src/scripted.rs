@@ -138,6 +138,9 @@ pub enum ScriptedCommand {
     GizmoRelease,
     /// `gizmo <translate|rotate|scale>` - switch the active tool.
     GizmoTool(GizmoMode),
+    /// `gbuffer <depth|normals|motion|instance|off>` - select the G-buffer
+    /// channel the editor's scene views show.
+    GBuffer(Option<pill_renderer_api::editor::GBufferDebugView>),
     /// `extensions <on|off>` - register or drop the tool extensions the
     /// executable carries for the suites, so an area can drive the plain tool
     /// and the extended one in one session.
@@ -453,6 +456,11 @@ pub enum Dump {
     Viewport,
     /// `dump grid` - the scene grid's switch and the surfaces it draws on.
     Grid,
+    /// `dump render_graph` - the renderer's last resolved per-surface render
+    /// graph summary as JSON.
+    RenderGraph,
+    /// `dump gbuffer` - the selected G-buffer debug channel and its surfaces.
+    GBuffer,
     /// `dump gizmos` - every component gizmo the world registered, whether an
     /// editor hid its type, and how many entities it drew last frame.
     Gizmos,
@@ -1121,6 +1129,27 @@ impl ScriptedCommand {
                 cursor.finish("extensions")?;
                 Ok(ScriptedCommand::Extensions { enabled })
             }
+            "gbuffer" => {
+                let name = cursor
+                    .word()
+                    .ok_or_else(|| ParseError::new("gbuffer needs a channel name or `off`"))?;
+                let view = if name.eq_ignore_ascii_case("off") || name.eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    Some(
+                        pill_renderer_api::editor::GBufferDebugView::from_name(name).ok_or_else(
+                            || {
+                                ParseError::new(format!(
+                                    "unknown debug view '{name}'; expected depth, normals, motion, instance, shadow, reflection, indirect, occlusion, history, graph or off"
+                                ))
+                            },
+                        )?,
+                    )
+                };
+                cursor.finish(verb)?;
+                Ok(ScriptedCommand::GBuffer(view))
+            }
             "dialog" => dialog(&mut cursor),
             "edit" => edit(&mut cursor),
             "reset" => reset(&mut cursor),
@@ -1289,6 +1318,8 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
         "scenes" => Dump::Scenes,
         "viewport" => Dump::Viewport,
         "grid" => Dump::Grid,
+        "render_graph" => Dump::RenderGraph,
+        "gbuffer" => Dump::GBuffer,
         "gizmos" => Dump::Gizmos,
         "icons" => {
             // A bare `dump icons` lists the declarations. A line that also
@@ -2198,6 +2229,10 @@ mod tests {
             Accept {
                 line: "dump grid",
                 command: ScriptedCommand::Dump(Dump::Grid),
+            },
+            Accept {
+                line: "dump render_graph",
+                command: ScriptedCommand::Dump(Dump::RenderGraph),
             },
             Accept {
                 line: "dump gizmos",

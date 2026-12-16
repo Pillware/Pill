@@ -370,6 +370,19 @@ impl PillRenderer for ModuleRenderer {
         self.module_backend().metrics()
     }
 
+    fn render_graph_json(&self) -> Option<String> {
+        self.module_backend().render_graph_json()
+    }
+
+    fn request_render_graph_capture(&mut self, frames: u32) {
+        self.module_backend_mut()
+            .request_render_graph_capture(frames);
+    }
+
+    fn render_graph_capture_json(&self) -> Option<String> {
+        self.module_backend().render_graph_capture_json()
+    }
+
     fn render(
         &mut self,
         frame: &RenderFrame,

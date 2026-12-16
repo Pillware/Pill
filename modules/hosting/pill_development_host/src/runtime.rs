@@ -842,6 +842,27 @@ impl RenderingHost {
         self.attached_renderer.resize_surface(id, width, height);
     }
 
+    /// The last drawn frame's render graph summary as JSON, when the renderer
+    /// builds a graph.
+    pub fn render_graph_json(&self) -> Option<String> {
+        self.attached_renderer.renderer().render_graph_json()
+    }
+
+    /// Requests a full render graph capture for the next drawn frames.
+    pub fn request_render_graph_capture(&mut self, frames: u32) {
+        self.attached_renderer
+            .renderer_mut()
+            .request_render_graph_capture(frames);
+    }
+
+    /// Returns the captured render graph JSON when the latest drawn frame was
+    /// a requested capture.
+    pub fn render_graph_capture_json(&self) -> Option<String> {
+        self.attached_renderer
+            .renderer()
+            .render_graph_capture_json()
+    }
+
     /// Reload the renderer module when its sources changed, and keep the
     /// window drawn by whichever generation is current afterwards.
     ///

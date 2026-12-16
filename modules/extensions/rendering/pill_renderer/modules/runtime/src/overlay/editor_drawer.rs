@@ -199,18 +199,24 @@ impl EditorDrawer {
         // Step 1: Create the shader modules the editor drawer's pipelines use.
         let icon_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay_editor_icons"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("editor_icons.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../res/shaders/overlay/editor_icons.wgsl").into(),
+            ),
         });
         let outline_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay_editor_outlines"),
             source: wgpu::ShaderSource::Wgsl(
-                camera_shader_source(include_str!("editor_outlines.wgsl")).into(),
+                camera_shader_source(include_str!(
+                    "../../res/shaders/overlay/editor_outlines.wgsl"
+                ))
+                .into(),
             ),
         });
         let grid_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay_editor_grid"),
             source: wgpu::ShaderSource::Wgsl(
-                camera_shader_source(include_str!("editor_grid.wgsl")).into(),
+                camera_shader_source(include_str!("../../res/shaders/overlay/editor_grid.wgsl"))
+                    .into(),
             ),
         });
 

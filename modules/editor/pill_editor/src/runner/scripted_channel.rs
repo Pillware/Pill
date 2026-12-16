@@ -347,6 +347,93 @@ impl EditorWindow {
         }
     }
 
+    /// Requests a full render graph capture for the next drawn frame. The
+    /// frame end writes the resulting document and logs the file it wrote.
+    pub(super) fn dump_render_graph(&mut self) {
+        self.host.request_render_graph_capture(1);
+        self.pending_render_graph_dump = true;
+    }
+
+    /// Writes the capture requested by `dump render_graph` once the next frame
+    /// has produced it.
+    pub(super) fn write_pending_render_graph_dump(&mut self) {
+        if !self.pending_render_graph_dump {
+            return;
+        }
+        let Some(json) = self.host.render_graph_capture_json() else {
+            return;
+        };
+        self.pending_render_graph_dump = false;
+        let path = pill_editor_core::layout::layout_directory().join("render_graph.json");
+        let path_text = path.display().to_string();
+        match std::fs::write(&path, json.as_bytes()) {
+            Ok(()) => info!(
+                target: telemetry_target::EDITOR,
+                path = path_text.as_str(),
+                bytes = json.len(),
+                "[test] render graph"
+            ),
+            Err(error) => warn!(
+                target: telemetry_target::EDITOR,
+                path = path_text.as_str(),
+                error = %error,
+                "[test] render graph unwritten"
+            ),
+        }
+    }
+
+    /// Selects the G-buffer channel the editor's scene views show.
+    pub(super) fn set_gbuffer_debug_view(
+        &mut self,
+        view: Option<pill_renderer_api::editor::GBufferDebugView>,
+    ) {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        if world.get_resource::<SurfaceCameras>().is_none() {
+            world.insert_resource(SurfaceCameras::default());
+        }
+        if let Some(surface_cameras) = world.get_resource_mut::<SurfaceCameras>() {
+            surface_cameras.gbuffer_debug_view = view;
+        }
+        info!(
+            target: telemetry_target::EDITOR,
+            view = view.map(|view| view.name()).unwrap_or("off"),
+            "gbuffer debug view"
+        );
+    }
+
+    /// Logs the selected G-buffer debug channel and the scene surfaces it
+    /// draws on.
+    pub(super) fn dump_gbuffer(&mut self) {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let cameras = world.get_resource::<SurfaceCameras>();
+        let view = cameras.and_then(|cameras| cameras.gbuffer_debug_view);
+        let surface_ids_text = match (view, cameras) {
+            (Some(_), Some(cameras)) => editor_view_surfaces(cameras)
+                .iter()
+                .map(|surface| surface.0.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => String::new(),
+        };
+        let readback = match view {
+            Some(pill_renderer_api::editor::GBufferDebugView::Shadow)
+            | Some(pill_renderer_api::editor::GBufferDebugView::Reflection)
+            | Some(pill_renderer_api::editor::GBufferDebugView::Indirect)
+            | Some(pill_renderer_api::editor::GBufferDebugView::Occlusion) => "role_tree",
+            Some(pill_renderer_api::editor::GBufferDebugView::History) => "history_tree",
+            Some(pill_renderer_api::editor::GBufferDebugView::GraphSummary) => "graph_overlay",
+            Some(_) => "channel_view",
+            None => "none",
+        };
+        info!(
+            target: telemetry_target::EDITOR,
+            view = view.map(|view| view.name()).unwrap_or("off"),
+            readback,
+            surfaces = %surface_ids_text,
+            "[test] gbuffer debug view"
+        );
+    }
+
     /// Logs the scene grid's state: whether it is on, its cell size, and the
     /// surfaces the renderer draws it on. This is the same resolution the
     /// renderer makes from the same bindings.
@@ -1363,12 +1450,15 @@ impl EditorWindow {
             },
             ScriptedCommand::GizmoRelease => reject_on_failure(line, self.scripted_gizmo_release()),
             ScriptedCommand::GizmoTool(mode) => self.set_gizmo_tool(mode),
+            ScriptedCommand::GBuffer(view) => self.set_gbuffer_debug_view(view),
             ScriptedCommand::Key(chord) => self.inject_key(&chord),
             ScriptedCommand::Dump(dump) => match dump {
                 Dump::Tabs => self.dump_tabs(),
                 Dump::Scenes => self.dump_scenes(),
                 Dump::Viewport => self.dump_viewport(),
                 Dump::Grid => self.dump_grid(),
+                Dump::RenderGraph => self.dump_render_graph(),
+                Dump::GBuffer => self.dump_gbuffer(),
                 Dump::Gizmos => self.dump_gizmos(),
                 Dump::Icons { probe } => self.dump_icons(probe.as_deref()),
                 Dump::Cameras => self.dump_cameras(),

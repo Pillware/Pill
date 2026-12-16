@@ -347,6 +347,29 @@ pub trait PillRenderer {
         RenderMetrics::default()
     }
 
+    /// Returns the render graph summary of the most recent frame as JSON, when
+    /// this renderer builds one.
+    ///
+    /// The default is `None`, for renderers with no render graph. A renderer
+    /// that implements it returns the schema-versioned JSON document its
+    /// resolved per-surface graphs produced in the last drawn frame.
+    fn render_graph_json(&self) -> Option<String> {
+        None
+    }
+
+    /// Requests a full render graph capture for the next `frames` drawn frames.
+    ///
+    /// The default does nothing, for renderers with no render graph. A
+    /// renderer that implements capture keeps no capture data on the frame
+    /// path until this is called.
+    fn request_render_graph_capture(&mut self, _frames: u32) {}
+
+    /// Returns the captured render graph JSON when the most recent drawn frame
+    /// was a requested capture.
+    fn render_graph_capture_json(&self) -> Option<String> {
+        None
+    }
+
     /// Tells the renderer that surface `id` now measures `width` by `height`
     /// physical pixels. An id the renderer does not draw does nothing.
     ///
