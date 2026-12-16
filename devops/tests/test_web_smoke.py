@@ -84,6 +84,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.paths import REPOSITORY_ROOT  # noqa: E402
 from core.projects import SCENE_PROJECT_ROOT, repository_relative  # noqa: E402
+from core.web import ASSET_PACK_FILE_NAME, WEB_MODULE_NAME  # noqa: E402
 from core.suite_common import (  # noqa: E402
     SHIPPING_BUNDLE_PATHS,
     restore_paths,
@@ -105,11 +106,10 @@ PACK_TOKEN = "mounted the fetched asset pack"
 FIRST_FRAME_TOKEN = "First frame: Presented; camera=true"
 # The player's frame-statistics line, `Heartbeat | fps=… entity_count=…`.
 FRAME_TOKEN = "Heartbeat"
-# The pack the page fetches, and the window of a `res` file the module must not
-# contain: a browser build keeps its assets out of the wasm.
-ASSET_PACK_FILE_NAME = "assets.pillpack"
+# The window of a `res` file the module must not contain: a browser build
+# keeps its assets out of the wasm.
 EMBEDDED_PROBE_BYTES = 512
-MODULE_NAME = "pkg/pill_web_app_bg.wasm"
+MODULE_NAME = "pkg/" + WEB_MODULE_NAME
 
 # Input sent through the DevTools protocol once the first frame is up, and what
 # the project logs when its systems see it (`devops/tests/projects/scene/

@@ -1,7 +1,7 @@
 """
 The verdict for every metric of two Pill Lab measurements.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     A comparison answers one question per metric: did it really move? It is

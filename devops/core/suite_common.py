@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .paths import MODULES_ROOT, REPOSITORY_ROOT, executable_name
+from .console import PLAIN, USE_COLOR
 from .environment import ProcessToolUnavailable, process_commands
 from .projects import (
     EXAMPLES_RELATIVE_PATH,
@@ -192,63 +193,16 @@ MAX_TICK_TAIL = 200
 # Console colors
 # =============================================================================
 
-ANSI_RESET = "\033[0m"
-ANSI_BOLD = "\033[1m"
-ANSI_DIM = "\033[2m"
-ANSI_RED = "\033[31m"
-ANSI_GREEN = "\033[32m"
-ANSI_YELLOW = "\033[33m"
-ANSI_BLUE = "\033[34m"
-ANSI_MAGENTA = "\033[35m"
-ANSI_CYAN = "\033[36m"
-
-
-def _enable_windows_ansi() -> bool:
-    """Enables ANSI color processing on Windows terminals when possible."""
-    if os.name != "nt":
-        return True
-    try:
-        import ctypes
-
-        kernel32 = ctypes.windll.kernel32
-        standard_output_handle = -11
-        enable_virtual_terminal_processing = 0x0004
-
-        handle = kernel32.GetStdHandle(standard_output_handle)
-        if handle == 0:
-            return False
-        mode = ctypes.c_uint32()
-        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)) == 0:
-            return False
-        new_mode = mode.value | enable_virtual_terminal_processing
-        if kernel32.SetConsoleMode(handle, new_mode) == 0:
-            return False
-        return True
-    except Exception:
-        return False
-
-
-def _detect_color_support() -> bool:
-    """Returns True when stdout supports ANSI colors and NO_COLOR is not set."""
-    if os.getenv("NO_COLOR"):
-        return False
-    if not sys.stdout.isatty():
-        return False
-    return _enable_windows_ansi()
-
-
-USE_COLOR = _detect_color_support()
-
 TAG_COLOR_MAP = {
-    "[FAIL]": ANSI_BOLD + ANSI_RED,
-    "[OK]": ANSI_BOLD + ANSI_GREEN,
-    "[WARN]": ANSI_YELLOW,
-    "[TEST]": ANSI_BOLD + ANSI_BLUE,
-    "[PASS]": ANSI_BOLD + ANSI_GREEN,
-    "[PREP]": ANSI_BOLD + ANSI_CYAN,
-    "[CLEANUP]": ANSI_BOLD + ANSI_MAGENTA,
-    "[timing]": ANSI_CYAN,
-    "[std]": ANSI_DIM + ANSI_CYAN,
+    "[FAIL]": PLAIN.bold + PLAIN.red,
+    "[OK]": PLAIN.bold + PLAIN.green,
+    "[WARN]": PLAIN.yellow,
+    "[TEST]": PLAIN.bold + PLAIN.blue,
+    "[PASS]": PLAIN.bold + PLAIN.green,
+    "[PREP]": PLAIN.bold + PLAIN.cyan,
+    "[CLEANUP]": PLAIN.bold + PLAIN.magenta,
+    "[timing]": PLAIN.cyan,
+    "[std]": PLAIN.dim + PLAIN.cyan,
 }
 
 
@@ -258,7 +212,7 @@ def _colorize_message(message: str) -> str:
         return message
     colored_message = message
     for tag, color_code in TAG_COLOR_MAP.items():
-        colored_message = colored_message.replace(tag, f"{color_code}{tag}{ANSI_RESET}")
+        colored_message = colored_message.replace(tag, f"{color_code}{tag}{PLAIN.reset}")
     return colored_message
 
 

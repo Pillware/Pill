@@ -1,7 +1,7 @@
 """
 Cargo's `--timings` reports: reading them, sorting their crates, recording them.
 
-REQUIREMENTS: Python 3.8+ (standard library only); cargo on PATH for
+REQUIREMENTS: Python 3.11+ (standard library only); cargo on PATH for
 `CrateCatalogue.for_project`.
 
 DESCRIPTION
@@ -47,6 +47,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 from .locations import MODULES_ROOT, repository_relative
 from .measurement import MeasurementRecorder
 from .processes import BenchmarkFailure
+from core.workspace_graph import Crate, ManifestError
 
 UNIT_DATA_PATTERN = re.compile(r"const UNIT_DATA = (\[.*?\]);\s*\n", re.S)
 # One row of the report's summary table: `<td>Total time:</td><td>72.9s (1m 12.9s)</td>`.
@@ -56,8 +57,6 @@ TOTAL_TIME_PATTERN = re.compile(r"^\s*([0-9.]+)s")
 DURATION_CONSTANT_PATTERN = re.compile(r"\bDURATION = ([0-9.]+);")
 # A package in the `Targets` row: `pill_editor 0.1.0 ( pill_editor "bin")`.
 TARGET_PACKAGE_PATTERN = re.compile(r"([A-Za-z0-9_\-]+) \d+\.\d+\.\d+")
-# A package name in a manifest's `[package]` table.
-MANIFEST_PACKAGE_NAME_PATTERN = re.compile(r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', re.S | re.M)
 
 CATEGORY_MODULES = "modules"
 CATEGORY_ENGINE = "engine"
@@ -225,15 +224,6 @@ def reports_written_since(directory: Path, since_epoch_seconds: float) -> List[P
     return sorted(reports, key=lambda path: path.stat().st_mtime)
 
 
-def _package_name(manifest: Path) -> Optional[str]:
-    """The `[package] name` of a manifest, or None when it has no package table."""
-    try:
-        match = MANIFEST_PACKAGE_NAME_PATTERN.search(manifest.read_text(encoding="utf-8", errors="replace"))
-    except OSError:
-        return None
-    return match.group(1) if match else None
-
-
 class CrateCatalogue:
     """Which crates of a build are modules, which are the engine's, which are external.
 
@@ -288,9 +278,12 @@ class CrateCatalogue:
             )
             (module_crates if is_module else engine_crates).add(name)
         for manifest in [project_root / "Cargo.toml", *project_root.glob("*/Cargo.toml")]:
-            name = _package_name(manifest) if manifest.is_file() else None
-            if name:
-                module_crates.add(name)
+            if not manifest.is_file():
+                continue
+            try:
+                module_crates.add(Crate(manifest).name)
+            except ManifestError:
+                continue
         return cls(module_crates, engine_crates)
 
     def category(self, crate: str) -> str:

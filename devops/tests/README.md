@@ -422,6 +422,11 @@ edit the suite, not this table. `run_all.py --catalogue` prints the same table.
   timeout, start, what)` rather than a local wrapper: it prints the `[OK]` /
   `[FAIL]` line through the module's colourising `print`, and
   `test_suite_standards.py` fails a suite that defines its own.
+- To use functions from a script under `devops/tools/`, load it through
+  `core.paths.load_script(path, module_name)` (pass `arguments=[name]` when the
+  script parses `sys.argv` at import time) instead of calling
+  `importlib.util.spec_from_file_location` or inserting `devops/tools` on
+  `sys.path`.
 - Call `ensure_host_lock()` first in `main`, before anything that reads or
   writes a shared path. `launch_process` and `kill_stale_hosts` take it too, so
   a suite that never touches a host pays nothing for it.

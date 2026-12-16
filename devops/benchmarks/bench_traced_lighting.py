@@ -3,7 +3,7 @@
 Pill Lab benchmark: the traced-lighting shot - its frame time and the noise in its picture.
 
 REQUIREMENTS
-  - Python 3.8+
+  - Python 3.11+
   - The Rust toolchain on PATH (the shipping binary is built before it is measured)
   - A GPU that traces rays, a desktop session, and Windows for the window capture
 

@@ -3,7 +3,7 @@
 Pill Lab benchmark: how long a hot reload takes, from the saved edit to the swap.
 
 REQUIREMENTS
-  - Python 3.8+
+  - Python 3.11+
   - The Rust toolchain on PATH (the host is built before it is measured)
 
 DESCRIPTION

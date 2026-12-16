@@ -42,7 +42,26 @@ from .projects import (
     OFFICIAL_EXAMPLE_PROJECTS,
     TEST_PROJECT_NAMES,
     TEST_PROJECTS_ROOT,
+    extension_folders,
 )
+
+# The manifest names and metadata tags the manifest readers know.
+PROJECT_MANIFEST_FILE_NAME = "Cargo.toml"
+EXTENSION_DIRECTORY = Path("modules") / "extensions"
+# The folders inside an extension folder and inside its `modules/` folder.
+EXTENSION_MODULES_DIRECTORY = "modules"
+EXTENSION_RUNTIME_DIRECTORY = "runtime"
+EXTENSION_EDITOR_DIRECTORY = "editor"
+# The editor's own modules: crates directly under this directory tagged for a
+# frontend, and the host's generated wrappers beside them.
+EDITOR_DIRECTORY = Path("modules") / "editor"
+EDITOR_GENERATED_DIRECTORY_NAME = "generated"
+# The manifest keys under `[package.metadata.pill]`: the data crate a renderer
+# draws with, the target (`cfg(...)` predicate) a renderer serves, and the
+# crate holding a renderer's shader sources.
+RENDERER_DATA_TAG = "renderer_data"
+RENDERER_TARGET_TAG = "renderer_target"
+SHADER_CRATE_TAG = "shader_crate"
 
 
 class ManifestError(Exception):
@@ -120,6 +139,13 @@ class Crate:
     def declared_features(self) -> List[str]:
         return list(self.manifest.get("features", {}))
 
+    # One string tag from `[package.metadata.pill]`, or None when the manifest
+    # carries no such tag or the tag is not a string.
+    def pill_tag(self, key: str):
+        pill_metadata = self.manifest.get("package", {}).get("metadata", {}).get("pill", {})
+        tag = pill_metadata.get(key)
+        return tag if isinstance(tag, str) else None
+
 
 # The workspace members under `modules/`, expanding glob members as cargo does
 # and skipping directories under an `exclude`d path.
@@ -147,6 +173,140 @@ def workspace_members(modules: Path) -> List[Crate]:
             seen.add(resolved)
             members.append(Crate(manifest))
     return members
+
+
+# The package name `directory/Cargo.toml` declares, or None when the directory
+# holds no readable manifest or the manifest declares no package.
+def declared_package_name(directory: Path):
+    manifest_path = directory / PROJECT_MANIFEST_FILE_NAME
+    if not manifest_path.is_file():
+        return None
+    try:
+        with manifest_path.open("rb") as handle:
+            manifest = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    package_name = manifest.get("package", {}).get("name")
+    return package_name if isinstance(package_name, str) else None
+
+
+# One string tag from `directory/Cargo.toml`'s `[package.metadata.pill]`, or
+# None when the directory holds no readable manifest, carries no tag, or the
+# tag is not a string.
+def declared_pill_tag(directory: Path, key: str):
+    manifest_path = directory / PROJECT_MANIFEST_FILE_NAME
+    if not manifest_path.is_file():
+        return None
+    try:
+        with manifest_path.open("rb") as handle:
+            manifest = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    pill_metadata = manifest.get("package", {}).get("metadata", {}).get("pill", {})
+    tag = pill_metadata.get(key)
+    return tag if isinstance(tag, str) else None
+
+
+# The editor frontend `directory/Cargo.toml` tags itself for
+# (`editor_frontend` under `[package.metadata.pill]`), or None.
+def declared_editor_frontend(directory: Path):
+    return declared_pill_tag(directory, "editor_frontend")
+
+
+# The data crate `directory/Cargo.toml` names through `renderer_data` under
+# `[package.metadata.pill]`, or None.
+def declared_renderer_data(directory: Path):
+    return declared_pill_tag(directory, RENDERER_DATA_TAG)
+
+
+# The crate `directory/Cargo.toml` names through `shader_crate` under
+# `[package.metadata.pill]`, or None.
+def declared_shader_crate(directory: Path):
+    return declared_pill_tag(directory, SHADER_CRATE_TAG)
+
+
+# The predicate inside a `cfg(...)` expression, or "" when the text is not one.
+# `renderer_target` values must be predicates: the remaining targets are
+# `not(any(...))` over these, so the wrapper has to come off.
+def cfg_predicate(cfg_expression: str) -> str:
+    text = cfg_expression.strip()
+    if text.startswith("cfg(") and text.endswith(")"):
+        return text[len("cfg(") : -1].strip()
+    return ""
+
+
+# The target `directory/Cargo.toml` tags a renderer as serving through
+# `renderer_target` under `[package.metadata.pill]`, or None when it carries
+# no tag or the tag is not a cfg predicate.
+def declared_renderer_target(directory: Path):
+    renderer_target = declared_pill_tag(directory, RENDERER_TARGET_TAG)
+    if not isinstance(renderer_target, str) or not cfg_predicate(renderer_target):
+        return None
+    return renderer_target
+
+
+# Yields every extension crate directory, the way the host's index finds them:
+# `modules/runtime` (or one crate per child of it, for a renderer split across
+# crates) and `modules/editor` inside every extension folder, a group folder's
+# children included.
+def extension_crate_directories(root: Path):
+    extensions_root = root / EXTENSION_DIRECTORY
+    if not extensions_root.is_dir():
+        return
+    for folder in extension_folders(extensions_root):
+        modules_directory = folder / EXTENSION_MODULES_DIRECTORY
+        runtime_directory = modules_directory / EXTENSION_RUNTIME_DIRECTORY
+        if declared_package_name(runtime_directory) is not None:
+            yield runtime_directory
+        elif runtime_directory.is_dir():
+            for crate_directory in sorted(runtime_directory.iterdir()):
+                if crate_directory.is_dir() and declared_package_name(crate_directory) is not None:
+                    yield crate_directory
+        editor_directory = modules_directory / EXTENSION_EDITOR_DIRECTORY
+        if declared_package_name(editor_directory) is not None:
+            yield editor_directory
+
+
+# Yields the directory of every editor module, in directory name order: each
+# crate directly under `modules/editor/` whose manifest tags `editor_frontend`
+# (any frontend when it is None). The executables and the shared core carry no
+# tag, and the host's `generated/` wrappers are never searched.
+def editor_module_directories(root: Path, editor_frontend=None):
+    editor_root = root / EDITOR_DIRECTORY
+    if not editor_root.is_dir():
+        return
+    for directory in sorted(editor_root.iterdir()):
+        if not directory.is_dir() or directory.name == EDITOR_GENERATED_DIRECTORY_NAME:
+            continue
+        if declared_package_name(directory) is None:
+            continue
+        frontend_tag = declared_editor_frontend(directory)
+        if frontend_tag is None:
+            continue
+        if editor_frontend is None or frontend_tag == editor_frontend:
+            yield directory
+
+
+# Finds the directory of the module crate whose manifest declares
+# `crate_name`: an extension crate, the way the host's `find_extension_crate`
+# does, or one of the editor's own modules. Falls back to the conventional
+# `modules/extensions/<crate>/modules/runtime` when no folder holds the crate,
+# so a missing crate is reported as missing.
+def module_crate_directory(root: Path, crate_name: str) -> Path:
+    conventional_directory = (
+        root
+        / EXTENSION_DIRECTORY
+        / crate_name
+        / EXTENSION_MODULES_DIRECTORY
+        / EXTENSION_RUNTIME_DIRECTORY
+    )
+    for crate_directory in extension_crate_directories(root):
+        if declared_package_name(crate_directory) == crate_name:
+            return crate_directory
+    for crate_directory in editor_module_directories(root):
+        if declared_package_name(crate_directory) == crate_name:
+            return crate_directory
+    return conventional_directory
 
 
 # The example, test and benchmark projects: every `<examples>/*/Cargo.toml` in

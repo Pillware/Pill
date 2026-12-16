@@ -1,7 +1,7 @@
 """
 Finding the benchmark scripts by their file name.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     A benchmark is any `devops/benchmarks/bench_<name>.py` that defines a

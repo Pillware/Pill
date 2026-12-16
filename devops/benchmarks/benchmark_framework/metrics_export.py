@@ -1,7 +1,7 @@
 """
 Reading the engine's metrics export: every frame's numbers, not a log line's.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     A host built with the `metrics` cargo feature and started with

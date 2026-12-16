@@ -1,7 +1,7 @@
 """
 Writing, listing and selecting stored Pill Lab measurements.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     The store is a plain directory tree, one folder per benchmark and one file

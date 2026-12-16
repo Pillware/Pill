@@ -1,7 +1,7 @@
 """
 Launching a process and timing every line it prints.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     Most Pill Lab timings are "from this moment until the process says X":

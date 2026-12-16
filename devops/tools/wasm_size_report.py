@@ -63,13 +63,25 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Standalone-runnable: put `devops/` on `sys.path` before importing `core`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core.paths import REPOSITORY_ROOT  # noqa: E402
+from core.web import (  # noqa: E402
+    ASSET_PACK_FILE_NAME,
+    SHIPPED_MODULE,
+    WEB_APP_CRATE_NAME,
+    WEB_TARGET,
+    WEB_TARGET_DIRECTORY,
+)
+
 # Locations, relative to the repository root.
 PILL_SCRIPT = Path("devops") / "tools" / "pill.py"
-WEB_TARGET_DIRECTORY = Path("build") / "build_meta" / "web_target" / "wasm32-unknown-unknown"
-# The module wasm-pack writes, and the binary cargo wrote before it.
-SHIPPED_MODULE = Path("build") / "web" / "pkg" / "pill_web_app_bg.wasm"
-PRE_OPTIMIZATION_NAME = "pill_web_app.wasm"
-ASSET_PACK_NAME = "assets.pillpack"
+# The web target's own build directory, under the layout core.web owns.
+WEB_TARGET_BUILD_DIRECTORY = WEB_TARGET_DIRECTORY / WEB_TARGET
+# The binary cargo wrote before wasm-bindgen and wasm-opt ran, and the pack
+# the page fetches.
+PRE_OPTIMIZATION_NAME = WEB_APP_CRATE_NAME + ".wasm"
+ASSET_PACK_NAME = ASSET_PACK_FILE_NAME
 
 # How much later than the pre-optimization binary the shipped module may be
 # written by the same build (wasm-bindgen and wasm-opt run in between).
@@ -274,11 +286,6 @@ def classify(name: str, project_crate: str) -> tuple:
 # =============================================================================
 
 
-def repository_root() -> Path:
-    """The repository root, located from this script."""
-    return Path(__file__).resolve().parent.parent.parent
-
-
 def project_crate_name(project_root: Path) -> str:
     """The project's crate name (the `[package]` name, `-` as `_`), or ""."""
     manifest = project_root / "Cargo.toml"
@@ -304,7 +311,7 @@ def find_pre_optimization(root: Path, shipped: Path) -> Path:
     shipped_time = shipped.stat().st_mtime
     best = None
     for profile in ("release", "debug"):
-        candidate = root / WEB_TARGET_DIRECTORY / profile / PRE_OPTIMIZATION_NAME
+        candidate = root / WEB_TARGET_BUILD_DIRECTORY / profile / PRE_OPTIMIZATION_NAME
         if not candidate.is_file():
             continue
         candidate_time = candidate.stat().st_mtime
@@ -534,7 +541,7 @@ def main() -> int:
     parser.add_argument("--max-size-kb", type=int, help="fail when the module is larger")
     arguments = parser.parse_args()
 
-    root = repository_root()
+    root = REPOSITORY_ROOT
     if not arguments.project_path and arguments.wasm is None:
         print("error: no project given and PROJECT_PATH is not set", file=sys.stderr)
         return 2

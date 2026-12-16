@@ -75,13 +75,14 @@ import sys
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
-
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+# Standalone-runnable: put `devops/` on `sys.path` before importing `core`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core.console import format_size  # noqa: E402
+from core.paths import MODULES_ROOT, REPOSITORY_ROOT  # noqa: E402
 
 # The trees a wipe covers. Build output never exists outside them.
 SCOPE_DIRECTORY_NAMES = ("examples", "devops", "modules")
 SCOPE_ROOTS = tuple(REPOSITORY_ROOT / name for name in SCOPE_DIRECTORY_NAMES)
-MODULES_ROOT = REPOSITORY_ROOT / "modules"
 EXTENSIONS_ROOT = MODULES_ROOT / "extensions"
 
 # Directory names recognised as build output.
@@ -149,18 +150,6 @@ def display_path(path: Path) -> str:
         return str(path.relative_to(REPOSITORY_ROOT))
     except ValueError:
         return str(path)
-
-
-def format_size(byte_count: int) -> str:
-    """Formats a byte count with the largest unit that keeps it readable."""
-    value = float(byte_count)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if value < 1024.0 or unit == "TiB":
-            if unit == "B":
-                return f"{int(value)} B"
-            return f"{value:.1f} {unit}"
-        value /= 1024.0
-    return f"{byte_count} B"
 
 
 def long_path(path: Path) -> str:

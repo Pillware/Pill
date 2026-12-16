@@ -15,11 +15,17 @@ DESCRIPTION
       core/        this package: shared code every script imports
       ci_cd/       the CI gate and the shipping builds
       tools/       builders, probes and one-off repository tools
+      benchmarks/  Pill Lab: the measurement tree and its framework
+      hooks/       the local git hooks
       setup/       environment setup scripts
+
+    No module re-derives the repository root; it imports `REPOSITORY_ROOT`
+    from here.
 
 --- SCRIPT ---
 """
 
+import importlib.util
 import shutil
 import sys
 from pathlib import Path
@@ -45,6 +51,36 @@ def ensure_devops_on_path() -> None:
     devops_path = str(DEVOPS_ROOT)
     if devops_path not in sys.path:
         sys.path.insert(0, devops_path)
+
+
+def repository_relative(path: Path) -> str:
+    """Returns `path` as a POSIX path relative to the repository root.
+
+    The path is resolved first, so a relative path spelled from any working
+    directory lands in the same place. A path outside the repository is
+    returned as given.
+    """
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(REPOSITORY_ROOT).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def load_script(script_path: Path, module_name: str, arguments=None):
+    """Imports a standalone script by path, under `module_name`.
+
+    The scripts under `devops/tools/` live outside a package, so a caller
+    that needs their functions loads the file itself. One helper keeps the
+    import mechanics in one place. A script that parses `sys.argv` at import
+    time takes the argument list that should stand in for it.
+    """
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
+    module = importlib.util.module_from_spec(spec)
+    if arguments is not None:
+        sys.argv = list(arguments)
+    spec.loader.exec_module(module)
+    return module
 
 # The Cargo workspace lives in `modules/`, not at the repository root.
 MODULES_ROOT = REPOSITORY_ROOT / "modules"

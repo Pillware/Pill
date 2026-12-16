@@ -36,8 +36,10 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 # The generator and Cargo both run from the Cargo workspace directory, which
 # is modules/ rather than the repository root that holds this script's folder.
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-WORKSPACE_ROOT = REPOSITORY_ROOT / "modules"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core.paths import MODULES_ROOT, REPOSITORY_ROOT  # noqa: E402
+
+WORKSPACE_ROOT = MODULES_ROOT
 DOCUMENTATION_GENERATOR_SCRIPT = Path(__file__).resolve().with_name(
     "generate_documentation.py"
 )

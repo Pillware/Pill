@@ -47,7 +47,6 @@ EXAMPLE USAGE
 --- SCRIPT ---
 """
 
-import importlib.util
 import os
 import shutil
 import sys
@@ -61,6 +60,7 @@ if str(DEVOPS_ROOT) not in sys.path:
 GENERATOR_PATH = DEVOPS_ROOT / "tools" / "generate_shipping_bundle.py"
 # The build half of the CLI, which the checks below drive directly.
 from core import build  # noqa: E402
+from core.paths import load_script  # noqa: E402
 
 # A project with two builds on one triple, one on its own, and a host frontend
 # whose shared settings name a panel size.
@@ -116,14 +116,6 @@ build_target_overrides:
 """
 
 
-def load_module(name: str, path: Path):
-    """Imports a devops script by path: neither lives in an importable package."""
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def write_project(directory: Path, settings: str) -> Path:
     """Writes one `project_settings.yaml` and returns the project's root."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -147,7 +139,7 @@ def refusal(build_targets, project: Path, build: str) -> str:
 
 
 def main() -> int:
-    build_targets = load_module("generate_shipping_bundle", GENERATOR_PATH)
+    build_targets = load_script(GENERATOR_PATH, "generate_shipping_bundle")
     build_module = build
     failures = []
 
@@ -218,7 +210,7 @@ def main() -> int:
             "            shading_methods: [flat]\n",
         )
         report = build_targets.settings_tool.resolve_build(
-            build_targets.repository_root(), capability_project, "embedded_device.esp32_c6"
+            build_targets.REPOSITORY_ROOT, capability_project, "embedded_device.esp32_c6"
         )
         refusals = [item for item in report.get("diagnostics") or [] if "capability" in item]
         expect(
@@ -286,8 +278,8 @@ def main() -> int:
             [],
             "native",
             "p",
-            build_targets.repository_root() / "build" / "pill_shipping_bundle",
-            build_targets.repository_root() / "modules",
+            build_targets.REPOSITORY_ROOT / "build" / "pill_shipping_bundle",
+            build_targets.REPOSITORY_ROOT / "modules",
             build_target=s3,
             software_renderer_config=build_targets.resolved_software_renderer_config(project, s3),
         )
@@ -297,8 +289,8 @@ def main() -> int:
             [],
             "native",
             "p",
-            build_targets.repository_root() / "build" / "pill_shipping_bundle",
-            build_targets.repository_root() / "modules",
+            build_targets.REPOSITORY_ROOT / "build" / "pill_shipping_bundle",
+            build_targets.REPOSITORY_ROOT / "modules",
         )
         expect(
             failures,
@@ -432,7 +424,7 @@ def main() -> int:
         # `esp-idf-sys` refuses to guess, so the embedded device config for that triple
         # names it.
         identity = build_module.embedded_device_identity(
-            build_targets.repository_root(), "xiao_esp32c6"
+            build_targets.REPOSITORY_ROOT, "xiao_esp32c6"
         )
         expect(
             failures,
@@ -445,14 +437,14 @@ def main() -> int:
         try:
             os.environ[build_module.EMBEDDED_DEVICE_CONFIG_ENV] = "xiao_esp32c6"
             c6_environment = build_module.embedded_device_cargo_environment(
-                build_targets.repository_root(),
+                build_targets.REPOSITORY_ROOT,
                 "riscv32imac-esp-espidf",
                 root / "c6-target",
                 build_module.EMBEDDED_DEVICE_PROFILE,
             )
             os.environ[build_module.EMBEDDED_DEVICE_CONFIG_ENV] = "xiao_esp32s3"
             other_triple = build_module.embedded_device_cargo_environment(
-                build_targets.repository_root(),
+                build_targets.REPOSITORY_ROOT,
                 "riscv32imac-esp-espidf",
                 root / "s3-target",
                 build_module.EMBEDDED_DEVICE_PROFILE,
@@ -506,7 +498,7 @@ def main() -> int:
         # Its request is resolved before the stub goes in: resolving one asks
         # rustc for the host triple.
         scratch = (
-            build_targets.repository_root() / "build" / "test_build_targets_scratch"
+            build_targets.REPOSITORY_ROOT / "build" / "test_build_targets_scratch"
         )
         shipped_project = write_project(scratch, TARGETS_PROJECT)
         shipped = build_module.resolve_build_request(
@@ -628,8 +620,8 @@ def main() -> int:
             [],
             "native",
             "p",
-            build_targets.repository_root() / "build" / "pill_shipping_bundle",
-            build_targets.repository_root() / "modules",
+            build_targets.REPOSITORY_ROOT / "build" / "pill_shipping_bundle",
+            build_targets.REPOSITORY_ROOT / "modules",
             resolved_plan_json=plan_json,
         )
         expect(
@@ -644,8 +636,8 @@ def main() -> int:
             [],
             "native",
             "p",
-            build_targets.repository_root() / "build" / "pill_shipping_bundle",
-            build_targets.repository_root() / "modules",
+            build_targets.REPOSITORY_ROOT / "build" / "pill_shipping_bundle",
+            build_targets.REPOSITORY_ROOT / "modules",
             renderer="pill_software_renderer",
             resolved_plan_json=plan_json,
         )
@@ -666,7 +658,7 @@ def main() -> int:
             os.environ[build_module.EMBEDDED_DEVICE_CONFIG_ENV] = embedded_device
             try:
                 written = build_module.write_embedded_device_sdkconfig_defaults(
-                    build_targets.repository_root(), target_directory, triple, "release-embedded-device"
+                    build_targets.REPOSITORY_ROOT, target_directory, triple, "release-embedded-device"
                 )
             finally:
                 # Restore the caller's embedded device so later checks see their own.

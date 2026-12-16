@@ -73,6 +73,10 @@ import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
 
+# Standalone-runnable: put `devops/` on `sys.path` before importing `core`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core.paths import REPOSITORY_ROOT  # noqa: E402
+
 # cargo-about's diagnostics use box-drawing characters, which the Windows
 # console's default code page cannot print.
 if hasattr(sys.stderr, "reconfigure"):
@@ -94,11 +98,6 @@ EXIT_TOOL_MISSING = 3
 
 class LicenseGenerationError(Exception):
     """A license problem or a failed tool run that must stop the build."""
-
-
-def repository_root() -> Path:
-    """The repository root, located from this script."""
-    return Path(__file__).resolve().parent.parent.parent
 
 
 # The host's target triple from `rustc -vV`. Without an explicit target,
@@ -133,7 +132,7 @@ def run_cargo_about(
             "json",
             "--offline",
             "--config",
-            str(repository_root() / ABOUT_CONFIGURATION),
+            str(REPOSITORY_ROOT / ABOUT_CONFIGURATION),
             "--manifest-path",
             str(manifest_path),
             "--output-file",

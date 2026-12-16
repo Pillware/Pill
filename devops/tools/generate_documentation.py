@@ -42,11 +42,13 @@ from typing import Any, Dict, List, Sequence, Tuple
 # Resolve paths from this file instead of the caller's current directory. This
 # lets developers invoke the script from the repository root, another folder,
 # or an IDE task without changing its behavior.
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core.paths import MODULES_ROOT, REPOSITORY_ROOT  # noqa: E402
+
 # The Cargo workspace lives in modules/, and Cargo discovers modules/.cargo/
 # config.toml by walking up from its current directory, so every command runs
 # from there rather than from the repository root above it.
-WORKSPACE_ROOT = REPOSITORY_ROOT / "modules"
+WORKSPACE_ROOT = MODULES_ROOT
 MANIFEST_PATH = WORKSPACE_ROOT / "Cargo.toml"
 
 # Cargo metadata uses several target-kind labels for library-like targets. All

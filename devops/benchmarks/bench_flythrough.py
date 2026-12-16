@@ -3,7 +3,7 @@
 Pill Lab benchmark: a camera ride over the open world project, recorded as a capture.
 
 REQUIREMENTS
-  - Python 3.8+
+  - Python 3.11+
   - The Rust toolchain on PATH (the host is built before it is measured)
   - A desktop session and a GPU, unless `--headless`
 

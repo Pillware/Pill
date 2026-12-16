@@ -1,7 +1,7 @@
 """
 Parsers for the host and editor log lines the benchmarks read.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     The development host already measures most of what a benchmark wants and

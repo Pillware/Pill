@@ -71,7 +71,8 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from . import build, run, settings_tool, targets, web
-from .paths import REPOSITORY_ROOT
+from .paths import repository_relative
+from .projects import resolve_project_root
 
 # The commands the line accepts.
 COMMANDS = ("run", "build", "settings")
@@ -270,13 +271,10 @@ def project_root(project_path: Optional[str]) -> Path:
     """The project directory a line names, resolved against either convention."""
     if not project_path:
         raise UsageError("a project path is required")
-    candidate = (Path.cwd() / project_path).resolve()
-    if candidate.is_dir():
-        return candidate
-    from_root = (REPOSITORY_ROOT / project_path).resolve()
-    if from_root.is_dir():
-        return from_root
-    raise UsageError(f"no project directory at {project_path}")
+    try:
+        return resolve_project_root(project_path)
+    except ValueError as error:
+        raise UsageError(str(error)) from error
 
 
 def frontend_of(line: dict) -> str:
@@ -410,14 +408,6 @@ def settings(line: dict, project: Optional[Path]) -> int:
         arguments.append("--local")
     print(settings_tool.run_settings_tool(arguments).rstrip())
     return 0
-
-
-def repository_relative(path: Path) -> str:
-    """A project path as the generator and the web build read it."""
-    try:
-        return path.relative_to(REPOSITORY_ROOT).as_posix()
-    except ValueError:
-        return str(path)
 
 
 def main(arguments: Optional[List[str]] = None) -> int:

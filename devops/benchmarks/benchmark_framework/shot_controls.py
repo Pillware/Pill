@@ -1,7 +1,7 @@
 """
 Editing the traced-lighting shot controls for a benchmark capture.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     The traced-lighting example keeps its `RayTracingSettings` values and its

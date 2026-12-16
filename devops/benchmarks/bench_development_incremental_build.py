@@ -3,7 +3,7 @@
 Pill Lab benchmark: how long cargo takes to rebuild after an engine edit.
 
 REQUIREMENTS
-  - Python 3.8+
+  - Python 3.11+
   - The Rust toolchain on PATH
 
 DESCRIPTION

@@ -3,7 +3,7 @@
 Pill Lab benchmark: how long the development host takes to start a project.
 
 REQUIREMENTS
-  - Python 3.8+
+  - Python 3.11+
   - The Rust toolchain on PATH (the host is built before it is measured)
 
 DESCRIPTION

@@ -1,7 +1,7 @@
 """
 The command line and the run sequence every Pill Lab benchmark shares.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     A benchmark script declares one `BenchmarkDefinition` - its name, its own

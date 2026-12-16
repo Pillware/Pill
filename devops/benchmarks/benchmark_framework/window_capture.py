@@ -1,7 +1,7 @@
 """
 Capturing a window and measuring the noise in it.
 
-REQUIREMENTS: Python 3.8+ (standard library only); Windows for the capture
+REQUIREMENTS: Python 3.11+ (standard library only); Windows for the capture
 itself (the metrics and the PNG codec are portable).
 
 DESCRIPTION

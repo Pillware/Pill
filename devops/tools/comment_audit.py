@@ -76,6 +76,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+# Standalone-runnable: put `devops/` on `sys.path` before importing `core`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core.paths import REPOSITORY_ROOT  # noqa: E402
+
 # A doc block may run this many lines before its excess starts counting. Item
 # docs are held to the rules' 2-4 line shape; module headers carry a summary,
 # responsibilities and sometimes design notes, so they get a larger budget.
@@ -231,14 +235,6 @@ class FileAudit:
     def priority(self) -> float:
         """Debt weighted by the size of the file's public surface."""
         return self.debt() * self.surface_factor()
-
-
-def repository_root() -> Path:
-    """The repository root, located from this script."""
-    return Path(__file__).resolve().parent.parent.parent
-
-
-REPOSITORY_ROOT = repository_root()
 
 
 def resolve_scan_root(value: str) -> Path:

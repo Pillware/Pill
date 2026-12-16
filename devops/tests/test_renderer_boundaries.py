@@ -67,6 +67,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.workspace_graph import (  # noqa: E402
+    RENDERER_DATA_TAG,
     Crate,
     ManifestError,
     example_projects,
@@ -98,10 +99,6 @@ HOST_CRATES = ("pill_player", "pill_csharp_bridge", "pill_development_host", "pi
 # Suffix that marks a graph-only dependency.
 GRAPH_ONLY_SUFFIX = "_dependency_graph"
 
-# The manifest key, under `[package.metadata.pill]`, through which a renderer
-# names its data crate.
-RENDERER_DATA_TAG = "renderer_data"
-
 # The graphics crate only a GPU module may link (rule 1).
 GRAPHICS_CRATE = "wgpu"
 
@@ -116,9 +113,7 @@ WGPU_EXCEPTION_CRATES = {"pill_editor", "pill_web_editor"}
 
 # The data crate a renderer's manifest names, or None when it names none.
 def declared_renderer_data(crate: Crate):
-    pill_metadata = crate.manifest.get("package", {}).get("metadata", {}).get("pill", {})
-    data_crate = pill_metadata.get(RENDERER_DATA_TAG)
-    return data_crate if isinstance(data_crate, str) else None
+    return crate.pill_tag(RENDERER_DATA_TAG)
 
 
 # Every broken rule under `repository`, as (rule number, message) pairs.

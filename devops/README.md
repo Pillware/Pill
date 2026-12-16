@@ -104,10 +104,6 @@ pass: process references (work-item ids, stage numbers, plan decisions),
 history wording, overlong doc blocks and TODO markers, weighted by the file's
 public surface. It prints the ranking and writes a JSON or Markdown report on
 request; `--self-test` checks the analyzers after a heuristic change.
-`tools/sync_local_devops_core.py` keeps the shared `core` modules copied into
-the gitignored `local/devops/core` in step with `devops/core`; it rewrites the
-copy's root derivation so the moved measurement tooling still resolves the
-repository, and `--check` fails when the copy is stale.
 
 ### Styling a project or the editor
 
@@ -215,16 +211,19 @@ or asserts anything.
 
 | Module                 | Role                                                                 |
 | ---------------------- | -------------------------------------------------------------------- |
-| `paths.py`             | devops/repository layout, plus `ensure_devops_on_path()`             |
-| `projects.py`          | the project catalogue: each suite's `PROJECT_PATH` and edited files  |
+| `paths.py`             | devops/repository layout, `repository_relative`, `load_script`, `ensure_devops_on_path()` |
+| `projects.py`          | the project catalogue: each suite's `PROJECT_PATH` and edited files, plus `resolve_project_root` |
 | `environment.py`       | process queries and timestamps                                       |
+| `console.py`           | leaf terminal palettes (`PLAIN`, `BOLD`), `colorize`, `format_size`  |
 | `editor_log_tokens.py` | the editor log tokens the editor suites and the contract share       |
 | `editor_session.py`    | one editor run: sandbox, launch environment and the anchored waits   |
+| `project_settings.py`  | the one reader of `project_settings.yaml` and its local override      |
+| `settings_tool.py`     | reaches the Rust settings resolver (`pill_settings`)                 |
 | `scenario.py`          | the shared edit / wait / assert / restore loop                       |
 | `test_report.py`       | pass/fail/skip tally, summary block, size reports, cargo test totals |
 | `suite_common.py`      | host process plumbing: log tokens, output monitor, backup/restore    |
 | `win_clipboard.py`     | the editor suite's side of the Windows clipboard                     |
-| `workspace_graph.py`   | the Cargo-manifest reader the architecture guards check              |
+| `workspace_graph.py`   | the Cargo-manifest reader, extension discovery and `[package.metadata.pill]` tags |
 
 A standalone script reaches it by putting `devops/` on `sys.path` first:
 

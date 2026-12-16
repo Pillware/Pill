@@ -1,7 +1,7 @@
 """
 Cold builds without losing the build cache: set it aside, build, put it back.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     A clean-build measurement needs the build directories gone, but they are

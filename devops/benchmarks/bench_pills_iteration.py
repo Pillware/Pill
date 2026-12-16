@@ -3,7 +3,7 @@
 Pill Lab benchmark: frame time of the pills demo, one hundred thousand entities.
 
 REQUIREMENTS
-  - Python 3.8+
+  - Python 3.11+
   - The Rust toolchain on PATH (the host is built before it is measured)
 
 DESCRIPTION

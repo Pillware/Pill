@@ -55,7 +55,10 @@ from itertools import accumulate
 from pathlib import Path
 from xml.etree import ElementTree
 
-REPOSITORY_ROOT = Path(__file__).resolve().parent.parent.parent
+# Standalone-runnable: put `devops/` on `sys.path` before importing `core`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core.paths import REPOSITORY_ROOT  # noqa: E402
+
 MARK_PATH = (
     REPOSITORY_ROOT
     / "modules"

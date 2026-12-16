@@ -74,6 +74,8 @@ from typing import Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core import suite_common as common  # noqa: E402
+from core import project_settings  # noqa: E402
+from core.projects import extension_folders  # noqa: E402
 from core.suite_common import *  # noqa: E402,F401,F403
 from core.workspace_graph import read_manifest  # noqa: E402
 
@@ -186,29 +188,24 @@ def discover_crates() -> List[Crate]:
     project_root = NATIVE_PROJECT_ROOT
     crates.append(Crate(project_root.name, project_root / "src", "project"))
 
-    # `modules:` is a YAML list of quoted crate names, each in an extension
-    # folder under `extensions/`, ending at the next top-level key or end of file.
-    config_text = read_source(project_settings_yaml(NATIVE_PROJECT_ROOT))
-    modules_block = re.search(
-        r"^modules:\s*$(.*?)(?=^\S|\Z)", config_text, re.MULTILINE | re.DOTALL
-    )
-    if modules_block:
-        for name in re.findall(r'^\s*-\s*"([^"]+)"', modules_block.group(1), re.MULTILINE):
-            crate_directory = next(
-                (
-                    candidate
-                    for folder in extension_folders()
-                    for candidate in (
-                        folder / "modules" / "runtime",
-                        folder / "modules" / "runtime" / name,
-                        folder / "modules" / "editor",
-                    )
-                    if (candidate / "Cargo.toml").is_file()
-                    and read_manifest(candidate / "Cargo.toml").get("package", {}).get("name") == name
-                ),
-                MODULES_ROOT / "extensions" / name / "modules" / "runtime",
-            )
-            crates.append(Crate(name, crate_directory / "src", "module"))
+    # `modules:` is the settings document's mapping of module entries; its keys
+    # are the crate names, each in an extension folder under `extensions/`.
+    for name in project_settings.modules(project_root):
+        crate_directory = next(
+            (
+                candidate
+                for folder in extension_folders()
+                for candidate in (
+                    folder / "modules" / "runtime",
+                    folder / "modules" / "runtime" / name,
+                    folder / "modules" / "editor",
+                )
+                if (candidate / "Cargo.toml").is_file()
+                and read_manifest(candidate / "Cargo.toml").get("package", {}).get("name") == name
+            ),
+            MODULES_ROOT / "extensions" / name / "modules" / "runtime",
+        )
+        crates.append(Crate(name, crate_directory / "src", "module"))
     return crates
 
 

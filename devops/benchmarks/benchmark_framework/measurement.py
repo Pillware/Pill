@@ -1,7 +1,7 @@
 """
 The Pill Lab measurement file: its schema and the recorder a benchmark fills.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     One benchmark run is one JSON document. It is the same shape for every

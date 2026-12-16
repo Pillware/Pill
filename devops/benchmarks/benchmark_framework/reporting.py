@@ -1,7 +1,7 @@
 """
 The terminal and Markdown renderings of a run and of a comparison.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     The viewer is the main way to read a measurement; these renderings are for

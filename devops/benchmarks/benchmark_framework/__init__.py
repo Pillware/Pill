@@ -1,7 +1,7 @@
 """
 The shared half of the Pill Lab benchmarks.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     Every benchmark script under `devops/benchmarks/` is a thin file that

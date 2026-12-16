@@ -3,7 +3,7 @@
 Pill Lab benchmark: how long a cached editor takes to show the scene viewport.
 
 REQUIREMENTS
-  - Python 3.8+
+  - Python 3.11+
   - Windows (the native editor suites' platform); `pill_editor` built once
 
 DESCRIPTION

@@ -8,61 +8,26 @@ DESCRIPTION
     the cargo test-result summary, shared by the lint, build and suite
     scripts so they all print the same output shape.
 
-    The color handling is deliberately kept here rather than imported from
-    `core.suite_common`: a lint or a build check has no business pulling in
-    host-process plumbing (output monitors, backup registries) just to print
-    a green PASS.
+    The color codes come from `core.console`, the leaf module: a lint or a
+    build check has no business pulling in host-process plumbing (output
+    monitors, backup registries) just to print a green PASS.
 
 --- SCRIPT ---
 """
 
-import os
 import re
-import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-# =============================================================================
-# Terminal colors
-# =============================================================================
+from .console import BOLD, USE_COLOR, colorize
 
-ANSI_RESET = "\033[0m"
-ANSI_BOLD = "\033[1m"
-ANSI_RED = "\033[0;31m"
-ANSI_GREEN = "\033[0;32m"
-ANSI_YELLOW = "\033[1;33m"
-ANSI_CYAN = "\033[0;36m"
-
-
-def _supports_color() -> bool:
-    """Reports whether stdout can render ANSI escapes.
-
-    Honors the `NO_COLOR` convention, and on Windows enables virtual terminal
-    processing so escapes render in the classic console too.
-    """
-    if os.environ.get("NO_COLOR"):
-        return False
-    if not sys.stdout.isatty():
-        return False
-    if os.name == "nt":
-        try:
-            import ctypes
-
-            kernel = ctypes.windll.kernel32
-            # 7 == STD_OUTPUT_HANDLE as a negative DWORD; 0x0004 is
-            # ENABLE_VIRTUAL_TERMINAL_PROCESSING.
-            kernel.SetConsoleMode(kernel.GetStdHandle(-11), 7)
-        except Exception:
-            return False
-    return True
-
-
-USE_COLOR = _supports_color()
-
-
-def colorize(text: str, color: str) -> str:
-    """Wraps text in a color when the terminal supports it."""
-    return f"{color}{text}{ANSI_RESET}" if USE_COLOR else text
+# The palette this module prints in, under the names its callers import.
+ANSI_RESET = BOLD.reset
+ANSI_BOLD = BOLD.bold
+ANSI_RED = BOLD.red
+ANSI_GREEN = BOLD.green
+ANSI_YELLOW = BOLD.yellow
+ANSI_CYAN = BOLD.cyan
 
 
 def section(title: str) -> None:
@@ -134,15 +99,6 @@ class ResultTally:
 # =============================================================================
 # Binary size reporting
 # =============================================================================
-
-
-def format_size(byte_count: int) -> str:
-    """Formats a byte count with the largest sensible binary unit."""
-    if byte_count >= 1024 * 1024:
-        return f"{byte_count / (1024 * 1024):.2f} MB"
-    if byte_count >= 1024:
-        return f"{byte_count / 1024:.2f} KB"
-    return f"{byte_count} B"
 
 
 def size_report(directory: Path, recursive: bool = True) -> Optional[Dict[str, Any]]:

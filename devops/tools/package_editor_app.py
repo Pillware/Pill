@@ -38,7 +38,10 @@ import shutil
 import sys
 from pathlib import Path
 
-REPOSITORY_ROOT = Path(__file__).resolve().parent.parent.parent
+# Standalone-runnable: put `devops/` on `sys.path` before importing `core`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core.paths import REPOSITORY_ROOT  # noqa: E402
+
 ICON_DIRECTORY = REPOSITORY_ROOT / "modules" / "editor" / "pill_editor" / "res"
 EDITOR_MANIFEST = REPOSITORY_ROOT / "modules" / "editor" / "pill_editor" / "Cargo.toml"
 

@@ -1,7 +1,7 @@
 """
 Known-answer checks for the statistics, the comparison and the log parsers.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     `pill_lab.py self-test` runs these. They take a second and need no engine

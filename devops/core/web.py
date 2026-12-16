@@ -55,6 +55,7 @@ from pathlib import Path
 # Current package
 from . import settings_tool
 from .command_steps import CommandStep, print_steps
+from .paths import MODULES_ROOT, REPOSITORY_ROOT
 
 # Locations, relative to the repository root.
 GENERATOR = Path("devops") / "tools" / "generate_shipping_bundle.py"
@@ -65,11 +66,17 @@ EDITOR_PAGE_TEMPLATE = Path("devops") / "tools" / "web" / "editor.html"
 # The editor shells an `--editor` build can link (the generator's list).
 EDITOR_FRONTENDS = ("egui",)
 DEFAULT_EDITOR_FRONTEND = "egui"
-WEB_APP_DIRECTORY = Path("build") / "pill_web_app"
-WORKSPACE_LOCK = Path("modules") / "Cargo.lock"
+# The web app crate `--web` writes, and its folder under `build/`.
+WEB_APP_CRATE_NAME = "pill_web_app"
+WEB_APP_DIRECTORY = Path("build") / WEB_APP_CRATE_NAME
+WORKSPACE_LOCK = MODULES_ROOT / "Cargo.lock"
 WEB_TARGET_DIRECTORY = Path("build") / "build_meta" / "web_target"
 # The module wasm-pack writes, named after the web app crate.
 WEB_MODULE_NAME = "pill_web_app_bg.wasm"
+# Where a web build's page lands - the project's `build/web` - and the module
+# wasm-pack writes into its `pkg` folder.
+WEB_PAGE_DIRECTORY = Path("build") / "web"
+SHIPPED_MODULE = WEB_PAGE_DIRECTORY / "pkg" / WEB_MODULE_NAME
 # The project's assets, packed by the bundle's build script and fetched by the
 # module at startup. It sits beside the page, not inside the module.
 ASSET_PACK_FILE_NAME = "assets.pillpack"
@@ -82,11 +89,6 @@ LICENSE_GENERATOR_TOOL_MISSING = 3
 WEB_TARGET = "wasm32-unknown-unknown"
 # Where the build writes the resolution it hands the generator.
 RESOLVED_SETTINGS_FILE = Path("build") / "build_meta" / "resolved_settings.json"
-
-
-def repository_root() -> Path:
-    """The repository root, located from this script."""
-    return Path(__file__).resolve().parent.parent.parent
 
 
 def wasm_pack_command(
@@ -204,7 +206,7 @@ def main(
     if not project_path:
         print("error: no project given and PROJECT_PATH is not set", file=sys.stderr)
         return 2
-    root = repository_root()
+    root = REPOSITORY_ROOT
     project_root = (root / project_path).resolve()
     if output_directory is None:
         output_directory = project_root / "build" / "web"
@@ -260,7 +262,7 @@ def main(
 
     # Step 2: pin the dependency versions the native build uses.
     web_app_directory = root / WEB_APP_DIRECTORY
-    shutil.copyfile(root / WORKSPACE_LOCK, web_app_directory / "Cargo.lock")
+    shutil.copyfile(WORKSPACE_LOCK, web_app_directory / "Cargo.lock")
 
     # Step 3: build for the browser. The output lands straight in the caller's
     # folder; the page is copied next to it.

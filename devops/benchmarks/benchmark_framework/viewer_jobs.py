@@ -1,7 +1,7 @@
 """
 Job supervision for the Pill Lab viewer server.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     A job is one `pill_lab.py run` child process started from the viewer

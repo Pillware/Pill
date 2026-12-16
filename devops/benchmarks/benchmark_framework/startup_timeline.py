@@ -1,7 +1,7 @@
 """
 The startup timeline the host and editor benchmarks share.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     A startup is a sequence of milestones - log lines whose arrival marks the

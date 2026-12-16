@@ -1,7 +1,7 @@
 """
 The log lines a benchmark reads, and what it says when one of them disappears.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     Every number a benchmark records comes from a line the engine printed, so a

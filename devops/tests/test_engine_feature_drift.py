@@ -72,6 +72,7 @@ from pathlib import Path
 # Standalone-runnable: put `devops/` on `sys.path` before reaching `core`.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from core import project_settings  # noqa: E402
 from core.workspace_graph import Crate, example_projects  # noqa: E402
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -361,28 +362,8 @@ def rust_projects():
 
 
 # The modules a project's settings declare, in order.
-#
-# The file is flat and hand-written; a YAML parser would be a dependency for
-# one list of names. Both forms are read: the block one (`modules:` followed by
-# `- "name"` lines) and the inline one (`modules: ["name"]`, `modules: []`).
 def project_modules(crate):
-    modules = []
-    inside = False
-    settings = crate.directory / "project_settings.yaml"
-    for line in settings.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("modules:"):
-            rest = stripped[len("modules:") :].strip()
-            modules.extend(re.findall(r'"([^"]+)"', rest))
-            inside = rest == ""
-            continue
-        if not inside or not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("-"):
-            modules.append(stripped[1:].strip().strip('"'))
-        else:
-            inside = False
-    return modules
+    return list(project_settings.modules(crate.directory))
 
 
 # The engine-feature flags a spawned build carries.

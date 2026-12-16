@@ -3,7 +3,7 @@
 Pill Lab: run, store, compare and browse Pill performance measurements.
 
 REQUIREMENTS
-  - Python 3.8+ (standard library only)
+  - Python 3.11+ (standard library only)
   - The Rust toolchain on PATH for the benchmarks that build the engine
 
 DESCRIPTION

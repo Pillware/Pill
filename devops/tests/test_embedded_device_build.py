@@ -56,6 +56,10 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
+# Standalone-runnable: put `devops/` on `sys.path` before importing `core`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core import build  # noqa: E402
+
 # =============================================================================
 # Constants
 # =============================================================================
@@ -106,37 +110,12 @@ def skip_reason() -> str:
     return ""
 
 
-def embedded_device_build_directory() -> Path:
-    """The target directory an embedded device build uses, mirroring core/build.py."""
-    override = os.environ.get("PILL_EMBEDDED_DEVICE_TARGET_DIR")
-    if override:
-        return Path(override)
-    return Path(f"{REPOSITORY_ROOT.drive or 'C:'}\\p")
-
-
 def newest(paths) -> Optional[Path]:
     """The most recently modified of these paths, or None when there are none."""
     candidates = [path for path in paths if path.exists()]
     if not candidates:
         return None
     return max(candidates, key=lambda path: path.stat().st_mtime)
-
-
-def shipping_build():
-    """The build module, for the parsers the build and this suite share."""
-    sys.path.insert(0, str(REPOSITORY_ROOT / "devops"))
-    from core import build
-
-    return build
-
-
-def read_partition_table(path: Path) -> List[dict]:
-    """The entries of an ESP-IDF partition table binary.
-
-    Read by the build's own parser: a second one here could disagree with the
-    build about the partition the image has to fit, which is the whole check.
-    """
-    return shipping_build().read_partition_table(path)
 
 
 def declared_flash_bytes(sdkconfig: Path) -> Optional[int]:
@@ -148,11 +127,10 @@ def declared_flash_bytes(sdkconfig: Path) -> Optional[int]:
 
 def image_flash_bytes(elf_path: Path) -> Optional[int]:
     """The flash the linked image occupies, measured as the size gate measures it."""
-    build_module = shipping_build()
-    size_tool = build_module.find_embedded_device_size_tool(TARGET)
+    size_tool = build.find_embedded_device_size_tool(TARGET)
     if size_tool is None:
         return None
-    sections = build_module.embedded_device_size_sections(elf_path, size_tool)
+    sections = build.embedded_device_size_sections(elf_path, size_tool)
     return sections["flash_bytes"] if sections else None
 
 
@@ -169,7 +147,7 @@ def layout_problems(build_directory: Path) -> List[str]:
         return [f"the build produced no partition table under {build_directory}"]
     factory = [
         entry
-        for entry in read_partition_table(partition_table)
+        for entry in build.read_partition_table(partition_table)
         if entry["type"] == PARTITION_TYPE_APP
         and entry["subtype"] == PARTITION_SUBTYPE_FACTORY
     ]
@@ -219,8 +197,7 @@ def run_frontend_clippy() -> int:
     build just generated is what makes it compile at all, so this runs before
     the stub is restored.
     """
-    build_module = shipping_build()
-    target_directory = build_module.embedded_device_target_directory(REPOSITORY_ROOT)
+    target_directory = build.embedded_device_target_directory(REPOSITORY_ROOT)
     environment = dict(os.environ, RUSTFLAGS="")
     environment["CARGO_TARGET_DIR"] = str(target_directory)
     environment.update(
@@ -291,7 +268,7 @@ def main() -> int:
         print("[FAIL] the embedded device frontend does not pass clippy")
         return clippy_status
     print("[RUN] embedded device flash layout")
-    problems = layout_problems(embedded_device_build_directory())
+    problems = layout_problems(build.embedded_device_target_directory(REPOSITORY_ROOT))
     for problem in problems:
         print(f"  - {problem}")
     if problems:

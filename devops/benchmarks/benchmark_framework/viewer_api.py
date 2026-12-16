@@ -1,7 +1,7 @@
 """
 Catalog, trend, capture and option data for the Pill Lab viewer server.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     Builders and caches behind the viewer's read-only JSON API: benchmark

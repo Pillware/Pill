@@ -161,9 +161,12 @@ from typing import Dict, List, Optional, Set, Tuple
 import yaml
 
 # The settings bridge beside this module: one resolver for every tool.
-from . import settings_tool
+from . import project_settings, settings_tool
 # A step of the build's command sequence, which `--print-command` shows in full.
 from .command_steps import CommandStep, print_steps
+from .console import format_size
+from .paths import MODULES_ROOT, REPOSITORY_ROOT
+from .projects import resolve_project_root
 
 # The analysis report uses box-drawing glyphs and a check mark; Windows
 # defaults stdout to the ANSI codepage (cp1252), which cannot encode them, so
@@ -444,40 +447,73 @@ LICENSE_GENERATOR = Path("devops") / "tools" / "generate_third_party_licenses.py
 LICENSE_GENERATOR_TOOL_MISSING = 3
 
 
-def collect_requested_features(arguments: list) -> set:
-    """Collects the feature names named across `--features` / `-F` flags.
+class CargoArguments:
+    """The cargo package and feature selection a forwarded argument list names.
 
-    A feature flag may appear several times and may carry a comma-separated
-    list, so this walks the argument list rather than matching a single value.
+    Parses `-p`/`--package`, `--exclude`, `-F`/`--features`, `--workspace` and
+    `--all` once, in both the `--flag value` and the `--flag=value` spellings,
+    so the build's decisions about which packages and features it selects
+    cannot disagree with one another.
     """
-    requested_features = set()
-    index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        if argument in ("--features", "-F"):
-            index += 1
-            if index < len(arguments):
-                requested_features.update(arguments[index].split(","))
-        elif argument.startswith("--features="):
-            requested_features.update(argument[len("--features=") :].split(","))
-        index += 1
-    return requested_features
 
-
-def collect_requested_packages(arguments: list) -> set:
-    """Collects the package names named across `--package` / `-p` flags."""
-    packages = set()
-    index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        if argument in ("--package", "-p"):
+    def __init__(self, arguments: list):
+        self.packages: List[str] = []
+        self.excluded: Set[str] = set()
+        self.features: Set[str] = set()
+        self.workspace = False
+        index = 0
+        while index < len(arguments):
+            argument = arguments[index]
+            if argument in ("-p", "--package"):
+                if index + 1 < len(arguments):
+                    self.packages.append(arguments[index + 1])
+                    index += 1
+            elif argument.startswith("--package="):
+                self.packages.append(argument[len("--package=") :])
+            elif argument == "--exclude":
+                if index + 1 < len(arguments):
+                    self.excluded.add(arguments[index + 1])
+                    index += 1
+            elif argument.startswith("--exclude="):
+                self.excluded.add(argument[len("--exclude=") :])
+            elif argument in ("-F", "--features"):
+                if index + 1 < len(arguments):
+                    self.features.update(
+                        name for name in arguments[index + 1].split(",") if name
+                    )
+                    index += 1
+            elif argument.startswith("--features="):
+                self.features.update(
+                    name for name in argument[len("--features=") :].split(",") if name
+                )
+            elif argument in ("--workspace", "--all"):
+                self.workspace = True
             index += 1
-            if index < len(arguments):
-                packages.add(arguments[index])
-        elif argument.startswith("--package="):
-            packages.add(argument[len("--package=") :])
-        index += 1
-    return packages
+
+    def targets(self, package: str) -> bool:
+        """Whether `package` is named by `-p`/`--package`."""
+        return package in self.packages
+
+    def scopes_packages(self) -> bool:
+        """Whether the invocation scopes which packages cargo builds.
+
+        Any `-p`/`--package`, `--exclude`, `--workspace` or `--all` counts;
+        without one of these the script applies its shipping-host default.
+        """
+        return bool(self.packages) or bool(self.excluded) or self.workspace
+
+    def will_build(self, package: str) -> bool:
+        """Whether this invocation compiles `package`.
+
+        A package is built when `-p`/`--package` names it, or when no package
+        scoping is given at all (cargo then builds every workspace member).
+        `--exclude` opts it out in every case.
+        """
+        if package in self.excluded:
+            return False
+        if self.packages:
+            return package in self.packages
+        return True
 
 
 def extract_project_argument(arguments: list) -> tuple:
@@ -501,68 +537,6 @@ def extract_project_argument(arguments: list) -> tuple:
         remaining.append(argument)
         index += 1
     return project_path, remaining
-
-
-def host_will_build(arguments: list) -> bool:
-    """Whether this invocation compiles the `pill_standalone` host.
-
-    The host is built when `--package`/`-p` names it, when `--workspace` (or
-    `--all`) selects it, or when no package scoping is given at all (cargo then
-    builds every workspace member). `--exclude pill_standalone` opts it out in
-    every case.
-    """
-    packages = []
-    excluded = set()
-    index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        if argument in ("-p", "--package"):
-            index += 1
-            if index < len(arguments):
-                packages.append(arguments[index])
-        elif argument.startswith("--package="):
-            packages.append(argument[len("--package=") :])
-        elif argument == "--exclude":
-            index += 1
-            if index < len(arguments):
-                excluded.add(arguments[index])
-        elif argument.startswith("--exclude="):
-            excluded.add(argument[len("--exclude=") :])
-        index += 1
-    if "pill_standalone" in excluded:
-        return False
-    if packages:
-        return "pill_standalone" in packages
-    # No package scoping (or `--workspace`): cargo builds every workspace member.
-    return True
-
-
-def package_selection_present(arguments: list) -> bool:
-    """Whether the invocation already scopes which packages cargo builds.
-
-    Any `-p`/`--package`, `--workspace`/`--all`, or `--exclude` counts; without
-    one of these the script applies its shipping-host default.
-    """
-    return any(
-        argument in ("-p", "--package", "--workspace", "--all", "--exclude")
-        or argument.startswith("--package=")
-        or argument.startswith("--exclude=")
-        for argument in arguments
-    )
-
-
-def explicitly_targets_host(arguments: list) -> bool:
-    """Whether `pill_standalone` is named by `-p`/`--package`."""
-    index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        if argument in ("-p", "--package"):
-            if index + 1 < len(arguments) and arguments[index + 1] == "pill_standalone":
-                return True
-        elif argument == "--package=pill_standalone":
-            return True
-        index += 1
-    return False
 
 
 def project_is_managed(project_root) -> bool:
@@ -747,21 +721,6 @@ def embedded_device_cargo_environment(
     return environment
 
 
-def resolve_project_root(repository_root: Path, project_path: str) -> Path:
-    """Resolves the project directory, honouring both path conventions.
-
-    The host resolves PROJECT_PATH against the working directory (so
-    `../devops/tests/projects/native` works from the workspace dir); the shipping tools
-    have historically resolved it against the repository root (so
-    `devops/tests/projects/native` works from anywhere). The working directory is tried
-    first, then the repository root, so both spellings work from either place.
-    """
-    cwd_candidate = (Path.cwd() / project_path).resolve()
-    if cwd_candidate.is_dir():
-        return cwd_candidate
-    return (repository_root / project_path).resolve()
-
-
 def apply_shipping_host_default(
     arguments: list, project_root, target: Optional[str]
 ) -> list:
@@ -774,7 +733,8 @@ def apply_shipping_host_default(
     ESP-IDF frontend and whose workspace excludes it from the host's. Other
     packages keep their arguments as given.
     """
-    if not package_selection_present(arguments):
+    cargo_arguments = CargoArguments(arguments)
+    if not cargo_arguments.scopes_packages():
         if is_embedded_device_target(target):
             return [
                 "--package",
@@ -793,18 +753,17 @@ def apply_shipping_host_default(
     if is_embedded_device_target(target):
         # An embedded device image is one crate's binary; naming another package would
         # build something that has no ESP-IDF frontend at all.
-        if "pill_embedded" not in collect_requested_packages(arguments):
+        if not cargo_arguments.targets("pill_embedded"):
             raise BuildRequestError(
                 f"an embedded device target builds `pill_embedded`, not the package this "
                 f"invocation scopes: drop `-p`/`--package`, or name `pill_embedded`."
             )
         return arguments
-    if explicitly_targets_host(arguments):
+    if cargo_arguments.targets("pill_standalone"):
         injected = []
         if "--no-default-features" not in arguments:
             injected.append("--no-default-features")
-        requested = collect_requested_features(arguments)
-        if SHIPPING_FEATURE not in requested:
+        if SHIPPING_FEATURE not in cargo_arguments.features:
             injected += ["--features", SHIPPING_FEATURE]
         if injected:
             return injected + arguments
@@ -938,44 +897,23 @@ def remove_misc_artifacts(
 
 
 def load_project_settings(project_root: Path, include_local: bool = False) -> dict:
-    """Loads the project's settings file for the build report.
+    """Loads the project's settings document for the build report.
 
     Returns {} when the file is missing or unreadable; the report then simply
-    omits the fields the file would have supplied. `include_local` reads
-    `project_settings.local.yaml` over it, as a `--local_project_settings` build
-    does.
+    omits the fields the file would have supplied. Read through the one
+    settings reader (`core.project_settings`), with `include_local` merging
+    `project_settings.local.yaml` over it as a `--local_project_settings`
+    build does.
     """
-    settings_path = project_root / "project_settings.yaml"
-    if not settings_path.is_file():
-        return {}
     try:
-        import yaml
-    except ImportError:
+        return project_settings.read_document(project_root, read_local=include_local)
+    except (FileNotFoundError, ValueError, yaml.YAMLError):
         return {}
-    try:
-        with settings_path.open(encoding="utf-8") as handle:
-            data = yaml.safe_load(handle) or {}
-        local_path = project_root / "project_settings.local.yaml"
-        if include_local and local_path.is_file():
-            with local_path.open(encoding="utf-8") as handle:
-                local = yaml.safe_load(handle) or {}
-            if isinstance(data, dict) and isinstance(local, dict):
-                data = {**data, **local}
-    except yaml.YAMLError:
-        return {}
-    return data if isinstance(data, dict) else {}
 
 
 def human_readable_size(size_bytes: int) -> str:
     """Formats a byte count into a compact human-readable string (e.g. 1.5 MB)."""
-    size = float(size_bytes)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024 or unit == "TB":
-            if unit == "B":
-                return f"{int(size)} B"
-            return f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size_bytes} B"
+    return format_size(size_bytes, units=("B", "KB", "MB", "GB", "TB"))
 
 
 def format_duration(seconds: float) -> str:
@@ -1444,8 +1382,8 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
     runs, so a bad invocation never leaves a half-built tree behind.
     """
     start_time = time.monotonic()
-    repository_root = Path(__file__).resolve().parent.parent.parent
-    workspace_directory = repository_root / "modules"
+    repository_root = REPOSITORY_ROOT
+    workspace_directory = MODULES_ROOT
     if not (workspace_directory / "Cargo.toml").is_file():
         raise BuildRequestError(f"no workspace at {workspace_directory}")
 
@@ -1472,9 +1410,12 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
     if not project_path:
         project_path = os.environ.get("PROJECT_PATH", "")
 
-    project_root = (
-        resolve_project_root(repository_root, project_path) if project_path else None
-    )
+    project_root = None
+    if project_path:
+        try:
+            project_root = resolve_project_root(project_path)
+        except ValueError as error:
+            raise BuildRequestError(str(error)) from error
     target = extract_target(arguments)
     # A `--target` value may name one of the project's builds instead of a
     # triple, spelled `<frontend>[.<name>]` - `embedded_device.esp32_c6`, or `embedded_device` for
@@ -1511,7 +1452,7 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         select_embedded_device_config(selected)
     arguments = apply_shipping_host_default(arguments, project_root, target)
 
-    requested_features = collect_requested_features(arguments)
+    requested_features = CargoArguments(arguments).features
     # An embedded device build is always a shipping build: it runs the bundle's linked
     # project through the player, and its frontend has no development posture at
     # all.
@@ -1948,7 +1889,7 @@ def collect_project_settings(request: BuildRequest) -> None:
 
 def refuse_host_release(request: BuildRequest) -> int:
     """Refuses a shipping build of the host that escaped the shipping default."""
-    if host_will_build(request.arguments) and not request.shipping:
+    if CargoArguments(request.arguments).will_build("pill_standalone") and not request.shipping:
         print(
             "error: a shipping build of `pill_standalone` is always the shipping "
             "posture - the development host is a development tool and must not "

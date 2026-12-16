@@ -42,7 +42,7 @@ USAGE
 import os
 from pathlib import Path
 
-from .paths import DEVOPS_ROOT, MODULES_ROOT, REPOSITORY_ROOT, TESTS_ROOT
+from .paths import DEVOPS_ROOT, MODULES_ROOT, REPOSITORY_ROOT, TESTS_ROOT, repository_relative
 
 # The examples directory, relative to the repository root. It is the single
 # knob: the root below, every project path, and the globs and display paths of
@@ -179,9 +179,22 @@ def host_project_path(project_root: Path) -> str:
     return os.path.relpath(project_root, MODULES_ROOT).replace(os.sep, "/")
 
 
-def repository_relative(path: Path) -> str:
-    """Returns a repository-root-relative POSIX path, for a tool argument."""
-    return os.path.relpath(path, REPOSITORY_ROOT).replace(os.sep, "/")
+def resolve_project_root(project_path: str) -> Path:
+    """Resolves a project directory named on a command line.
+
+    The host resolves `PROJECT_PATH` against the working directory, while the
+    shipping tools have historically resolved it against the repository root.
+    The working directory is tried first, then the repository root, so either
+    spelling works from either place. Raises ValueError naming the path when
+    neither holds a directory.
+    """
+    cwd_candidate = (Path.cwd() / project_path).resolve()
+    if cwd_candidate.is_dir():
+        return cwd_candidate
+    from_root = (REPOSITORY_ROOT / project_path).resolve()
+    if from_root.is_dir():
+        return from_root
+    raise ValueError(f"no project directory at {project_path}")
 
 
 def project_settings_yaml(project_root: Path) -> Path:

@@ -54,7 +54,7 @@ EXAMPLE USAGE
 --- SCRIPT ---
 """
 
-import importlib.util
+import ast
 import io
 import re
 import subprocess
@@ -67,9 +67,16 @@ from typing import Callable, List, Tuple
 # Standalone-runnable: put `devops/` on `sys.path` before reaching `core`.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core.paths import CI_CD_ROOT, DEVOPS_ROOT, MODULES_ROOT, REPOSITORY_ROOT, TESTS_ROOT  # noqa: E402
-from core import log_layout  # noqa: E402
-from core.projects import NATIVE_PROJECT_LIB_RS  # noqa: E402
+from core.paths import (  # noqa: E402
+    CI_CD_ROOT,
+    DEVOPS_ROOT,
+    MODULES_ROOT,
+    REPOSITORY_ROOT,
+    TESTS_ROOT,
+    load_script,
+)
+from core import log_layout, project_settings  # noqa: E402
+from core.projects import NATIVE_PROJECT_LIB_RS, NATIVE_PROJECT_ROOT  # noqa: E402
 from core.suite_common import (  # noqa: E402
     apply_replacements,
     restore_paths,
@@ -86,20 +93,11 @@ from core.workspace_graph import (  # noqa: E402
 )
 
 
-def load_module(path: Path, name: str):
-    """Import a devops module by path.
-
-    The suites are standalone scripts rather than an installed package, so they
-    are loaded by location instead of by import.
-    """
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.argv = [name]  # the modules parse argv at import time
-    spec.loader.exec_module(module)
-    return module
-
-
-coverage = load_module(TESTS_ROOT / "test_hot_patch_coverage.py", "test_hot_patch_coverage")
+coverage = load_script(
+    TESTS_ROOT / "test_hot_patch_coverage.py",
+    "test_hot_patch_coverage",
+    arguments=["test_hot_patch_coverage"],
+)
 
 # The engine source the shared-slot rule under test is defined in. Read as
 # text: a rule that moves, is renamed or is reworded fails the check that reads
@@ -712,7 +710,9 @@ def check_hook_and_ci_lint_the_same_files() -> None:
     root: a `--root modules` scan leaves tracked files outside `modules/`
     unlinted while the hook still flags them.
     """
-    verify_steps = load_module(CI_CD_ROOT / "verify.py", "verify_steps")
+    verify_steps = load_script(
+        CI_CD_ROOT / "verify.py", "verify_steps", arguments=["verify_steps"]
+    )
     step = next((step for step in verify_steps.STEPS if step.name == "coding-standards"), None)
     if step is None:
         fail("verify.py no longer has a coding-standards step")
@@ -722,7 +722,11 @@ def check_hook_and_ci_lint_the_same_files() -> None:
     if "devops/tests/test_coding_standards.py" not in command:
         fail(f"the coding-standards step runs {command}, not the lint")
 
-    lint = load_module(TESTS_ROOT / "test_coding_standards.py", "test_coding_standards_scope")
+    lint = load_script(
+        TESTS_ROOT / "test_coding_standards.py",
+        "test_coding_standards_scope",
+        arguments=["test_coding_standards_scope"],
+    )
     scanned = {path.resolve() for path in lint.find_rust_files(REPOSITORY_ROOT)}
 
     tracked = subprocess.run(
@@ -755,11 +759,7 @@ def check_hook_and_ci_lint_the_same_files() -> None:
     # to disagree plus paths that only ever exist locally.
     hooks_directory = REPOSITORY_ROOT / ".agents" / "hooks"
     sys.path.insert(0, str(hooks_directory))
-    spec = importlib.util.spec_from_file_location(
-        "check_changed_hook", hooks_directory / "check_changed.py"
-    )
-    hook = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(hook)
+    hook = load_script(hooks_directory / "check_changed.py", "check_changed_hook")
     hook_lint = hook.load_lint()
     probes = [REPOSITORY_ROOT / name for name in tracked[:3] + tracked[-3:] + ignored]
     probes += [
@@ -783,7 +783,9 @@ def check_the_gate_denies_warnings_everywhere() -> None:
     so the default clippy step must add `--all-targets` (the test, example and
     bench targets) and each posture step must pass `-D warnings` on to rustc.
     """
-    verify_steps = load_module(CI_CD_ROOT / "verify.py", "verify_warning_steps")
+    verify_steps = load_script(
+        CI_CD_ROOT / "verify.py", "verify_warning_steps", arguments=["verify_warning_steps"]
+    )
     steps = {step.name: step for step in verify_steps.STEPS}
     for name in ("clippy", "check-development", "check-shipping", "check-rendering"):
         if name not in steps:
@@ -933,6 +935,65 @@ def check_devops_uses_the_log_layout_helper() -> None:
         fail("hand-built log joins: " + "; ".join(offenders[:8]))
 
 
+def check_core_never_imports_tools() -> None:
+    """Nothing under `devops/core/` imports a module from `devops/tools/`.
+
+    The shared package is the layer the tools import, never the other way
+    round: a core module that imported a tool would need `devops/tools` on
+    `sys.path` before it could be imported at all.
+    """
+    for path in sorted((DEVOPS_ROOT / "core").glob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module]
+            elif isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            else:
+                continue
+            for name in names:
+                if name == "tools" or name.startswith("tools."):
+                    fail(
+                        "{} imports `{}` from devops/tools: core is the layer the tools "
+                        "import".format(path.relative_to(REPOSITORY_ROOT), name)
+                    )
+        for number, line in enumerate(source.splitlines(), 1):
+            if "sys.path" in line and "tools" in line:
+                fail(
+                    "{}:{} puts devops/tools on sys.path".format(
+                        path.relative_to(REPOSITORY_ROOT), number
+                    )
+                )
+
+
+def check_project_settings_is_the_one_modules_reader() -> None:
+    """The `modules:` table is read through `core.project_settings`.
+
+    The generators and the guards all ask the one reader for the mapping, so
+    their answers agree on the mapping form every project's settings use.
+    """
+    modules = project_settings.modules(NATIVE_PROJECT_ROOT)
+    if not isinstance(modules, dict) or not modules:
+        fail("core.project_settings.modules returned no mapping for the native project")
+    discovered = [
+        crate.name for crate in coverage.discover_crates() if crate.kind == "module"
+    ]
+    if discovered != list(modules):
+        fail(
+            "the coverage guard reads modules {} and core.project_settings reads {}".format(
+                discovered, list(modules)
+            )
+        )
+    generator = load_script(
+        DEVOPS_ROOT / "tools" / "generate_shipping_bundle.py", "generate_shipping_bundle"
+    )
+    if generator.load_renderer(NATIVE_PROJECT_ROOT) != project_settings.load_renderer(
+        NATIVE_PROJECT_ROOT
+    ):
+        fail("the generator and core.project_settings disagree about the renderer")
+
+
 CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("cargo test totals are summed", check_cargo_test_totals_are_summed),
     ("brace scan survives strings and comments",
@@ -963,6 +1024,8 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("example projects come from manifests", check_example_projects_come_from_manifests),
     ("hook and CI lint the same files", check_hook_and_ci_lint_the_same_files),
     ("the gate denies warnings everywhere", check_the_gate_denies_warnings_everywhere),
+    ("core never imports tools", check_core_never_imports_tools),
+    ("one modules reader", check_project_settings_is_the_one_modules_reader),
 ]
 
 

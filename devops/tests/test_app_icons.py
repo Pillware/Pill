@@ -29,9 +29,13 @@ import zlib
 from pathlib import Path
 
 DEVOPS_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(DEVOPS_ROOT / "tools"))
+sys.path.insert(0, str(DEVOPS_ROOT))
 
-import generate_app_icons  # noqa: E402
+from core.paths import load_script  # noqa: E402
+
+generate_app_icons = load_script(
+    DEVOPS_ROOT / "tools" / "generate_app_icons.py", "generate_app_icons"
+)
 
 ICON_DIRECTORY = generate_app_icons.OUTPUT_DIRECTORY
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"

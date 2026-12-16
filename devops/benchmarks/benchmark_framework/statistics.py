@@ -1,7 +1,7 @@
 """
 The statistics behind every Pill Lab summary and comparison.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     Benchmark timings on a developer machine are skewed (a run is never faster

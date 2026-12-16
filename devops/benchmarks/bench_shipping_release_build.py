@@ -3,7 +3,7 @@
 Pill Lab benchmark: how long a project's shipping build takes, phase by phase and crate by crate.
 
 REQUIREMENTS
-  - Python 3.8+ with PyYAML (the shipping build reads the project's settings)
+  - Python 3.11+ with PyYAML (the shipping build reads the project's settings)
   - The Rust toolchain on PATH; cargo-about for the license notices (without
     it the shipping build warns, ships no notices, and that phase is short)
   - The .NET SDK for a C# project

@@ -19,9 +19,13 @@ from pathlib import Path
 
 DEVOPS_ROOT = Path(__file__).resolve().parent.parent
 REPOSITORY_ROOT = DEVOPS_ROOT.parent
-sys.path.insert(0, str(DEVOPS_ROOT / "tools"))
+sys.path.insert(0, str(DEVOPS_ROOT))
 
-import package_editor_app  # noqa: E402
+from core.paths import load_script  # noqa: E402
+
+package_editor_app = load_script(
+    DEVOPS_ROOT / "tools" / "package_editor_app.py", "package_editor_app"
+)
 
 # The editor source that declares the app id its window is created with.
 WINDOW_ICON_SOURCE = (

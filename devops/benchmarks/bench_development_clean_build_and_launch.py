@@ -3,7 +3,7 @@
 Pill Lab benchmark: a fresh checkout's wait, from no build at all to a running editor.
 
 REQUIREMENTS
-  - Python 3.8+
+  - Python 3.11+
   - Windows (the editor's platform), the Rust toolchain on PATH
   - Free disk space for one more build of the editor and its modules: the
     existing build is moved aside, not deleted

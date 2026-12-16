@@ -111,6 +111,50 @@ import yaml
 # The devops package, for the settings resolver every shipping tool calls.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core import settings_tool  # noqa: E402
+from core.paths import REPOSITORY_ROOT  # noqa: E402
+from core.web import (  # noqa: E402
+    ASSET_PACK_FILE_NAME,
+    DEFAULT_EDITOR_FRONTEND,
+    EDITOR_FRONTENDS,
+    WEB_APP_CRATE_NAME,
+    WEB_APP_DIRECTORY,
+    WEB_PACK_DIRECTORY,
+)
+from core.project_settings import (  # noqa: E402
+    LOCAL_PROJECT_SETTINGS_FILE_NAME,
+    PROJECT_SETTINGS_FILE_NAME,
+    ProjectSettings,
+    load_disabled_module_list,
+    load_listed_module_list,
+    load_module_list,
+    load_renderer,
+    load_renderer_features,
+    load_settings,
+    merge_settings,
+    settings_section,
+)
+from core.workspace_graph import (  # noqa: E402
+    EDITOR_DIRECTORY,
+    EDITOR_GENERATED_DIRECTORY_NAME,
+    EXTENSION_DIRECTORY,
+    EXTENSION_EDITOR_DIRECTORY,
+    EXTENSION_MODULES_DIRECTORY,
+    EXTENSION_RUNTIME_DIRECTORY,
+    PROJECT_MANIFEST_FILE_NAME,
+    RENDERER_DATA_TAG,
+    RENDERER_TARGET_TAG,
+    SHADER_CRATE_TAG,
+    cfg_predicate,
+    declared_editor_frontend,
+    declared_package_name,
+    declared_pill_tag,
+    declared_renderer_data,
+    declared_renderer_target,
+    declared_shader_crate,
+    editor_module_directories,
+    extension_crate_directories,
+    module_crate_directory,
+)
 
 # The generated crate's name and its location relative to the REPOSITORY root.
 # The location is shared by every project, so `pill_standalone`'s manifest
@@ -118,22 +162,13 @@ from core import settings_tool  # noqa: E402
 BUNDLE_CRATE_NAME = "pill_shipping_bundle"
 BUNDLE_DIRECTORY = Path("build") / BUNDLE_CRATE_NAME
 
-# File names the generator reads and writes.
-PROJECT_SETTINGS_FILE_NAME = "project_settings.yaml"
-# The local override beside it: read only when `--local_project_settings` asks,
-# because a shipped artifact must be the one the committed settings describe.
-LOCAL_PROJECT_SETTINGS_FILE_NAME = "project_settings.local.yaml"
-# Set from `--local_project_settings`; every settings reader obeys it.
-INCLUDE_LOCAL_SETTINGS = False
 # The entries the host reads itself: `engine`, `host` and `editor`. They reach
 # the engine and the frontend before any module registers, so a baked payload
 # always carries them.
 HOST_SETTINGS_ENTRIES = ("engine", "host", "editor")
-PROJECT_MANIFEST_FILE_NAME = "Cargo.toml"
 # Where a native project's sources live; the generator scans them for the
 # `register` half of the project's entry point.
 PROJECT_SOURCE_DIRECTORY_NAME = "src"
-EXTENSION_DIRECTORY = Path("modules") / "extensions"
 # Extension crates live under each extension folder's `modules/` folder: the
 # runtime crate in `modules/runtime` (one crate per child of `modules/runtime`
 # for a renderer that splits itself across crates, the master and the software
@@ -145,10 +180,6 @@ EDITOR_CRATE_SUFFIX = "_editor"
 # `[package.metadata.pill]`), the shell among them, found the way the host's
 # `resolve_editor_modules` finds them - and compiles the UI canvas's element id
 # into the web app. `generated/` beside them holds the host's wrappers.
-EDITOR_DIRECTORY = Path("modules") / "editor"
-EDITOR_GENERATED_DIRECTORY_NAME = "generated"
-EDITOR_FRONTENDS = ("egui",)
-DEFAULT_EDITOR_FRONTEND = "egui"
 EDITOR_UI_CANVAS_ID = "pill-editor-ui"
 # The crates a bundle names: the runtime always (the static-link types), and the
 # C# bridge for a managed project (its external project backend). Never the
@@ -162,23 +193,6 @@ CSHARP_BRIDGE_CRATE_DIRECTORY = Path("modules") / "csharp" / "pill_csharp_bridge
 # the first static module in every shipping build, headless included; a windowed
 # build also links the GPU module and hands the host its entry points as
 # `StaticRenderer`.
-# The `host.renderer` value that selects no renderer at all.
-NO_RENDERER = "none"
-# The manifest key, under `[package.metadata.pill]`, through which a renderer
-# names its data crate. Two renderers can share one.
-RENDERER_DATA_TAG = "renderer_data"
-# The manifest key, under `[package.metadata.pill]`, through which a renderer
-# names the build target it serves as a `cfg(...)` predicate. Cargo then picks
-# the arm, so one bundle can carry a display renderer for the device and the
-# GPU renderer everywhere else. A renderer without the tag serves whatever
-# target the tagging ones leave over.
-RENDERER_TARGET_TAG = "renderer_target"
-# The manifest key, under `[package.metadata.pill]`, through which a renderer
-# names the crate that holds the shader sources it draws with. That crate's
-# `res` is packed beside the linked modules', so a shipped build can import the
-# built-in shaders the renderer's rendering chain names; the crate itself is linked as a
-# dependency, not as a module.
-SHADER_CRATE_TAG = "shader_crate"
 # The requested feature that makes a shipping build windowed.
 RENDERING_FEATURE = "rendering"
 # The project's asset directory, packed into the binary when it exists, and the
@@ -218,15 +232,9 @@ PROFILE_CRATE_DIRECTORY = (
 # for it. A GPU renderer builds its own pipelines from the shader sources the
 # pack carries, so only the processor renderer takes a table.
 PROJECT_SHADER_RENDERER = "pill_software_renderer"
-ASSET_PACK_FILE_NAME = "assets.pillpack"
-# Where a web bundle's build script packs it: beside the crate, because a
-# browser fetches it and must not carry it inside the module.
-WEB_PACK_DIRECTORY = "pack"
 BUILD_SCRIPT_FILE_NAME = "build.rs"
-# The web app crate `--web` writes, the frontend it runs on, and the id of the
-# canvas its page provides (`devops/tools/web/index.html`).
-WEB_APP_CRATE_NAME = "pill_web_app"
-WEB_APP_DIRECTORY = Path("build") / WEB_APP_CRATE_NAME
+# The browser frontend crate a web build runs on, and the id of the canvas its
+# page provides (`devops/tools/web/index.html`).
 WEB_CRATE_DIRECTORY = Path("modules") / "frontends" / "pill_web"
 # The browser editor frontend an `--editor` build links: the scene and the
 # shell's UI on two stacked canvases, the counterpart of `pill_editor`.
@@ -250,131 +258,6 @@ DEFAULT_CSHARP_CONFIGURATION = "Release"
 WORKSPACE_DIRECTORY = Path("modules")
 
 
-# Folders inside an extension folder, and inside its `modules/` folder.
-EXTENSION_MODULES_DIRECTORY = "modules"
-EXTENSION_RUNTIME_DIRECTORY = "runtime"
-EXTENSION_EDITOR_DIRECTORY = "editor"
-
-
-# Returns the package name `directory/Cargo.toml` declares, or None when the
-# directory holds no readable manifest or the manifest declares no package.
-def declared_package_name(directory: Path):
-    manifest_path = directory / PROJECT_MANIFEST_FILE_NAME
-    if not manifest_path.is_file():
-        return None
-    try:
-        with manifest_path.open("rb") as handle:
-            manifest = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
-        return None
-    package_name = manifest.get("package", {}).get("name")
-    return package_name if isinstance(package_name, str) else None
-
-
-# Yields every extension folder under `extensions_root`, in path order: a
-# directory holding a `modules/` folder is an extension folder itself, and any
-# other directory is a group whose children are extension folders. Folders
-# starting with `_` are workspace bookkeeping and skipped at both levels.
-def extension_folders(extensions_root: Path):
-    for folder in sorted(extensions_root.iterdir()):
-        if not folder.is_dir() or folder.name.startswith("_"):
-            continue
-        if (folder / EXTENSION_MODULES_DIRECTORY).is_dir():
-            yield folder
-            continue
-        for child in sorted(folder.iterdir()):
-            if child.is_dir() and not child.name.startswith("_"):
-                yield child
-
-
-# Yields every extension crate directory, the way the host's index finds them:
-# `modules/runtime` (or one crate per child of it, for a renderer split across
-# crates) and `modules/editor` inside every extension folder, a group folder's
-# children included.
-def extension_crate_directories(root: Path):
-    extensions_root = root / EXTENSION_DIRECTORY
-    if not extensions_root.is_dir():
-        return
-    for folder in extension_folders(extensions_root):
-        modules_directory = folder / EXTENSION_MODULES_DIRECTORY
-        runtime_directory = modules_directory / EXTENSION_RUNTIME_DIRECTORY
-        if declared_package_name(runtime_directory) is not None:
-            yield runtime_directory
-        elif runtime_directory.is_dir():
-            for crate_directory in sorted(runtime_directory.iterdir()):
-                if crate_directory.is_dir() and declared_package_name(crate_directory) is not None:
-                    yield crate_directory
-        editor_directory = modules_directory / EXTENSION_EDITOR_DIRECTORY
-        if declared_package_name(editor_directory) is not None:
-            yield editor_directory
-
-
-# Returns the editor frontend `directory/Cargo.toml` tags itself for
-# (`editor_frontend` under `[package.metadata.pill]`), or None when the
-# directory holds no readable manifest or the manifest carries no tag.
-def declared_editor_frontend(directory: Path):
-    manifest_path = directory / PROJECT_MANIFEST_FILE_NAME
-    if not manifest_path.is_file():
-        return None
-    try:
-        with manifest_path.open("rb") as handle:
-            manifest = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
-        return None
-    pill_metadata = manifest.get("package", {}).get("metadata", {}).get("pill", {})
-    editor_frontend = pill_metadata.get("editor_frontend")
-    return editor_frontend if isinstance(editor_frontend, str) else None
-
-
-# Returns the data crate `directory/Cargo.toml` names through `renderer_data`
-# under `[package.metadata.pill]`, or None when the directory holds no readable
-# manifest or the manifest carries no tag.
-def declared_renderer_data(directory: Path):
-    manifest_path = directory / PROJECT_MANIFEST_FILE_NAME
-    if not manifest_path.is_file():
-        return None
-    try:
-        with manifest_path.open("rb") as handle:
-            manifest = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
-        return None
-    pill_metadata = manifest.get("package", {}).get("metadata", {}).get("pill", {})
-    renderer_data = pill_metadata.get(RENDERER_DATA_TAG)
-    return renderer_data if isinstance(renderer_data, str) else None
-
-
-# Returns the predicate inside a `cfg(...)` expression, or "" when the text is
-# not one. The remaining targets are `not(any(...))` over these predicates, so
-# the wrapper has to come off.
-def cfg_predicate(cfg_expression: str) -> str:
-    text = cfg_expression.strip()
-    if text.startswith("cfg(") and text.endswith(")"):
-        return text[len("cfg(") : -1].strip()
-    return ""
-
-
-def declared_pill_tag(directory: Path, key: str):
-    """Returns `key` from `directory/Cargo.toml`'s `[package.metadata.pill]`,
-    or None when the directory holds no readable manifest or carries no tag."""
-    manifest_path = directory / PROJECT_MANIFEST_FILE_NAME
-    if not manifest_path.is_file():
-        return None
-    try:
-        with manifest_path.open("rb") as handle:
-            manifest = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
-        return None
-    pill_metadata = manifest.get("package", {}).get("metadata", {}).get("pill", {})
-    tag = pill_metadata.get(key)
-    return tag if isinstance(tag, str) else None
-
-
-# Returns the crate `directory/Cargo.toml` names through `shader_crate` under
-# `[package.metadata.pill]`, or None when it names none.
-def declared_shader_crate(directory: Path):
-    return declared_pill_tag(directory, SHADER_CRATE_TAG)
-
-
 # Returns the asset roots of the shader crates the linked renderers name.
 #
 # The shader crate is a dependency of its renderer, so cargo links it into the
@@ -394,25 +277,6 @@ def renderer_shader_asset_roots(root: Path, renderers: list) -> list:
     return roots
 
 
-# Returns the target `directory/Cargo.toml` tags a renderer as serving through
-# `renderer_target` under `[package.metadata.pill]`, or None when the directory
-# holds no readable manifest, carries no tag, or the tag is no cfg predicate.
-def declared_renderer_target(directory: Path):
-    manifest_path = directory / PROJECT_MANIFEST_FILE_NAME
-    if not manifest_path.is_file():
-        return None
-    try:
-        with manifest_path.open("rb") as handle:
-            manifest = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
-        return None
-    pill_metadata = manifest.get("package", {}).get("metadata", {}).get("pill", {})
-    renderer_target = pill_metadata.get(RENDERER_TARGET_TAG)
-    if not isinstance(renderer_target, str) or not cfg_predicate(renderer_target):
-        return None
-    return renderer_target
-
-
 # Returns whether the renderer `directory` tags itself for the embedded device target
 # through `renderer_target` under `[package.metadata.pill]`.
 def renderer_serves_embedded(root: Path, renderer: str) -> bool:
@@ -425,233 +289,6 @@ def renderer_serves_embedded(root: Path, renderer: str) -> bool:
     """
     renderer_target = declared_renderer_target(module_crate_directory(root, renderer))
     return bool(renderer_target) and "espidf" in renderer_target
-
-
-# Yields the directory of every editor module, in directory name order: each
-# crate directly under `modules/editor/` whose manifest tags `editor_frontend`
-# (any frontend when it is None). The executables and the shared core carry no
-# tag, and the host's `generated/` wrappers are never searched.
-def editor_module_directories(root: Path, editor_frontend=None):
-    editor_root = root / EDITOR_DIRECTORY
-    if not editor_root.is_dir():
-        return
-    for directory in sorted(editor_root.iterdir()):
-        if not directory.is_dir() or directory.name == EDITOR_GENERATED_DIRECTORY_NAME:
-            continue
-        if declared_package_name(directory) is None:
-            continue
-        frontend_tag = declared_editor_frontend(directory)
-        if frontend_tag is None:
-            continue
-        if editor_frontend is None or frontend_tag == editor_frontend:
-            yield directory
-
-
-# Finds the directory of the module crate whose manifest declares
-# `crate_name`: an extension crate, the way the host's `find_extension_crate`
-# does, or one of the editor's own modules. Falls back to the conventional
-# `modules/extensions/<crate>/modules/runtime` when no folder holds the crate,
-# so a missing crate is reported as missing.
-def module_crate_directory(root: Path, crate_name: str) -> Path:
-    conventional_directory = (
-        root
-        / EXTENSION_DIRECTORY
-        / crate_name
-        / EXTENSION_MODULES_DIRECTORY
-        / EXTENSION_RUNTIME_DIRECTORY
-    )
-    for crate_directory in extension_crate_directories(root):
-        if declared_package_name(crate_directory) == crate_name:
-            return crate_directory
-    for crate_directory in editor_module_directories(root):
-        if declared_package_name(crate_directory) == crate_name:
-            return crate_directory
-    return conventional_directory
-
-
-def repository_root() -> Path:
-    """Returns the repository root, three levels above this script."""
-    return Path(__file__).resolve().parent.parent.parent
-
-
-def load_settings(project_root: Path) -> dict:
-    """Loads the project's settings file, or raises FileNotFoundError.
-
-    One loader serves every key, so a generator that reads three keys parses
-    the file once per key but always agrees with itself about the shape. When
-    [`INCLUDE_LOCAL_SETTINGS`] is set, `project_settings.local.yaml` is merged
-    over it, entry by entry and module by module.
-    """
-    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    if not settings_path.is_file():
-        raise FileNotFoundError(
-            f"no {PROJECT_SETTINGS_FILE_NAME} in project root {project_root}"
-        )
-    with settings_path.open(encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
-    if not isinstance(data, dict):
-        raise ValueError(f"{settings_path}: the top level is not a mapping")
-    local_path = project_root / LOCAL_PROJECT_SETTINGS_FILE_NAME
-    if INCLUDE_LOCAL_SETTINGS and local_path.is_file():
-        with local_path.open(encoding="utf-8") as handle:
-            local = yaml.safe_load(handle) or {}
-        if not isinstance(local, dict):
-            raise ValueError(f"{local_path}: the top level is not a mapping")
-        data = merge_settings(data, local)
-    return data
-
-
-def merge_settings(base: dict, override: dict) -> dict:
-    """Returns `base` with `override` laid over it, table by table."""
-    merged = dict(base)
-    for key, value in override.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = merge_settings(merged[key], value)
-        else:
-            merged[key] = value
-    return merged
-
-
-def settings_section(project_root: Path, entry: str) -> dict:
-    """Returns one entry's settings (`host`, `engine` or `editor`)."""
-    section = load_settings(project_root).get(entry) or {}
-    if not isinstance(section, dict):
-        raise ValueError(
-            f"{project_root / PROJECT_SETTINGS_FILE_NAME}: `{entry}:` must be a mapping"
-        )
-    return section
-
-
-def load_module_list(project_root: Path) -> list:
-    """Loads the modules this build links: the enabled ones, plus the data
-    crate each enabled module declares in its own manifest.
-
-    A renderer names the crate it draws with (`renderer_data`), so a project
-    lists the renderer and gets that crate with it. Listing the crate too stays
-    legal: it is already in the list and is not added twice. `host.renderer:
-    none` adds nothing, because a build that draws with no renderer needs no
-    crate for one.
-    """
-    enabled = load_listed_module_list(project_root)
-    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    requested = str(settings_section(project_root, "host").get("renderer") or "").strip()
-    if requested == NO_RENDERER:
-        return enabled
-    disabled = load_disabled_module_list(project_root)
-    root = repository_root()
-    modules = list(enabled)
-    for name in enabled:
-        data_crate = declared_renderer_data(module_crate_directory(root, name))
-        if data_crate is None or data_crate == name:
-            continue
-        if data_crate in disabled:
-            raise ValueError(
-                f"{settings_path}: renderer {name} draws with {data_crate}, which the "
-                "project lists with `enabled: false`: drop that entry, because the "
-                "renderer brings the crate"
-            )
-        if data_crate not in modules:
-            modules.append(data_crate)
-    return modules
-
-
-def load_listed_module_list(project_root: Path) -> list:
-    """Loads the modules the file turns on, in the order it lists them."""
-    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    modules = load_settings(project_root).get("modules") or {}
-    if not isinstance(modules, dict):
-        raise ValueError(f"{settings_path}: `modules:` must be a mapping of module entries")
-    enabled = []
-    for name, entry in modules.items():
-        if entry is None:
-            continue
-        if not isinstance(entry, dict):
-            raise ValueError(f"{settings_path}: `modules.{name}` must be a mapping")
-        if entry.get("enabled") is True:
-            enabled.append(str(name))
-    return enabled
-
-
-def load_disabled_module_list(project_root: Path) -> list:
-    """Loads the modules the file turns off, in the order it lists them."""
-    modules = load_settings(project_root).get("modules") or {}
-    if not isinstance(modules, dict):
-        raise ValueError(
-            f"{project_root / PROJECT_SETTINGS_FILE_NAME}: `modules:` must be a mapping "
-            "of module entries"
-        )
-    return [
-        str(name)
-        for name, entry in modules.items()
-        if isinstance(entry, dict) and entry.get("enabled") is False
-    ]
-
-
-def load_renderer(project_root: Path):
-    """Returns the renderer the enabled modules select, or None for headless.
-
-    A renderer is an enabled module whose manifest names the data crate it
-    draws with (`renderer_data`). `host.renderer: none` selects none; a
-    `host.renderer` name must be an enabled module. Its data crate need not be
-    listed: `load_module_list` adds it.
-    """
-    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    root = repository_root()
-    enabled = load_module_list(project_root)
-    requested = str(settings_section(project_root, "host").get("renderer") or "").strip()
-    if requested == NO_RENDERER:
-        return None
-    if requested:
-        if requested not in enabled:
-            raise ValueError(
-                f"{settings_path}: `host.renderer` names {requested}, which the project "
-                "does not list with `enabled: true`"
-            )
-        renderer = requested
-    else:
-        renderers = [
-            name
-            for name in enabled
-            if declared_renderer_data(module_crate_directory(root, name)) is not None
-        ]
-        if not renderers:
-            return None
-        if len(renderers) > 1:
-            raise ValueError(
-                f"{settings_path}: the project enables two renderers, "
-                f"{renderers[0]} and {renderers[1]}: enable one"
-            )
-        renderer = renderers[0]
-    data_crate = declared_renderer_data(module_crate_directory(root, renderer))
-    if data_crate is None:
-        raise ValueError(
-            f"renderer {renderer} does not name its data crate: add "
-            f'`{RENDERER_DATA_TAG} = "<crate>"` under [package.metadata.pill] '
-            "in its manifest"
-        )
-    return renderer
-
-
-def load_renderer_features(project_root: Path) -> list:
-    """Returns the renderer build options the project turns on, by name.
-
-    A build option is a module setting under `modules.<renderer>.build`; the
-    option's name is the cargo feature it turns on. The renderer's manifest
-    declares which features it has, and the host and this generator check the
-    name against it.
-    """
-    renderer = load_renderer(project_root)
-    if renderer is None:
-        return []
-    modules = load_settings(project_root).get("modules") or {}
-    entry = modules.get(renderer) or {}
-    build = entry.get("build") or {}
-    if not isinstance(build, dict):
-        raise ValueError(
-            f"{project_root / PROJECT_SETTINGS_FILE_NAME}: `modules.{renderer}.build` "
-            "must be a mapping of option names to true or false"
-        )
-    return [str(name) for name, enabled in build.items() if enabled is True]
 
 
 # The log levels the `logging:` section accepts, as `pill_player::LoggingSettings`
@@ -723,7 +360,13 @@ def check_log_level(settings_path: Path, where: str, level) -> str:
     return text
 
 
-def load_logging(project_root: Path):
+def project_settings_of(settings) -> ProjectSettings:
+    """One `ProjectSettings` value: the value itself, or one read for a project root."""
+    return settings if isinstance(settings, ProjectSettings) else ProjectSettings(settings)
+
+
+def load_logging(settings: ProjectSettings):
+    settings = project_settings_of(settings)
     """Loads `host.logging` as
     (level, timestamp, source_location, [(target, level), ...]).
 
@@ -734,8 +377,8 @@ def load_logging(project_root: Path):
     generated bundle only ever carries settings the runtime can read. Raises
     ValueError on an unknown key, level, timestamp format, or target.
     """
-    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    section = settings_section(project_root, "host").get("logging") or {}
+    settings_path = settings.settings_path
+    section = settings.section("host").get("logging") or {}
     if not isinstance(section, dict):
         raise ValueError(f"{settings_path}: `host.logging:` must be a mapping")
     unknown = set(section) - {"level", "timestamp", "source_location", "targets"}
@@ -768,12 +411,13 @@ def load_logging(project_root: Path):
     return level, timestamp, source_location, targets
 
 
-def load_debug_draw(project_root: Path) -> bool:
+def load_debug_draw(settings: ProjectSettings) -> bool:
     """Loads `engine.debug_draw`: whether the build starts with debug drawing
     on. Absent means off. Raises ValueError on anything but a bool.
     """
-    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    value = settings_section(project_root, "engine").get("debug_draw", False)
+    settings = project_settings_of(settings)
+    settings_path = settings.settings_path
+    value = settings.section("engine").get("debug_draw", False)
     if value is None:
         return False
     if not isinstance(value, bool):
@@ -781,13 +425,14 @@ def load_debug_draw(project_root: Path) -> bool:
     return value
 
 
-def load_frame_breakdown(project_root: Path) -> bool:
+def load_frame_breakdown(settings: ProjectSettings) -> bool:
     """Loads `engine.frame_breakdown`: whether the build logs a frame breakdown
     every few seconds. Absent means off. Raises ValueError on anything but a
     bool.
     """
-    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    value = settings_section(project_root, "engine").get("frame_breakdown", False)
+    settings = project_settings_of(settings)
+    settings_path = settings.settings_path
+    value = settings.section("engine").get("frame_breakdown", False)
     if value is None:
         return False
     if not isinstance(value, bool):
@@ -797,13 +442,14 @@ def load_frame_breakdown(project_root: Path) -> bool:
     return value
 
 
-def load_startup_scene(project_root: Path) -> str:
+def load_startup_scene(settings: ProjectSettings) -> str:
     """Loads `engine.startup_scene`: the `.scene` the build loads before the
     project's `init` seeds anything. Absent means none. Raises ValueError when
     the value is not a relative `.scene` path below the asset directory.
     """
-    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    value = settings_section(project_root, "engine").get("startup_scene")
+    settings = project_settings_of(settings)
+    settings_path = settings.settings_path
+    value = settings.section("engine").get("startup_scene")
     if value is None:
         return ""
     text = str(value)
@@ -815,7 +461,7 @@ def load_startup_scene(project_root: Path) -> str:
     return text
 
 
-def resolve_build_target(project_root: Path, name: str) -> dict:
+def resolve_build_target(project_root: Path, name: str, read_local: bool = False) -> dict:
     """The build a `--build-target` names, as the settings resolver reports it.
 
     The resolver is the one reader of a project's settings, so this generator
@@ -826,7 +472,7 @@ def resolve_build_target(project_root: Path, name: str) -> dict:
     settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
     try:
         report = settings_tool.resolve_build(
-            repository_root(), project_root, name, INCLUDE_LOCAL_SETTINGS
+            REPOSITORY_ROOT, project_root, name, read_local
         )
     except ValueError as error:
         raise ValueError(f"{settings_path}: {error}")
@@ -863,7 +509,7 @@ def renderer_setting(report: dict, key: str):
     return entry.get("value") if isinstance(entry, dict) else None
 
 
-def selected_build_target(project_root: Path, name: str):
+def selected_build_target(project_root: Path, name: str, read_local: bool = False):
     """The target a build selected, or None when the line named none.
 
     A name the project does not declare is refused by the resolver rather than
@@ -871,10 +517,10 @@ def selected_build_target(project_root: Path, name: str):
     """
     if not name:
         return None
-    return resolve_build_target(project_root, name)
+    return resolve_build_target(project_root, name, read_local)
 
 
-def resolved_software_renderer_config(project_root: Path, build_target):
+def resolved_software_renderer_config(project_root: Path, build_target, read_local: bool = False):
     """The profile the bundle carries for the selected target, or None.
 
     The resolver has already applied the embedded device config and the target's own limits, and
@@ -885,7 +531,7 @@ def resolved_software_renderer_config(project_root: Path, build_target):
     if build_target is None or build_target["triple"] is None:
         return None
     text = settings_tool.software_renderer_config(
-        repository_root(), project_root, build_target["name"], INCLUDE_LOCAL_SETTINGS
+        REPOSITORY_ROOT, project_root, build_target["name"], read_local
     )
     try:
         return json.loads(text)
@@ -1332,76 +978,17 @@ def module_asset_roots(root: Path, modules: list) -> list:
     return roots
 
 
-def load_project_name(project_root: Path) -> str:
-    """Loads the required project `name` from the settings file.
-
-    The name drives the artifact filename and the window title, so a settings
-    file without one is an error, not a silent default.
-
-    Raises FileNotFoundError when the settings file is missing, ValueError when
-    it does not declare a `name`.
-    """
-    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    if not settings_path.is_file():
-        raise FileNotFoundError(
-            f"no {PROJECT_SETTINGS_FILE_NAME} in project root {project_root}"
-        )
-    with settings_path.open(encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
-    name = str(data.get("name") or "").strip()
-    if not name:
-        raise ValueError(
-            f"{settings_path} must declare a `name` (used for the window title)"
-        )
-    return name
-
-
-def load_build_binary_name(project_root: Path) -> str:
-    """Loads the required `build_binary_name` from the settings file.
-
-    It is the artifact file base, so it must contain only letters, digits and
-    underscores (no spaces or special characters). Raises FileNotFoundError
-    when the settings file is missing, ValueError when it is missing/invalid.
-    """
-    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    if not settings_path.is_file():
-        raise FileNotFoundError(
-            f"no {PROJECT_SETTINGS_FILE_NAME} in project root {project_root}"
-        )
-    with settings_path.open(encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
-    value = str(data.get("build_binary_name") or "").strip()
-    if not value or not all(
-        c.isascii() and (c.isalnum() or c == "_") for c in value
-    ):
-        raise ValueError(
-            f"{settings_path} must declare a `build_binary_name` with only "
-            "letters, digits and underscores (no spaces or special characters)"
-        )
-    return value
-
-
 def load_project_package_name(project_root: Path) -> str:
-    """Reads the project package name from its Cargo.toml.
-
-    The manifest is scanned line-by-line for the `[package]` table's `name`,
-    which is all the generator needs; no TOML parser is required.
-    """
+    """Reads the project package name from its Cargo.toml."""
     manifest_path = project_root / PROJECT_MANIFEST_FILE_NAME
     if not manifest_path.is_file():
         raise FileNotFoundError(
             f"no {PROJECT_MANIFEST_FILE_NAME} in project root {project_root}"
         )
-    in_package_table = False
-    for line in manifest_path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("["):
-            in_package_table = stripped == "[package]"
-            continue
-        if in_package_table and stripped.startswith("name"):
-            value = stripped.split("=", 1)[1].strip().strip('"').strip("'")
-            return value
-    raise ValueError(f"no package name in {manifest_path}")
+    package_name = declared_package_name(project_root)
+    if package_name is None:
+        raise ValueError(f"no package name in {manifest_path}")
+    return package_name
 
 
 def project_declares_register(project_root: Path) -> bool:
@@ -1439,28 +1026,12 @@ def load_project_features(project_root: Path) -> set:
 
 
 def declared_feature_names(manifest_path: Path) -> set:
-    """Reads the feature names a Cargo manifest declares in its `[features]`.
-
-    Parsed line-by-line like the package name; no TOML parser is required.
-    Only lines that assign a name count, so the entries of a feature whose list
-    spans several lines are not mistaken for features of their own.
-    """
+    """Reads the feature names a Cargo manifest declares in its `[features]`."""
     if not manifest_path.is_file():
         return set()
-    in_features_table = False
-    features = set()
-    for line in manifest_path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("["):
-            in_features_table = stripped == "[features]"
-            continue
-        if in_features_table and stripped and not stripped.startswith("#"):
-            if "=" not in stripped:
-                continue
-            name = stripped.split("=", 1)[0].strip().strip('"').strip("'")
-            if name:
-                features.add(name)
-    return features
+    with manifest_path.open("rb") as handle:
+        manifest = tomllib.load(handle)
+    return set(manifest.get("features") or {})
 
 
 def renderer_features_for_link(root: Path, renderer, requested: list) -> list:
@@ -2354,8 +1925,6 @@ def main() -> int:
         else:
             positional.append(argument)
         index += 1
-    global INCLUDE_LOCAL_SETTINGS
-    INCLUDE_LOCAL_SETTINGS = include_local
     if csharp_configuration not in CSHARP_CONFIGURATIONS:
         print(
             "error: --csharp-configuration must be one of "
@@ -2386,7 +1955,7 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
-        return restore_stub(repository_root() / BUNDLE_DIRECTORY)
+        return restore_stub(REPOSITORY_ROOT / BUNDLE_DIRECTORY)
     project_path = positional[0] if positional else os.environ.get("PROJECT_PATH", "")
     if not project_path:
         print(
@@ -2396,7 +1965,7 @@ def main() -> int:
         )
         return 1
 
-    root = repository_root()
+    root = REPOSITORY_ROOT
     # The host resolves PROJECT_PATH against the working directory, so
     # `../devops/tests/projects/native` works from the workspace dir; the generator
     # historically resolved it against the repository root, so
@@ -2417,7 +1986,7 @@ def main() -> int:
 
     # A build that does not read the local override says so once, when there is
     # one to ignore: silence would look like it had been applied.
-    if not INCLUDE_LOCAL_SETTINGS:
+    if not include_local:
         local_settings = project_root / LOCAL_PROJECT_SETTINGS_FILE_NAME
         if local_settings.is_file():
             print(
@@ -2431,16 +2000,19 @@ def main() -> int:
     # the .csproj file stem. The build the line names is resolved first: it is
     # what says which renderer this bundle links.
     try:
-        selected_target = selected_build_target(project_root, build_target_name)
+        settings = ProjectSettings(project_root, read_local=include_local)
+        selected_target = selected_build_target(
+            project_root, build_target_name, read_local=include_local
+        )
         renderer_name = (
-            selected_target["renderer"] if selected_target else load_renderer(project_root)
+            selected_target["renderer"] if selected_target else settings.renderer()
         )
         kind = project_kind(project_root)
         modules = modules_with_renderer_data(
-            root, renderer_name, load_module_list(project_root)
+            root, renderer_name, settings.module_list()
         )
-        project_name = load_project_name(project_root)
-        build_binary_name = load_build_binary_name(project_root)
+        project_name = settings.project_name()
+        build_binary_name = settings.build_binary_name()
         if kind == "managed":
             package_name = find_csproj_manifest(project_root).stem
         else:
@@ -2546,7 +2118,7 @@ def main() -> int:
     # A shipped build links the renderer with its default features off, so a
     # name the project asks for reaches cargo only through that table. The key
     # needs a renderer to carry it, and the names have to be ones it declares.
-    renderer_features = load_renderer_features(project_root)
+    renderer_features = settings.renderer_features()
     if renderer_features and not linked_renderer:
         print(
             "error: `renderer_features:` names "
@@ -2616,7 +2188,9 @@ def main() -> int:
     )
     # The build the line selected was resolved above; the profile it draws with
     # is the renderer's, with the embedded device config's own numbers already applied.
-    software_renderer_config = resolved_software_renderer_config(project_root, selected_target)
+    software_renderer_config = resolved_software_renderer_config(
+        project_root, selected_target, read_local=include_local
+    )
     cargo_manifest = build_cargo_manifest(
         bundle_directory,
         project_root,
@@ -2644,10 +2218,10 @@ def main() -> int:
         csharp_configuration=csharp_configuration,
         renderer=linked_renderer,
         packs_assets=packs_assets,
-        logging=load_logging(project_root),
-        debug_draw=load_debug_draw(project_root),
-        frame_breakdown=load_frame_breakdown(project_root),
-        startup_scene=load_startup_scene(project_root),
+        logging=load_logging(settings),
+        debug_draw=load_debug_draw(settings),
+        frame_breakdown=load_frame_breakdown(settings),
+        startup_scene=load_startup_scene(settings),
         web=web,
         build_target=selected_target,
         software_renderer_config=software_renderer_config,

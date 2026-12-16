@@ -31,11 +31,11 @@ import sys
 from pathlib import Path
 from typing import List
 
+from . import project_settings
 from .command_steps import CommandStep, print_steps
+from .paths import MODULES_ROOT, REPOSITORY_ROOT
+from .projects import resolve_project_root
 
-# Locations, relative to the repository root.
-WORKSPACE_DIRECTORY = Path("modules")
-GENERATOR_SCRIPT = Path("devops") / "tools" / "generate_shipping_bundle.py"
 # The frontend crates a run starts.
 PROJECT_PACKAGE = "pill_standalone"
 EDITOR_PACKAGE = "pill_editor"
@@ -44,25 +44,6 @@ EDITOR_PACKAGE = "pill_editor"
 RENDERING_FEATURE = "rendering"
 # The variable that overrides the project's `host.csharp_profile` for one run.
 CSHARP_PROFILE_VARIABLE = "PILL__HOST__CSHARP_PROFILE"
-
-
-def repository_root() -> Path:
-    """The repository root, located from this module."""
-    return Path(__file__).resolve().parent.parent.parent
-
-
-def load_generator(root: Path):
-    """Imports the bundle generator, whose settings readers this script shares.
-
-    One reader serves the shipping build and this launcher, so a project that
-    runs under one runs under the other.
-    """
-    sys.path.insert(0, str(root / GENERATOR_SCRIPT.parent))
-    try:
-        import generate_shipping_bundle  # noqa: E402 - the path is set above
-    finally:
-        sys.path.pop(0)
-    return generate_shipping_bundle
 
 
 def parse_arguments(argv):
@@ -111,24 +92,13 @@ def parse_arguments(argv):
     return positional[0], flags
 
 
-def resolve_project(root: Path, project_path: str) -> Path:
-    """The project directory, resolved against the working directory or the root."""
-    candidate = (Path.cwd() / project_path).resolve()
-    if candidate.is_dir():
-        return candidate
-    from_root = (root / project_path).resolve()
-    if from_root.is_dir():
-        return from_root
-    raise ValueError(f"no project directory at {project_path}")
-
-
 def describe_command(command, environment) -> str:
     """One copyable line: the environment it needs, then the command."""
     prefix = " ".join(f"{name}={value}" for name, value in environment.items())
     return f"{prefix} {' '.join(str(part) for part in command)}"
 
 
-def build_host_command(generator, project_root: Path, flags) -> list:
+def build_host_command(project_root: Path, flags) -> list:
     """The `cargo run` the project's settings ask for.
 
     A window needs the `rendering` feature and nothing else decides it: a
@@ -145,7 +115,12 @@ def build_host_command(generator, project_root: Path, flags) -> list:
         return ["cargo", "run", "-p", EDITOR_PACKAGE]
     draws = False
     if not flags["headless"]:
-        draws = generator.load_renderer(project_root) is not None
+        draws = (
+            project_settings.load_renderer(
+                project_root, read_local=flags["local_project_settings"]
+            )
+            is not None
+        )
     command = ["cargo", "run", "-p", PROJECT_PACKAGE]
     if draws:
         command += ["--features", RENDERING_FEATURE]
@@ -155,13 +130,11 @@ def build_host_command(generator, project_root: Path, flags) -> list:
 def main(argv=None) -> int:
     """Runs the project the command line names; returns the process exit code."""
     arguments = list(sys.argv[1:] if argv is None else argv)
-    root = repository_root()
+    root = REPOSITORY_ROOT
     try:
         project_path, flags = parse_arguments(arguments)
-        generator = load_generator(root)
-        project_root = resolve_project(root, project_path)
-        generator.INCLUDE_LOCAL_SETTINGS = flags["local_project_settings"]
-        command = build_host_command(generator, project_root, flags)
+        project_root = resolve_project_root(project_path)
+        command = build_host_command(project_root, flags)
     except (ValueError, FileNotFoundError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -176,7 +149,7 @@ def main(argv=None) -> int:
             [
                 CommandStep(
                     "Start the development host.",
-                    root / WORKSPACE_DIRECTORY,
+                    MODULES_ROOT,
                     command,
                     environment,
                 )
@@ -189,7 +162,7 @@ def main(argv=None) -> int:
     launch_environment.update(environment)
     return subprocess.call(
         [str(part) for part in command],
-        cwd=str(root / WORKSPACE_DIRECTORY),
+        cwd=str(MODULES_ROOT),
         env=launch_environment,
     )
 

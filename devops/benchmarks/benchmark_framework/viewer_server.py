@@ -1,7 +1,7 @@
 """
 The local HTTP server behind the Pill Lab viewer.
 
-REQUIREMENTS: Python 3.8+ (standard library only).
+REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     `pill_lab.py serve` starts this server on 127.0.0.1. It serves the static

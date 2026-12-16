@@ -1,7 +1,7 @@
 """
 The git, machine and toolchain snapshot every measurement carries.
 
-REQUIREMENTS: Python 3.8+ (standard library only); git, rustc and cargo on
+REQUIREMENTS: Python 3.11+ (standard library only); git, rustc and cargo on
 PATH for their fields (a missing tool leaves its field out).
 
 DESCRIPTION

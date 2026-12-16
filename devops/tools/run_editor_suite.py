@@ -39,8 +39,10 @@ import sys
 import time
 from pathlib import Path
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-MODULES_ROOT = REPOSITORY_ROOT / "modules"
+# Standalone-runnable: put `devops/` on `sys.path` before importing `core`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core.paths import MODULES_ROOT, REPOSITORY_ROOT  # noqa: E402
+
 SUITE = REPOSITORY_ROOT / "devops" / "tests" / "test_editor_egui.py"
 
 

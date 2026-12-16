@@ -19,7 +19,8 @@ devops/benchmarks/
 └── measurements/             the stored runs (gitignored, machine-specific; --measurements-dir moves it)
 ```
 
-Everything is standard-library Python 3.8+, and the viewer has no build step
+Everything is standard-library Python 3.11+ (the framework reads Cargo manifests
+through `core.workspace_graph`), and the viewer has no build step
 and loads no external assets: it uses the local `pill_mark.svg` icon and the
 system sans-serif stack. The benchmarks that build the engine need the Rust
 toolchain.

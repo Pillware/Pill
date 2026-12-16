@@ -58,7 +58,6 @@ EXAMPLE USAGE
 --- SCRIPT ---
 """
 
-import importlib.util
 import sys
 import tempfile
 from pathlib import Path
@@ -67,6 +66,7 @@ DEVOPS_ROOT = Path(__file__).resolve().parent.parent
 REPOSITORY_ROOT = DEVOPS_ROOT.parent
 sys.path.insert(0, str(DEVOPS_ROOT))
 
+from core.paths import load_script  # noqa: E402
 from core.projects import NATIVE_PROJECT_ROOT  # noqa: E402
 
 GENERATOR_PATH = DEVOPS_ROOT / "tools" / "generate_shipping_bundle.py"
@@ -77,18 +77,8 @@ DATA_CRATE = REPOSITORY_ROOT / "modules" / "extensions" / "rendering" / "pill_re
 BUNDLE_DIRECTORY = REPOSITORY_ROOT / "build" / "pill_shipping_bundle"
 
 
-def load_generator():
-    """Imports the generator by path: it lives in `devops/tools`, not `core`."""
-    spec = importlib.util.spec_from_file_location(
-        "generate_shipping_bundle", GENERATOR_PATH
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def main() -> int:
-    generator = load_generator()
+    generator = load_script(GENERATOR_PATH, "generate_shipping_bundle")
     failures = []
 
     def expect(description: str, ok: bool) -> None:

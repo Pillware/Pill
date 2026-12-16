@@ -3,7 +3,7 @@
 Pill Lab benchmark: how long the editor takes to open a project, and to quit.
 
 REQUIREMENTS
-  - Python 3.8+
+  - Python 3.11+
   - Windows (the native editor suites' platform), the Rust toolchain on PATH
 
 DESCRIPTION

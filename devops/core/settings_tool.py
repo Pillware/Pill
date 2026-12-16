@@ -6,9 +6,13 @@ REQUIREMENTS: Python 3.8+ (standard library only), and the Rust toolchain on
 
 DESCRIPTION
     `pill_settings`, the tool in `modules/hosting/pill_settings`, is the one
-    reader of a project's settings: the model, the layers and the refusals live
-    in `pill_engine`'s settings crate, so no Python script keeps a reader of its
-    own. This module is how a script reaches that tool.
+    resolver of a project's settings: the model, the layers and the refusals
+    live in `pill_engine`'s settings crate, so no Python script resolves a
+    setting value itself. This module is how a script reaches that tool.
+
+    Reading the raw `project_settings.yaml` document - the keys the resolver
+    does not report, such as a renderer's build options - belongs to
+    `core.project_settings`, the one reader of the file.
 
     Two commands answer what a build needs:
 
