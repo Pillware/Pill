@@ -20,7 +20,7 @@ DESCRIPTION
         `examples/<group>/<project>` pairs, a group a developer keeps beside
         them, and the gitignored `examples/local/` checkout;
       * `modules/extensions/**/examples/` - the examples an extension ships;
-      * `devops/benchmarks/projects/` - the projects the Pill Lab benchmarks
+      * `devops/benchmarks/projects/` - the projects the PillMark benchmarks
         drive, which nothing else builds until a benchmark runs.
 
     A project directory is one holding a `project_settings.yaml`, and its

@@ -1,26 +1,20 @@
-# Pill Lab: benchmarks
+# PillMark: benchmarks
 
 Python scripts that measure Pill's development loop. Each run is stored as one
 JSON file, and a zero-build web viewer browses and compares the stored runs.
 
 ```
 devops/benchmarks/
-├── pill_lab.py               the CLI: run, list, show, compare, serve, self-test
-├── bench_host_startup.py     one file per benchmark, found by its name
-├── bench_editor_startup.py
-├── bench_editor_scene_startup.py
-├── bench_hot_reload.py
-├── bench_development_incremental_build.py
-├── bench_development_clean_build_and_launch.py
-├── bench_shipping_release_build.py
-├── bench_pills_iteration.py
-├── benchmark_framework/      what every benchmark shares
-├── viewer/                   the web viewer: HTML, CSS, native ES modules, no build
+├── pill-mark.py              the CLI: run, list, show, compare, serve, self-test
+├── scenarios/                one `<name>.py` per benchmark, found by its name
+├── pill-mark/
+│   ├── core/                 what every benchmark shares (PillMark's own `core`)
+│   └── viewer/               the web viewer: HTML, CSS, native ES modules, no build
 └── measurements/             the stored runs (gitignored, machine-specific; --measurements-dir moves it)
 ```
 
 Everything is standard-library Python 3.11+ (the framework reads Cargo manifests
-through `core.workspace_graph`), and the viewer has no build step
+through `devops.core.workspace_graph`), and the viewer has no build step
 and loads no external assets: it uses the local `pill_mark.svg` icon and the
 system sans-serif stack. The benchmarks that build the engine need the Rust
 toolchain.
@@ -28,24 +22,24 @@ toolchain.
 ## Quick start
 
 ```powershell
-python devops/benchmarks/pill_lab.py benchmarks                 # what can be measured
-python devops/benchmarks/pill_lab.py run host_startup           # measure and store
-python devops/benchmarks/pill_lab.py serve --open               # browse: http://127.0.0.1:5180/
+python devops/benchmarks/pill-mark.py benchmarks                 # what can be measured
+python devops/benchmarks/pill-mark.py run host_startup           # measure and store
+python devops/benchmarks/pill-mark.py serve --open               # browse: http://127.0.0.1:5180/
 ```
 
 Each benchmark also runs on its own, with the same flags:
 
 ```powershell
-python devops/benchmarks/bench_host_startup.py --repetitions 10
+python devops/benchmarks/scenarios/host_startup.py --repetitions 10
 ```
 
 ## Before and after a change
 
 ```powershell
-python devops/benchmarks/pill_lab.py run editor_startup --label before
+python devops/benchmarks/pill-mark.py run editor_startup --label before
 # ... change the code ...
-python devops/benchmarks/pill_lab.py run editor_startup --label after --compare-to previous
-python devops/benchmarks/pill_lab.py compare editor_startup --format markdown   # for a PR
+python devops/benchmarks/pill-mark.py run editor_startup --label after --compare-to previous
+python devops/benchmarks/pill-mark.py compare editor_startup --format markdown   # for a PR
 ```
 
 `compare` picks runs with `--current` and `--baseline`. Both default to the
@@ -55,7 +49,7 @@ index (0 is the newest), or any unique part of a run id or label. With
 significantly (1 means the command itself failed), so a script can gate on it.
 Every data command takes `--json`.
 
-The viewer does the same from the page, in the layout of the earlier Pill Lab
+The viewer does the same from the page, in the layout of the earlier PillMark
 dashboard:
 
 - The sidebar holds the benchmarks with their run counts (benchmarks with
@@ -106,8 +100,8 @@ at.
 The viewer reloads itself while you work on it. The page polls
 `/api/viewer-version` once a second. A saved `styles.css` is swapped in
 place, keeping expanded rows and the scroll position, and any other file
-under `viewer/` reloads the page, keeping the selection and the scroll
-position. Python changes under `benchmark_framework/` still need a server
+under `pill-mark/viewer/` reloads the page, keeping the selection and the scroll
+position. Python changes under `pill-mark/core/` still need a server
 restart. New measurement files appear on the next refresh, because every
 listing reads the store from disk.
 
@@ -116,15 +110,15 @@ listing reads the store from disk.
 | Name | What it measures | Default |
 | --- | --- | --- |
 | `host_startup` | `pill_standalone` from spawn to `Entering project loop`, phase by phase: first output, engine start, the startup cargo batch, module loads. Each module's span splits into build step + staging + DLL load, registration, and watchers + patch arming. The host's own analytics table is recorded beside it. `--windowed` times the first frame too. | 5 launches + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
-| `editor_startup` | `pill_editor` from spawn to its first presented frame: the same phases plus splash, renderer module, GPU and surface, splash hidden, and window created. It then quits through the scripted channel and times quit to exit. Runs in a sandboxed `LOCALAPPDATA` under `local/pill_lab/`. | 5 launches + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
-| `editor_scene_startup` | The cached counterpart of `editor_startup`, aimed at one surface: it launches the existing `pill_editor` (nothing is built; `--build` rebuilds first) and records `spawn to scene viewport first frame`, from the spawn to the frame the renderer presents on the first scene view's surface (found through `[editor] scene surface attached surface=<id>` and that surface's `first frame presented` line). The startup is 15 consecutive phases: the executable's start, the editor's window and posture, the engine's start, the splash appearing, the one cargo batch, the modules, the renderer module, the GPU adapter, the surface, the splash hiding, the game surface, the scene surface, the window, the shell's first UI session, and the scene's first frame. Beside them it records the per-module spans, those spans summed by phase (build/stage/load, registration, watchers), the host's analytics, and the shutdown split into the quit being noticed, the modules unloading and the exit. A warm-up launch makes the host's startup cargo batch a no-op, so the measured launches are a returning user's start. Runs in a sandboxed `LOCALAPPDATA` under `local/pill_lab/`. | 5 launches + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
+| `editor_startup` | `pill_editor` from spawn to its first presented frame: the same phases plus splash, renderer module, GPU and surface, splash hidden, and window created. It then quits through the scripted channel and times quit to exit. Runs in a sandboxed `LOCALAPPDATA` under `local/pill-mark/`. | 5 launches + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
+| `editor_scene_startup` | The cached counterpart of `editor_startup`, aimed at one surface: it launches the existing `pill_editor` (nothing is built; `--build` rebuilds first) and records `spawn to scene viewport first frame`, from the spawn to the frame the renderer presents on the first scene view's surface (found through `[editor] scene surface attached surface=<id>` and that surface's `first frame presented` line). The startup is 15 consecutive phases: the executable's start, the editor's window and posture, the engine's start, the splash appearing, the one cargo batch, the modules, the renderer module, the GPU adapter, the surface, the splash hiding, the game surface, the scene surface, the window, the shell's first UI session, and the scene's first frame. Beside them it records the per-module spans, those spans summed by phase (build/stage/load, registration, watchers), the host's analytics, and the shutdown split into the quit being noticed, the modules unloading and the exit. A warm-up launch makes the host's startup cargo batch a no-op, so the measured launches are a returning user's start. Runs in a sandboxed `LOCALAPPDATA` under `local/pill-mark/`. | 5 launches + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
 | `hot_reload` | Real reversible edits on the minimal scene project, timed from the file write: a project reload (the cube's spin rate), a module reload (`pill_spline`, which the project loads and depends on), and the module's cascade into the project. Each records the watcher's latency, the host's build/stage/load/init/migrate, what is left over (`rest`), and the crates cargo rebuilt. Every edited file is restored. | 5 edits per case + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
 | `development_incremental_build` | A no-op `cargo build`, then the same build after touching `pill_engine_core/src/lib.rs` (`--touch name=path` for others, `--check` for `cargo check`). Every rebuilt unit's compile time comes from cargo's `--timings` report. | 3 rounds |
 | `development_clean_build_and_launch` | From no build at all to a running editor: `pill_editor` built cold, then its first launch on a cold module build tree, to the first frame. Records the whole wait, the editor's build and every build the host starts during the launch (the startup batch compiling every module and the project, then the renderer module), each with its wall time, its summed unit time split into modules, engine crates and external crates, one metric per module and engine unit, the slowest external crates and the critical path (attached). Also the launch's phases, each module's span, the shader cook and the host's analytics. `--frontend standalone` (`--windowed`) measures the development host instead. | 3 repetitions, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
 | `shipping_release_build` | `pill.py build` for a project, `cold` (empty shipping cache) and `warm` (again, nothing changed): bundle generation, the `dotnet` build of a C# project, the cargo release build, copying the artifacts, the license notices and the report, from the script's own lines. The cargo build is broken down like `development_clean_build_and_launch`'s (the asset pack is `pill_shipping_bundle (build script run)`, the fat-LTO link `pill_standalone (bin)`), and the shipped executable's size is recorded. `--state`, `--windowed`, `--profile`, `--csharp-aot`. | 3 repetitions of cold + warm, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
 | `pills_iteration` | `devops/benchmarks/projects/ecs_performance/ecs_performance_rust`, 100,000 entities, in the **shipping** posture: the project is linked into `pill_standalone` by `pill.py build` and built in a release profile, so no development host and no reload machinery is in the run. Every frame's time comes from the engine's metrics export (see below), and each `--window-seconds` window records the loop's period (start to start, draw and present included - the rate the demo runs at), the engine frame up to the end of the systems, the engine pass inside it, and the percentiles and worst of both, plus the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced, so the period and the engine frame are the same number. `--windowed` adds the renderer, uncapped, and the draw and present the frame ends before. With `metrics` it also records the frame's scope tree (see "The scope tree" above); `--no-scopes` turns it off for an overhead A/B. `--no-metrics` falls back to the Heartbeat line's window averages, with no `metrics` build. | 10 windows of 3 s after 2 warm-up windows |
 | `pills_windowed` | The same pills demo in its window and the same shipping posture, built `rendering,metrics` with the project's renderer linked in, present mode uncapped. It records the same per-frame metrics - the loop's period is the rate the window shows, and the draw and present is the rest of it the engine frame leaves out - plus each GPU pass's time from the renderer's profiler (`engine.gpu_profiling`, baked in by the build, one report every 120 frames) as a "GPU passes" breakdown, and the surface size. Its history is kept apart from the headless runs, so a comparison never sets a drawn frame against an undrawn one. It opens a window on the desktop while it runs. | 10 windows of 3 s after 2 warm-up windows |
-| `traced_lighting` | `examples/rendering/traced_lighting_rust` in its window and the `pills_windowed` shipping posture, built `rendering,metrics` with present mode uncapped and GPU profiling baked in: the same frame-period and engine-frame metrics per `--window-seconds` window. Per repetition it then reads the window back with `PrintWindow` (`benchmark_framework/window_capture.py`, Windows-only, no third-party imaging) for `--captures` frames and records, per named region of the fixed shot - penumbra, crease, open floor, metal row, static floor - the noise (standard deviation of `luma - 5x5 box mean`, in percent of full luma scale), the flicker (per-pixel standard deviation across the burst) and the mean luma, plus one PNG of the first capture beside the run's JSON. A blank or unchanging capture is refused. `--capture-only` skips the build and the timing windows and captures the development host (`pill.py run`), which is the inner loop of a renderer change. | 5 windows of 3 s after 2 warm-up windows, 8 captures per window |
+| `traced_lighting` | `examples/rendering/traced_lighting_rust` in its window and the `pills_windowed` shipping posture, built `rendering,metrics` with present mode uncapped and GPU profiling baked in: the same frame-period and engine-frame metrics per `--window-seconds` window. Per repetition it then reads the window back with `PrintWindow` (`pill-mark/core/window_capture.py`, Windows-only, no third-party imaging) for `--captures` frames and records, per named region of the fixed shot - penumbra, crease, open floor, metal row, static floor - the noise (standard deviation of `luma - 5x5 box mean`, in percent of full luma scale), the flicker (per-pixel standard deviation across the burst) and the mean luma, plus one PNG of the first capture beside the run's JSON. A blank or unchanging capture is refused. `--capture-only` skips the build and the timing windows and captures the development host (`pill.py run`), which is the inner loop of a renderer change. | 5 windows of 3 s after 2 warm-up windows, 8 captures per window |
 | `flythrough` | The `open_world` project, whose camera rides a spline across the world at a fixed rate, recorded as a **capture**. The capture is the engine's metrics export - the frame time and the project's `open_world.rail.progress`, one sample per frame, so a reader pairs "this frame" with "this piece of world" - and, with `--spans`, the span stream of every zone beside it (`attachments.capture` names the files). Each launch is one ride, recorded after a warm-up ride. The ride's frames give the mean, p50, p95, p99 and worst frame, the frame count, the ride time, the frame rate and the frames at least twice the median. Uncapped present mode, hot reload watchers off; `--ride-seconds` sets the pass length, `--headless` drops the renderer, `--isolated-host` builds and launches a private copy of the engine workspace and host (first run cold) without taking the host lock. | 5 rides + 1 warm-up, 30 s each, `devops/benchmarks/projects/open_world/open_world_rust` |
 
 ### The benchmark projects
@@ -158,7 +152,7 @@ lines the export files hold:
 ```powershell
 $env:PILL_STREAM_PORT = "9090"                       # off when unset or 0
 $env:PILL__ENGINE__SCOPE_PROFILING__LEVEL = "standard"  # zones, for spans
-python devops/benchmarks/pill_lab.py serve           # prints the live URL
+python devops/benchmarks/pill-mark.py serve           # prints the live URL
 ```
 
 The page is `http://127.0.0.1:<port>/live` (also linked from the sidebar). It
@@ -220,7 +214,7 @@ Shared flags on every benchmark: `--repetitions N`, `--label TEXT`,
 `--measurements-dir DIR` (the store, see [The measurement file](#the-measurement-file)).
 The host-driving benchmarks also take `--project DIR` and `--skip-build`; the
 pills benchmarks take `--profile release|release-fast`, the startup ones
-`--profile dev|development-optimized`. `pill_lab.py run <name> --help` lists
+`--profile dev|development-optimized`. `pill-mark.py run <name> --help` lists
 everything.
 
 The pills benchmarks measure the **shipping** build on purpose: iteration is
@@ -254,10 +248,10 @@ the editor, which are development tools.
 - **Cold runs keep your build.** `development_clean_build_and_launch` and a
   cold `shipping_release_build` need the build directories gone, so they
   rename them to
-  `<name>.pill_lab_set_aside` (`modules/target/debug` and `modules/target/hot`;
+  `<name>.pill-mark_set_aside` (`modules/target/debug` and `modules/target/hot`;
   the project's `build/build_meta/pill_build_data`), build from nothing,
   delete what they built and rename the originals back. A run that was killed
-  leaves the `.pill_lab_set_aside` folders behind, and the next run puts them
+  leaves the `.pill-mark_set_aside` folders behind, and the next run puts them
   back before it starts. Both need the disk space of one more build.
 - **Shipping leaves the tree as it was.** Generating the shipping bundle
   rewrites `build/pill_shipping_bundle/` and `modules/Cargo.lock`;
@@ -266,7 +260,7 @@ the editor, which are development tools.
   them). It takes the host lock, but leaves running editors alone.
 - **Build reports.** Both build benchmarks copy every cargo timings report
   they read beside the run's measurement, to
-  `<store>/<benchmark>/<run id>/repetition_<n>/` (under `local/pill_lab/`
+  `<store>/<benchmark>/<run id>/repetition_<n>/` (under `local/pill-mark/`
   with `--no-save`). The run's `attachments` name each copy, with every unit
   and the critical path of each build.
 
@@ -296,7 +290,7 @@ was recorded since its last write to that file as JSON lines:
 {"t":1.25,"metric":"ecs.entities","kind":"gauge","value":200001}
 ```
 
-`benchmark_framework/metrics_export.py` reads the file incrementally. Each
+`pill-mark/core/metrics_export.py` reads the file incrementally. Each
 `read_new()` returns exactly what was recorded since the previous call: call
 it once to discard a warm-up, then once per window. A `metrics::histogram!`,
 `gauge!` or `counter!` added anywhere in the engine shows up in the export with
@@ -359,16 +353,16 @@ that read the runs back, and to `serve`, whose page then starts its runs into
 that store too:
 
 ```powershell
-python devops/benchmarks/pill_lab.py run development_clean_build_and_launch --label before --measurements-dir D:/bench_results
-python devops/benchmarks/pill_lab.py compare development_clean_build_and_launch --measurements-dir D:/bench_results
-python devops/benchmarks/pill_lab.py serve --open --measurements-dir D:/bench_results
+python devops/benchmarks/pill-mark.py run development_clean_build_and_launch --label before --measurements-dir D:/bench_results
+python devops/benchmarks/pill-mark.py compare development_clean_build_and_launch --measurements-dir D:/bench_results
+python devops/benchmarks/pill-mark.py serve --open --measurements-dir D:/bench_results
 ```
 
 Every benchmark writes the same shape:
 
 ```jsonc
 {
-  "format": "pill-lab-measurement", "schema_version": 1,
+  "format": "pill-mark-measurement", "schema_version": 1,
   "benchmark": "host_startup", "title": "Host startup", "description": "...",
   "run_id": "host_startup_2026-11-29_00-22-07",
   "timestamp": "2026-11-29T00:22:07+01:00", "label": "after",
@@ -420,7 +414,7 @@ it, and the metric keeps its name with a different meaning. A measurement that
 hides this reads as an improvement.
 
 A benchmark therefore declares the lines it reads as **log tokens**
-(`benchmark_framework/log_tokens.py`) and hands each finished launch's output to
+(`pill-mark/core/log_tokens.py`) and hands each finished launch's output to
 `context.check_log_tokens(lines, tokens)`. The runner writes the verdict into
 the measurement whatever the benchmark did:
 
@@ -467,7 +461,7 @@ string is a substring, so regex syntax in it is literal.
 
 ## How runs are compared
 
-A comparison is computed in one place, `benchmark_framework/comparison.py`.
+A comparison is computed in one place, `pill-mark/core/comparison.py`.
 The CLI prints it and the viewer asks the server for it, so the two never
 disagree. For each metric:
 
@@ -490,22 +484,23 @@ regression. The comparison also lists the parameters and environment fields
 that differ between the two runs (another profile, power plan or toolchain),
 because those explain more regressions than code does.
 
-`pill_lab.py self-test` checks the statistics, the verdicts and the log parsers
+`pill-mark.py self-test` checks the statistics, the verdicts and the log parsers
 against known answers in about a second. Run it after changing
-`benchmark_framework/`.
+`pill-mark/core/`.
 
 ## Adding a benchmark
 
-Create `devops/benchmarks/bench_<name>.py`. The CLI and the viewer find it by
+Create `devops/benchmarks/scenarios/<name>.py`. The CLI and the viewer find it by
 its file name:
 
 ```python
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# The framework is PillMark's own `core` package under `devops/benchmarks/pill-mark/`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pill-mark"))
 
-from benchmark_framework import runner
+from core import runner
 
 
 def add_arguments(parser):

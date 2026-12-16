@@ -50,7 +50,7 @@ jobs:
       - name: Hot-reload benchmark
         shell: pwsh
         continue-on-error: true
-        run: python devops/benchmarks/bench_hot_reload.py --repetitions 3 *> hot-reload-benchmark.log
+        run: python devops/benchmarks/scenarios/hot_reload.py --repetitions 3 *> hot-reload-benchmark.log
       - name: Upload run logs
         if: always()
         uses: actions/upload-artifact@v4

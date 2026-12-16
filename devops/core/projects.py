@@ -63,7 +63,7 @@ TEST_PROJECT_NAMES = (
     "editor_api",
 )
 
-# The projects the Pill Lab benchmarks drive. They are benchmark-owned for the
+# The projects the PillMark benchmarks drive. They are benchmark-owned for the
 # same reason the test projects are test-owned: a benchmark edits their sources,
 # and a change made to an example or a test project never moves a stored
 # measurement. A group holds a Rust project and, where a scene has a managed

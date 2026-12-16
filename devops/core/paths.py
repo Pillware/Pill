@@ -15,7 +15,7 @@ DESCRIPTION
       core/        this package: shared code every script imports
       ci_cd/       the CI gate and the shipping builds
       tools/       builders, probes and one-off repository tools
-      benchmarks/  Pill Lab: the measurement tree and its framework
+      benchmarks/  PillMark: the measurement tree and its framework
       hooks/       the local git hooks
       setup/       environment setup scripts
 

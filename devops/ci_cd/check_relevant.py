@@ -427,8 +427,8 @@ def area_checks(paths: Sequence[str]) -> List[Check]:
     # them in a second without building anything.
     if has("devops/benchmarks/**"):
         selected.append(Check(
-            label="pill-lab self-test",
-            command=("python", "devops/benchmarks/pill_lab.py", "self-test"),
+            label="pill-mark self-test",
+            command=("python", "devops/benchmarks/pill-mark.py", "self-test"),
             reasons=["benchmarks changed"],
         ))
 

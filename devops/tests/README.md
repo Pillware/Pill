@@ -511,5 +511,5 @@ the regenerated file.
 
 Hot-reload timing lives in the untracked `local/devops/` tree
 (`benchmarks/hot_reload.py`, `benchmarks/hot_reload_harness.py`), driven by the
-Pill Lab CLI there. It uses the same `suite_common.py` plumbing, so a reworded
+PillMark CLI there. It uses the same `suite_common.py` plumbing, so a reworded
 log token must keep both working.

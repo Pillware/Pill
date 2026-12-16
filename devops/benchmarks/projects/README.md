@@ -1,6 +1,6 @@
 # Benchmark projects
 
-A **benchmark project** is a Pill project that exists only so the Pill Lab
+A **benchmark project** is a Pill project that exists only so the PillMark
 benchmarks in `devops/benchmarks` have something to measure: a benchmark starts
 a host or the editor with `PROJECT_PATH` pointing at one, sometimes edits its
 files, and reads the timings from the log and the metrics export.

@@ -5,7 +5,7 @@ All development tooling for Pill.
 ```
 devops/
 ├── tests/        things that assert    - each runs standalone
-├── benchmarks/   things that measure   - Pill Lab: benchmarks, stored runs, the viewer
+├── benchmarks/   things that measure   - PillMark: benchmarks, stored runs, the viewer
 ├── core/         shared code every script imports
 ├── ci_cd/        the CI gate (verify.py) and its shell entry points
 ├── tools/        builders, probes and one-off repository tools
@@ -25,16 +25,17 @@ the build target names, and `settings` lists the settings a project resolves.
 It only decides which `core/` module runs (`core/cli.py`), so every suite and
 benchmark drives a project through it rather than through a builder directly.
 
-Performance measurement lives in `benchmarks/` (Pill Lab). One Python script
-per benchmark measures host and editor startup, hot reload latency, incremental
-build times and the pills demo's frame time. Every run is stored as one JSON
-file in the gitignored `benchmarks/measurements/`. `benchmarks/pill_lab.py`
-runs, lists and compares those runs, and serves the zero-build viewer:
+Performance measurement lives in `benchmarks/` (PillMark). One Python script
+per benchmark under `benchmarks/scenarios/` measures host and editor startup,
+hot reload latency, incremental build times and the pills demo's frame time.
+Every run is stored as one JSON file in the gitignored `benchmarks/measurements/`.
+`benchmarks/pill-mark.py` runs, lists and compares those runs, and serves the
+zero-build viewer:
 
 ```powershell
-python devops/benchmarks/pill_lab.py run host_startup --label before
-python devops/benchmarks/pill_lab.py run host_startup --label after --compare-to previous
-python devops/benchmarks/pill_lab.py serve --open
+python devops/benchmarks/pill-mark.py run host_startup --label before
+python devops/benchmarks/pill-mark.py run host_startup --label after --compare-to previous
+python devops/benchmarks/pill-mark.py serve --open
 ```
 
 No suite asserts on a measurement: timings are machine-specific, so a
