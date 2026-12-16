@@ -272,7 +272,7 @@ fn the_json_summary_carries_the_per_surface_fields() {
         .expect("graph resolves");
     let json = resolution.to_json(3);
     assert!(json.starts_with(
-        "{\"schema_version\":2,\"timings\":{\"frame_sequence\":null},\"surfaces\":[{"
+        "{\"schema_version\":1,\"timings\":{\"frame_sequence\":null},\"surfaces\":[{"
     ));
     assert!(json.contains("\"surface_id\":3"));
     assert!(json.contains("\"captured\":false"));
@@ -296,13 +296,16 @@ fn the_json_summary_carries_the_per_surface_fields() {
     assert!(json.contains("\"to\":\"overlay\""));
     assert!(json.contains("\"resource\":\"depth\""));
     assert!(json.contains("\"kind\":\"read\""));
+    assert!(json.contains("\"allocation\":null"));
+    assert!(json.contains("\"this_frame\":null"));
+    assert!(json.contains("\"history\":null"));
 
     let mut report = RenderGraphReport::new();
     report.insert_surface(3, resolution.clone());
     report.insert_surface(1, resolution);
     assert_eq!(report.surface_ids(), vec![1, 3]);
     let report_json = report.to_json();
-    assert!(report_json.starts_with("{\"schema_version\":2,\"timings\":{\"frame_sequence\":null},\"surfaces\":[{\"surface_id\":1,"));
+    assert!(report_json.starts_with("{\"schema_version\":1,\"timings\":{\"frame_sequence\":null},\"surfaces\":[{\"surface_id\":1,"));
     assert!(report_json.contains("{\"surface_id\":3,"));
 }
 
@@ -445,7 +448,7 @@ fn a_capture_serializes_context_passes_resources_and_drops() {
     report.insert_capture(0, capture);
     report.set_timings_frame_sequence(Some(42));
     let json = report.to_json();
-    assert!(json.starts_with("{\"schema_version\":2,\"timings\":{\"frame_sequence\":42}"));
+    assert!(json.starts_with("{\"schema_version\":1,\"timings\":{\"frame_sequence\":42}"));
     assert!(json.contains("\"captured\":true"));
     assert!(json.contains("\"frame_sequence\":42"));
     assert!(json.contains("\"surface_kind\":\"editor\""));
@@ -465,6 +468,10 @@ fn a_capture_serializes_context_passes_resources_and_drops() {
     assert!(json.contains("\"allocation\":{\"label\":\"gbuffer.normals\""));
     assert!(json.contains("\"this_frame\":\"created\""));
     assert!(json.contains("\"last_reset_reason\":\"start\""));
+    assert!(
+        json.contains("\"allocation\":null"),
+        "an uncaptured resource keeps the key"
+    );
     let pass_section = &json[json.find("\"passes\":[").expect("pass list")..];
     assert!(!pass_section.contains("appended.unread"));
     let resources_section = &json[json.find("\"resources\":[").expect("resource list")

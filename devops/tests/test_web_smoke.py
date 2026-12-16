@@ -532,7 +532,7 @@ def run_smoke_test(
             failures.append("Play never switched the run mode")
         if PLAY_RESTORED_TOKEN not in console:
             failures.append("Stop never restored the world (no restore_epoch=1)")
-        if console.count(EDITOR_GRAPH_TOKEN) < 1 or '"schema_version":2' not in console:
+        if console.count(EDITOR_GRAPH_TOKEN) < 1 or '"schema_version":1' not in console:
             failures.append("the editor never logged the web render graph JSON")
     pack_path = web_build_directory / ASSET_PACK_FILE_NAME
     if not pack_path.is_file():

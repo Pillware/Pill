@@ -10,34 +10,38 @@
 //!   drop unread nodes with a reason, order the kept nodes while preserving
 //!   the declared order between writers of the same resource, and refuse a
 //!   cycle instead of producing an ambiguous order.
-//! - Produce the JSON capture the scripted `dump render_graph` command reports
-//!   (`schema_version: 2`), following the per-surface fields of the rendering
-//!   design decisions. Every version-1 field stays in place; version 2 adds
-//!   `frame_context`, execution-ordered `passes` and enriched `resources` when
-//!   a capture was requested, and leaves those fields empty on an ordinary
-//!   frame.
+//! - Produce the JSON report (`schema_version: 1`) the scripted
+//!   `dump render_graph` command and `PillRenderer::render_graph_json` return.
 //!
-//! # Capture schema (version 2)
+//! # JSON schema
 //!
 //! The top-level object has `schema_version`, `surfaces` and `timings` (the
 //! frame sequence the asynchronous GPU timings in the document belong to, or
-//! `null`). Each surface keeps `surface_id`, budget fields, `nodes`,
-//! `resources`, `edges` and `once_per_frame`, plus:
+//! `null`). Each surface has `surface_id`, budget fields, `captured`,
+//! `frame_context`, `nodes`, `resources`, `edges`, `once_per_frame` and
+//! `passes`. Every key is always present; when a frame was not captured the
+//! capture fields hold `null` or `[]`:
 //!
 //! - `captured` - whether a capture was requested for this frame;
 //! - `frame_context` - frame sequence, editor/game kind, size, camera
 //!   position/near/far/projection, role toggles, provider-gate and ray-tracing
 //!   answers with reasons, G-buffer debug view, and resolution cache/rebuild
-//!   state with the changed `SurfaceGraphInputKey` fields;
+//!   state with the changed `SurfaceGraphInputKey` fields, or `null`;
+//! - `nodes` - every declared node with its reads, writes, declared order and
+//!   state: `ran` with its execution order, or `dropped` with a reason;
+//! - `resources` - every graph resource (name, kind, format, size and bytes,
+//!   previous-frame flag, producer, writers, readers and first/last use), plus
+//!   its `allocation`, `this_frame` lifetime and optional `history` - `null`
+//!   when the frame was not captured;
+//! - `edges` - the dependency edges between kept nodes, by resource;
+//! - `once_per_frame` - the nodes that ran once for the frame;
 //! - `passes` - one object per executed node, in execution order, carrying
 //!   `node`, `kind`, optional chain-pass identity, `shader` stages, `pipeline`
-//!   state, `attachments`, `bindings`, `work` and `cost`. Dropped nodes stay in
-//!   `nodes` only and never appear here;
-//! - `resources` - each resource object keeps its version-1 fields and adds
-//!   `allocation`, `this_frame` and optional `history`.
+//!   state, `attachments`, `bindings`, `work` and `cost`, or `[]`. Dropped
+//!   nodes stay in `nodes` only and never appear here.
 //!
 //! Resources are serialized by name and passes by execution order so two
-//! captures diff cleanly. All fields are owned values.
+//! reports diff cleanly. All fields are owned values.
 //!
 //! # Design
 //!
@@ -543,10 +547,11 @@ impl RenderGraphResolution {
     }
 }
 
-/// Builds the JSON summary for one or more surfaces in a frame.
+/// Builds the JSON report for one or more surfaces in a frame.
 ///
 /// When a capture was requested for the frame, the matching [`SurfaceCapture`]
-/// entries enrich the document and the schema stays version 2 either way.
+/// entries fill the document's capture fields; otherwise those fields are
+/// `null` or `[]`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RenderGraphReport {
     surfaces: Vec<(u32, RenderGraphResolution)>,
@@ -614,12 +619,12 @@ impl RenderGraphReport {
         self.surfaces.len()
     }
 
-    /// Serializes the whole report as one JSON document (`schema_version: 2`).
+    /// Serializes the whole report as one JSON document (`schema_version: 1`).
     pub fn to_json(&self) -> String {
         let mut surfaces: Vec<&(u32, RenderGraphResolution)> = self.surfaces.iter().collect();
         surfaces.sort_by_key(|(id, _)| *id);
         let mut out = String::new();
-        out.push_str("{\"schema_version\":2,\"timings\":{\"frame_sequence\":");
+        out.push_str("{\"schema_version\":1,\"timings\":{\"frame_sequence\":");
         match self.timings_frame_sequence {
             Some(sequence) => {
                 let _ = write!(out, "{sequence}");
@@ -641,7 +646,7 @@ impl RenderGraphReport {
 }
 
 // =============================================================================
-// Capture model (schema version 2)
+// Capture model
 // =============================================================================
 
 /// One surface's complete capture for a requested frame.
@@ -1301,8 +1306,9 @@ fn write_resource_json(
         Some(alias) => push_json_string(out, alias),
         None => out.push_str("null"),
     }
-    if let Some(capture) = capture {
-        capture.write_json_fields(out);
+    match capture {
+        Some(capture) => capture.write_json_fields(out),
+        None => out.push_str(",\"allocation\":null,\"this_frame\":null,\"history\":null"),
     }
     out.push('}');
 }

@@ -90,7 +90,7 @@ def run_startup_and_hover_steps(state: StepState) -> None:
     report_path = state.session.editor_state_directory / "render_graph.json"
     assert report_path.exists(), f"the render graph file was not written: {report_path}"
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report.get("schema_version") == 2, report
+    assert report.get("schema_version") == 1, report
     assert isinstance(report.get("timings"), dict), report
     surfaces = report.get("surfaces") or []
     assert surfaces, f"the render graph report has no surfaces: {report}"

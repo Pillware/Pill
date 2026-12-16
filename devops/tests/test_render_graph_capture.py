@@ -2,10 +2,10 @@
 """
 The per-surface render graph capture describes every pass, binding and edge.
 
-PROTECTS: With `PILL_RENDER_GRAPH_CAPTURE` set, a game run writes a schema-2
-capture whose executed passes carry shaders, attachments and bindings, whose
-graph-resource bindings match the node reads/writes, and whose edges match the
-declarations, with ray tracing on and off.
+PROTECTS: With `PILL_RENDER_GRAPH_CAPTURE` set, a game run writes a render
+graph capture whose executed passes carry shaders, attachments and bindings,
+whose graph-resource bindings match the node reads/writes, and whose edges
+match the declarations, with ray tracing on and off.
 TIER: host
 
 REQUIREMENTS
@@ -20,7 +20,7 @@ DESCRIPTION
     tracing build option) and `examples/cube/cube_rt_rust` with
     `PILL_RENDER_GRAPH_CAPTURE` pointing at a temporary file. Each run waits
     for the renderer's `render graph capture written` line, validates the
-    schema-2 document and checks:
+    capture document and checks:
 
       - every surface has frame context, allocation metadata and pass order;
       - every executed pass has a shader with stages, attachments and bindings;
@@ -81,7 +81,7 @@ def capture_state_from_log(log: str) -> str:
 
 def validate_capture(document: dict, label: str) -> list:
     failures = []
-    if document.get("schema_version") != 2:
+    if document.get("schema_version") != 1:
         failures.append(f"{label}: schema_version is {document.get('schema_version')!r}")
     if not isinstance(document.get("timings"), dict):
         failures.append(f"{label}: timings is not an object")
