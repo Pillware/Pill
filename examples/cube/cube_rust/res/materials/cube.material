@@ -3,17 +3,17 @@ asset:
     pbr_base:
       Color:
       - 1.0
-      - 0.018181800842285156
-      - 0.018181800842285156
+      - 1.0
+      - 1.0
     pbr_emissive:
       Color:
-      - 0.7071826457977295
-      - 0.44745373725891113
-      - 0.44745373725891113
+      - 0.0
+      - 0.0
+      - 0.0
     pbr_metallic:
       Scalar: 0.6000000238418579
     pbr_roughness:
-      Scalar: 1.7999999523162842
+      Scalar: 0.800000011920929
   rendering_order: 255
   shader:
     guid: 8cedb4197c9f26a86708b1cd14399eab
