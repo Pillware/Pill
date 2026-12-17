@@ -159,6 +159,26 @@ The socket streams the same pill-capture version 2 lines the export files
 hold. Naming a channel there turns its source on, so `spans` switches scope
 recording on for the connection; with no list it takes what is already on.
 
+A browser build cannot open that native socket, so its page streams the same
+pill-capture v2 lines to `pill-mark serve` over a WebSocket instead. Start the
+server first, then open the game page with the stream URL and channels in its
+query string:
+
+```text
+http://127.0.0.1:8080/?capture_stream=ws://127.0.0.1:5180/api/ingest&capture_channels=frame_time,gpu_pass_times
+```
+
+Without the `capture_stream` parameter no capture sink is installed and the
+page sends nothing. The page connects to the server's `/api/ingest` endpoint;
+the server accepts loopback origins only, writes each received line to a new
+file under `local/pill-mark/ingest/` (`web_capture_<timestamp>.jsonl`) and
+registers the file so the live page's capture list shows it without a reload.
+Select it with the **growing file** source to watch the capture arrive. A full
+browser send buffer drops and counts lines rather than queueing without bound,
+and a closed connection reopens and resends the format and table lines. The
+capture exists only while `pill-mark serve` is running and the game page is
+open; Tracy still cannot attach to a browser build.
+
 The page is `http://127.0.0.1:<port>/live` (also linked from the sidebar). The
 source picker connects a running app on `127.0.0.1:9090` by default, follows a
 capture file as it grows, or loads a whole capture file once:
@@ -170,8 +190,10 @@ capture file as it grows, or loads a whole capture file once:
   with an error naming the 64 MiB budget.
 - **The capture list** is filled by `/api/captures`: stored run captures,
   project `.jsonl` traces under `devops/benchmarks/projects/` (skipping build
-  trees), and files previously opened by path. A file dropped onto the page is
-  loaded with `File.text()` and stays in a session-only "dropped" group.
+  trees), and files previously opened by path, including a browser capture
+  streamed to `/api/ingest`. It refreshes while the page is open, so a new
+  ingest file appears without a reload. A file dropped onto the page is loaded
+  with `File.text()` and stays in a session-only "dropped" group.
 - Typing a path or picking a list entry fills the same source field. Dropped
   files have no server path, so they remain session-only.
 

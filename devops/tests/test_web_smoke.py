@@ -39,6 +39,11 @@ DESCRIPTION
     `--project` builds another project instead; its input is not checked,
     because the logged reactions are the default project's. `--save-capture`
     keeps the last canvas capture as a PNG, for a look at what was drawn.
+    `--capture` is the focused capture check: it starts `pill-mark serve` on a
+    free loopback port and opens the page with `capture_stream` and
+    `capture_channels=frame_time`, then checks the ingest file, its
+    `/api/captures` listing and its `/api/live` file relay, without the
+    renderer and input assertions of the normal smoke form.
 
     `--editor` builds the editor posture instead (`pill.py run --web --editor`)
     and drives its scripted channel: `dump play`, `command editor.play`,
@@ -49,13 +54,14 @@ DESCRIPTION
 
 USAGE
   python devops/tests/test_web_smoke.py [--timeout-scale N] [--seconds N]
-      [--project PATH] [--save-capture FILE] [--editor]
+      [--project PATH] [--save-capture FILE] [--editor] [--capture]
 
 EXAMPLE USAGE
   python devops/tests/test_web_smoke.py
   python devops/tests/test_web_smoke.py --timeout-scale 2 --seconds 20
   python devops/tests/test_web_smoke.py --project examples/pills/pills_rust --save-capture local/temp/web.png
   python devops/tests/test_web_smoke.py --editor --project devops/tests/projects/native
+  python devops/tests/test_web_smoke.py --capture --seconds 8
 
 --- SCRIPT ---
 """
@@ -76,6 +82,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -100,6 +107,9 @@ from core.suite_common import (  # noqa: E402
 # project's `build/web`.
 PROJECT = repository_relative(SCENE_PROJECT_ROOT)
 PILL = REPOSITORY_ROOT / "devops" / "tools" / "pill.py"
+PILL_MARK = REPOSITORY_ROOT / "devops" / "benchmarks" / "pill-mark.py"
+CAPTURE_INGEST_DIRECTORY = REPOSITORY_ROOT / "local" / "pill-mark" / "ingest"
+CAPTURE_SERVER_START_TIMEOUT = 20.0
 
 # Tokens the page's console must show.
 PACK_TOKEN = "mounted the fetched asset pack"
@@ -294,6 +304,165 @@ def serve(directory: Path) -> http.server.ThreadingHTTPServer:
     return server
 
 
+def free_local_port() -> int:
+    """A currently free loopback port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def start_pillmark_server(port: int, measurements_dir: str) -> subprocess.Popen:
+    """Starts `pill-mark serve` on `port` with an isolated store."""
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            str(PILL_MARK),
+            "serve",
+            "--port",
+            str(port),
+            "--measurements-dir",
+            measurements_dir,
+        ],
+        cwd=str(REPOSITORY_ROOT),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + CAPTURE_SERVER_START_TIMEOUT
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            break
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/live", timeout=1) as response:
+                if response.status == 200:
+                    return process
+        except OSError:
+            pass
+        # Poll until the PillMark server answers.
+        time.sleep(0.1)
+    process.kill()
+    process.wait()
+    raise RuntimeError("pill-mark serve did not start")
+
+
+def capture_ingest_files() -> set:
+    """The ingest files already present before a capture smoke check."""
+    if not CAPTURE_INGEST_DIRECTORY.is_dir():
+        return set()
+    return set(CAPTURE_INGEST_DIRECTORY.glob("*.jsonl"))
+
+
+def stop_pillmark_server(process: subprocess.Popen) -> None:
+    """Stops the PillMark server started for a capture smoke check."""
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def live_file_has_frame(port: int, capture_path: str, timeout: float) -> bool:
+    """Whether `/api/live?source=file` relays a frame record for `capture_path`."""
+    connection = socket.create_connection(("127.0.0.1", port), timeout=2)
+    try:
+        query = urllib.parse.quote(capture_path, safe="")
+        connection.sendall(
+            f"GET /api/live?source=file&file={query}&spans=0 HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
+        )
+        stream = connection.makefile("rb")
+        seen = b""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and b'"kind":"frame"' not in seen:
+            try:
+                line = stream.readline()
+            except OSError:
+                break
+            if not line:
+                break
+            seen += line
+        stream.close()
+        return b'"kind":"frame"' in seen
+    finally:
+        connection.close()
+
+
+def verify_capture_stream(capture_port: int, before_files: set) -> tuple:
+    """Check the file a browser capture stream wrote, its listing and its relay."""
+    failures = []
+    created = []
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if CAPTURE_INGEST_DIRECTORY.is_dir():
+            created = sorted(set(CAPTURE_INGEST_DIRECTORY.glob("*.jsonl")) - before_files)
+        if any(
+            path.is_file() and '"kind":"frame"' in path.read_text(encoding="utf-8", errors="replace")
+            for path in created
+        ):
+            break
+        # Wait for the ingest connection to write its first frame.
+        time.sleep(0.05)
+    if not created:
+        return ["the browser capture stream wrote no file under local/pill-mark/ingest"], []
+    path = max(created, key=lambda candidate: candidate.stat().st_mtime_ns)
+    try:
+        records = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+    except ValueError as error:
+        return [f"the ingest capture has an unreadable line: {error}"], []
+
+    if not any(
+        record.get("kind") == "header"
+        and record.get("format") == "pill-capture"
+        and record.get("version") == 2
+        for record in records
+    ):
+        failures.append("the ingest capture has no pill-capture v2 header")
+    if not any(
+        record.get("kind") == "channel"
+        and record.get("name") == "frame_time"
+        and record.get("state") == "gathered"
+        for record in records
+    ):
+        failures.append("the ingest capture does not report the frame_time channel as gathered")
+    if not any(
+        record.get("kind") == "metric" and record.get("channel") == "frame_time"
+        for record in records
+    ):
+        failures.append("the ingest capture has no metric table record for frame_time")
+    if not any(
+        record.get("kind") == "frame" and record.get("values")
+        for record in records
+    ):
+        failures.append("the ingest capture has no frame record with values")
+
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{capture_port}/api/captures", timeout=3
+        ) as response:
+            payload = json.loads(response.read())
+    except (OSError, ValueError) as error:
+        failures.append(f"/api/captures could not be read: {error}")
+        payload = {}
+    listed = next(
+        (
+            entry
+            for entry in payload.get("files", [])
+            if entry.get("name") == path.name and entry.get("source") == "opened"
+        ),
+        None,
+    )
+    if listed is None:
+        failures.append("/api/captures does not list the ingest capture")
+    elif not live_file_has_frame(capture_port, listed["path"], timeout=3):
+        failures.append("/api/live?source=file did not relay a frame from the ingest capture")
+    return failures, [str(path)]
+
+
 def scene_variation(png_bytes: bytes):
     """How much a capture's blurred brightness varies, or None without Pillow."""
     try:
@@ -451,16 +620,22 @@ def res_files_in_module(module_path: Path, res_directory: Path) -> list:
 
 
 def run_smoke_test(
-    timeout_scale: float, seconds: float, project: str, save_capture, editor: bool = False
+    timeout_scale: float,
+    seconds: float,
+    project: str,
+    save_capture,
+    editor: bool = False,
+    capture: bool = False,
 ) -> int:
     """Build, serve and open the web build of `project`, then check what it
     did; the last capture goes to `save_capture` when given.
 
     With `editor`, the editor posture is built and the scripted channel's play
-    verbs are driven instead of the game's input.
+    verbs are driven instead of the game's input. With `capture`, a PillMark
+    server runs beside the page and the page streams its capture to it.
     """
     web_build_directory = REPOSITORY_ROOT / project / "build" / "web"
-    checks_input = project == PROJECT and not editor
+    checks_input = project == PROJECT and not editor and not capture
     if editor:
         seconds = max(seconds, EDITOR_MIN_SECONDS)
     print("=" * 70)
@@ -498,15 +673,47 @@ def run_smoke_test(
 
     # Step 2: serve it and watch it run.
     print(f"\n  [RUN] {Path(browser).name}, headless with WebGPU, for {seconds:.0f} s")
+    capture_process = None
+    capture_before = set()
+    capture_port = None
+    capture_measurements = None
+    capture_failures = []
+    capture_paths = []
+    if capture:
+        capture_before = capture_ingest_files()
+        capture_port = free_local_port()
+        capture_measurements = tempfile.TemporaryDirectory()
+        try:
+            capture_process = start_pillmark_server(capture_port, capture_measurements.name)
+        except RuntimeError as error:
+            capture_measurements.cleanup()
+            print(f"  [FAIL] {error}")
+            return 1
+        print(f"  [CAPTURE] pill-mark serve on port {capture_port}")
     server = serve(web_build_directory)
     captures = []
     try:
         url = f"http://127.0.0.1:{server.server_address[1]}/"
+        if capture:
+            url += (
+                f"?capture_stream=ws://127.0.0.1:{capture_port}/api/ingest"
+                "&capture_channels=frame_time"
+            )
         console_lines, problems, variations = observe_page(
             browser, url, seconds * timeout_scale, checks_input, captures, editor
         )
+        if capture:
+            capture_failures, capture_paths = verify_capture_stream(
+                capture_port, capture_before
+            )
     finally:
         server.shutdown()
+        if capture_process is not None:
+            stop_pillmark_server(capture_process)
+        for path in capture_ingest_files() - capture_before:
+            path.unlink(missing_ok=True)
+        if capture_measurements is not None:
+            capture_measurements.cleanup()
     if save_capture and captures:
         Path(save_capture).write_bytes(captures[-1])
         print(f"  [SAVED] the last capture: {save_capture}")
@@ -517,6 +724,17 @@ def run_smoke_test(
     if console_dump:
         Path(console_dump).write_text(console, encoding="utf-8")
         print(f"  [SAVED] the whole page console: {console_dump}")
+    if capture:
+        if capture_failures:
+            print("\n  [FAIL] " + "\n  [FAIL] ".join(capture_failures))
+            print("\n  Console tail:\n" + console[-2000:])
+            return 1
+        name = Path(capture_paths[0]).name if capture_paths else "capture"
+        print(f"  [OK] browser capture streamed to PillMark, was listed and relayed ({name})")
+        print("-" * 70)
+        print("  TEST PASSED")
+        print("=" * 70)
+        return 0
     failures = list(problems)
     if editor:
         # The editor posture: one session entered and left, read from the
@@ -625,7 +843,14 @@ def main() -> None:
         action="store_true",
         help="build the editor posture and drive its play verbs instead of the game's input",
     )
+    parser.add_argument(
+        "--capture",
+        action="store_true",
+        help="focused check: start pill-mark serve and assert the page streams its capture to it",
+    )
     arguments = parser.parse_args()
+    if arguments.editor and arguments.capture:
+        parser.error("--capture cannot be combined with --editor")
     sys.exit(
         run_smoke_test(
             arguments.timeout_scale,
@@ -633,6 +858,7 @@ def main() -> None:
             arguments.project,
             arguments.save_capture,
             arguments.editor,
+            arguments.capture,
         )
     )
 

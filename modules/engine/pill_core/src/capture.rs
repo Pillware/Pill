@@ -60,6 +60,7 @@ use crate::telemetry::telemetry_target;
 
 mod channel;
 mod metric;
+mod query;
 mod recording;
 mod writer;
 
@@ -68,6 +69,7 @@ pub use metric::{
     metric_definition, metric_definitions, LabelledMetric, Metric, MetricDefinition, MetricType,
     Unit,
 };
+pub use query::{parse_capture_query, CaptureQuery};
 pub use recording::{
     is_capture_recording_active, set_capture_recording_active, take_frame_values, FrameValue,
     FrameValues,
@@ -75,7 +77,7 @@ pub use recording::{
 pub use writer::{
     any_sink_active, any_sink_selects_channel, attach_render_graph, channel_report, end_trace,
     environment_active, explicitly_requests_channel, finish_frame, flush_capture,
-    frame_window_enabled, header_line,
+    frame_window_enabled, header_line, install_direct_sink,
     install_from_environment as install_capture_from_environment, is_trace_active, now_ns,
     report_channel_state, send_call_site, send_scope_node, send_span, send_thread,
     serialize_trace_event, set_frame_window_enabled, start_trace, take_frame_window_frames,
@@ -1070,5 +1072,131 @@ mod tests {
         );
         FRAME_INDEX.store(saved_frame_index, Ordering::Relaxed);
         writer::reset_environment_capture_for_test();
+    }
+
+    /// The direct line sink emits the same preamble and selected records as
+    /// the stream sink, without a writer thread.
+    #[test]
+    fn direct_sink_emits_preamble_and_selected_frame_lines() {
+        static DIRECT_FRAME: Metric = Metric::histogram("engine.capture_direct_frame_ms")
+            .unit(Unit::Milliseconds)
+            .channel(Channel::FRAME_TIME)
+            .description("Direct sink frame time");
+        static DIRECT_ENTITY: Metric = Metric::gauge("engine.capture_direct_entities")
+            .unit(Unit::Count)
+            .channel(Channel::ENTITY_COUNT);
+        #[cfg(feature = "profiling")]
+        let _recorder_guard = crate::profiling::recorder::test_lock();
+        let _recording_guard = begin_capture_recording_test();
+        writer::reset_direct_sink_for_test();
+        DIRECT_SINK_LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let saved_frame_index = FRAME_INDEX.load(Ordering::Relaxed);
+
+        assert!(install_direct_sink(
+            ChannelSelection::from_names(["frame_time"]),
+            collect_direct_sink_line
+        ));
+        assert!(
+            is_capture_recording_active(),
+            "direct sink starts recording"
+        );
+        DIRECT_FRAME.record(1.5);
+        DIRECT_ENTITY.set(12.0);
+        finish_frame();
+
+        writer::reset_direct_sink_for_test();
+        FRAME_INDEX.store(saved_frame_index, Ordering::Relaxed);
+        end_capture_recording_test();
+        let lines: Vec<String> = DIRECT_SINK_LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let records: Vec<serde_json::Value> = lines
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("direct sink line is JSON"))
+            .collect();
+
+        let header = records
+            .iter()
+            .find(|record| record["kind"] == "header")
+            .expect("direct sink emits a header");
+        assert_eq!(header["format"], "pill-capture");
+        assert_eq!(header["version"], 2);
+        assert_eq!(header["source"], "stream");
+        let channel_names: Vec<&str> = records
+            .iter()
+            .filter(|record| record["kind"] == "channel")
+            .filter_map(|record| record["name"].as_str())
+            .collect();
+        assert!(!channel_names.is_empty());
+        assert!(channel_names.iter().all(|name| *name == "frame_time"));
+        assert!(
+            records.iter().any(|record| {
+                record["kind"] == "metric" && record["name"] == "engine.capture_direct_frame_ms"
+            }),
+            "{lines:#?}"
+        );
+        assert!(records.iter().all(|record| {
+            record["kind"] != "metric" || record["name"] != "engine.capture_direct_entities"
+        }));
+        let frame = records
+            .iter()
+            .find(|record| record["kind"] == "frame")
+            .expect("direct sink emits a frame");
+        let values = frame["values"]
+            .as_array()
+            .expect("frame values are an array");
+        assert_eq!(values.len(), 1);
+        assert_eq!(
+            values[0][0].as_u64(),
+            Some(DIRECT_FRAME.definition().expect("metric definition").id as u64)
+        );
+    }
+
+    /// A selected channel this build cannot gather is reported missing with its
+    /// reason, as the native stream does.
+    #[test]
+    fn direct_sink_reports_a_missing_selected_channel() {
+        let _recording_guard = begin_capture_recording_test();
+        writer::reset_direct_sink_for_test();
+        DIRECT_SINK_LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+
+        assert!(install_direct_sink(
+            ChannelSelection::from_names(["missing_direct_test_channel"]),
+            collect_direct_sink_line
+        ));
+
+        writer::reset_direct_sink_for_test();
+        end_capture_recording_test();
+        let lines: Vec<String> = DIRECT_SINK_LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let records: Vec<serde_json::Value> = lines
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("direct sink line is JSON"))
+            .collect();
+        let channel = records
+            .iter()
+            .find(|record| record["kind"] == "channel")
+            .expect("direct sink reports the selected channel");
+        assert_eq!(channel["name"], "missing_direct_test_channel");
+        assert_eq!(channel["state"], "missing");
+        assert_eq!(channel["reason"], "no metric declares this channel");
+    }
+
+    static DIRECT_SINK_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn collect_direct_sink_line(line: &str) {
+        DIRECT_SINK_LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(line.to_owned());
     }
 }

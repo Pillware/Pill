@@ -21,6 +21,8 @@ DESCRIPTION
                                               under the 64 MiB budget
       GET  /api/live?source=stream&port=      relay a running app's capture
       GET  /api/live?source=file&file=        relay a capture file as it grows
+      GET  /api/ingest                        WebSocket capture ingest from a
+                                              web build; writes a local file
       POST /api/jobs   {"benchmark", "arguments"}
                                               start `pill-mark.py run ...`
       GET  /api/jobs/<id>?offset=N            a job's state and new output
@@ -55,7 +57,7 @@ from typing import Any, Dict, Iterable, List
 from urllib.parse import parse_qs, quote, urlparse
 
 # Current package
-from . import comparison, registry, reporting, storage
+from . import comparison, registry, reporting, storage, viewer_ingest
 from .locations import REPOSITORY_ROOT, VIEWER_ROOT, measurements_root, repository_relative
 from .viewer_api import (
     CaptureFileError,
@@ -151,6 +153,16 @@ def _origin_is_local(origin: str, server_port: int) -> bool:
     return port == server_port
 
 
+def _origin_host_is_loopback(origin: str) -> bool:
+    """Whether an `Origin` header names a loopback host on any port."""
+    parsed = urlparse(origin)
+    return (
+        parsed.scheme in ("http", "https")
+        and bool(parsed.hostname)
+        and parsed.hostname.lower() in LOCAL_HOSTNAMES
+    )
+
+
 def _client_disconnected(connection: socket.socket) -> bool:
     """Whether a browser-side socket has closed without relying on a write."""
     try:
@@ -242,6 +254,42 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
     def _client_gone(self) -> bool:
         """Whether the page closed this relay's socket while the source is idle."""
         return _client_disconnected(self.connection)
+
+    def _handle_ingest_websocket(self) -> None:
+        """Accepts a loopback WebSocket and writes its capture lines to a file."""
+        if not _host_header_is_local(self.headers.get("Host", ""), self.server.server_port):
+            self._send_error_json(HTTPStatus.FORBIDDEN, "Host is not this local viewer")
+            return
+        origin = self.headers.get("Origin", "")
+        if not origin or not _origin_host_is_loopback(origin):
+            self._send_error_json(HTTPStatus.FORBIDDEN, "Origin is not a loopback origin")
+            return
+        issue = viewer_ingest.handshake_issue(self.headers)
+        if issue is not None:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, issue)
+            return
+        key = self.headers.get("Sec-WebSocket-Key", "").strip()
+        try:
+            capture_path, capture_handle = viewer_ingest.create_capture_file()
+        except OSError as error:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, f"cannot start the capture file: {error}"
+            )
+            return
+        remember_opened_capture(capture_path)
+        try:
+            self.send_response(HTTPStatus.SWITCHING_PROTOCOLS)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", viewer_ingest.accept_value(key))
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            viewer_ingest.serve(self.rfile, self.wfile, capture_handle)
+        except OSError:
+            pass
+        finally:
+            capture_handle.close()
 
     def _request_is_local(self) -> bool:
         """Rejects requests whose Host or Origin is not this local viewer."""
@@ -401,11 +449,14 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - the base class's name
         """Routes a GET to a static file or an API endpoint."""
+        parsed = urlparse(self.path)
+        route = parsed.path
+        if route == "/api/ingest":
+            self._handle_ingest_websocket()
+            return
         if not self._request_is_local():
             return
-        parsed = urlparse(self.path)
         query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
-        route = parsed.path
         try:
             if route in ("/", "/index.html"):
                 self._send_static("index.html")

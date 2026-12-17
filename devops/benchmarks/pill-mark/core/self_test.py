@@ -892,6 +892,238 @@ def check_viewer_server() -> None:
         viewer_server.ViewerRequestHandler.jobs = previous_jobs
 
 
+def check_capture_ingest() -> None:
+    """The WebSocket ingest: handshake, masked frames, ping/close, file and list."""
+    import base64
+    import hashlib
+    import http.client
+    import json
+    import os
+    import socket
+    import struct
+    import tempfile
+    import threading
+    import time
+    from pathlib import Path
+    from urllib.parse import quote
+
+    from . import locations, viewer_api, viewer_ingest, viewer_jobs, viewer_server
+
+    previous_jobs = viewer_server.ViewerRequestHandler.jobs
+    viewer_server.ViewerRequestHandler.jobs = viewer_jobs.JobRegistry()
+    original_projects_root = viewer_api.BENCHMARK_PROJECTS_ROOT
+    temp_root = tempfile.TemporaryDirectory()
+    root = Path(temp_root.name).resolve()
+    locations.use_measurements_root(str(root))
+    viewer_api.BENCHMARK_PROJECTS_ROOT = root / "projects"
+    viewer_api._CAPTURE_CACHE.clear()
+    ingest_directory = viewer_ingest.ingest_directory()
+    before_files = set(ingest_directory.glob("*.jsonl")) if ingest_directory.is_dir() else set()
+    before_threads = set(threading.enumerate())
+    server = viewer_server.ViewerHTTPServer(("127.0.0.1", 0), viewer_server.ViewerRequestHandler)
+    port = server.server_address[1]
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    created_path = None
+
+    def make_frame(opcode: int, payload: bytes, *, fin: bool = True, masked: bool = True) -> bytes:
+        header = bytearray([(0x80 if fin else 0) | opcode])
+        length = len(payload)
+        mask_bit = 0x80 if masked else 0
+        if length < 126:
+            header.append(mask_bit | length)
+        elif length < 65536:
+            header.append(mask_bit | 126)
+            header += struct.pack(">H", length)
+        else:
+            header.append(mask_bit | 127)
+            header += struct.pack(">Q", length)
+        if masked:
+            key = os.urandom(4)
+            header += key
+            payload = bytes(byte ^ key[index % 4] for index, byte in enumerate(payload))
+        return bytes(header) + payload
+
+    def read_http_head(connection: socket.socket) -> bytes:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = connection.recv(1)
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    def read_frame(connection: socket.socket) -> Tuple[int, bytes]:
+        def read_exactly(count: int) -> bytes:
+            data = b""
+            while len(data) < count:
+                chunk = connection.recv(count - len(data))
+                if not chunk:
+                    raise AssertionError("the server closed the WebSocket")
+                data += chunk
+            return data
+
+        first, second = read_exactly(2)
+        length = second & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", read_exactly(2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", read_exactly(8))[0]
+        return first & 0x0F, read_exactly(length)
+
+    def connect_ingest(origin, version="13"):
+        connection = socket.create_connection(("127.0.0.1", port), timeout=3)
+        key = base64.b64encode(os.urandom(16)).decode()
+        headers = [
+            "GET /api/ingest HTTP/1.1",
+            f"Host: 127.0.0.1:{port}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            f"Sec-WebSocket-Version: {version}",
+        ]
+        if origin is not None:
+            headers.append(f"Origin: {origin}")
+        connection.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii"))
+        return connection, read_http_head(connection), key
+
+    try:
+        for origin in (None, "https://evil.example"):
+            connection, head, _ = connect_ingest(origin)
+            try:
+                assert b" 403 " in head, head
+            finally:
+                connection.close()
+
+        connection, head, _ = connect_ingest("http://127.0.0.1:8000", version="12")
+        try:
+            assert b" 400 " in head, head
+        finally:
+            connection.close()
+
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request(
+                "GET", "/api/ingest", headers={"Origin": "http://127.0.0.1:8000"}
+            )
+            response = connection.getresponse()
+            assert response.status == 400, response.status
+            response.read()
+        finally:
+            connection.close()
+
+        connection, head, _ = connect_ingest("http://127.0.0.1:8000")
+        try:
+            assert b" 101 " in head, head
+            connection.sendall(make_frame(0x1, b"unmasked", masked=False))
+            opcode, payload = read_frame(connection)
+            assert opcode == 0x8 and struct.unpack(">H", payload[:2])[0] == 1002, (opcode, payload)
+        finally:
+            connection.close()
+
+        connection, head, key = connect_ingest("http://127.0.0.1:8000")
+        try:
+            assert b" 101 " in head, head
+            expected = base64.b64encode(
+                hashlib.sha1((key + viewer_ingest.WEBSOCKET_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            assert f"Sec-WebSocket-Accept: {expected}".encode("ascii") in head, head
+            connection.sendall(
+                make_frame(
+                    0x1,
+                    b'{"kind":"header","format":"pill-capture","version":2}\n'
+                    b'{"kind":"frame","n":0}\n',
+                    fin=False,
+                )
+            )
+            connection.sendall(make_frame(0x0, b'{"kind":"frame","n":1}\n'))
+            connection.sendall(make_frame(0x9, b"ping"))
+            opcode, payload = read_frame(connection)
+            assert opcode == 0xA and payload == b"ping", (opcode, payload)
+            connection.sendall(make_frame(0x8, struct.pack(">H", 1000)))
+            opcode, _ = read_frame(connection)
+            assert opcode == 0x8, opcode
+        finally:
+            connection.close()
+
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            created = sorted(set(ingest_directory.glob("*.jsonl")) - before_files)
+            for candidate in created:
+                if '"kind":"frame","n":1' in candidate.read_text(encoding="utf-8"):
+                    created_path = candidate
+                    break
+            if created_path is not None:
+                break
+            time.sleep(0.02)
+        assert created_path is not None, "no ingest capture file was created"
+        lines = created_path.read_text(encoding="utf-8").splitlines()
+        assert lines == [
+            '{"kind":"header","format":"pill-capture","version":2}',
+            '{"kind":"frame","n":0}',
+            '{"kind":"frame","n":1}',
+        ], lines
+
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request("GET", "/api/captures")
+            response = connection.getresponse()
+            payload = json.loads(response.read())
+            assert response.status == 200, response.status
+            listed = [
+                entry
+                for entry in payload["files"]
+                if entry.get("name") == created_path.name and entry.get("source") == "opened"
+            ]
+            assert listed, payload["files"]
+        finally:
+            connection.close()
+
+        relay_socket = socket.create_connection(("127.0.0.1", port), timeout=3)
+        try:
+            relay_socket.sendall(
+                f"GET /api/live?source=file&file={quote(str(created_path))}&spans=0 HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
+            )
+            relay_stream = relay_socket.makefile("rb")
+            seen = b""
+            deadline = time.time() + 3
+            while time.time() < deadline and b'"kind":"frame","n":1' not in seen:
+                line = relay_stream.readline()
+                if not line:
+                    break
+                seen += line
+            assert b'"kind":"frame","n":1' in seen, seen[-200:]
+            relay_stream.close()
+        finally:
+            relay_socket.close()
+
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            lingering = [
+                thread
+                for thread in threading.enumerate()
+                if thread not in before_threads and thread is not server_thread and thread.is_alive()
+            ]
+            if not lingering:
+                break
+            time.sleep(0.02)
+        assert not lingering, f"ingest kept {len(lingering)} thread(s)"
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+        if ingest_directory.is_dir():
+            for path in set(ingest_directory.glob("*.jsonl")) - before_files:
+                path.unlink(missing_ok=True)
+        viewer_api.clear_opened_capture_files()
+        viewer_api.BENCHMARK_PROJECTS_ROOT = original_projects_root
+        locations.use_measurements_root(None)
+        viewer_api._CAPTURE_CACHE.clear()
+        temp_root.cleanup()
+        viewer_server.ViewerRequestHandler.jobs = previous_jobs
+
+
 def check_viewer_api() -> None:
     """The viewer API: options, captures, history, caching and former names."""
     import http.client
@@ -1231,6 +1463,7 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("shot controls", check_shot_controls),
     ("viewer static files", check_viewer_static_files),
     ("viewer server", check_viewer_server),
+    ("capture ingest", check_capture_ingest),
     ("viewer API", check_viewer_api),
     ("capture import", check_capture_import),
     ("live page model", check_live_page_model),
