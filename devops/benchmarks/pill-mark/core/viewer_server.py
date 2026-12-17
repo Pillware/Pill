@@ -17,6 +17,8 @@ DESCRIPTION
                                               time: the page polls it and
                                               reloads itself when one changes
       GET  /live                              the live capture page
+      GET  /api/capture?file=                 a whole capture file as NDJSON
+                                              under the 64 MiB budget
       GET  /api/live?source=stream&port=      relay a running app's capture
       GET  /api/live?source=file&file=        relay a capture file as it grows
       POST /api/jobs   {"benchmark", "arguments"}
@@ -50,12 +52,23 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 # Current package
 from . import comparison, registry, reporting, storage
 from .locations import REPOSITORY_ROOT, VIEWER_ROOT, measurements_root, repository_relative
-from .viewer_api import _load_measurement, capture_files, catalog, trend, viewer_versions
+from .viewer_api import (
+    CaptureFileError,
+    CaptureFileNotFound,
+    CaptureFileTooLarge,
+    _load_measurement,
+    capture_files,
+    catalog,
+    read_capture_file,
+    remember_opened_capture,
+    trend,
+    viewer_versions,
+)
 from .viewer_jobs import JobRegistry
 
 # The static files the viewer is made of; nothing else is served from disk.
@@ -73,6 +86,7 @@ STATIC_FILES = (
     "pill_mark.svg",
     "live.html",
     "live.js",
+    "capture_model.mjs",
 )
 # The capture relay: how many lines go out in one event, how long a socket read
 # waits before the relay checks whether the page is still there, and how often a
@@ -188,7 +202,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             return
         body = path.read_bytes()
         content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
-        if name.endswith(".js"):
+        if name.endswith(".js") or name.endswith(".mjs"):
             content_type = "text/javascript"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", f"{content_type}; charset=utf-8")
@@ -347,10 +361,39 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         if not path.is_file():
             self._send_error_json(HTTPStatus.NOT_FOUND, f"no capture file at {path}")
             return
+        remember_opened_capture(path)
         if not self._begin_events():
             return
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             self._relay_lines(self._file_chunks(handle))
+
+    def _send_capture_file(self, path_value: str) -> None:
+        """Serves one whole capture file as NDJSON text under the file budget."""
+        if not path_value:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "a capture file path is required")
+            return
+        try:
+            capture = read_capture_file(path_value)
+        except CaptureFileNotFound as error:
+            self._send_error_json(HTTPStatus.NOT_FOUND, str(error))
+            return
+        except CaptureFileTooLarge as error:
+            self._send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(error))
+            return
+        except CaptureFileError as error:
+            self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(error))
+            return
+        body = capture["text"].encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Capture-Path", quote(capture["path"], safe="/:"))
+        self.send_header("X-Capture-Name", quote(capture["name"], safe=""))
+        self.send_header("X-Capture-Size", str(capture["size"]))
+        self.send_header("X-Capture-Limit", str(capture["limit"]))
+        self.end_headers()
+        self.wfile.write(body)
 
     # ------------------------------------------------------------------------
     # Routing
@@ -370,6 +413,8 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
                 self._send_static("live.html")
             elif route == "/api/live":
                 self._relay_live(query)
+            elif route == "/api/capture":
+                self._send_capture_file(query.get("file", ""))
             elif route.startswith("/api/jobs/"):
                 job = self.jobs.get(route[len("/api/jobs/"):])
                 if job is None:

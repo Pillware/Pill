@@ -24,18 +24,15 @@
 // brush above it, and a Tracy-style timeline of the lanes the scopes ran on.
 // Samples and frame metadata are bounded so a long capture stays addressable.
 
+import { createCaptureModel, wholeFileBudgetRefusal } from './capture_model.mjs';
+
 // GPU pass names are only used by the side panel; the chart can plot any metric.
 const GPU_TOTAL_METRIC = 'renderer.gpu_ms';
 const GPU_PASS_METRIC = 'renderer.gpu_pass_ms';
 
-// Bounded storage: captures of many thousands of frames stay addressable.
-const MAX_SERIES_SAMPLES = 1000000;
-const MAX_FRAMES = 50000;
-const MAX_KEPT_SPANS = 600000;
 // Most frames the timeline draws from one brush window.
 const KEPT_FRAMES = 20000;
 const MAX_DETAIL_POINTS = 4000;
-const MAX_SPANS_PER_FRAME = 4000;
 // How often the page redraws, whatever arrives, so a flood cannot stall a frame.
 const DRAW_INTERVAL_MS = 66;
 const RECONNECT_DELAY_MS = 2000;
@@ -45,53 +42,59 @@ const LANE_LABEL_WIDTH = 208;
 const TIMELINE_PADDING = 10;
 const MIN_VISIBLE_FRAMES = 4;
 
+const model = createCaptureModel();
+
 const state = {
-  // Call-site names, from the capture's span table.
-  callSites: new Map(),
-  // Scope node -> call-site id and parent, from `scope_node` records.
-  nodeCallSites: new Map(),
-  nodeParents: new Map(),
-  // Scope names by node: resolved from the call site or a v1 `scope_node` name.
-  nodes: new Map(),
-  // Metric definitions by id, from the v2 `metric` table.
-  metrics: new Map(),
-  // Channel names and their gathered/missing state, from `channel` records.
-  channels: new Map(),
-  frameNode: null,
-  // metric name -> { frames: [], values: [], nextFrame }, capped at MAX_SERIES_SAMPLES.
-  series: new Map(),
-  // Frames kept for the timeline: { index, begin, end, spans }, oldest first.
-  frames: [],
-  keptSpanCount: 0,
-  spanTrimCursor: 0,
-  pendingSpans: [],
-  lastFrameSpans: [],
-  lastFrameSummaryScopes: [],
-  scopes: [],
-  lastFrameMilliseconds: 0,
-  droppedSpans: 0,
-  receivedLines: 0,
-  lastRecordAt: 0,
   events: null,
   retry: null,
   drawnAt: 0,
   dirty: true,
-  // The chosen y metric and x metric (null = frame number), filled from the capture.
-  yMetric: null,
-  xMetric: null,
-  // The overview brush, in frame numbers; unset follows the whole capture.
-  view: { set: false, start: null, end: null },
   overview: null,
   overviewDrag: null,
   paused: false,
   sourceKind: 'stream',
-  sourceValues: { stream: '9090', file: '' },
-  // The timeline window: how many frames wide, and the last frame in view
-  // (null follows the newest frame). Used while no brush is set.
-  timeline: { frames: 120, endIndex: null, drag: null },
+  sourceValues: { stream: '9090', file: '', whole: '' },
+  droppedFiles: new Map(),
   drawnSpans: [],
   hover: null,
 };
+
+for (const field of [
+  'callSites',
+  'nodeCallSites',
+  'nodeParents',
+  'nodes',
+  'metrics',
+  'channels',
+  'header',
+  'frameNode',
+  'series',
+  'frames',
+  'keptSpanCount',
+  'spanTrimCursor',
+  'pendingSpans',
+  'lastFrameSpans',
+  'lastFrameSummaryScopes',
+  'scopes',
+  'lastFrameMilliseconds',
+  'droppedSpans',
+  'receivedLines',
+  'lastRecordAt',
+  'frameRecordCount',
+  'spanRecordCount',
+  'captureEnded',
+  'yMetric',
+  'xMetric',
+  'view',
+  'timeline',
+]) {
+  Object.defineProperty(state, field, {
+    get: () => model[field],
+    set: (value) => {
+      model[field] = value;
+    },
+  });
+}
 
 const elements = {
   chart: document.getElementById('chart'),
@@ -114,8 +117,13 @@ const elements = {
   frameSummary: document.getElementById('frame-summary'),
   scopes: document.getElementById('scopes'),
   gpu: document.getElementById('gpu'),
+  channels: document.getElementById('channels'),
   captureSummary: document.getElementById('capture-summary'),
+  captureError: document.getElementById('capture-error'),
+  captureNote: document.getElementById('capture-note'),
   timelineSummary: document.getElementById('timeline-summary'),
+  timelineMessage: document.getElementById('timeline-message'),
+  dropHint: document.getElementById('drop-hint'),
 };
 
 const chartContext = elements.chart.getContext('2d');
@@ -173,172 +181,33 @@ function linearScale(domainMinimum, domainMaximum, rangeMinimum, rangeMaximum) {
 // Records
 // -----------------------------------------------------------------------------
 
-/** Handles one record from the capture stream. */
+/** Handles one record from the capture stream or a whole capture file. */
 function handleRecord(text) {
-  if (!text) return;
-  let record;
-  try {
-    record = JSON.parse(text);
-  } catch {
-    return;
-  }
-  state.receivedLines += 1;
-  state.lastRecordAt = Date.now();
-  if (record.kind === 'metric' && typeof record.id === 'number') {
-    state.metrics.set(record.id, record);
-  } else if (record.kind === 'channel' && typeof record.name === 'string') {
-    state.channels.set(record.name, record.state || 'unknown');
-  } else if (record.kind === 'call_site') {
-    state.callSites.set(record.id, record.name);
-    for (const [node, callSite] of state.nodeCallSites) {
-      if (callSite !== record.id) continue;
-      state.nodes.set(node, record.name);
-      if (record.name === 'frame' && !state.nodeParents.get(node)) state.frameNode = node;
-    }
-  } else if (record.kind === 'scope_node' && typeof record.node === 'number') {
-    if (typeof record.parent === 'number') state.nodeParents.set(record.node, record.parent);
-    if (typeof record.call_site === 'number') state.nodeCallSites.set(record.node, record.call_site);
-    const name = record.name || state.callSites.get(record.call_site);
-    if (name) state.nodes.set(record.node, name);
-    if (name === 'frame' && !record.parent) state.frameNode = record.node;
-  } else if (record.kind === 'span') {
-    onSpan(record);
-  } else if (record.kind === 'frame' && typeof record.n === 'number') {
-    if (Array.isArray(record.values)) onFrameValues(record.values, record.n);
-    commitFrame(record.n, record.t_ns);
-    state.lastFrameSummaryScopes = scopeSummary(record.scopes);
-    state.dirty = true;
-  } else if (record.kind === 'late_values' && typeof record.n === 'number') {
-    if (Array.isArray(record.values)) onFrameValues(record.values, record.n);
-  } else if (record.kind === 'dropped' && typeof record.total === 'number') {
-    state.droppedSpans = record.total;
-  } else if (record.kind === 'histogram' && Array.isArray(record.values)) {
-    onHistogram(record);
-  }
+  const seriesBefore = state.series.size;
+  const record = model.handleRecordLine(text);
+  if (!record) return;
+  if (state.series.size !== seriesBefore) refreshSeriesOptions();
+  state.dirty = true;
 }
 
 /** The name of the scope node a span recorded. */
 function nodeName(span) {
-  return nodeNameForId(span.n);
+  return model.nodeName(span);
 }
 
 /** The name of one scope node, from its v1 name or its call-site table. */
 function nodeNameForId(node) {
-  return (
-    state.nodes.get(node) ||
-    state.callSites.get(state.nodeCallSites.get(node)) ||
-    state.callSites.get(node) ||
-    `node ${node}`
-  );
+  return model.nodeNameForId(node);
 }
 
 /** Builds the sidebar's scope totals from a v2 frame's scope summary rows. */
 function scopeSummary(rows) {
-  const scopes = [];
-  for (const row of rows || []) {
-    if (!Array.isArray(row) || row.length < 4) continue;
-    const name = nodeNameForId(row[0]);
-    if (name === 'frame') continue;
-    scopes.push({ name, milliseconds: Number(row[2]) || 0 });
-  }
-  return scopes.sort((left, right) => right.milliseconds - left.milliseconds);
-}
-
-/** Appends or updates one per-frame series sample, keeping frame order. */
-function appendSeriesSample(metric, frame, value) {
-  const existed = state.series.has(metric);
-  const series = seriesOf(metric, true);
-  let index = series.frames.length - 1;
-  if (index >= 0 && series.frames[index] === frame) {
-    series.values[index] = value;
-  } else if (index < 0 || series.frames[index] < frame) {
-    series.frames.push(frame);
-    series.values.push(value);
-  } else {
-    let low = 0;
-    let high = series.frames.length;
-    while (low < high) {
-      const middle = (low + high) >> 1;
-      if (series.frames[middle] < frame) low = middle + 1;
-      else high = middle;
-    }
-    if (series.frames[low] === frame) series.values[low] = value;
-    else {
-      series.frames.splice(low, 0, frame);
-      series.values.splice(low, 0, value);
-    }
-  }
-  series.nextFrame = Math.max(series.nextFrame, frame + 1);
-  if (series.frames.length > MAX_SERIES_SAMPLES) {
-    const excess = series.frames.length - MAX_SERIES_SAMPLES;
-    series.frames.splice(0, excess);
-    series.values.splice(0, excess);
-  }
-  if (!existed) {
-    if (!state.yMetric) state.yMetric = metric;
-    refreshSeriesOptions();
-  }
-  state.dirty = true;
-}
-
-/** Handles a v2 frame or late-values value list. */
-function onFrameValues(values, frame) {
-  for (const value of values) {
-    if (!Array.isArray(value) || value.length < 2) continue;
-    const definition = state.metrics.get(value[0]);
-    if (!definition || definition.type !== 'histogram') continue;
-    const label = value.length >= 3 ? value[1] : null;
-    const number = Number(value.length >= 3 ? value[2] : value[1]);
-    if (!Number.isFinite(number)) continue;
-    let name = definition.name || `metric ${value[0]}`;
-    if (label !== null) {
-      name += definition.label ? `{${definition.label}=${label}}` : `{${label}}`;
-    }
-    appendSeriesSample(name, frame, number);
-  }
-}
-
-/** Collects a span; a `frame` marker closes the frame when the capture has one. */
-function onSpan(span) {
-  if (state.pendingSpans.length < MAX_SPANS_PER_FRAME) state.pendingSpans.push(span);
-  // A capture without frame markers still says where a frame ends: the frame's
-  // own scope. It closes last, so it arrives after the frame's other scopes.
-  if (state.frameNode !== null && span.n === state.frameNode) {
-    commitFrame(null, span.e);
-  }
-}
-
-/** Appends a per-frame metric's samples, keyed by the frame they came from. */
-function onHistogram(record) {
-  const existed = state.series.has(record.metric);
-  const series = seriesOf(record.metric, true);
-  const first = typeof record.frame === 'number' ? record.frame : series.nextFrame;
-  record.values.forEach((value, offset) => {
-    if (!Number.isFinite(value)) return;
-    series.frames.push(first + offset);
-    series.values.push(value);
-  });
-  series.nextFrame = first + record.values.length;
-  if (series.frames.length > MAX_SERIES_SAMPLES) {
-    const excess = series.frames.length - MAX_SERIES_SAMPLES;
-    series.frames.splice(0, excess);
-    series.values.splice(0, series.values.length - MAX_SERIES_SAMPLES);
-  }
-  if (!existed) {
-    if (!state.yMetric) state.yMetric = record.metric;
-    refreshSeriesOptions();
-  }
-  state.dirty = true;
+  return model.scopeSummary(rows);
 }
 
 /** The series of `metric`, created when `create` is set. */
 function seriesOf(metric, create = false) {
-  let series = state.series.get(metric);
-  if (!series && create) {
-    series = { frames: [], values: [], nextFrame: 0 };
-    state.series.set(metric, series);
-  }
-  return series;
+  return model.seriesOf(metric, create);
 }
 
 /** Rebuilds the y-series and x-axis pickers from every metric observed so far. */
@@ -375,72 +244,9 @@ function refreshSeriesOptions() {
   if (elements.chartTitle) elements.chartTitle.textContent = state.yMetric || 'Capture chart';
 }
 
-/** Closes a frame: keeps it for the timeline and updates the readouts. */
-function commitFrame(index, endNanoseconds) {
-  const spans = state.pendingSpans;
-  state.pendingSpans = [];
-  const previous = state.frames[state.frames.length - 1];
-  // A capture can carry both the frame scope span and the frame marker; the
-  // marker repeats a frame the scope already closed.
-  if (!spans.length && typeof index === 'number' && previous && previous.index === index) return;
-  let begin;
-  if (spans.length) {
-    begin = spans[0].b;
-    for (const span of spans) {
-      if (span.b < begin) begin = span.b;
-    }
-  } else {
-    const previousFrame = state.frames[state.frames.length - 1];
-    begin = previousFrame ? previousFrame.end : endNanoseconds;
-  }
-  const end = Math.max(endNanoseconds, begin);
-  state.frames.push({
-    index: typeof index === 'number' ? index : (previous ? previous.index + 1 : 0),
-    begin,
-    end,
-    spans,
-  });
-  state.keptSpanCount += spans.length;
-  while (state.frames.length > MAX_FRAMES) {
-    const removed = state.frames.shift();
-    state.keptSpanCount -= removed.spans.length;
-    if (state.spanTrimCursor > 0) state.spanTrimCursor -= 1;
-  }
-  // Old frames keep their boundaries for navigation, but their span lists are
-  // released once the memory budget is full.
-  while (state.keptSpanCount > MAX_KEPT_SPANS && state.spanTrimCursor < state.frames.length) {
-    const frame = state.frames[state.spanTrimCursor];
-    if (frame.spans.length) {
-      state.keptSpanCount -= frame.spans.length;
-      frame.spans = [];
-    }
-    state.spanTrimCursor += 1;
-  }
-  state.lastFrameSpans = spans;
-  state.lastFrameMilliseconds = (end - begin) / 1e6;
-  state.dirty = true;
-}
-
 /** Turns one frame's spans into each scope's self time, largest first. */
 function scopeTotals(spans) {
-  // A span's self time is its own duration minus what its direct children
-  // took; a child's inclusive duration already holds its grandchildren.
-  const childTime = new Map();
-  for (const span of spans) {
-    if (!span.p) continue;
-    childTime.set(span.p, (childTime.get(span.p) || 0) + (span.e - span.b));
-  }
-  const totals = new Map();
-  for (const span of spans) {
-    const name = nodeName(span);
-    if (name === 'frame') continue;
-    const self = Math.max(0, span.e - span.b - (childTime.get(span.s) || 0));
-    totals.set(name, (totals.get(name) || 0) + self);
-  }
-  return [...totals.entries()]
-    .map(([name, nanoseconds]) => ({ name, milliseconds: nanoseconds / 1e6 }))
-    .sort((left, right) => right.milliseconds - left.milliseconds)
-    .slice(0, 10);
+  return model.scopeTotals(spans);
 }
 
 // -----------------------------------------------------------------------------
@@ -503,28 +309,12 @@ function thinPoints(points, maximum) {
 
 /** The selected series' points inside the brush, joined on frame number. */
 function chartPoints() {
-  const points = [];
-  const xLabel = state.xMetric || 'frame';
-  const ySeries = state.yMetric ? seriesOf(state.yMetric) : null;
-  if (!ySeries || !ySeries.frames.length) return { points, xLabel };
-  const [startOffset, endOffset] = frameRangeOffsets(ySeries);
-  if (!state.xMetric) {
-    for (let offset = startOffset; offset < endOffset; offset += 1) {
-      points.push({ x: ySeries.frames[offset], y: ySeries.values[offset] });
-    }
-    return { points, xLabel };
-  }
-  const xSeries = seriesOf(state.xMetric);
-  if (!xSeries) return { points, xLabel };
-  const xByFrame = new Map();
-  xSeries.frames.forEach((frame, offset) => xByFrame.set(frame, xSeries.values[offset]));
-  for (let offset = startOffset; offset < endOffset; offset += 1) {
-    const frame = ySeries.frames[offset];
-    const x = xByFrame.get(frame);
-    if (x === undefined || !Number.isFinite(x)) continue;
-    points.push({ x, y: ySeries.values[offset] });
-  }
-  return { points, xLabel };
+  return model.chartPoints();
+}
+
+/** Gauge change points carried as a step line across the brushed range. */
+function gaugeStepPoints() {
+  return model.gaugeStepPoints();
 }
 
 /** Draws the selected series over the brushed range. */
@@ -535,7 +325,10 @@ function drawChart() {
   const border = styleValue('--border', '#222');
   const seriesColor = styleValue('--series-this-run', '#4a90d9');
 
-  const { points, xLabel } = chartPoints();
+  const isGauge = model.seriesIsGauge(state.yMetric) && !state.xMetric;
+  const { points, xLabel } = isGauge
+    ? { points: gaugeStepPoints(), xLabel: 'frame' }
+    : chartPoints();
   const drawnPoints = thinPoints(points, MAX_DETAIL_POINTS);
   const left = 62;
   const right = 12;
@@ -599,12 +392,23 @@ function drawChart() {
   target.strokeStyle = seriesColor;
   target.lineWidth = 1.4;
   target.beginPath();
-  drawnPoints.forEach((point, index) => {
-    const x = toX(point.x);
-    const y = toY(point.y);
-    if (index === 0) target.moveTo(x, y);
-    else target.lineTo(x, y);
-  });
+  if (isGauge) {
+    let previous = drawnPoints[0];
+    target.moveTo(toX(previous.x), toY(previous.y));
+    for (let index = 1; index < drawnPoints.length; index += 1) {
+      const point = drawnPoints[index];
+      target.lineTo(toX(point.x), toY(previous.y));
+      target.lineTo(toX(point.x), toY(point.y));
+      previous = point;
+    }
+  } else {
+    drawnPoints.forEach((point, index) => {
+      const x = toX(point.x);
+      const y = toY(point.y);
+      if (index === 0) target.moveTo(x, y);
+      else target.lineTo(x, y);
+    });
+  }
   target.stroke();
 
   const sorted = drawnPoints.map((point) => point.y).sort((leftValue, rightValue) => leftValue - rightValue);
@@ -647,14 +451,29 @@ function drawOverview() {
   }
   const frames = series.frames;
   const values = series.values;
-  const xMin = frames[0];
-  const xMax = frames[frames.length - 1] > xMin ? frames[frames.length - 1] : xMin + 1;
+  const isGauge = model.seriesIsGauge(state.yMetric);
+  const captureRange = model.frameRange();
+  const firstFrame = isGauge && captureRange.first !== null ? captureRange.first : frames[0];
+  const lastFrame =
+    isGauge && captureRange.last !== null ? captureRange.last : frames[frames.length - 1];
+  const xMin = firstFrame;
+  const xMax = lastFrame > xMin ? lastFrame : xMin + 1;
+  const stepPoints = isGauge
+    ? model.gaugeStepPoints({ metric: state.yMetric, startFrame: xMin, endFrame: lastFrame })
+    : null;
   let yMin = Infinity;
   let yMax = -Infinity;
-  for (const value of values) {
-    if (!Number.isFinite(value)) continue;
-    if (value < yMin) yMin = value;
-    if (value > yMax) yMax = value;
+  for (const point of stepPoints || []) {
+    if (!Number.isFinite(point.y)) continue;
+    if (point.y < yMin) yMin = point.y;
+    if (point.y > yMax) yMax = point.y;
+  }
+  if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {
+    for (const value of values) {
+      if (!Number.isFinite(value)) continue;
+      if (value < yMin) yMin = value;
+      if (value > yMax) yMax = value;
+    }
   }
   [yMin, yMax] = paddedRange(yMin, yMax);
   const toX = linearScale(xMin, xMax, left, left + plotWidth);
@@ -666,7 +485,20 @@ function drawOverview() {
 
   target.strokeStyle = seriesColor;
   target.lineWidth = 1;
-  if (frames.length <= plotWidth * 2) {
+  if (isGauge) {
+    if (stepPoints && stepPoints.length > 1) {
+      target.beginPath();
+      let previous = stepPoints[0];
+      target.moveTo(toX(previous.x), toY(previous.y));
+      for (let index = 1; index < stepPoints.length; index += 1) {
+        const point = stepPoints[index];
+        target.lineTo(toX(point.x), toY(previous.y));
+        target.lineTo(toX(point.x), toY(point.y));
+        previous = point;
+      }
+      target.stroke();
+    }
+  } else if (frames.length <= plotWidth * 2) {
     target.beginPath();
     frames.forEach((frame, offset) => {
       const x = toX(frame);
@@ -718,9 +550,9 @@ function drawOverview() {
   target.fillText(formatMetricValue(yMin, state.yMetric), 2, top + plotHeight);
   target.textBaseline = 'bottom';
   target.textAlign = 'left';
-  target.fillText(`#${frames[0]}`, left, height - 2);
+  target.fillText(`#${firstFrame}`, left, height - 2);
   target.textAlign = 'right';
-  target.fillText(`#${frames[frames.length - 1]}`, left + plotWidth, height - 2);
+  target.fillText(`#${lastFrame}`, left + plotWidth, height - 2);
 
   state.overview = { left, top, plotWidth, plotHeight, xMin, xMax };
 }
@@ -735,11 +567,9 @@ function overviewFrameAt(x) {
 
 /** Sets the brush range in frame numbers. */
 function setView(firstFrame, secondFrame) {
-  const frameSeries = state.yMetric ? seriesOf(state.yMetric) : null;
-  const minimum = frameSeries?.frames.length ? frameSeries.frames[0] : state.frames[0]?.index ?? null;
-  const maximum = frameSeries?.frames.length
-    ? frameSeries.frames[frameSeries.frames.length - 1]
-    : state.frames[state.frames.length - 1]?.index ?? null;
+  const range = model.frameRange();
+  const minimum = range.first;
+  const maximum = range.last;
   if (minimum === null || maximum === null) return;
   let low = Math.round(Math.min(firstFrame, secondFrame));
   let high = Math.round(Math.max(firstFrame, secondFrame));
@@ -832,12 +662,17 @@ function drawTimeline() {
   const windowed = timelineFrames();
   target.font = '11px system-ui, sans-serif';
   if (!windowed) {
+    const status = model.timelineStatus();
+    const message = status.reason || 'waiting for a frame…';
     target.fillStyle = text;
     target.textAlign = 'left';
     target.textBaseline = 'top';
-    target.fillText('waiting for a frame…', TIMELINE_PADDING, TIMELINE_PADDING);
+    target.fillText(message, TIMELINE_PADDING, TIMELINE_PADDING);
+    elements.timelineSummary.textContent = '';
+    if (elements.timelineMessage) elements.timelineMessage.textContent = status.reason || '';
     return;
   }
+  if (elements.timelineMessage) elements.timelineMessage.textContent = '';
   const view = windowed.view;
   const visibleFrames = state.frames.slice(windowed.startIndex, windowed.endIndex + 1);
   const plotLeft = LANE_LABEL_WIDTH;
@@ -1013,18 +848,38 @@ function updateText() {
     }
   }
 
+  // Channel states, gathered or missing with the reason the engine gave.
+  elements.channels.replaceChildren();
+  const channelRows = model.channelRows();
+  if (!channelRows.length) {
+    elements.channels.append(listItem('no channel records yet', ''));
+  } else {
+    for (const channel of channelRows) {
+      const stateText = channel.reason ? `${channel.state} · ${channel.reason}` : channel.state;
+      elements.channels.append(listItem(channel.name, stateText));
+    }
+  }
+
+  const mode = model.mode === 'whole-file' ? 'whole file' : 'stream';
   elements.captureSummary.textContent = state.receivedLines
     ? `${state.receivedLines.toLocaleString()} records · ${state.frames.length.toLocaleString()} frames · ` +
       `${state.series.size.toLocaleString()} series` +
-      (state.droppedSpans ? ` · ${state.droppedSpans.toLocaleString()} spans dropped` : '')
+      (state.droppedSpans ? ` · ${state.droppedSpans.toLocaleString()} spans dropped` : '') +
+      ` · ${mode}`
     : 'nothing received yet';
+  if (elements.captureNote) elements.captureNote.textContent = state.captureLabel || '';
 }
 
 /** Draws at most once per interval, so a flood of records cannot stall a frame. */
 function tick(timestamp) {
   // Records arriving are the ground truth: a connection that reconnected shows
   // what it is doing even when an earlier retry left a waiting message behind.
-  if (!state.paused && Date.now() - state.lastRecordAt < 1500 && elements.status.textContent !== 'connected') {
+  if (
+    !state.paused &&
+    model.mode === 'stream' &&
+    Date.now() - state.lastRecordAt < 1500 &&
+    elements.status.textContent !== 'connected'
+  ) {
     setStatus('connected');
   }
   if (!state.paused && state.dirty && timestamp - state.drawnAt >= DRAW_INTERVAL_MS) {
@@ -1150,15 +1005,47 @@ elements.overview.addEventListener('dblclick', clearView);
 // Connection
 // -----------------------------------------------------------------------------
 
+/** Clears the capture error line above the views. */
+function clearCaptureError() {
+  if (elements.captureError) elements.captureError.textContent = '';
+}
+
+/** Shows a capture error naming what refused the file (for example the budget). */
+function setCaptureError(text) {
+  if (elements.captureError) elements.captureError.textContent = text || '';
+  state.captureLabel = text || '';
+  state.dirty = true;
+}
+
+/** Resets the model and pickers before a new capture source starts. */
+function beginCapture(mode) {
+  if (mode === 'whole-file') model.beginWholeFile();
+  else model.beginStream();
+  state.overview = null;
+  state.drawnSpans = [];
+  state.hover = null;
+  state.timeline = model.timeline;
+  state.dirty = true;
+  refreshSeriesOptions();
+}
+
 /** Opens the relay for the chosen source and keeps it open. */
-function connect() {
-  disconnect();
-  const isFile = elements.source.value === 'file';
+function connect(reset = true) {
+  const source = elements.source.value;
   const value = elements.sourceValue.value.trim();
+  if (source === 'whole') {
+    void loadWholeFileFromServer(value);
+    return;
+  }
+  disconnect();
+  clearCaptureError();
+  if (reset) beginCapture('stream');
+  const isFile = source === 'file';
   const spans = elements.spans.checked ? 1 : 0;
   const query = isFile
     ? `source=file&file=${encodeURIComponent(value)}&spans=${spans}`
     : `source=stream&port=${encodeURIComponent(value || '9090')}&spans=${spans}`;
+  state.captureLabel = isFile ? `growing file · ${value}` : `stream · port ${value || '9090'}`;
   setStatus(`connecting to ${isFile ? value : `port ${value || '9090'}`}…`);
   const events = new EventSource(`/api/live?${query}`);
   state.events = events;
@@ -1179,7 +1066,7 @@ function connect() {
     setStatus(state.paused ? 'paused · waiting for the capture…' : 'waiting for the capture…');
     // The server refuses with an error until the app listens, so retry on a
     // timer rather than relying on the browser's own reconnection.
-    state.retry = window.setTimeout(connect, RECONNECT_DELAY_MS);
+    state.retry = window.setTimeout(() => connect(false), RECONNECT_DELAY_MS);
   };
 }
 
@@ -1207,18 +1094,51 @@ function updatePauseButton() {
   elements.pause.setAttribute('aria-pressed', state.paused ? 'true' : 'false');
 }
 
-/** Loads the stored capture files the server knows about. */
-async function loadCaptureFiles() {
-  try {
-    const response = await fetch('/api/captures');
-    if (!response.ok) return;
-    const payload = await response.json();
-    const current = elements.captureFile.value;
-    const placeholder = document.createElement('option');
-    placeholder.value = '';
-    placeholder.textContent = 'choose stored capture…';
-    const options = [placeholder];
-    for (const capture of payload.captures || []) {
+/** Rebuilds the capture picker from the server catalogue and session drops. */
+function refreshCaptureOptions() {
+  const current = elements.captureFile.value;
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = 'choose capture or trace…';
+  const options = [placeholder];
+  const payload = state.capturePayload || null;
+
+  if (state.droppedFiles.size) {
+    const group = document.createElement('optgroup');
+    group.label = 'dropped (session only)';
+    for (const name of state.droppedFiles.keys()) {
+      const option = document.createElement('option');
+      option.value = `dropped:${name}`;
+      option.textContent = name;
+      group.appendChild(option);
+    }
+    options.push(group);
+  }
+
+  const flatFiles = Array.isArray(payload?.files) ? payload.files : [];
+  if (flatFiles.length) {
+    const sources = [
+      ['run', 'stored run captures'],
+      ['project', 'project traces'],
+      ['opened', 'opened files'],
+    ];
+    for (const [source, label] of sources) {
+      const files = flatFiles.filter((file) => file.source === source);
+      if (!files.length) continue;
+      const group = document.createElement('optgroup');
+      group.label = label;
+      for (const file of files) {
+        const option = document.createElement('option');
+        option.value = file.path;
+        const suffix = file.run_id ? ` · ${file.run_id}` : '';
+        option.textContent = `${file.name}${suffix}`;
+        option.title = file.path;
+        group.appendChild(option);
+      }
+      options.push(group);
+    }
+  } else if (Array.isArray(payload?.captures)) {
+    for (const capture of payload.captures) {
       const group = document.createElement('optgroup');
       group.label = `${capture.benchmark} · ${capture.run_id}${capture.label ? ` · ${capture.label}` : ''}`;
       for (const file of capture.files || []) {
@@ -1229,16 +1149,109 @@ async function loadCaptureFiles() {
       }
       if (group.children.length) options.push(group);
     }
-    elements.captureFile.replaceChildren(...options);
-    if ([...elements.captureFile.options].some((option) => option.value === current)) elements.captureFile.value = current;
+  }
+  elements.captureFile.replaceChildren(...options);
+  if ([...elements.captureFile.options].some((option) => option.value === current)) {
+    elements.captureFile.value = current;
+  }
+}
+
+/** Loads the capture files the server knows about. */
+async function loadCaptureFiles() {
+  try {
+    const response = await fetch('/api/captures');
+    if (!response.ok) return;
+    state.capturePayload = await response.json();
+    refreshCaptureOptions();
   } catch {
     // A stopped server or a browser without fetch leaves the manual path usable.
   }
 }
 
+/** Feeds a whole capture's text into the model and draws it. */
+function loadWholeCaptureText(text, label) {
+  clearCaptureError();
+  beginCapture('whole-file');
+  state.captureLabel = label;
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    if (line) handleRecord(line);
+  }
+  model.finishCapture();
+  refreshSeriesOptions();
+  setStatus(`loaded ${label}`);
+  elements.pause.disabled = true;
+  state.dirty = true;
+}
+
+/** Opens one whole capture file through the server's bounded endpoint. */
+async function loadWholeFileFromServer(pathValue) {
+  const path = pathValue.trim();
+  if (!path) {
+    setCaptureError('choose a capture file or type its path');
+    setStatus('no capture selected');
+    return;
+  }
+  disconnect();
+  clearCaptureError();
+  setStatus(`loading ${path}…`);
+  try {
+    const response = await fetch(`/api/capture?file=${encodeURIComponent(path)}`);
+    if (!response.ok) {
+      let message = `the server could not read ${path}`;
+      try {
+        const payload = await response.json();
+        if (payload?.error) message = payload.error;
+      } catch {
+        // Keep the generic refusal when the error response is not JSON.
+      }
+      setCaptureError(message);
+      setStatus('capture not loaded');
+      return;
+    }
+    const headerSize = Number(response.headers.get('X-Capture-Size'));
+    const text = await response.text();
+    const size = Number.isFinite(headerSize) && headerSize > 0 ? headerSize : new Blob([text]).size;
+    const refusal = wholeFileBudgetRefusal(size);
+    if (refusal) {
+      setCaptureError(refusal);
+      setStatus('capture too large');
+      return;
+    }
+    loadWholeCaptureText(text, `whole file · ${path}`);
+    void loadCaptureFiles();
+  } catch (error) {
+    setCaptureError(`could not load ${path}: ${error}`);
+    setStatus('capture not loaded');
+  }
+}
+
+/** Loads a dropped file whole; it stays in the session's own list only. */
+async function loadDroppedFile(file) {
+  const refusal = wholeFileBudgetRefusal(file.size);
+  if (refusal) {
+    setCaptureError(refusal);
+    setStatus('capture too large');
+    return;
+  }
+  try {
+    const text = await file.text();
+    state.droppedFiles.set(file.name, { name: file.name, size: file.size, text });
+    refreshCaptureOptions();
+    const droppedOption = `dropped:${file.name}`;
+    if ([...elements.captureFile.options].some((option) => option.value === droppedOption)) {
+      elements.captureFile.value = droppedOption;
+    }
+    loadWholeCaptureText(text, `dropped file · ${file.name}`);
+  } catch (error) {
+    setCaptureError(`could not read ${file.name}: ${error}`);
+    setStatus('capture not loaded');
+  }
+}
+
 /** Shows the file picker and labels for the selected source. */
 function updateSourceControls() {
-  const isFile = state.sourceKind === 'file';
+  const isFile = state.sourceKind === 'file' || state.sourceKind === 'whole';
   elements.captureFileField.hidden = !isFile;
   elements.sourceValueLabel.textContent = isFile ? 'path' : 'port';
   elements.sourceValue.value = state.sourceValues[state.sourceKind] || '';
@@ -1262,7 +1275,7 @@ elements.pause.addEventListener('click', () => {
   if (state.paused) {
     setStatus(state.events ? 'paused · connected' : 'paused');
   } else {
-    setStatus(state.events ? 'connected' : 'idle');
+    setStatus(state.events ? 'connected' : model.mode === 'whole-file' ? 'loaded whole file' : 'idle');
     state.dirty = true;
   }
 });
@@ -1270,19 +1283,33 @@ elements.source.addEventListener('change', () => {
   state.sourceValues[state.sourceKind] = elements.sourceValue.value;
   state.sourceKind = elements.source.value;
   updateSourceControls();
-  if (state.sourceKind === 'file') void loadCaptureFiles();
+  if (state.sourceKind === 'file' || state.sourceKind === 'whole') void loadCaptureFiles();
 });
 elements.sourceValue.addEventListener('input', () => {
   state.sourceValues[state.sourceKind] = elements.sourceValue.value;
-  if (state.sourceKind === 'file' && elements.captureFile.value !== elements.sourceValue.value) {
+  if (
+    (state.sourceKind === 'file' || state.sourceKind === 'whole') &&
+    elements.captureFile.value !== elements.sourceValue.value
+  ) {
     elements.captureFile.value = '';
   }
 });
 elements.captureFile.addEventListener('change', () => {
   const value = elements.captureFile.value;
   if (!value) return;
+  if (value.startsWith('dropped:')) {
+    const name = value.slice('dropped:'.length);
+    const dropped = state.droppedFiles.get(name);
+    if (dropped) {
+      elements.source.value = 'whole';
+      state.sourceKind = 'whole';
+      updateSourceControls();
+      loadWholeCaptureText(dropped.text, `dropped file · ${dropped.name}`);
+    }
+    return;
+  }
   elements.sourceValue.value = value;
-  state.sourceValues.file = value;
+  state.sourceValues[state.sourceKind] = value;
 });
 elements.series.addEventListener('change', () => {
   state.yMetric = elements.series.value || null;
@@ -1295,8 +1322,48 @@ elements.xAxis.addEventListener('change', () => {
 });
 elements.spans.addEventListener('change', () => {
   // The relay filters spans per request, so a change needs a new connection.
-  if (state.events) connect();
+  if (state.events) connect(false);
 });
+
+let dragDepth = 0;
+function setDragging(active) {
+  document.body.classList.toggle('live-dragging', active);
+  if (elements.dropHint) elements.dropHint.hidden = !active;
+}
+function carriesFiles(event) {
+  return [...(event.dataTransfer?.types || [])].includes('Files');
+}
+window.addEventListener('dragenter', (event) => {
+  if (!carriesFiles(event)) return;
+  event.preventDefault();
+  dragDepth += 1;
+  setDragging(true);
+});
+window.addEventListener('dragover', (event) => {
+  if (!carriesFiles(event)) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = 'copy';
+});
+window.addEventListener('dragleave', (event) => {
+  if (!carriesFiles(event)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) setDragging(false);
+});
+window.addEventListener('drop', (event) => {
+  if (!carriesFiles(event)) return;
+  event.preventDefault();
+  dragDepth = 0;
+  setDragging(false);
+  const file = event.dataTransfer?.files?.[0];
+  if (file) {
+    elements.source.value = 'whole';
+    state.sourceKind = 'whole';
+    state.sourceValues.whole = '';
+    updateSourceControls();
+    void loadDroppedFile(file);
+  }
+});
+
 window.addEventListener('beforeunload', disconnect);
 updateSourceControls();
 updatePauseButton();

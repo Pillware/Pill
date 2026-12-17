@@ -20,6 +20,7 @@ DESCRIPTION
       list         the stored runs, newest first
       show         one stored run's metrics
       compare      the verdict for every metric of two stored runs
+      import       store a pill-capture capture or game trace as one run
       serve        start the PillMark viewer on http://127.0.0.1:5180/
       self-test    check the statistics and the comparison against known answers
 
@@ -43,6 +44,7 @@ EXAMPLE USAGE
     python devops/benchmarks/pill-mark.py list host_startup
     python devops/benchmarks/pill-mark.py compare host_startup --baseline 3
     python devops/benchmarks/pill-mark.py compare hot_reload --format markdown
+    python devops/benchmarks/pill-mark.py import open_world_trace.jsonl --label "before lighting"
     python devops/benchmarks/pill-mark.py serve --open
     python devops/benchmarks/pill-mark.py run development_clean_build_and_launch --measurements-dir D:/bench_results
     python devops/benchmarks/pill-mark.py compare development_clean_build_and_launch --measurements-dir D:/bench_results
@@ -60,7 +62,7 @@ from typing import List
 sys.path.insert(0, str(Path(__file__).resolve().parent / "pill-mark"))
 
 # Current package
-from core import comparison, registry, reporting, runner, storage  # noqa: E402
+from core import capture_import, comparison, registry, reporting, runner, storage  # noqa: E402
 from core.locations import (  # noqa: E402
     DEFAULT_MEASUREMENTS_ROOT,
     MEASUREMENTS_DIRECTORY_OPTION,
@@ -216,6 +218,56 @@ def command_compare(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def command_import(arguments: argparse.Namespace) -> int:
+    """Imports one capture file as a stored measurement."""
+    try:
+        result = capture_import.import_capture(
+            Path(arguments.file),
+            label=arguments.label,
+            notes=arguments.note,
+            argv=sys.argv,
+        )
+    except capture_import.CaptureImportError as error:
+        print(f"  [FAIL] {error}", file=sys.stderr)
+        return 1
+    document = result["document"]
+    if arguments.json:
+        print(
+            json.dumps(
+                {
+                    "benchmark": result["benchmark"],
+                    "run_id": result["run_id"],
+                    "measurement": result["measurement"],
+                    "attachment": result["attachment"],
+                    "metrics": [
+                        {
+                            "id": metric["id"],
+                            "label": metric["label"],
+                            "unit": metric["unit"],
+                            "median": (metric.get("summary") or {}).get("median"),
+                            "count": len(metric["samples"]),
+                        }
+                        for metric in document["metrics"]
+                    ],
+                    "breakdowns": [
+                        {"id": breakdown["id"], "metric_ids": breakdown["metric_ids"]}
+                        for breakdown in document["breakdowns"]
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 0
+    print(f"\n  Imported {result['measurement']}")
+    print(
+        f"  {document['benchmark']} · {document['run_id']} · "
+        f"{len(document['metrics'])} metrics · {len(document['breakdowns'])} breakdowns"
+    )
+    print(f"  attachment: {result['attachment']}\n")
+    print(reporting.render_run(document))
+    return 0
+
+
 def command_serve(arguments: argparse.Namespace) -> int:
     """Starts the viewer server in the foreground."""
     from core import viewer_server
@@ -319,6 +371,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="let the gate also trip on worse changes it could not judge (noise, too few samples)",
     )
     compare_parser.set_defaults(handler=command_compare)
+
+    import_parser = commands.add_parser(
+        "import",
+        help="import a capture or trace as a stored measurement",
+        description="Imports one pill-capture version 2 capture or game trace as a stored run, "
+        "with one metric per capture metric, channel breakdowns and scope metrics.",
+        parents=[store_option],
+    )
+    import_parser.add_argument("file", help="path to the capture or trace JSON Lines file")
+    import_parser.add_argument("--label", default="", help="a name for the run, shown in every listing")
+    import_parser.add_argument("--note", action="append", default=[], help="a sentence stored with the run (repeatable)")
+    import_parser.add_argument("--json", action="store_true", help="print one result object on stdout")
+    import_parser.set_defaults(handler=command_import)
 
     serve_parser = commands.add_parser(
         "serve",

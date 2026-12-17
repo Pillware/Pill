@@ -134,6 +134,8 @@ def summarize(samples: Sequence[float]) -> Optional[Dict[str, float]]:
         "quartile_low": percentile_of_sorted(ordered, 0.25),
         "quartile_high": percentile_of_sorted(ordered, 0.75),
         "percentile_90": percentile_of_sorted(ordered, 0.9),
+        "percentile_95": percentile_of_sorted(ordered, 0.95),
+        "percentile_99": percentile_of_sorted(ordered, 0.99),
         # The spread relative to the centre: what "noisy" means for this metric.
         "relative_spread": (standard_deviation / abs(mean)) if mean else 0.0,
     }

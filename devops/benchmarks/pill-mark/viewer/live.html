@@ -19,6 +19,25 @@
         color: var(--text-primary);
         font-family: var(--font-sans);
       }
+      body.live-page.live-dragging {
+        outline: 2px dashed var(--brand-500);
+        outline-offset: -6px;
+      }
+      .live-error {
+        color: #ff8a8a;
+      }
+      .live-drop-hint {
+        position: fixed;
+        right: 20px;
+        bottom: 20px;
+        padding: 10px 14px;
+        border: 1px solid var(--brand-500);
+        border-radius: 8px;
+        background: var(--surface-elevated);
+        color: var(--text-primary);
+        font-size: 13px;
+        pointer-events: none;
+      }
       .live-bar {
         display: flex;
         flex-wrap: wrap;
@@ -285,7 +304,8 @@
         <span>source</span>
         <select id="source">
           <option value="stream">running app</option>
-          <option value="file">capture file</option>
+          <option value="file">capture file (growing)</option>
+          <option value="whole">whole capture file</option>
         </select>
       </label>
       <label class="live-field" id="capture-file-field" for="capture-file" hidden>
@@ -302,6 +322,7 @@
       <button id="pause" type="button" disabled>Pause</button>
       <label class="live-check" for="spans"><input id="spans" type="checkbox" checked /> <span>scopes</span></label>
       <span id="status" class="live-status" role="status">idle</span>
+      <span id="capture-error" class="live-error" role="alert"></span>
       <span id="stats" class="live-stats"></span>
     </header>
     <main class="live-main">
@@ -327,6 +348,7 @@
             <h2>Timeline</h2>
             <span class="live-note">wheel zooms · drag pans · double-click follows</span>
             <span id="timeline-summary" class="live-note"></span>
+            <span id="timeline-message" class="live-note"></span>
           </div>
           <canvas id="timeline"></canvas>
         </section>
@@ -338,10 +360,14 @@
         <ol id="scopes"><li><span>no scopes yet</span><span></span></li></ol>
         <h2>GPU (last frame)</h2>
         <ol id="gpu"><li><span>no GPU timings</span><span></span></li></ol>
+        <h2>Channels</h2>
+        <ol id="channels"><li><span>no channel records yet</span><span></span></li></ol>
         <h2>Capture</h2>
         <p id="capture-summary">nothing received yet</p>
+        <p id="capture-note" class="live-note"></p>
       </aside>
     </main>
-    <script src="live.js"></script>
+    <div id="drop-hint" class="live-drop-hint" hidden>Drop a capture file to load it whole</div>
+    <script type="module" src="live.js"></script>
   </body>
 </html>
