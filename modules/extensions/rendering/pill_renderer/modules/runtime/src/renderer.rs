@@ -1314,6 +1314,14 @@ fn create_gpu_profiler(
                 reason: "renderer has no timestamp queries".to_owned(),
             },
         );
+        if crate::profiler::pipeline_statistics_requested() {
+            pill_core::capture::report_channel_state(
+                pill_core::capture::Channel::GPU_PIPELINE_STATISTICS.as_str(),
+                pill_core::capture::ChannelState::Missing {
+                    reason: "renderer has no timestamp or pipeline statistics queries".to_owned(),
+                },
+            );
+        }
         pill_core::warn!(
             target: telemetry_target::RENDERING,
             "engine.gpu_profiling is on, but this device has no timestamp queries"
@@ -1324,6 +1332,12 @@ fn create_gpu_profiler(
         "gpu_pass_times",
         pill_core::capture::ChannelState::Gathered,
     );
+    if crate::profiler::pipeline_statistics_requested() {
+        pill_core::capture::report_channel_state(
+            pill_core::capture::Channel::GPU_PIPELINE_STATISTICS.as_str(),
+            pill_core::capture::ChannelState::Gathered,
+        );
+    }
     pill_core::info!(
         target: telemetry_target::RENDERING,
         "GPU profiling on: pass timings as a metric series every frame, logged every {GPU_REPORT_FRAME_INTERVAL} frames"

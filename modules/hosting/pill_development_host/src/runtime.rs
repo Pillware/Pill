@@ -812,6 +812,8 @@ pub struct RenderingHost {
     /// Set whenever a renderer backend attaches; the next frame then reports
     /// the render data the renderer ignores, once per renderer generation.
     unsupported_data_check_pending: bool,
+    /// Whether the startup `first_frame` phase metric has been recorded.
+    startup_first_frame_recorded: bool,
 }
 
 #[cfg(feature = "rendering")]
@@ -1314,6 +1316,14 @@ impl RenderingHost {
         // two windowed drivers. Both happen after the frame the runtime
         // measured, so they are timed here and reported as
         // `engine.present_time_ms`, with one clock read per frame.
+        if !self.startup_first_frame_recorded {
+            self.startup_first_frame_recorded = true;
+            analytics::record_startup_phase("first_frame");
+            // Flush before the renderer logs the presented frame, so a
+            // benchmark that stops at that line has the phase in its export.
+            pill_core::capture::finish_frame();
+            pill_core::capture::flush_capture();
+        }
         let present_started_at = Instant::now();
         let presented = self
             .attached_renderer
@@ -1560,6 +1570,7 @@ fn optional_failure_output(error: &HostError) -> String {
 /// Returns a typed [`HostError`] naming the failing subsystem: configuration,
 /// build, library loading, watcher startup, or managed backend startup.
 pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
+    analytics::begin_startup_phases();
     // Step 1: Reject inconsistent configurations before any build or load,
     // and apply the project's log levels so the build and load below are
     // already logged at them.
@@ -1615,6 +1626,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
         host_config.project_directory.as_deref(),
         &project_module_config,
     );
+    analytics::record_startup_phase("engine_welcome");
     print_startup_configuration(&workspace_root, &project_module_config);
     // Which watchers this run may start, read once: a hard case to debug when
     // it is silent, so every start says it out loud.
@@ -1836,6 +1848,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
         let mut slot = slot;
         slot.set_patch_session(module_patch_session);
         extensions.push(slot);
+        analytics::finish_module_settle(&extension_config.name);
     }
     // A project's shaders name their vertex stage under a renderer's
     // `res/shaders`, and the project initializes before any renderer module
@@ -2007,6 +2020,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
 
     // The project's own editor crate gets its own watcher, so an edit inside
     // it reloads that crate alone instead of waiting for the project to change.
+    crate::analytics::finish_module_settle(&project_module_config.name);
     if switches.hot_reloading {
         if let Some(configuration) = host_config.project_editor.as_ref() {
             if let Err(error) = spawn_source_watcher(
@@ -2018,6 +2032,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
             ) {
                 return Err(fail_setup(runtime, error.into()));
             }
+            crate::analytics::finish_module_settle(&configuration.name);
         }
     }
 
@@ -2053,6 +2068,11 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // the table carries the complete startup picture.
     analytics::record_host_memory();
     analytics::print_startup_report();
+    analytics::record_startup_phase("module_loads");
+    // Flush the startup frame so a benchmark that stops at the loop finds the
+    // host's metrics in its capture export.
+    pill_core::capture::finish_frame();
+    pill_core::capture::flush_capture();
 
     info!(
         target: telemetry_target::ENGINE,
@@ -2530,6 +2550,7 @@ where
         shader_watcher,
         project_shader_watcher,
         unsupported_data_check_pending: true,
+        startup_first_frame_recorded: false,
     })
 }
 

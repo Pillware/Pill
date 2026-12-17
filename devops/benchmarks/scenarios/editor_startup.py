@@ -68,6 +68,11 @@ from core.host_runs import (  # noqa: E402
     resolve_project,
 )
 from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
+from core.metrics_export import (  # noqa: E402
+    CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
+    EXPORT_ENVIRONMENT_VARIABLE,
+    HOST_METRICS_CAPTURE_CHANNELS,
+)
 from core.processes import TimedLine, TimedProcess  # noqa: E402
 from core.startup_timeline import (  # noqa: E402
     ENGINE_WELCOME,
@@ -75,8 +80,11 @@ from core.startup_timeline import (  # noqa: E402
     MODULE_LOADS,
     STARTUP_BUILD,
     Milestone,
+    capture_startup_metrics,
     milestone_times,
     module_spans,
+    record_capture_module_spans,
+    record_capture_startup_analytics,
     record_milestones,
     record_module_spans,
     record_startup_analytics,
@@ -264,10 +272,22 @@ def run(context: runner.BenchmarkContext) -> None:
             skip_build=arguments.skip_build,
             build_step="building the editor",
         )
-        environment = editor_environment(project, sandbox, commands_path)
+        capture_path = SCRATCH_ROOT / "editor_startup" / "capture.jsonl"
+        capture_path.parent.mkdir(parents=True, exist_ok=True)
+        environment = editor_environment(
+            project,
+            sandbox,
+            commands_path,
+            extra={
+                EXPORT_ENVIRONMENT_VARIABLE: str(capture_path),
+                CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE: HOST_METRICS_CAPTURE_CHANNELS,
+            },
+        )
+        captured_launches: List[bool] = []
 
         # Each launch: open to the first frame, settle, quit, wait for the exit.
         for _launch_index, is_warmup, repetition in runner.warmup_launches(context, not arguments.no_warmup):
+            capture_path.unlink(missing_ok=True)
             launch = launch_editor(
                 context,
                 binary,
@@ -284,6 +304,7 @@ def run(context: runner.BenchmarkContext) -> None:
                 context.log(f"  [warm-up] spawn to first frame {first_frame.milliseconds:.0f} ms (not recorded)")
                 continue
 
+            capture = capture_startup_metrics(capture_path)
             times = milestone_times(lines, MILESTONES)
             record_milestones(
                 recorder,
@@ -294,6 +315,7 @@ def run(context: runner.BenchmarkContext) -> None:
                 breakdown_label="Startup phases",
                 total_identifier="spawn_to_first_frame",
                 total_label="spawn to first frame",
+                phase_values=capture["phases"] if capture else None,
             )
             context.check_log_tokens(lines, startup_log_tokens(MILESTONES))
             recorder.add_sample(
@@ -305,12 +327,19 @@ def run(context: runner.BenchmarkContext) -> None:
                 group="Totals",
                 description="From the scripted quit to the process closing its output: unloading every module.",
             )
-            record_module_spans(recorder, module_spans(lines))
-            record_startup_analytics(recorder, lines)
+            if capture:
+                captured_launches.append(True)
+                record_capture_module_spans(recorder, capture["modules"])
+                record_capture_startup_analytics(recorder, capture, lines)
+            else:
+                captured_launches.append(False)
+                record_module_spans(recorder, module_spans(lines))
+                record_startup_analytics(recorder, lines)
             context.progress(
                 repetition,
                 f"spawn to first frame {first_frame.milliseconds:.0f} ms, quit to exit {shutdown_milliseconds:.0f} ms",
             )
+        recorder.parameter("timing_source", "capture" if any(captured_launches) else "log")
 
 
 DEFINITION = runner.BenchmarkDefinition(

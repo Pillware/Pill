@@ -55,12 +55,25 @@ EXPORT_FORMAT_NAME = "pill-capture"
 SUPPORTED_EXPORT_VERSION = 2
 FRAME_TIME_METRIC = "engine.frame_time_ms"
 ENGINE_PASS_METRIC = "ecs.frame_time_ms"
+# The host's own timing metrics are on no channel of their own; a metric
+# pattern selects them.
+HOST_METRICS_CAPTURE_CHANNELS = "host.*"
 # The engine's built-in metric channels, plus spans when scopes are wanted.
 FRAME_CAPTURE_CHANNELS = (
     "fps,frame_time,entity_count,archetype_count,component_count,"
     "system_count,system_durations,gpu_pass_times,gpu_draw_calls,gpu_render_graph"
 )
 SPAN_CAPTURE_CHANNELS = FRAME_CAPTURE_CHANNELS + ",spans"
+
+
+def read_whole_capture(path: Path) -> Optional["MetricsWindow"]:
+    """Reads every record of a finished capture export, or returns None when absent."""
+    capture_path = Path(path)
+    if not capture_path.is_file():
+        return None
+    reader = MetricsExportReader(capture_path)
+    window = reader.read_new()
+    return window if window.records else None
 
 
 class MetricsWindow:
@@ -122,6 +135,44 @@ class MetricsWindow:
                     continue
                 samples.append((float(scope[1]), float(scope[2]), int(scope[3])))
         return samples
+
+    def named_values(self):
+        """Yields `(metric_name, label, value)` for every recorded value, in record order."""
+        for record in self.records:
+            kind = record.get("kind")
+            if kind == "frame":
+                values = record.get("values") or []
+            elif kind == "late_values":
+                values = record.get("values") or []
+            else:
+                continue
+            for value in values:
+                if not isinstance(value, (list, tuple)) or len(value) not in (2, 3):
+                    continue
+                metric_id = value[0]
+                label = value[1] if len(value) == 3 else None
+                number = value[2] if len(value) == 3 else value[1]
+                if number is None:
+                    continue
+                definition = self._metric_definitions.get(metric_id, {})
+                name = str(definition.get("name", f"metric_{metric_id}"))
+                yield name, label, float(number)
+
+    def named_samples(self, prefix: str) -> List[Tuple[str, Optional[str], float]]:
+        """Every recorded value whose metric name starts with `prefix`, in record order."""
+        return [
+            (name, label, value)
+            for name, label, value in self.named_values()
+            if name.startswith(prefix)
+        ]
+
+    def labelled_histogram(self, metric: str) -> Dict[str, List[float]]:
+        """Every histogram sample of `metric`, grouped by its label value."""
+        grouped: Dict[str, List[float]] = {}
+        for name, label, value in self.named_values():
+            if name == metric and label is not None:
+                grouped.setdefault(str(label), []).append(value)
+        return grouped
 
     def _resolved_values(self):
         """Yields `(frame, metric_name, metric_type, value)` for every recorded value."""

@@ -213,7 +213,7 @@ pub use engine::{
 pub use error::{EngineError, SystemError, SystemFailure};
 pub use frame_breakdown::{
     phase_rows_overlap, FrameBreakdown, FrameBreakdownState, FrameSectionTiming, FrameStep,
-    FrameStepTiming, SystemTiming,
+    FrameStepTiming, FrameSystemRegistration, SystemTiming,
 };
 pub use hot_reload::hot_patch::{HotPatchError, HotPatchRegistry, HotSlot, PlainSlot};
 pub use hot_reload::persistence::{

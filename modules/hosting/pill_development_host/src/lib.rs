@@ -55,6 +55,9 @@ mod hot_patch;
 /// What each resource a module declares says its layout is made of, and
 /// whether that changed since the last load.
 mod layout_record;
+/// The host's startup, module, reload and memory timings as declared capture
+/// metrics.
+mod metrics;
 /// Reads a native image's dependencies, imports and exports from its bytes, so
 /// a failed load can name the symbol and the dylib behind it.
 mod native_binary;

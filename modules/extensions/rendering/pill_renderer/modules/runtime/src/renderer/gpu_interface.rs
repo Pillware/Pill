@@ -662,7 +662,10 @@ impl Gpu for Renderer {
             &[],
         );
         let counts_statistics = profiler
-            .and_then(|profiler| profiler.begin_pipeline_statistics_query(&mut pass))
+            .and_then(|profiler| {
+                let pass_label = &Recording::running_pass(passes).name;
+                profiler.begin_pipeline_statistics_query(&mut pass, pass_label)
+            })
             .is_some();
         let counts_samples = profiler
             .and_then(|profiler| profiler.begin_occlusion_query(&mut pass))

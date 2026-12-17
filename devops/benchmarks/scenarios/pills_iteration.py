@@ -73,7 +73,7 @@ import argparse
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pill-mark"))
@@ -490,11 +490,14 @@ def _record_frame_window(recorder: MeasurementRecorder, window: MetricsWindow, w
     return f"{len(frames)} frames, mean {engine_frame_mean:.2f} ms, p99 {p99:.2f} ms, worst {frames[-1]:.2f} ms"
 
 
-def _measure_with_export(context: runner.BenchmarkContext, process: TimedProcess, reader: MetricsExportReader) -> int:
+def _measure_with_export(
+    context: runner.BenchmarkContext, process: TimedProcess, reader: MetricsExportReader
+) -> Tuple[int, List[Any]]:
     """Discards the warm-up windows, then records one window per repetition.
 
-    Returns the output line index the recording began at, so log reports
-    (the GPU profile's) can be taken from the same span.
+    Returns the output line index the recording began at and the captured
+    windows, so capture metrics (the GPU passes) can be recorded from the same
+    span.
     """
     arguments = context.arguments
     reader.wait_until_started(context.timeout(30.0))
@@ -505,14 +508,17 @@ def _measure_with_export(context: runner.BenchmarkContext, process: TimedProcess
         time.sleep(warmup_seconds)
     reader.read_new()
     recording_started_at_line = process.line_count
+    windows = []
     for repetition in range(1, context.repetitions + 1):
         # One window: the frames the export appends while this sleep runs.
         time.sleep(arguments.window_seconds)
         if not process.alive():
             raise BenchmarkFailure(f"the host exited during window {repetition}\n--- last output ---\n{process.tail()}")
-        summary = _record_frame_window(context.recorder, reader.read_new(), arguments.window_seconds)
+        window = reader.read_new()
+        windows.append(window)
+        summary = _record_frame_window(context.recorder, window, arguments.window_seconds)
         context.progress(repetition, summary)
-    return recording_started_at_line
+    return recording_started_at_line, windows
 
 
 def _measure_with_heartbeat(context: runner.BenchmarkContext, process: TimedProcess, cursor: int) -> int:
@@ -566,11 +572,17 @@ def _measure_with_heartbeat(context: runner.BenchmarkContext, process: TimedProc
     return recording_started_at_line
 
 
-def _record_rendering(context: runner.BenchmarkContext, process: TimedProcess, recording_started_at_line: int) -> None:
+def _record_rendering(
+    context: runner.BenchmarkContext,
+    process: TimedProcess,
+    recording_started_at_line: int,
+    windows: Optional[List[Any]] = None,
+) -> None:
     """Records the surface size and every GPU pass time the renderer reported while frames were recorded.
 
-    The renderer prints one GPU timestamps report every 120 frames, so one
-    sample of a pass is one report; a slow frame rate gives few of them.
+    With capture export on, one sample of a pass is the mean over one
+    recording window from `renderer.gpu_pass_ms`; without it, the renderer's
+    `GPU timestamps` log reports are parsed.
     """
     recorder = context.recorder
     # The surface size: frames drawn at another size are another workload.
@@ -579,14 +591,28 @@ def _record_rendering(context: runner.BenchmarkContext, process: TimedProcess, r
         if size:
             recorder.parameter("surface", f"{size[0]}x{size[1]}")
             break
-    reports = parse_gpu_timestamp_blocks(line.text for line in process.lines(recording_started_at_line))
+    reports: List[Dict[str, float]] = []
+    from_capture = False
+    for window in windows or []:
+        grouped = window.labelled_histogram("renderer.gpu_pass_ms")
+        if grouped:
+            from_capture = True
+            reports.append(
+                {label: sum(values) / len(values) for label, values in grouped.items()}
+            )
+    if not reports:
+        reports = parse_gpu_timestamp_blocks(line.text for line in process.lines(recording_started_at_line))
     if not reports:
         recorder.note(
             "No GPU timestamps report arrived while frames were recorded (the renderer prints one every "
             "120 frames); record more windows to get GPU pass times."
         )
         return
-    group = "GPU passes (one report per 120 frames)"
+    group = (
+        "GPU passes (one sample per window)"
+        if from_capture
+        else "GPU passes (one report per 120 frames)"
+    )
     pass_identifiers: List[str] = []
     for report in reports:
         for label, milliseconds in report.items():
@@ -598,7 +624,7 @@ def _record_rendering(context: runner.BenchmarkContext, process: TimedProcess, r
                 unit="ms",
                 better="lower",
                 group=group,
-                description="The pass's GPU time in one profile report, from the renderer's timestamp queries.",
+                description="The pass's GPU time from the renderer's GPU timestamp queries.",
             )
             if identifier not in pass_identifiers:
                 pass_identifiers.append(identifier)
@@ -712,11 +738,14 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
                     f"  [STEP] frames running after {first_frame.milliseconds / 1000.0:.1f} s; measuring frames"
                 )
                 if use_metrics:
-                    recording_started_at_line = _measure_with_export(context, process, MetricsExportReader(export_path))
+                    recording_started_at_line, windows = _measure_with_export(
+                        context, process, MetricsExportReader(export_path)
+                    )
                 else:
                     recording_started_at_line = _measure_with_heartbeat(context, process, first_frame.index + 1)
+                    windows = []
                 if windowed:
-                    _record_rendering(context, process, recording_started_at_line)
+                    _record_rendering(context, process, recording_started_at_line, windows)
                 recorder.add_sample(
                     "spawn_to_first_frame_report",
                     first_frame.milliseconds,

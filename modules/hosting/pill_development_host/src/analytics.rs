@@ -766,6 +766,10 @@ struct ModuleAnalytics {
     cargo_unit_ms: Option<u64>,
     /// Completed reloads of this module.
     reload_count: u32,
+    /// When this module's build step started, for the prepare span.
+    prepare_started_at: Option<Instant>,
+    /// When this module's registration ended, for the settle span.
+    settle_started_at: Option<Instant>,
 }
 
 impl ModuleAnalytics {
@@ -785,6 +789,8 @@ impl ModuleAnalytics {
             cargo_deps: Vec::new(),
             cargo_unit_ms: None,
             reload_count: 0,
+            prepare_started_at: None,
+            settle_started_at: None,
         }
     }
 }
@@ -900,6 +906,13 @@ struct ReloadEvent {
     cargo_crate_times: Vec<(String, u64)>,
 }
 
+impl ReloadEvent {
+    /// The sum of the event's measured phases, in milliseconds.
+    fn total_ms(&self) -> f64 {
+        self.build_ms as f64 + self.stage_ms + self.load_ms + self.init_ms + self.migrate_ms
+    }
+}
+
 /// Why one change fell back to a full reload instead of patching.
 ///
 /// Identical causes collapse into one entry with a count. The usual case is
@@ -954,6 +967,10 @@ struct Analytics {
     /// the reload that carries the change as a failure; the event that reports
     /// it consumes the mark, so a later reload is not blamed for it.
     pending_patch_outcome: EventOutcome,
+    /// When the current startup phase began, for the phase metrics.
+    startup_phase_started_at: Option<Instant>,
+    /// Whether the `startup_build` phase has been recorded.
+    startup_build_recorded: bool,
 }
 
 /// The process-wide collector, initialized on first use.
@@ -976,8 +993,67 @@ fn global_collector() -> &'static Mutex<Analytics> {
             patch_failure_count: 0,
             patch_fallbacks: Vec::new(),
             pending_patch_outcome: EventOutcome::Success,
+            startup_phase_started_at: None,
+            startup_build_recorded: false,
         })
     })
+}
+
+/// Starts the startup phase clock at the beginning of host setup.
+pub(crate) fn begin_startup_phases() {
+    with_collector(|collector| {
+        collector.startup_phase_started_at = Some(Instant::now());
+    });
+}
+
+/// Ends the `startup_build` phase at the first module's build step, once.
+///
+/// The milestone is the first `module build started` line, which the startup
+/// batch or the first module build logs; recording it there keeps the phase
+/// the same interval however the build ran.
+pub(crate) fn record_startup_build_phase_once() {
+    with_collector(|collector| {
+        if collector.startup_build_recorded {
+            return;
+        }
+        collector.startup_build_recorded = true;
+        let now = Instant::now();
+        if let Some(started_at) = collector.startup_phase_started_at.replace(now) {
+            crate::metrics::HOST_STARTUP_PHASE.record(
+                "startup_build",
+                now.duration_since(started_at).as_secs_f64() * 1000.0,
+            );
+        }
+    });
+}
+
+/// Ends the current startup phase under `phase` and opens the next one.
+pub(crate) fn record_startup_phase(phase: &str) {
+    with_collector(|collector| {
+        let now = Instant::now();
+        if let Some(started_at) = collector.startup_phase_started_at.replace(now) {
+            crate::metrics::HOST_STARTUP_PHASE
+                .record(phase, now.duration_since(started_at).as_secs_f64() * 1000.0);
+        }
+    });
+}
+
+/// Marks the start of `module_name`'s build step, for the prepare span.
+pub(crate) fn begin_module_prepare(module_name: &str) {
+    with_module(module_name, |module| {
+        module.prepare_started_at = Some(Instant::now());
+    });
+}
+
+/// Ends `module_name`'s watcher and patch arming span, when registration set
+/// its start.
+pub(crate) fn finish_module_settle(module_name: &str) {
+    with_module(module_name, |module| {
+        if let Some(started_at) = module.settle_started_at.take() {
+            crate::metrics::HOST_MODULE_SETTLE
+                .record(module_name, started_at.elapsed().as_secs_f64() * 1000.0);
+        }
+    });
 }
 
 /// Find a module's entry by name, creating it on first use.
@@ -1044,6 +1120,7 @@ pub(crate) fn record_module_artifact(
         let module = &mut collector.modules[index];
         module.module_kind = module_kind;
         module.stage_ms = stage_ms;
+        crate::metrics::HOST_MODULE_STAGE.record(module_name, stage_ms);
         if let Ok(metadata) = std::fs::metadata(artifact_path) {
             module.artifact_bytes = metadata.len();
         }
@@ -1086,6 +1163,7 @@ pub(crate) fn record_build_command(module_name: &str, elapsed_ms: u64, cargo_pea
         collector.modules[index].build_wall_ms = elapsed_ms;
         collector.modules[index].build_started_at =
             Instant::now().checked_sub(std::time::Duration::from_millis(elapsed_ms));
+        crate::metrics::HOST_MODULE_BUILD.record(module_name, elapsed_ms as f64);
         collector.cargo_child_peak_bytes = collector.cargo_child_peak_bytes.max(cargo_peak_bytes);
         if let Some((current_bytes, peak_bytes)) = process_memory(None) {
             collector.host_current_bytes = current_bytes;
@@ -1096,7 +1174,14 @@ pub(crate) fn record_build_command(module_name: &str, elapsed_ms: u64, cargo_pea
 
 /// Record the DLL mapping time of one module.
 pub(crate) fn record_load(module_name: &str, load_ms: f64) {
-    with_module(module_name, |module| module.load_ms = load_ms);
+    with_module(module_name, |module| {
+        module.load_ms = load_ms;
+        crate::metrics::HOST_MODULE_LOAD.record(module_name, load_ms);
+        if let Some(started_at) = module.prepare_started_at.take() {
+            crate::metrics::HOST_MODULE_PREPARE
+                .record(module_name, started_at.elapsed().as_secs_f64() * 1000.0);
+        }
+    });
 }
 
 /// The last cargo build wall time recorded for `module_name`, if there is one.
@@ -1117,7 +1202,11 @@ pub(crate) fn module_build_ms(module_name: &str) -> Option<u64> {
 
 /// Record the registration (`init`) time of one module.
 pub(crate) fn record_init(module_name: &str, init_ms: f64) {
-    with_module(module_name, |module| module.init_ms = init_ms);
+    with_module(module_name, |module| {
+        module.init_ms = init_ms;
+        module.settle_started_at = Some(Instant::now());
+        crate::metrics::HOST_MODULE_REGISTER.record(module_name, init_ms);
+    });
 }
 
 /// Record the schema-migration time of one module reload.
@@ -1370,6 +1459,7 @@ pub(crate) fn record_host_memory() {
         if let Some((current, peak)) = process_memory(None) {
             collector.host_current_bytes = current;
             collector.host_peak_bytes = collector.host_peak_bytes.max(peak);
+            crate::metrics::HOST_MEMORY_RSS_MB.set(current as f64 / (1024.0 * 1024.0));
         }
     });
 }
@@ -1782,6 +1872,11 @@ pub(crate) fn print_reload_events(reload_started_at: Instant) -> usize {
             earliest.min(started_at)
         });
     let total_ms = transaction_started_at.elapsed().as_millis() as u64;
+    // The reload's numbers go to the capture before the line is logged, so a
+    // benchmark that stops at the line can read them from its export.
+    record_reload_metrics(&events, total_ms);
+    pill_core::capture::finish_frame();
+    pill_core::capture::flush_capture();
     // Step 2: One detail group per event, then the fast-path tally.
     let mut lines = reload_report_lines(&events, total_ms);
     // The running fast-path tally belongs with the transaction it explains
@@ -1900,6 +1995,21 @@ fn format_seconds(milliseconds: u64) -> String {
     format!("{:.2}s", milliseconds as f64 / 1000.0)
 }
 
+/// Records every reload or patch event and the whole transaction as capture
+/// metrics.
+fn record_reload_metrics(events: &[ReloadEvent], total_ms: u64) {
+    for event in events {
+        let subject = event.subject_name.as_str();
+        crate::metrics::HOST_RELOAD_BUILD.record(subject, event.build_ms as f64);
+        crate::metrics::HOST_RELOAD_STAGE.record(subject, event.stage_ms);
+        crate::metrics::HOST_RELOAD_LOAD.record(subject, event.load_ms);
+        crate::metrics::HOST_RELOAD_INIT.record(subject, event.init_ms);
+        crate::metrics::HOST_RELOAD_MIGRATE.record(subject, event.migrate_ms);
+        crate::metrics::HOST_RELOAD_TOTAL.record(subject, event.total_ms());
+    }
+    crate::metrics::HOST_RELOAD_CASCADE.record(total_ms as f64);
+}
+
 /// Take and clear the pending reload events for the current frame.
 fn drain_reload_events() -> Vec<ReloadEvent> {
     with_collector(|collector| std::mem::take(&mut collector.pending_reload_events))
@@ -1950,6 +2060,8 @@ mod tests {
             patch_failure_count: 0,
             patch_fallbacks: Vec::new(),
             pending_patch_outcome: EventOutcome::Success,
+            startup_phase_started_at: None,
+            startup_build_recorded: false,
         };
 
         // Checked the way a piped reader receives it: whether `colored` emits
