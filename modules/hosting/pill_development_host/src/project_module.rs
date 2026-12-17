@@ -26,7 +26,7 @@
 
 // This module covers the whole loaded-project lifecycle: build, load,
 // initialize, reload and retire.
-pub(crate) use loaded::{LoadedProject, ManagedReloadStart};
+pub(crate) use loaded::{prepare_native_project, LoadedProject, ManagedReloadStart, PreparedProject};
 
 mod loaded {
     // Standard library
@@ -56,6 +56,21 @@ mod loaded {
     // =============================================================================
     // ManagedReloadStart
     // =============================================================================
+
+    /// A native project built and loaded off the frame.
+    pub(crate) type PreparedProject = crate::reload::PreparedImage;
+
+    /// Builds and loads the native project without touching engine state, so it can run off
+    /// the frame. A save newer than the `cancel_flag` baseline cancels the build.
+    pub(crate) fn prepare_native_project(
+        workspace_root: &Path,
+        project_module_config: &ProjectModuleConfig,
+        cancel_flag: (&AtomicU64, u64),
+    ) -> PreparedProject {
+        let path = build_project_module(workspace_root, project_module_config, Some(cancel_flag))?;
+        let loaded_library = NativeLibrary::load_copy(&path, workspace_root, &project_module_config.name);
+        Ok((path, loaded_library))
+    }
 
     /// What starting a reload through the managed path produced.
     pub(crate) enum ManagedReloadStart {
@@ -257,6 +272,7 @@ mod loaded {
         /// `cancel_flag` is the watcher's reload signal. A newer save during
         /// the build cancels the compilation in flight, and the next frame
         /// tries again.
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn reload(
             &mut self,
             engine: &mut Engine,
@@ -265,6 +281,7 @@ mod loaded {
             project_module_config: &ProjectModuleConfig,
             cancel_flag: Option<(&AtomicU64, u64)>,
             peer_component_names: &[String],
+            prepared: Option<PreparedProject>,
         ) -> bool {
             match self {
                 // Native reload owns schema migration and DLL lifetime handling, so
@@ -283,6 +300,7 @@ mod loaded {
                     workspace_root,
                     project_module_config,
                     cancel_flag,
+                    prepared,
                 ),
                 // Managed reloads never come through here. A C# reload
                 // produces a [`BuildReport`], either from the build worker or
@@ -614,6 +632,7 @@ mod loaded {
         workspace_root: &Path,
         project_module_config: &ProjectModuleConfig,
         cancel_flag: Option<(&AtomicU64, u64)>,
+        prepared: Option<PreparedProject>,
     ) -> bool {
         // Step 1: Build, load and commit through the shared transaction. The
         // extension path runs the same three steps in the same order. Nothing
@@ -637,15 +656,24 @@ mod loaded {
                 &project_module_config.name,
             ),
         };
+        let (built_path, loaded_library) = match prepared {
+            Some(Ok((path, loaded_library))) => (Some(Ok(path)), Some(loaded_library)),
+            Some(Err(error)) => (Some(Err(error)), None),
+            None => (None, None),
+        };
         let Some(commit) = crate::reload::build_load_and_commit(
             engine,
             engine_api,
             workspace_root,
-            |cancel_flag| build_project_module(workspace_root, project_module_config, cancel_flag),
+            |cancel_flag| match built_path {
+                Some(outcome) => outcome,
+                None => build_project_module(workspace_root, project_module_config, cancel_flag),
+            },
             cancel_flag,
             crate::reload::LoadValidation::None,
             &mut || {},
             transaction,
+            loaded_library,
         ) else {
             return false;
         };

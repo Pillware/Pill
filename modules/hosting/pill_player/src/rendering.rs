@@ -78,6 +78,9 @@ struct SurfaceRecord {
     surface_options: Option<SurfaceOptions>,
     /// Whether the surface may present, as the frontend last asked.
     ready: bool,
+    /// The refresh period of the display showing the surface, once the
+    /// frontend named it.
+    frame_period: Option<std::time::Duration>,
 }
 
 // =============================================================================
@@ -104,6 +107,8 @@ pub struct AttachedRenderer {
     /// Whether a frame with draw calls has been presented, for the one-time
     /// first-frame line.
     has_presented_scene: bool,
+    /// Whether the current backend has presented a frame.
+    has_presented: bool,
     /// The pass count last written to the log, so a frame that changes how
     /// much it draws is reported once rather than every frame.
     last_reported_pass_count: u32,
@@ -193,8 +198,10 @@ impl AttachedRenderer {
                 viewport: None,
                 surface_options: None,
                 ready: true,
+                frame_period: None,
             },
             has_presented_scene: false,
+            has_presented: false,
             last_reported_pass_count: 0,
             detached: false,
             extra_surfaces: BTreeMap::new(),
@@ -295,7 +302,9 @@ impl AttachedRenderer {
         let viewport = self.primary_surface.viewport;
         let ready = self.primary_surface.ready;
         let surface_options = self.primary_surface.surface_options;
+        let frame_period = self.primary_surface.frame_period;
         self.renderer = renderer;
+        self.has_presented = false;
         // The old blit draws into the old window, which is about to be
         // released, so it cannot be kept.
         #[cfg(not(target_arch = "wasm32"))]
@@ -310,6 +319,7 @@ impl AttachedRenderer {
             viewport,
             surface_options,
             ready,
+            frame_period,
         };
         // Step 2: Give the new backend the same surface state the old one had.
         self.replay_surfaces();
@@ -333,6 +343,7 @@ impl AttachedRenderer {
             "replace_backend over a live backend drops it while its module may be gone; call detach_backend first"
         );
         self.renderer = renderer;
+        self.has_presented = false;
         // The window did not change, but the blit holds the old backend's
         // frame, so it must not carry that frame into the new backend.
         #[cfg(not(target_arch = "wasm32"))]
@@ -358,6 +369,10 @@ impl AttachedRenderer {
         self.renderer
             .set_surface_viewport(SurfaceId::PRIMARY, viewport);
         self.renderer.set_surface_ready(SurfaceId::PRIMARY, ready);
+        if let Some(frame_period) = self.primary_surface.frame_period {
+            self.renderer
+                .set_surface_frame_period(SurfaceId::PRIMARY, frame_period);
+        }
         self.reattach_extra_surfaces();
     }
 
@@ -388,6 +403,10 @@ impl AttachedRenderer {
                         .set_surface_viewport(SurfaceId(*id), surface.viewport);
                     self.renderer
                         .set_surface_ready(SurfaceId(*id), surface.ready);
+                    if let Some(frame_period) = surface.frame_period {
+                        self.renderer
+                            .set_surface_frame_period(SurfaceId(*id), frame_period);
+                    }
                     info!(
                         target: telemetry_target::RENDERING,
                         "surface {id} reattached to the new renderer"
@@ -454,6 +473,7 @@ impl AttachedRenderer {
                 viewport: None,
                 surface_options: Some(surface_options),
                 ready: true,
+                frame_period: None,
             },
         );
         Ok(())
@@ -500,6 +520,15 @@ impl AttachedRenderer {
         self.renderer.set_surface_ready(id, ready);
     }
 
+    /// The refresh period of the display showing surface `id`, kept in the surface's record so a
+    /// renderer reload is told it again; see [`PillRenderer::set_surface_frame_period`].
+    pub fn set_surface_frame_period(&mut self, id: SurfaceId, period: std::time::Duration) {
+        if let Some(surface_record) = self.surface_record_mut(id) {
+            surface_record.frame_period = Some(period);
+        }
+        self.renderer.set_surface_frame_period(id, period);
+    }
+
     /// The ids of the surfaces attached after the primary window.
     pub fn extra_surface_ids(&self) -> Vec<SurfaceId> {
         self.extra_surfaces
@@ -515,6 +544,12 @@ impl AttachedRenderer {
     pub fn detach_backend(&mut self) {
         self.renderer = Box::new(pill_renderer_api::HeadlessRenderer);
         self.detached = true;
+    }
+
+    /// Whether the current backend has presented a frame. A backend still
+    /// starting skips its frames, and a replaced one starts over.
+    pub fn has_presented(&self) -> bool {
+        self.has_presented
     }
 
     /// The current backend; [`Self::detach_backend`] leaves the headless one.
@@ -573,6 +608,7 @@ impl AttachedRenderer {
         // drew nothing leaves the previous frame's numbers in the renderer, so
         // those are not reported again.
         if matches!(outcome, pill_renderer_api::FrameOutcome::Presented) {
+            self.has_presented = true;
             record_renderer_metrics(metrics);
         }
         // Step 2: Report a frame whose drawn-pass count changed. The line
