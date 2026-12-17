@@ -30,6 +30,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 // External crates
+use pill_core::capture::{Channel, LabelledMetric, Metric, Unit};
 use pill_core::platform::Instant;
 use pill_core::rayon::prelude::*;
 use pill_core::telemetry::telemetry_target;
@@ -46,6 +47,36 @@ use crate::system::{IntoSystem, ReadOnlySystemParam, System, SystemParam};
 use crate::world::{
     set_per_thread_last_run_tick, set_per_thread_this_run_tick, ChangeOrigin, World,
 };
+
+// =============================================================================
+// Capture Metrics
+// =============================================================================
+
+static ECS_ENTITIES: Metric = Metric::gauge("ecs.entities")
+    .unit(Unit::Count)
+    .channel(Channel::ENTITY_COUNT)
+    .description("Entities in the world");
+static ECS_ARCHETYPES: Metric = Metric::gauge("ecs.storage.archetypes")
+    .unit(Unit::Count)
+    .channel(Channel::ARCHETYPE_COUNT)
+    .description("Archetypes the world stores");
+static ECS_SYSTEMS: Metric = Metric::gauge("ecs.systems")
+    .unit(Unit::Count)
+    .channel(Channel::SYSTEM_COUNT)
+    .description("Registered systems");
+static ECS_COMPONENTS: Metric = Metric::gauge("ecs.components")
+    .unit(Unit::Count)
+    .channel(Channel::COMPONENT_COUNT)
+    .description("Registered component types");
+static ECS_FRAME_TIME: Metric = Metric::histogram("ecs.frame_time_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Engine pass time from frame start to the end of systems");
+static ECS_SYSTEM_TIME: LabelledMetric = Metric::histogram("ecs.system_time_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::SYSTEM_DURATIONS)
+    .description("Time one system took")
+    .label("system");
 
 // =============================================================================
 // SystemOwner
@@ -2084,12 +2115,6 @@ impl Engine {
             crate::profile_frame_mark!();
 
             self.emit_frame_telemetry(frame_started_at);
-
-            // Step 12: Gather one frame of the profiling trace that is
-            // running, when one is. It runs after the frame's own telemetry,
-            // so the gathered frame holds this frame's values as well as what
-            // the frontend and the renderer recorded since the last gather.
-            crate::profiling_trace::gather_frame(&mut self.world);
         } // <- frame scope ends here
 
         // The frame's work is over. What follows is the frontend's pacing, not
@@ -2100,9 +2125,17 @@ impl Engine {
             );
         }
         // The recorder's summary is taken after the `frame` scope closed, so
-        // that scope is part of the tree it reports.
+        // that scope is part of the tree it reports. Its end hook also hands
+        // the frame to the capture producer; a build without the recorder calls
+        // the producer directly.
         #[cfg(feature = "metrics")]
         crate::profiling::recorder::end_frame();
+        #[cfg(not(feature = "metrics"))]
+        pill_core::capture::finish_frame();
+
+        // Step 12: Gather one frame of the profiling trace that is running,
+        // after the capture producer finished the frame record.
+        crate::profiling_trace::gather_frame(&mut self.world);
 
         // Wait out the rest of the frame budget outside the frame scope.
         self.wait_for_frame_budget(frame_started_at);
@@ -2187,17 +2220,11 @@ impl Engine {
         // (`engine.loop_period_ms`) is the whole span between two frame starts,
         // so it also covers the draw, the present and the wait for the next
         // redraw. The three numbers therefore differ.
-        crate::set_gauge("ecs.entities", self.world.entity_count() as f64);
-        crate::set_gauge(
-            "ecs.storage.archetypes",
-            self.world.storage.archetypes.len() as f64,
-        );
-        crate::set_gauge("ecs.systems", self.systems.len() as f64);
-        crate::set_gauge("ecs.components", self.world.component_registry.len() as f64);
-        crate::record_histogram(
-            "ecs.frame_time_ms",
-            frame_started_at.elapsed().as_secs_f64() * 1000.0,
-        );
+        ECS_ENTITIES.set(self.world.entity_count() as f64);
+        ECS_ARCHETYPES.set(self.world.storage.archetypes.len() as f64);
+        ECS_SYSTEMS.set(self.systems.len() as f64);
+        ECS_COMPONENTS.set(self.world.component_registry.len() as f64);
+        ECS_FRAME_TIME.record(frame_started_at.elapsed().as_secs_f64() * 1000.0);
     }
 
     /// Emits one memory-breakdown block when the archetype set has changed.
@@ -2738,12 +2765,7 @@ fn record_system_run(
     // the shared capture module rather than with a `metrics` handle, so a
     // build without the `metrics` feature still records it for a running
     // profiling trace.
-    crate::record_histogram_labelled(
-        "ecs.system_time_ms",
-        "system",
-        &registered_system.name,
-        elapsed_nanos as f64 / 1_000_000.0,
-    );
+    ECS_SYSTEM_TIME.record(&registered_system.name, elapsed_nanos as f64 / 1_000_000.0);
 }
 
 // =============================================================================

@@ -370,6 +370,14 @@ pub trait PillRenderer {
         None
     }
 
+    /// Takes every surface graph document that changed in the most recent drawn
+    /// frame, as `(surface_id, graph_json)` pairs.
+    ///
+    /// The default returns no changes, for renderers without a render graph.
+    fn take_render_graph_changes(&mut self) -> Vec<(u32, String)> {
+        Vec::new()
+    }
+
     /// Tells the renderer that surface `id` now measures `width` by `height`
     /// physical pixels. An id the renderer does not draw does nothing.
     ///

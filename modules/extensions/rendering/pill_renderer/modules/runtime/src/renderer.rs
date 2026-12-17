@@ -1647,6 +1647,10 @@ impl PillRenderer for Renderer {
         }
     }
 
+    fn take_render_graph_changes(&mut self) -> Vec<(u32, String)> {
+        self.state.render_graph_changes.take()
+    }
+
     fn render(
         &mut self,
         frame: &RenderFrame,
@@ -1656,6 +1660,17 @@ impl PillRenderer for Renderer {
         // appear as its subscopes instead of as siblings of each other.
         let _frame_scope = pill_core::profile_scope!("renderer: frame");
         self.render_graph_report = RenderGraphReport::new();
+        self.state.render_graph_changes.clear();
+
+        self.state.sync_gpu_profiler_with_capture();
+        pill_core::capture::report_channel_state(
+            "gpu_draw_calls",
+            pill_core::capture::ChannelState::Gathered,
+        );
+        pill_core::capture::report_channel_state(
+            "gpu_render_graph",
+            pill_core::capture::ChannelState::Gathered,
+        );
         let capture_this_frame = self.state.render_graph_capture_frames_remaining > 0;
         // Step 1: Apply the frame's UI textures. They belong to the update,
         // not to a surface, so they are applied here once, before any surface
@@ -2278,6 +2293,9 @@ pub struct SharedGpuState {
     /// GPU timestamps and pipeline statistics, when `engine.gpu_profiling`
     /// asked for them and the device has the features.
     gpu_profiler: Option<GpuProfiler>,
+    /// Whether starting the GPU profiler already failed for this request, so
+    /// its warning is reported once rather than every frame.
+    gpu_profiler_creation_failed: bool,
     /// Frames rendered since the GPU profiler last logged its numbers.
     frames_since_gpu_report: u32,
     /// How many more drawn frames request a full render graph capture. Zero on
@@ -2312,9 +2330,61 @@ pub struct SharedGpuState {
     /// UI frames since the UI pass last logged what it drew, so the log
     /// stays readable while the end-to-end suites still see the token.
     frames_since_ui_report: u32,
+    /// Surface graphs rebuilt in the last drawn frame, waiting for a capture.
+    render_graph_changes: RenderGraphChanges,
+}
+
+/// Surface graph documents a capture has not taken yet.
+#[derive(Default)]
+struct RenderGraphChanges {
+    entries: Vec<(u32, String)>,
+}
+
+impl RenderGraphChanges {
+    /// Records a surface's graph document when the render graph rebuilt it.
+    fn record(&mut self, surface: u32, cache_hit: bool, resolution: &RenderGraphResolution) {
+        if !cache_hit {
+            self.entries.push((surface, resolution.to_json(surface)));
+        }
+    }
+
+    /// Takes the documents recorded since the last take.
+    fn take(&mut self) -> Vec<(u32, String)> {
+        std::mem::take(&mut self.entries)
+    }
+
+    /// Drops any document from a frame whose capture did not take it.
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 impl SharedGpuState {
+    /// Starts or stops the GPU profiler as the project setting or an explicit
+    /// `gpu_pass_times` capture requests it, and reports why it is missing.
+    fn sync_gpu_profiler_with_capture(&mut self) {
+        let wanted = crate::profiler::gpu_profiling_requested();
+        if wanted && self.gpu_profiler.is_none() && !self.gpu_profiler_creation_failed {
+            let backend = self.adapter.get_info().backend;
+            self.gpu_profiler = create_gpu_profiler(&self.device, &self.queue, backend);
+            if self.gpu_profiler.is_none() {
+                self.gpu_profiler_creation_failed = true;
+            }
+        }
+        if !wanted {
+            self.gpu_profiler = None;
+            self.gpu_profiler_creation_failed = false;
+            if pill_core::capture::any_sink_selects_channel("gpu_pass_times") {
+                pill_core::capture::report_channel_state(
+                    "gpu_pass_times",
+                    pill_core::capture::ChannelState::Missing {
+                        reason: "GPU profiling is off for this renderer".to_owned(),
+                    },
+                );
+            }
+        }
+    }
+
     /// Asks the next `frames` drawn frames to build a full render graph capture.
     fn request_render_graph_capture(&mut self, frames: u32) {
         self.render_graph_capture_frames_remaining = frames.max(1);
@@ -2536,6 +2606,7 @@ impl SharedGpuState {
             depth_format,
             mesh_drawer,
             gpu_profiler,
+            gpu_profiler_creation_failed: false,
             frames_since_gpu_report: 0,
             render_graph_capture_frames_remaining,
             render_graph_capture_output_path,
@@ -2547,6 +2618,7 @@ impl SharedGpuState {
             snapshot_camera,
             ui_renderer,
             frames_since_ui_report: 0,
+            render_graph_changes: RenderGraphChanges::default(),
             #[cfg(ray_tracing_enabled)]
             temporal_pipelines: None,
         };
@@ -2676,6 +2748,11 @@ impl SharedGpuState {
         // Step 2: Resolve this surface's render graph from its inputs (or reuse
         // the cached one), then run the nodes it selected in graph order.
         let graph_execution = self.ensure_surface_render_graph(target, &plans, &draw);
+        self.render_graph_changes.record(
+            target.id.0,
+            graph_execution.cache_hit,
+            &graph_execution.resolution,
+        );
         self.report_graph_change(target, &graph_execution.resolution);
         self.report_dropped_graph_passes(target, &graph_execution.resolution);
         target.temporal_ready_this_frame = false;
@@ -5655,12 +5732,22 @@ fn create_gpu_profiler(
         .features()
         .contains(crate::profiler::GPU_PROFILING_FEATURES)
     {
+        pill_core::capture::report_channel_state(
+            "gpu_pass_times",
+            pill_core::capture::ChannelState::Missing {
+                reason: "renderer has no timestamp or pipeline statistics queries".to_owned(),
+            },
+        );
         pill_core::warn!(
             target: telemetry_target::RENDERING,
             "engine.gpu_profiling is on, but this device has no timestamp or pipeline statistics queries"
         );
         return None;
     }
+    pill_core::capture::report_channel_state(
+        "gpu_pass_times",
+        pill_core::capture::ChannelState::Gathered,
+    );
     pill_core::info!(
         target: telemetry_target::RENDERING,
         "GPU profiling on: pass timings as a metric series every frame, logged every {GPU_REPORT_FRAME_INTERVAL} frames"
@@ -6286,6 +6373,60 @@ mod tests {
         assert_eq!(
             resolution.execution_order().last().copied(),
             Some(GRAPH_NODE_OVERLAY)
+        );
+    }
+
+    #[test]
+    fn render_graph_changes_record_only_rebuilt_surfaces() {
+        let chain_inputs = vec![PassGraphInput {
+            label: "opaque".to_string(),
+            outputs: vec!["surface".to_string()],
+            reads: vec![GRAPH_DEPTH.to_string()],
+            clear: true,
+        }];
+        let (graph, _) = declare_surface_render_graph(
+            wgpu::TextureFormat::Bgra8Unorm,
+            (16, 16),
+            &[],
+            &chain_inputs,
+            &[],
+            GraphRoleToggles::default(),
+            None,
+            false,
+        );
+        let resolution = graph
+            .resolve(&[
+                GRAPH_NODE_OVERLAY,
+                GRAPH_NODE_FRAME_ACCELERATION,
+                GRAPH_NODE_FRAME_PROVIDER_GATE,
+            ])
+            .expect("the surface graph resolves");
+
+        let mut changes = RenderGraphChanges::default();
+        changes.record(3, true, &resolution);
+        assert!(changes.take().is_empty(), "a cached graph emits nothing");
+
+        changes.record(3, false, &resolution);
+        let entries = changes.take();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, 3);
+        assert!(
+            entries[0].1.contains("\"schema_version\":1"),
+            "{}",
+            entries[0].1
+        );
+        assert!(
+            entries[0].1.contains("\"surface_id\":3"),
+            "{}",
+            entries[0].1
+        );
+        assert!(changes.take().is_empty(), "taking empties the log");
+
+        changes.record(3, false, &resolution);
+        changes.clear();
+        assert!(
+            changes.take().is_empty(),
+            "a later frame drops an untaken change"
         );
     }
 }

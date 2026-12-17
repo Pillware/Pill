@@ -21,10 +21,10 @@ DESCRIPTION
     does. The build generates the shipping bundle from the project, and the
     committed stub is put back after the run, whatever it did.
 
-    The binary is built with the `metrics` cargo feature and started with
-    `PILL_METRICS_EXPORT`, so the engine writes every frame's time to a file
-    (`pill-mark/core/metrics_export.py`). One sample of each metric is one
-    `--window-seconds` window of frames:
+    The binary is started with `PILL_CAPTURE_EXPORT` and
+    `PILL_CAPTURE_CHANNELS`, so the engine writes pill-capture version 2 frames
+    to a file (`pill-mark/core/metrics_export.py`). One sample of each metric is
+    one `--window-seconds` window of frames:
 
       loop period           the mean time from one frame's start to the next
                             (`engine.loop_period_ms`): the whole loop, draw and
@@ -96,11 +96,12 @@ from core.cargo_timings import metric_safe  # noqa: E402
 from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
 from core.measurement import MeasurementRecorder  # noqa: E402
 from core.metrics_export import (  # noqa: E402
+    CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
     ENGINE_PASS_METRIC,
     EXPORT_ENVIRONMENT_VARIABLE,
+    FRAME_CAPTURE_CHANNELS,
     FRAME_TIME_METRIC,
-    SCOPE_PROFILING_ENVIRONMENT_VARIABLE,
-    SPAN_EXPORT_ENVIRONMENT_VARIABLE,
+    SPAN_CAPTURE_CHANNELS,
     MetricsExportReader,
     MetricsWindow,
 )
@@ -155,7 +156,7 @@ def add_shared_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--no-metrics",
         action="store_true",
-        help="sample the Heartbeat line instead of the metrics export (no `metrics` feature build)",
+        help="sample the Heartbeat line instead of the capture export (no `metrics` feature build)",
     )
     parser.add_argument(
         "--no-scopes",
@@ -333,7 +334,7 @@ def _record_frame_window(recorder: MeasurementRecorder, window: MetricsWindow, w
     """Records one window's frame metrics from the export; returns the progress text."""
     frames = sorted(window.histogram(FRAME_TIME_METRIC))
     if not frames:
-        raise BenchmarkFailure(f"the metrics export recorded no {FRAME_TIME_METRIC} sample in a {window_seconds:.0f} s window")
+        raise BenchmarkFailure(f"the capture export recorded no {FRAME_TIME_METRIC} sample in a {window_seconds:.0f} s window")
     engine_frame_mean = sum(frames) / len(frames)
     loop_periods = sorted(window.histogram(LOOP_PERIOD_METRIC))
     present_times = sorted(window.histogram(PRESENT_METRIC))
@@ -625,7 +626,7 @@ def run(context: runner.BenchmarkContext) -> None:
 def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: str) -> None:
     """The pills measurement: the shipping binary, headless or `windowed` with the renderer.
 
-    `scratch_name` names the scratch folder the metrics export and the copied
+    `scratch_name` names the scratch folder the capture export and the copied
     build artifacts are written to.
     """
     arguments = context.arguments
@@ -638,14 +639,14 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
     recorder.parameter("windowed", windowed)
     recorder.parameter("posture", "shipping")
     recorder.parameter("profile", arguments.profile)
-    recorder.parameter("source", "metrics export" if use_metrics else "heartbeat")
+    recorder.parameter("source", "capture export" if use_metrics else "heartbeat")
     use_scopes = use_metrics and not arguments.no_scopes
     recorder.parameter("scope_profiling", "standard" if use_scopes else "off")
     recorder.parameter("window_seconds", arguments.window_seconds if use_metrics else 3.0)
     recorder.parameter("warmup_windows", arguments.warmup_windows)
     recorder.note("The shipping binary runs the project linked in: no development host, no reload machinery.")
     if use_metrics:
-        recorder.note("One sample is one window of frames; every frame's time comes from the engine's metrics export.")
+        recorder.note("One sample is one window of frames; every frame's time comes from the engine's capture export.")
     else:
         recorder.note("One sample is one Heartbeat window of about three seconds: its frame count over its duration.")
 
@@ -660,11 +661,9 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
     if use_metrics:
         export_path.unlink(missing_ok=True)
         extra[EXPORT_ENVIRONMENT_VARIABLE] = str(export_path)
-    if use_scopes:
-        span_path = SCRATCH_ROOT / scratch_name / "spans.jsonl"
-        span_path.unlink(missing_ok=True)
-        extra[SCOPE_PROFILING_ENVIRONMENT_VARIABLE] = "standard"
-        extra[SPAN_EXPORT_ENVIRONMENT_VARIABLE] = str(span_path)
+        extra[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = (
+            SPAN_CAPTURE_CHANNELS if use_scopes else FRAME_CAPTURE_CHANNELS
+        )
     environment = shipping_environment(extra)
 
     with exclusive_host():

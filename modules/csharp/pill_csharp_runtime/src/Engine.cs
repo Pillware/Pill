@@ -16,6 +16,7 @@
 // - Queries and rows live in their own files (QueryTerms.cs, QueryRows.cs);
 //   this file holds only what a call into the engine needs.
 
+using System;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
@@ -174,6 +175,30 @@ public static unsafe class Engine
     {
         if (token != 0 && _api.CSharpScopeEnd != null)
             _api.CSharpScopeEnd(token);
+    }
+
+    internal static void RecordHistogram(string name, string? channel, double value)
+    {
+        if (_api.CSharpRecordHistogram == null)
+            return;
+        byte[] nameBytes = Encoding.UTF8.GetBytes(name);
+        byte[] channelBytes = channel == null ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(channel);
+        fixed (byte* namePointer = nameBytes)
+        fixed (byte* channelPointer = channelBytes)
+            _api.CSharpRecordHistogram(namePointer, (uint)nameBytes.Length,
+                channelPointer, (uint)channelBytes.Length, value);
+    }
+
+    internal static void SetGauge(string name, string? channel, double value)
+    {
+        if (_api.CSharpSetGauge == null)
+            return;
+        byte[] nameBytes = Encoding.UTF8.GetBytes(name);
+        byte[] channelBytes = channel == null ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(channel);
+        fixed (byte* namePointer = nameBytes)
+        fixed (byte* channelPointer = channelBytes)
+            _api.CSharpSetGauge(namePointer, (uint)nameBytes.Length,
+                channelPointer, (uint)channelBytes.Length, value);
     }
 
     /// <summary>

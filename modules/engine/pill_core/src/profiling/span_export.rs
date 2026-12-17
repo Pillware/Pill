@@ -1,122 +1,44 @@
-//! The span stream: every recorded scope as one line in `PILL_SPAN_EXPORT`.
+//! The span bridge: recorder span records to the unified capture writer.
 //!
 //! # Responsibilities
 //!
-//! - Open the file named by `PILL_SPAN_EXPORT`, once, and write its header.
-//! - Write the call-site and thread tables once each, then one span line per
-//!   scope.
-//! - Drain per-thread senders on a writer thread of this crate's own, which
-//!   never blocks a recording thread: a full buffer drops spans and counts
-//!   them.
-//! - Hand every line to the live capture stream as well, when one is
-//!   listening; see [`crate::capture`].
+//! - Tell the recorder whether any open capture sink wants the spans channel.
+//! - Send each call-site and thread table entry once as structured data.
+//! - Send each scope's fixed-size span record to the capture writer, which
+//!   formats its JSON line on the writer thread.
+//! - Use the capture clock for span times so spans and frames share `t_ns`.
 //!
 //! # Design
 //!
-//! A scope closes on an arbitrary thread, so it formats its line and hands it
-//! to a bounded channel; when the channel is full the span is dropped and a
-//! counter moves. The writer thread belongs to `pill_core.dll`, which never
-//! unloads, exactly like the metrics writer.
-//!
-//! The file is JSON lines:
-//!
-//! ```text
-//! {"format":"pill-spans","version":1,"pid":1}
-//! {"kind":"call_site","id":3,"name":"frame","function":"module","file":"x.rs","line":40,"lane":"coarse"}
-//! {"kind":"thread","id":0,"name":"main","root":"frame"}
-//! {"kind":"span","s":7,"n":12,"p":6,"th":0,"b":1000,"e":250000}
-//! {"kind":"frame","n":41,"t_ns":250000}
-//! {"kind":"dropped","total":4}
-//! ```
-//!
-//! A `frame` record closes one measured frame: `n` is its index and `t_ns` its
-//! end on the same clock the spans use, so a reader places every span in the
-//! frame it belongs to instead of counting frame spans.
+//! A scope closes on an arbitrary thread, so this module allocates and formats
+//! nothing on that path: it stores the small [`SpanData`] record in the capture
+//! queue. The old `PILL_SPAN_EXPORT` file format is gone; a capture's
+//! `PILL_CAPTURE_EXPORT`, live socket and trace all receive the same v2 span
+//! records beside their frame records.
 
 // Standard library
 use std::collections::HashSet;
-use std::io::Write;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Mutex, OnceLock};
 
 // Current crate
-use crate::platform::Instant;
+use crate::capture::{CallSiteData, SpanData, ThreadData};
 use crate::profiling::call_site::Lane;
 
-const BUFFER_LINES: usize = 8192;
-
-/// One message for the writer thread.
-enum Message {
-    /// A table line, written once.
-    Table(String),
-    /// One scope's span.
-    Span(String),
-    /// The end of one measured frame.
-    Marker(String),
-    /// How many spans have been dropped in total.
-    Dropped(u64),
-}
-
-static SENDER: OnceLock<Option<SyncSender<Message>>> = OnceLock::new();
-static INSTALLED: AtomicBool = AtomicBool::new(false);
-static DROPPED: AtomicU64 = AtomicU64::new(0);
 static CALL_SITE_TABLES: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 static THREAD_TABLES: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
-static ORIGIN: OnceLock<Instant> = OnceLock::new();
+static SCOPE_NODES: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 
-/// Opens the span stream named by `PILL_SPAN_EXPORT`, when that is set.
-///
-/// Does nothing on a second call or when the variable is unset or empty.
-pub fn install_from_environment() {
-    let Some(path) = std::env::var_os("PILL_SPAN_EXPORT") else {
-        return;
-    };
-    if path.is_empty() {
-        return;
-    }
-    install(Path::new(&path));
-}
-
-/// Opens `path` and starts the writer thread.
-pub fn install(path: &Path) {
-    if INSTALLED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    ORIGIN.get_or_init(Instant::now);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-    }
-    let writer_path = path.to_path_buf();
-    let (sender, receiver) = sync_channel::<Message>(BUFFER_LINES);
-    let spawn = std::thread::Builder::new()
-        .name("pill-span-export".to_owned())
-        .spawn(move || run_writer(&writer_path, receiver));
-    match spawn {
-        Ok(_) => {
-            let _ = SENDER.set(Some(sender));
-        }
-        Err(_) => {
-            INSTALLED.store(false, Ordering::SeqCst);
-        }
-    }
-}
-
-/// Whether a span sink is open: the export file, the live capture stream, or
-/// both.
+/// Whether any open capture sink wants span records.
 pub fn is_installed() -> bool {
-    INSTALLED.load(Ordering::Relaxed) || crate::capture::is_active()
+    crate::capture::wants_spans()
 }
 
-/// Nanoseconds since this stream's clock started.
+/// Nanoseconds since the capture clock started.
 pub fn now_ns() -> u64 {
-    ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    crate::capture::now_ns()
 }
 
-/// Writes the table line for one call site, the first time it is seen.
+/// Sends the table line for one call site, the first time it is seen.
 pub fn ensure_call_site(
     call_site: u32,
     name: &str,
@@ -135,19 +57,18 @@ pub fn ensure_call_site(
     if !seen.insert(call_site) {
         return;
     }
-    let text = format!(
-        "{{\"kind\":\"call_site\",\"id\":{},\"name\":{},\"function\":{},\"file\":{},\"line\":{},\"lane\":\"{}\"}}",
-        call_site,
-        quoted(name),
-        quoted(function),
-        quoted(file),
+    drop(seen);
+    crate::capture::send_call_site(CallSiteData {
+        id: call_site,
+        name: name.to_owned(),
+        function: function.to_owned(),
+        file: file.to_owned(),
         line,
-        lane.as_str()
-    );
-    send(Message::Table(text));
+        lane: lane.as_str().to_owned(),
+    });
 }
 
-/// Writes the table line for one thread, the first time it is seen.
+/// Sends the table line for one thread, the first time it is seen.
 pub fn ensure_thread(thread: u32, frame_thread: bool) {
     if !is_installed() {
         return;
@@ -159,99 +80,47 @@ pub fn ensure_thread(thread: u32, frame_thread: bool) {
     if !seen.insert(thread) {
         return;
     }
+    drop(seen);
     let name = std::thread::current()
         .name()
         .unwrap_or("unnamed")
         .to_owned();
-    let root = if frame_thread { "frame" } else { "other" };
-    let text = format!(
-        "{{\"kind\":\"thread\",\"id\":{},\"name\":{},\"root\":\"{}\"}}",
-        thread,
-        quoted(&name),
-        root
-    );
-    send(Message::Table(text));
+    crate::capture::send_thread(ThreadData {
+        id: thread,
+        name,
+        frame_thread,
+    });
 }
 
-/// Writes one span line.
+/// Sends one scope's span record.
 pub fn emit_span(span: u64, node: u32, parent: u64, thread: u32, begin_ns: u64, end_ns: u64) {
     if !is_installed() {
         return;
     }
-    let text = format!(
-        "{{\"kind\":\"span\",\"s\":{},\"n\":{},\"p\":{},\"th\":{},\"b\":{},\"e\":{}}}",
-        span, node, parent, thread, begin_ns, end_ns
-    );
-    send(Message::Span(text));
+    ensure_scope_node(node);
+    crate::capture::send_span(SpanData {
+        span,
+        node,
+        parent,
+        thread,
+        begin_ns,
+        end_ns,
+    });
 }
 
-/// Writes one frame marker: the frame's index and the time it ended.
-///
-/// Emitted at the frame boundary, after the frame's spans closed, so a reader
-/// can close the frame there and know which frame the spans that follow belong
-/// to.
-pub fn emit_frame_marker(frame: u64, end_ns: u64) {
-    if !is_installed() {
-        return;
-    }
-    let text = format!("{{\"kind\":\"frame\",\"n\":{frame},\"t_ns\":{end_ns}}}");
-    send(Message::Marker(text));
-}
-
-fn send(message: Message) {
-    // Both sinks receive every line; a table line also joins the preamble, so
-    // a client that connects later can read the spans that follow.
-    match &message {
-        Message::Table(text) => {
-            crate::capture::preamble(text);
-            crate::capture::forward(text);
-        }
-        Message::Span(text) | Message::Marker(text) => crate::capture::forward(text),
-        Message::Dropped(_) => {}
-    }
-    let Some(sender) = SENDER.get().and_then(Option::as_ref) else {
+fn ensure_scope_node(node: u32) {
+    let seen = SCOPE_NODES.get_or_init(|| Mutex::new(HashSet::new()));
+    let Ok(mut seen) = seen.lock() else {
         return;
     };
-    match sender.try_send(message) {
-        Ok(()) => {}
-        Err(std::sync::mpsc::TrySendError::Full(_)) => {
-            // A full buffer drops the span and moves a counter; the running
-            // total goes out as a `dropped` line every so often.
-            let total = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
-            if total.is_multiple_of(1024) {
-                let _ = sender.try_send(Message::Dropped(total));
-            }
-        }
-        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
-    }
-}
-
-fn run_writer(path: &Path, receiver: std::sync::mpsc::Receiver<Message>) {
-    let Ok(mut file) = std::fs::File::create(path) else {
-        INSTALLED.store(false, Ordering::SeqCst);
+    if !seen.insert(node) {
         return;
-    };
-    let _ = writeln!(
-        file,
-        "{{\"format\":\"pill-spans\",\"version\":1,\"pid\":{}}}",
-        std::process::id()
-    );
-    let _ = file.flush();
-    for message in receiver {
-        let line = match message {
-            Message::Table(text) | Message::Span(text) | Message::Marker(text) => text,
-            Message::Dropped(total) => format!("{{\"kind\":\"dropped\",\"total\":{total}}}"),
-        };
-        if writeln!(file, "{line}").is_err() {
-            break;
-        }
-        if let Err(error) = file.flush() {
-            let _ = error;
-            break;
-        }
+    }
+    drop(seen);
+    if let Some((parent, call_site, _, _, _)) = crate::profiling::recorder::node_record(node) {
+        crate::capture::send_scope_node(node, parent, call_site);
     }
 }
 
-fn quoted(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_else(|_| "\"?\"".to_owned())
-}
+/// Kept as a no-op because a v2 frame record closes the frame itself.
+pub fn emit_frame_marker(_frame: u64, _end_ns: u64) {}

@@ -2,18 +2,23 @@
 // is recorded.
 //
 // The relay sends newline-delimited JSON, one record per line - the same lines
-// the export files hold. Four kinds matter here:
+// the capture exports and traces hold. A pill-capture version 2 capture carries
+// the metric table (`metric`), frame values and scope summaries, late values,
+// and the span tables and spans; older v1 histogram lines are still drawn.
 //
+//   {"kind":"metric", ...}         one metric table entry, by id
 //   {"kind":"call_site", ...}      once per scope name, naming the call site
+//   {"kind":"scope_node", ...}     one scope node and its call site
 //   {"kind":"span", ...}           one per scope invocation, begin and end in ns
-//   {"kind":"frame", ...}          the end of one measured frame, with its index
+//   {"kind":"frame", ...}          one measured frame: index, values and scopes
+//   {"kind":"late_values", ...}    values for a frame that was already written
 //   {"metric":"...","kind":"histogram","frame":N,"values":[...]}
-//                                  one value per frame, the first in frame N
+//                                  a v1 histogram line, one value per frame
 //
-// Because a histogram line names the frame of its first value, two series that
-// record every frame join on the frame number instead of on the order their
-// values arrived in. The frame markers do the same job for the scope spans, so
-// the timeline can place a span in the frame it belongs to.
+// Because every value names the frame it belongs to, two series join on the
+// frame number instead of on the order their values arrived in. The frame
+// markers do the same job for the scope spans, so the timeline can place a span
+// in the frame it belongs to.
 //
 // Two views: a chart of any per-frame series with a whole-capture overview
 // brush above it, and a Tracy-style timeline of the lanes the scopes ran on.
@@ -41,11 +46,17 @@ const TIMELINE_PADDING = 10;
 const MIN_VISIBLE_FRAMES = 4;
 
 const state = {
-  // Call-site names, from the span stream's own table.
+  // Call-site names, from the capture's span table.
   callSites: new Map(),
-  // Scope names by node, from the metrics export's `scope_node` records: a span
-  // names its node, and the node's name arrives with the next export flush.
+  // Scope node -> call-site id and parent, from `scope_node` records.
+  nodeCallSites: new Map(),
+  nodeParents: new Map(),
+  // Scope names by node: resolved from the call site or a v1 `scope_node` name.
   nodes: new Map(),
+  // Metric definitions by id, from the v2 `metric` table.
+  metrics: new Map(),
+  // Channel names and their gathered/missing state, from `channel` records.
+  channels: new Map(),
   frameNode: null,
   // metric name -> { frames: [], values: [], nextFrame }, capped at MAX_SERIES_SAMPLES.
   series: new Map(),
@@ -55,6 +66,7 @@ const state = {
   spanTrimCursor: 0,
   pendingSpans: [],
   lastFrameSpans: [],
+  lastFrameSummaryScopes: [],
   scopes: [],
   lastFrameMilliseconds: 0,
   droppedSpans: 0,
@@ -172,15 +184,32 @@ function handleRecord(text) {
   }
   state.receivedLines += 1;
   state.lastRecordAt = Date.now();
-  if (record.kind === 'call_site') {
+  if (record.kind === 'metric' && typeof record.id === 'number') {
+    state.metrics.set(record.id, record);
+  } else if (record.kind === 'channel' && typeof record.name === 'string') {
+    state.channels.set(record.name, record.state || 'unknown');
+  } else if (record.kind === 'call_site') {
     state.callSites.set(record.id, record.name);
+    for (const [node, callSite] of state.nodeCallSites) {
+      if (callSite !== record.id) continue;
+      state.nodes.set(node, record.name);
+      if (record.name === 'frame' && !state.nodeParents.get(node)) state.frameNode = node;
+    }
   } else if (record.kind === 'scope_node' && typeof record.node === 'number') {
-    state.nodes.set(record.node, record.name || `node ${record.node}`);
-    if (record.name === 'frame' && !record.parent) state.frameNode = record.node;
+    if (typeof record.parent === 'number') state.nodeParents.set(record.node, record.parent);
+    if (typeof record.call_site === 'number') state.nodeCallSites.set(record.node, record.call_site);
+    const name = record.name || state.callSites.get(record.call_site);
+    if (name) state.nodes.set(record.node, name);
+    if (name === 'frame' && !record.parent) state.frameNode = record.node;
   } else if (record.kind === 'span') {
     onSpan(record);
   } else if (record.kind === 'frame' && typeof record.n === 'number') {
+    if (Array.isArray(record.values)) onFrameValues(record.values, record.n);
     commitFrame(record.n, record.t_ns);
+    state.lastFrameSummaryScopes = scopeSummary(record.scopes);
+    state.dirty = true;
+  } else if (record.kind === 'late_values' && typeof record.n === 'number') {
+    if (Array.isArray(record.values)) onFrameValues(record.values, record.n);
   } else if (record.kind === 'dropped' && typeof record.total === 'number') {
     state.droppedSpans = record.total;
   } else if (record.kind === 'histogram' && Array.isArray(record.values)) {
@@ -188,9 +217,85 @@ function handleRecord(text) {
   }
 }
 
-/** The name of the scope a span recorded. */
+/** The name of the scope node a span recorded. */
 function nodeName(span) {
-  return state.nodes.get(span.n) || state.callSites.get(span.n) || `node ${span.n}`;
+  return nodeNameForId(span.n);
+}
+
+/** The name of one scope node, from its v1 name or its call-site table. */
+function nodeNameForId(node) {
+  return (
+    state.nodes.get(node) ||
+    state.callSites.get(state.nodeCallSites.get(node)) ||
+    state.callSites.get(node) ||
+    `node ${node}`
+  );
+}
+
+/** Builds the sidebar's scope totals from a v2 frame's scope summary rows. */
+function scopeSummary(rows) {
+  const scopes = [];
+  for (const row of rows || []) {
+    if (!Array.isArray(row) || row.length < 4) continue;
+    const name = nodeNameForId(row[0]);
+    if (name === 'frame') continue;
+    scopes.push({ name, milliseconds: Number(row[2]) || 0 });
+  }
+  return scopes.sort((left, right) => right.milliseconds - left.milliseconds);
+}
+
+/** Appends or updates one per-frame series sample, keeping frame order. */
+function appendSeriesSample(metric, frame, value) {
+  const existed = state.series.has(metric);
+  const series = seriesOf(metric, true);
+  let index = series.frames.length - 1;
+  if (index >= 0 && series.frames[index] === frame) {
+    series.values[index] = value;
+  } else if (index < 0 || series.frames[index] < frame) {
+    series.frames.push(frame);
+    series.values.push(value);
+  } else {
+    let low = 0;
+    let high = series.frames.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (series.frames[middle] < frame) low = middle + 1;
+      else high = middle;
+    }
+    if (series.frames[low] === frame) series.values[low] = value;
+    else {
+      series.frames.splice(low, 0, frame);
+      series.values.splice(low, 0, value);
+    }
+  }
+  series.nextFrame = Math.max(series.nextFrame, frame + 1);
+  if (series.frames.length > MAX_SERIES_SAMPLES) {
+    const excess = series.frames.length - MAX_SERIES_SAMPLES;
+    series.frames.splice(0, excess);
+    series.values.splice(0, excess);
+  }
+  if (!existed) {
+    if (!state.yMetric) state.yMetric = metric;
+    refreshSeriesOptions();
+  }
+  state.dirty = true;
+}
+
+/** Handles a v2 frame or late-values value list. */
+function onFrameValues(values, frame) {
+  for (const value of values) {
+    if (!Array.isArray(value) || value.length < 2) continue;
+    const definition = state.metrics.get(value[0]);
+    if (!definition || definition.type !== 'histogram') continue;
+    const label = value.length >= 3 ? value[1] : null;
+    const number = Number(value.length >= 3 ? value[2] : value[1]);
+    if (!Number.isFinite(number)) continue;
+    let name = definition.name || `metric ${value[0]}`;
+    if (label !== null) {
+      name += definition.label ? `{${definition.label}=${label}}` : `{${label}}`;
+    }
+    appendSeriesSample(name, frame, number);
+  }
 }
 
 /** Collects a span; a `frame` marker closes the frame when the capture has one. */
@@ -872,9 +977,11 @@ function updateText() {
   };
   if (state.yMetric) elements.legend.append(legendItem(styleValue('--series-this-run', '#4a90d9'), state.yMetric));
 
-  // The scopes are named when they are drawn, not when the frame arrived: a
-  // node's name reaches the page with the export flush that follows its spans.
-  state.scopes = scopeTotals(state.lastFrameSpans);
+  // The scopes are named when they are drawn: a node's name comes from the
+  // span tables, and a v2 frame may carry its own scope summary without spans.
+  state.scopes = state.lastFrameSpans.length
+    ? scopeTotals(state.lastFrameSpans)
+    : state.lastFrameSummaryScopes;
   elements.frameSummary.textContent = state.lastFrameMilliseconds
     ? `frame ${state.lastFrameMilliseconds.toFixed(2)} ms, ${state.scopes.length} scopes`
     : 'waiting for a frame…';

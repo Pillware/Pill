@@ -16,7 +16,7 @@ DESCRIPTION
     The timing half is the `pills_windowed` shape: the shipping binary is built
     with `rendering,metrics` in a release profile, an uncapped present mode and
     the renderer's GPU profiling baked into the build. From the engine's
-    metrics export one sample per repetition is one `--window-seconds` window
+    capture export one sample per repetition is one `--window-seconds` window
     of frames: the loop's period (one frame's start to the next: the rate the
     shot runs at), the engine frame and its percentiles.
 
@@ -106,7 +106,9 @@ from core.locations import (  # noqa: E402
     repository_relative,
 )
 from core.metrics_export import (  # noqa: E402
+    CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
     EXPORT_ENVIRONMENT_VARIABLE,
+    FRAME_CAPTURE_CHANNELS,
     MetricsExportReader,
 )
 from core.processes import BenchmarkFailure, TimedProcess  # noqa: E402
@@ -423,7 +425,12 @@ def _run_shipping(
     export_path.unlink(missing_ok=True)
     artifacts_directory = scratch_directory / "artifacts"
     artifacts_directory.mkdir(parents=True, exist_ok=True)
-    environment = shipping_environment({EXPORT_ENVIRONMENT_VARIABLE: str(export_path)})
+    environment = shipping_environment(
+        {
+            EXPORT_ENVIRONMENT_VARIABLE: str(export_path),
+            CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE: FRAME_CAPTURE_CHANNELS,
+        }
+    )
 
     with _patched_shot_controls(project, overrides, slow_pan_speed):
         with exclusive_host():

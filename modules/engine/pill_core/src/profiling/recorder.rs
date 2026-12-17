@@ -23,7 +23,8 @@
 //! above the one named, so the stack always unwinds.
 //!
 //! The end-of-frame step runs after the `frame` scope has closed. It hands one
-//! summary to the sink; the metrics export writer reads that sink.
+//! summary to the sink; the capture producer reads that sink for the frame's
+//! `scopes` array.
 
 // Standard library
 use std::cell::{Cell, RefCell};
@@ -555,16 +556,13 @@ static WARNED_CALL_SITES: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 /// span stream receives a marker naming it, so every later record says which
 /// frame it came from.
 pub fn end_frame() {
-    let ended_frame = crate::capture::advance_frame();
-    // The marker shares the span stream's clock, so a reader can compare it
-    // with the spans it closes.
-    crate::profiling::span_export::emit_frame_marker(
-        ended_frame,
-        crate::profiling::span_export::now_ns(),
-    );
-    if recording_level() == RecordingLevel::Off {
-        return;
+    if recording_level() != RecordingLevel::Off {
+        record_frame_summary();
     }
+    crate::capture::finish_frame();
+}
+
+fn record_frame_summary() {
     let mut summary = FrameSummary::default();
     let mut merged: HashMap<u32, NodeTotals> = HashMap::new();
     let mut coarse_calls: HashMap<u32, u64> = HashMap::new();

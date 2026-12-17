@@ -299,7 +299,8 @@ pub fn init_telemetry_with_capture(
     let handles = builder.init()?;
     let _ = TELEMETRY_HANDLES.set(handles.clone());
 
-    // Step 3: install the shared metrics recorder when the feature is on.
+    // Step 3: start the environment capture sinks in every build.
+    let _ = pill_core::capture::install_from_environment();
     #[cfg(feature = "metrics")]
     {
         // The recorder is process-wide, so the engine and host share one

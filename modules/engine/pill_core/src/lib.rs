@@ -20,8 +20,8 @@
 //! - Provide the plain-data and helper types the DLLs share: inline strings,
 //!   native-backed buffers, slot maps, `PillStyle`, color palettes, math
 //!   aliases and small utilities.
-//! - Re-export the `tracing` and `metrics` macros, so a caller imports every
-//!   telemetry entry point from `pill_core` alone.
+//! - Re-export the `tracing` macros, so a caller imports every logging entry
+//!   point from `pill_core` alone.
 //!
 //! # Design
 //!
@@ -105,11 +105,6 @@ pub use rayon;
 // `pub mod error` module. Rust keeps macros and modules in separate
 // namespaces, so both resolve.
 pub use tracing::{debug, error, info, span, trace, trace_span, warn};
-
-// Metrics macros, gated on the `metrics` feature. The leading `::` selects
-// the external `metrics` crate instead of the local `pub mod metrics`.
-#[cfg(feature = "metrics")]
-pub use ::metrics::{counter, gauge, histogram};
 
 // The `tracy_client` crate, re-exported so the `profile_*` macros can reach
 // it as `$crate::tracy_client::...` from any crate. A crate that calls those

@@ -21,6 +21,7 @@
 use std::cell::Cell;
 
 // External crates
+use pill_core::capture::{Channel, LabelledMetric, Metric, Unit};
 use pill_core::profiling::{GpuApi, GpuStatistics, GpuTimeline, GpuTimelineSpan};
 use pill_core::telemetry::log_block;
 use pill_core::telemetry::telemetry_target;
@@ -58,10 +59,17 @@ pub(crate) const GPU_PROFILING_FEATURES: Features = Features::TIMESTAMP_QUERY
     .union(Features::PIPELINE_STATISTICS_QUERY);
 
 /// The metric each pass's GPU time is recorded under, one series per pass.
-const GPU_PASS_METRIC: &str = "renderer.gpu_pass_ms";
+static GPU_PASS: LabelledMetric = Metric::histogram("renderer.gpu_pass_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::GPU_PASS_TIMES)
+    .description("GPU time of one rendered pass")
+    .label("pass");
 
 /// The metric a frame's whole GPU time is recorded under.
-const GPU_TOTAL_METRIC: &str = "renderer.gpu_ms";
+static GPU_TOTAL: Metric = Metric::histogram("renderer.gpu_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::GPU_PASS_TIMES)
+    .description("GPU time of the whole frame");
 
 /// How many frames can be waiting for their results at once.
 ///
@@ -523,21 +531,30 @@ impl GpuProfiler {
     }
 
     /// Records the latest timings as per-frame series: one sample per pass
-    /// under [`GPU_PASS_METRIC`], and the frame's total under
-    /// [`GPU_TOTAL_METRIC`].
+    /// under [`GPU_PASS`], and the frame's total under [`GPU_TOTAL`].
     ///
-    /// The log line [`Self::log_latest_measurements`] writes covers every
-    /// `GPU_REPORT_FRAME_INTERVAL` frames, which is too coarse for a timeline;
-    /// these series carry every frame a readback answered.
+    /// The measured render frame is the renderer's one-based frame sequence
+    /// minus one, matching the capture's zero-based frame number. The readback
+    /// answers a few frames later, so the capture carries these as late values
+    /// for that measured frame.
     fn record_pass_series(&self) {
+        let capture_frame = self
+            .latest_timing_frame_sequence
+            .map(capture_frame_for_render_sequence);
         let mut total_milliseconds = 0.0_f64;
         for (label, milliseconds) in &self.latest_section_timings {
             let milliseconds = f64::from(*milliseconds);
             total_milliseconds += milliseconds;
-            pill_engine::record_histogram_labelled(GPU_PASS_METRIC, "pass", label, milliseconds);
+            match capture_frame {
+                Some(frame) => GPU_PASS.record_for_frame(frame, label, milliseconds),
+                None => GPU_PASS.record(label, milliseconds),
+            }
         }
         if !self.latest_section_timings.is_empty() {
-            pill_engine::record_histogram(GPU_TOTAL_METRIC, total_milliseconds);
+            match capture_frame {
+                Some(frame) => GPU_TOTAL.record_for_frame(frame, total_milliseconds),
+                None => GPU_TOTAL.record(total_milliseconds),
+            }
         }
     }
 
@@ -973,6 +990,7 @@ struct ResolveSlot {
 /// by default: the queries cost GPU time on every frame that records them.
 pub(crate) fn gpu_profiling_requested() -> bool {
     pill_core::profiling::gpu_profiling_requested()
+        || pill_core::capture::explicitly_requests_channel("gpu_pass_times")
 }
 
 /// The first `value_count` 64-bit values of a mapped readback's bytes.
@@ -1088,6 +1106,12 @@ fn read_current_timestamp(
     }
 }
 
+/// Maps the renderer's one-based frame sequence to the capture's zero-based
+/// frame number, so GPU timing read back later lands on the frame it measured.
+fn capture_frame_for_render_sequence(sequence: u64) -> u64 {
+    sequence.saturating_sub(1)
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -1129,5 +1153,12 @@ mod tests {
         record.timestamp_map = None;
         record.statistics_map = None;
         assert!(!record.is_waiting_for_readback() && !record.has_finished_readbacks());
+    }
+
+    #[test]
+    fn a_render_sequence_maps_to_the_capture_frame_it_measured() {
+        assert_eq!(capture_frame_for_render_sequence(1), 0);
+        assert_eq!(capture_frame_for_render_sequence(4), 3);
+        assert_eq!(capture_frame_for_render_sequence(0), 0);
     }
 }

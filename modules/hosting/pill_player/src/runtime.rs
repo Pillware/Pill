@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 // External crates
+use pill_core::capture::{Channel, Metric, Unit};
 use pill_core::error::{ConfigError, EngineMessage, HostError};
 use pill_core::platform::Instant;
 use pill_core::telemetry::{log_block, telemetry_target};
@@ -44,6 +45,22 @@ const FRAME_ERROR_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long one frame-statistics window lasts, in seconds.
 const FRAME_REPORT_INTERVAL_SECONDS: f64 = 3.0;
+
+static ENGINE_FRAME_TIME: Metric = Metric::histogram("engine.frame_time_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Frontend frame time up to the end of the systems");
+static ENGINE_LOOP_PERIOD: Metric = Metric::histogram("engine.loop_period_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Time between consecutive frame starts");
+static ENGINE_FPS: Metric = Metric::gauge("engine.fps")
+    .channel(Channel::FPS)
+    .description("Frames per second in the reporting window");
+static ENGINE_PRESENT_TIME: Metric = Metric::histogram("engine.present_time_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Draw and present time after the engine frame");
 
 // =============================================================================
 // FrameDriver
@@ -405,11 +422,11 @@ impl Runtime {
     /// `loop_period_ms` is `None` for the first frame, which has no previous
     /// start to measure from.
     fn record_frame_metrics(&mut self, frame_time_ms: f64, loop_period_ms: Option<f64>, fps: f64) {
-        pill_engine::record_histogram("engine.frame_time_ms", frame_time_ms);
+        ENGINE_FRAME_TIME.record(frame_time_ms);
         if let Some(loop_period_ms) = loop_period_ms {
-            pill_engine::record_histogram("engine.loop_period_ms", loop_period_ms);
+            ENGINE_LOOP_PERIOD.record(loop_period_ms);
         }
-        pill_engine::set_gauge("engine.fps", fps);
+        ENGINE_FPS.set(fps);
     }
 
     /// Record how long the draw and the present took.
@@ -420,10 +437,7 @@ impl Runtime {
     /// that part of the loop.
     #[cfg(feature = "rendering")]
     pub fn record_present_time(&mut self, present_time: Duration) {
-        pill_engine::record_histogram(
-            "engine.present_time_ms",
-            present_time.as_secs_f64() * 1000.0,
-        );
+        ENGINE_PRESENT_TIME.record(present_time.as_secs_f64() * 1000.0);
     }
 }
 
@@ -1393,6 +1407,56 @@ mod tests {
             sample_names.contains(&"ecs.entities"),
             "the engine's entity count reaches the trace: {sample_names:?}"
         );
+    }
+
+    /// A player trace reports each requested channel's state in its stream.
+    #[test]
+    fn a_player_trace_reports_channel_states() {
+        let _frame_guard = FRAME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = std::env::temp_dir().join(format!(
+            "pill_player_channel_states_{}.jsonl",
+            std::process::id()
+        ));
+        let mut runtime = Runtime::new();
+        runtime
+            .engine_mut()
+            .world_mut()
+            .get_resource_mut::<pill_engine::ProfilingManager>()
+            .expect("the engine inserts the profiling manager")
+            .start_trace()
+            .trace_name("player channels")
+            .frame_duration(60_000)
+            .gather([
+                pill_engine::ProfilingChannel::FrameTime,
+                pill_engine::ProfilingChannel::GpuPassTimes,
+            ])
+            .stream_to_file(&path, 0, 1)
+            .start()
+            .expect("a trace stream starts");
+
+        runtime.run_frame_from(Instant::now());
+        let text = std::fs::read_to_string(&path).expect("the trace stream is readable");
+        assert!(
+            text.contains("\"kind\":\"channel\",\"name\":\"frame_time\",\"state\":\"gathered\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"kind\":\"channel\",\"name\":\"gpu_pass_times\",\"state\":\"missing\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("no renderer in this build"),
+            "the missing reason names the absent source: {text}"
+        );
+        runtime
+            .engine_mut()
+            .world_mut()
+            .get_resource_mut::<pill_engine::ProfilingManager>()
+            .expect("the engine inserts the profiling manager")
+            .end_trace();
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Two failing systems alternate their messages. Each prints once per

@@ -276,52 +276,83 @@ def check_metrics_export_reader() -> None:
     from pathlib import Path
 
     from .metrics_export import MetricsExportReader
+    from .processes import BenchmarkFailure
 
     with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "metrics.jsonl"
+        path = Path(directory) / "capture.jsonl"
         path.write_text(
-            '{"format":"pill-metrics","version":1,"pid":1,"flush_interval_ms":250}\n'
-            '{"t":0.25,"metric":"engine.frame_time_ms","kind":"histogram","values":[16.5,17.0]}\n'
-            '{"t":0.25,"metric":"ecs.entities","kind":"gauge","value":3}\n'
-            '{"t":0.5,"metric":"engine.frame_time_ms","kind":"hist',
+            '{"kind":"header","format":"pill-capture","version":2,"pid":1,"source":"export"}\n'
+            '{"kind":"channel","name":"frame_time","state":"gathered"}\n'
+            '{"kind":"metric","id":6,"name":"engine.frame_time_ms","type":"histogram","unit":"ms",'
+            '"description":"Frontend frame time","channel":"frame_time"}\n'
+            '{"kind":"metric","id":1,"name":"ecs.entities","type":"gauge","unit":"count",'
+            '"description":"Entities in the world","channel":"entity_count"}\n'
+            '{"kind":"metric","id":5,"name":"renderer.gpu_pass_ms","type":"histogram","unit":"ms",'
+            '"description":"GPU time per pass","label":"pass","channel":"gpu_pass_times"}\n'
+            '{"kind":"frame","n":10,"t_ns":250000,"values":[[6,16.5],[1,3],[5,"opaque",0.35]],'
+            '"scopes":[]}\n'
+            '{"kind":"frame","n":11,"t_ns":250',
             encoding="utf-8",
         )
         reader = MetricsExportReader(path)
         first = reader.read_new()
-        assert first.histogram("engine.frame_time_ms") == [16.5, 17.0], first.records
+        assert first.histogram("engine.frame_time_ms") == [16.5], first.records
         assert first.gauge("ecs.entities") == 3.0
-        # The half-written line waits until its newline arrives.
+        assert first.gauge_by_frame("ecs.entities") == {10: 3.0}
+        assert first.histogram_by_frame("renderer.gpu_pass_ms{pass=opaque}") == {10: 0.35}
+        assert "ecs.entities" in first.metric_names()
+        # The half-written frame waits until its newline arrives.
         with path.open("a", encoding="utf-8") as handle:
-            handle.write('ogram","values":[18.0,null]}\n')
+            handle.write(
+                '500,"values":[[6,17.0],[5,"opaque",0.5]],'
+                '"scopes":[[1,2.0,1.0,1],[2,0.5,0.5,2]]}\n'
+                '{"kind":"late_values","n":10,"values":[[5,"shadow",0.42]]}\n'
+                '{"kind":"call_site","id":2,"name":"frame","function":"run","file":"src/lib.rs",'
+                '"line":20,"lane":"coarse"}\n'
+                '{"kind":"thread","id":0,"name":"main","root":"frame"}\n'
+                '{"kind":"scope_node","node":1,"parent":0,"call_site":2}\n'
+                '{"kind":"scope_node","node":2,"parent":1,"call_site":2}\n'
+                '{"kind":"span","s":1,"n":1,"p":0,"th":0,"b":100,"e":900}\n'
+            )
         second = reader.read_new()
-        assert second.histogram("engine.frame_time_ms") == [18.0], second.records
+        assert second.histogram("engine.frame_time_ms") == [17.0], second.records
+        assert second.histogram_by_frame("engine.frame_time_ms") == {11: 17.0}
+        # A late value merges into the frame it names, even one from the
+        # previous window, and a labelled metric carries its label key.
+        assert second.histogram_by_frame("renderer.gpu_pass_ms{pass=shadow}") == {10: 0.42}
+        assert second.scope_samples(1) == [(2.0, 1.0, 1)], second.scope_samples(1)
+        nodes = {node["node"]: node for node in second.scope_nodes()}
+        assert nodes[1]["name"] == "frame" and nodes[1]["root"] == "frame", nodes
+        assert nodes[2]["parent"] == 1 and nodes[2]["name"] == "frame", nodes
         assert reader.read_new().records == []
-        # A scope node described in a warm-up window stays known to later
-        # windows, which carry only its per-frame samples.
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(
-                '{"t":0.25,"kind":"scope_node","node":1,"parent":0,"name":"frame",'
-                '"function":"f","file":"x.rs","line":1,"lane":"standard","root":"frame"}\n'
-            )
-        warmup = reader.read_new()
-        assert [node["node"] for node in warmup.scope_nodes()] == [1], warmup.scope_nodes()
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(
-                '{"t":0.5,"kind":"scope","node":1,"inclusive_ms":[2.0,3.0],'
-                '"self_ms":[1.0,1.5],"calls":[1,2]}\n'
-            )
-        window = reader.read_new()
-        assert window.scope_nodes(), "the node table survives a later read"
-        assert window.scope_samples(1) == [(2.0, 1.0, 1), (3.0, 1.5, 2)], window.scope_samples(1)
-        # A histogram line names the frame of its first value, so a reader can
-        # place every sample by frame instead of by its position.
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(
-                '{"t":0.75,"metric":"engine.frame_time_ms","kind":"histogram",'
-                '"frame":10,"values":[9.0,8.0]}\n'
-            )
-        stamped = reader.read_new()
-        assert stamped.histogram_by_frame("engine.frame_time_ms") == {10: 9.0, 11: 8.0}, stamped.records
+        # Older capture formats are refused rather than misread.
+        old_path = Path(directory) / "old.jsonl"
+        old_path.write_text('{"format":"pill-metrics","version":1,"pid":1}\n', encoding="utf-8")
+        try:
+            MetricsExportReader(old_path).read_new()
+        except BenchmarkFailure:
+            pass
+        else:
+            raise AssertionError("a pill-metrics export was accepted")
+
+
+def check_sample_capture() -> None:
+    """The checked-in sample capture reads through the PillMark reader."""
+    from pathlib import Path
+
+    from .metrics_export import MetricsExportReader
+
+    sample = Path(__file__).resolve().parents[1] / "sample_capture.jsonl"
+    window = MetricsExportReader(sample).read_new()
+    assert window.histogram("engine.frame_time_ms") == [16.5], window.records
+    assert window.gauge_by_frame("ecs.entities") == {12: 256.0}
+    assert window.histogram_by_frame("renderer.gpu_pass_ms{pass=opaque}") == {12: 0.35}
+    assert window.histogram_by_frame("renderer.gpu_pass_ms{pass=shadow}") == {10: 0.42}
+    assert window.scope_samples(1) == [(0.8, 0.4, 1)], window.scope_samples(1)
+    nodes = {node["node"]: node for node in window.scope_nodes()}
+    assert nodes[1]["name"] == "frame" and nodes[1]["root"] == "frame", nodes
+    assert nodes[2]["name"] == "physics" and nodes[2]["parent"] == 1, nodes
+    assert "ecs.entities" in window.metric_names()
 
 
 def check_scope_tree_breakdowns() -> None:
@@ -957,7 +988,8 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("module spans", check_module_spans),
     ("log tokens", check_log_tokens),
     ("measurement schema", check_measurement_schema),
-    ("metrics export reader", check_metrics_export_reader),
+    ("capture export reader", check_metrics_export_reader),
+    ("sample capture", check_sample_capture),
     ("cargo timings report", check_cargo_timings),
     ("cold build directories", check_cold_build_directories),
     ("measurements directory option", check_measurements_directory_option),
