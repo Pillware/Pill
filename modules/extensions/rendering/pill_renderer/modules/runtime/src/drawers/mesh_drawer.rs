@@ -676,7 +676,9 @@ impl MeshDrawer {
         render_pass.set_scissor_rect(viewport.x, viewport.y, viewport.width, viewport.height);
         render_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
         let statistics_query_begun = profiler
-            .and_then(|profiler| profiler.begin_pipeline_statistics_query(&mut render_pass))
+            .and_then(|profiler| {
+                profiler.begin_pipeline_statistics_query(&mut render_pass, render_pass_label)
+            })
             .is_some();
         let occlusion_query_begun = profiler
             .and_then(|profiler| profiler.begin_occlusion_query(&mut render_pass))

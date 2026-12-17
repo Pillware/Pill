@@ -18,7 +18,7 @@
 //! queries need no feature at all.
 
 // Standard library
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 // External crates
 use pill_core::capture::{Channel, LabelledMetric, Metric, Unit};
@@ -71,6 +71,31 @@ static GPU_TOTAL: Metric = Metric::histogram("renderer.gpu_ms")
     .channel(Channel::GPU_PASS_TIMES)
     .description("GPU time of the whole frame");
 
+static PIPELINE_VERTEX_INVOCATIONS: LabelledMetric =
+    Metric::histogram("renderer.pipeline.vertex_invocations")
+        .unit(Unit::Count)
+        .channel(Channel::GPU_PIPELINE_STATISTICS)
+        .description("Vertex shader invocations in one rendered pass")
+        .label("pass");
+static PIPELINE_CLIPPER_INVOCATIONS: LabelledMetric =
+    Metric::histogram("renderer.pipeline.clipper_invocations")
+        .unit(Unit::Count)
+        .channel(Channel::GPU_PIPELINE_STATISTICS)
+        .description("Clipper invocations in one rendered pass")
+        .label("pass");
+static PIPELINE_CLIPPER_PRIMITIVES_OUT: LabelledMetric =
+    Metric::histogram("renderer.pipeline.clipper_primitives_out")
+        .unit(Unit::Count)
+        .channel(Channel::GPU_PIPELINE_STATISTICS)
+        .description("Clipper primitives out in one rendered pass")
+        .label("pass");
+static PIPELINE_FRAGMENT_INVOCATIONS: LabelledMetric =
+    Metric::histogram("renderer.pipeline.fragment_invocations")
+        .unit(Unit::Count)
+        .channel(Channel::GPU_PIPELINE_STATISTICS)
+        .description("Fragment shader invocations in one rendered pass")
+        .label("pass");
+
 /// How many frames can be waiting for their results at once.
 ///
 /// The ring must be deeper than the GPU can fall behind the CPU. A frame whose
@@ -94,6 +119,9 @@ pub struct GpuProfiler {
     timestamp_query_names: Vec<String>,
     pipeline_statistics_query_set: Option<QuerySet>,
     pipeline_statistics_types: PipelineStatisticsTypes,
+    // One pass name per pipeline statistics query recorded this frame, in
+    // query index order.
+    pipeline_statistics_query_names: RefCell<Vec<String>>,
     occlusion_query_set: Option<QuerySet>,
 
     // The per-frame caps from `Profiler::new`; the statistics and occlusion
@@ -189,16 +217,19 @@ impl GpuProfiler {
             None
         };
 
-        let pipeline_statistics_query_set =
-            if has_pipeline_statistics_queries && !pipeline_statistics_types.is_empty() {
-                Some(device.create_query_set(&QuerySetDescriptor {
-                    label: Some("gpu_profiler.pipeline_statistics_query_set"),
-                    ty: QueryType::PipelineStatistics(pipeline_statistics_types),
-                    count: max_pipeline_statistics_queries,
-                }))
-            } else {
-                None
-            };
+        let pipeline_statistics_query_set = if pipeline_statistics_query_set_wanted(
+            has_pipeline_statistics_queries,
+            pipeline_statistics_types,
+            pipeline_statistics_requested(),
+        ) {
+            Some(device.create_query_set(&QuerySetDescriptor {
+                label: Some("gpu_profiler.pipeline_statistics_query_set"),
+                ty: QueryType::PipelineStatistics(pipeline_statistics_types),
+                count: max_pipeline_statistics_queries,
+            }))
+        } else {
+            None
+        };
 
         // Occlusion queries are core in wgpu, so they need no feature. One
         // query per geometry pass counts the samples that survived its depth
@@ -238,6 +269,7 @@ impl GpuProfiler {
             timestamp_query_names: Vec::new(),
             pipeline_statistics_query_set,
             pipeline_statistics_types,
+            pipeline_statistics_query_names: RefCell::new(Vec::new()),
             occlusion_query_set,
 
             max_timestamp_queries,
@@ -358,6 +390,7 @@ impl GpuProfiler {
         self.pipeline_statistics_query_count.set(0);
         self.occlusion_query_count.set(0);
         self.timestamp_query_names.clear();
+        self.pipeline_statistics_query_names.borrow_mut().clear();
     }
 
     /// Ends the frame once it was submitted, and moves the ring on.
@@ -386,6 +419,8 @@ impl GpuProfiler {
             record.frame_sequence = self.current_frame_sequence;
             record.timestamp_query_names = self.timestamp_query_names.clone();
             record.timestamp_query_count = timestamp_query_count;
+            record.pipeline_statistics_query_names =
+                self.pipeline_statistics_query_names.borrow().clone();
             record.pipeline_statistics_query_count = pipeline_statistics_query_count;
             record.occlusion_query_count = occlusion_query_count;
             record.timestamp_map = timestamp_buffer
@@ -503,6 +538,36 @@ impl GpuProfiler {
                         frame_total.fragment_invocations += query_statistics.fragment_invocations;
                     }
                     pill_core::profiling::plot_gpu_statistics(frame_total);
+                    // One series per pass on the pipeline statistics channel,
+                    // attached to the frame the queries measured.
+                    let capture_frame = capture_frame_for_render_sequence(record.frame_sequence);
+                    for (query_index, query_statistics) in statistics.iter().enumerate() {
+                        let pass_name = record
+                            .pipeline_statistics_query_names
+                            .get(query_index)
+                            .cloned()
+                            .unwrap_or_else(|| format!("query {query_index}"));
+                        PIPELINE_VERTEX_INVOCATIONS.record_for_frame(
+                            capture_frame,
+                            &pass_name,
+                            query_statistics.vertex_invocations as f64,
+                        );
+                        PIPELINE_CLIPPER_INVOCATIONS.record_for_frame(
+                            capture_frame,
+                            &pass_name,
+                            query_statistics.clipper_invocations as f64,
+                        );
+                        PIPELINE_CLIPPER_PRIMITIVES_OUT.record_for_frame(
+                            capture_frame,
+                            &pass_name,
+                            query_statistics.clipper_primitives_out as f64,
+                        );
+                        PIPELINE_FRAGMENT_INVOCATIONS.record_for_frame(
+                            capture_frame,
+                            &pass_name,
+                            query_statistics.fragment_invocations as f64,
+                        );
+                    }
                     self.latest_statistics = statistics;
                 }
             }
@@ -762,11 +827,15 @@ impl GpuProfiler {
             .map(|query_set| (query_set, self.pipeline_statistics_types))
     }
 
-    /// Begins a pipeline statistics query in `render_pass` and returns its
-    /// index.
+    /// Begins a pipeline statistics query in `render_pass` for the pass named
+    /// `pass_label` and returns its index.
+    ///
+    /// The name becomes the `pass` label of the recorded metrics; a query
+    /// begun without a name is reported as `query <index>`.
     pub fn begin_pipeline_statistics_query(
         &self,
         render_pass: &mut wgpu::RenderPass<'_>,
+        pass_label: &str,
     ) -> Option<u32> {
         if self.skipping_frame {
             return None;
@@ -780,6 +849,9 @@ impl GpuProfiler {
 
             let query_index = self.pipeline_statistics_query_count.get();
             self.pipeline_statistics_query_count.set(query_index + 1);
+            self.pipeline_statistics_query_names
+                .borrow_mut()
+                .push(pass_label.to_string());
             render_pass.begin_pipeline_statistics_query(query_set, query_index);
             Some(query_index)
         } else {
@@ -943,6 +1015,7 @@ struct FrameRecord {
     gpu_timeline_generation: u64,
     timestamp_query_names: Vec<String>,
     timestamp_query_count: u32,
+    pipeline_statistics_query_names: Vec<String>,
     pipeline_statistics_query_count: u32,
     occlusion_query_count: u32,
     /// The timestamp, statistics and occlusion readbacks in flight.
@@ -990,7 +1063,14 @@ struct ResolveSlot {
 /// by default: the queries cost GPU time on every frame that records them.
 pub(crate) fn gpu_profiling_requested() -> bool {
     pill_core::profiling::gpu_profiling_requested()
-        || pill_core::capture::explicitly_requests_channel("gpu_pass_times")
+        || pill_core::capture::explicitly_requests_channel(Channel::GPU_PASS_TIMES.as_str())
+        || pipeline_statistics_requested()
+}
+
+/// Whether a capture sink explicitly named the pipeline statistics channel,
+/// which is what switches its queries on.
+pub(crate) fn pipeline_statistics_requested() -> bool {
+    pill_core::capture::explicitly_requests_channel(Channel::GPU_PIPELINE_STATISTICS.as_str())
 }
 
 /// The first `value_count` 64-bit values of a mapped readback's bytes.
@@ -1112,6 +1192,17 @@ fn capture_frame_for_render_sequence(sequence: u64) -> u64 {
     sequence.saturating_sub(1)
 }
 
+/// Whether the device can answer pipeline statistics queries, the caller
+/// asked for any, and a capture sink explicitly named the channel that wants
+/// them.
+fn pipeline_statistics_query_set_wanted(
+    has_feature: bool,
+    statistics_types: PipelineStatisticsTypes,
+    requested: bool,
+) -> bool {
+    has_feature && !statistics_types.is_empty() && requested
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -1120,6 +1211,22 @@ fn capture_frame_for_render_sequence(sequence: u64) -> u64 {
 mod tests {
     use super::*;
     use crate::gpu::readback::MapOutcome;
+
+    #[test]
+    fn pipeline_statistics_queries_need_the_named_channel() {
+        let types = PipelineStatisticsTypes::VERTEX_SHADER_INVOCATIONS;
+        assert!(pipeline_statistics_query_set_wanted(true, types, true));
+        assert!(
+            !pipeline_statistics_query_set_wanted(true, types, false),
+            "a device with the feature still creates no query set unless the channel is named"
+        );
+        assert!(!pipeline_statistics_query_set_wanted(false, types, true));
+        assert!(!pipeline_statistics_query_set_wanted(
+            true,
+            PipelineStatisticsTypes::empty(),
+            true
+        ));
+    }
 
     #[test]
     fn statistics_are_read_in_flag_order() {

@@ -74,13 +74,14 @@ pub use recording::{
 };
 pub use writer::{
     any_sink_active, any_sink_selects_channel, attach_render_graph, channel_report, end_trace,
-    environment_active, explicitly_requests_channel, finish_frame, flush_capture, header_line,
+    environment_active, explicitly_requests_channel, finish_frame, flush_capture,
+    frame_window_enabled, header_line,
     install_from_environment as install_capture_from_environment, is_trace_active, now_ns,
     report_channel_state, send_call_site, send_scope_node, send_span, send_thread,
-    serialize_trace_event, start_trace, take_trace_events, wants_spans, CallSiteData,
-    CapturedFrame, RenderGraphData, ScopeSample, SpanData, ThreadData, TraceEvent,
-    TraceStartConfiguration, TraceStreamOptions, CAPTURE_CHANNELS_VARIABLE,
-    CAPTURE_EXPORT_VARIABLE, TRACE_DEFAULT_MAX_STORED_FRAMES,
+    serialize_trace_event, set_frame_window_enabled, start_trace, take_frame_window_frames,
+    take_trace_events, wants_spans, CallSiteData, CapturedFrame, RenderGraphData, ScopeSample,
+    SpanData, ThreadData, TraceEvent, TraceStartConfiguration, TraceStreamOptions,
+    CAPTURE_CHANNELS_VARIABLE, CAPTURE_EXPORT_VARIABLE, TRACE_DEFAULT_MAX_STORED_FRAMES,
 };
 
 use metric::MetricType as InternalMetricType;
@@ -847,11 +848,49 @@ mod tests {
         drop(guard);
     }
 
+    /// A capture frame window keeps finished frames without an open sink, and
+    /// turning it off discards what it held.
+    #[test]
+    fn frame_window_keeps_frames_without_a_capture_sink() {
+        static WINDOW_METRIC: Metric = Metric::histogram("test.capture.window_ms");
+        let guard = collection_test_lock();
+        let saved_frame_index = FRAME_INDEX.load(Ordering::Relaxed);
+        set_frame_window_enabled(false);
+        set_capture_recording_active(false);
+
+        // No sink and no window: a value reaches no frame.
+        WINDOW_METRIC.record(1.0);
+        finish_frame();
+        assert!(take_frame_window_frames().is_empty());
+
+        // With only the window on, the frame is kept and carries the value.
+        set_frame_window_enabled(true);
+        WINDOW_METRIC.record(2.0);
+        finish_frame();
+        let frames = take_frame_window_frames();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0]
+            .values
+            .iter()
+            .any(|value| value.metric_id == WINDOW_METRIC.id()));
+
+        // Turning the window off drops the frame in progress.
+        WINDOW_METRIC.record(3.0);
+        set_frame_window_enabled(false);
+        assert!(take_frame_window_frames().is_empty());
+
+        set_capture_recording_active(false);
+        recording::clear_for_test();
+        FRAME_INDEX.store(saved_frame_index, Ordering::Relaxed);
+        drop(guard);
+    }
+
     /// Channel names select exact channels or metric-name patterns, and a
     /// channel report states gathered or missing with its reason.
     #[test]
     fn channel_selection_names_patterns_and_state_reports() {
         assert!(Channel::is_reserved("frame_time"));
+        assert!(Channel::is_reserved("gpu_pipeline_statistics"));
         assert!(!Channel::is_reserved("open_world"));
         let default_selection = ChannelSelection::all();
         assert!(!default_selection.is_explicit());

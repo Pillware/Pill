@@ -204,6 +204,8 @@ fn render_plan(project_name: &str, planned_builds: &[PlannedBuild]) -> String {
 /// Every other build - a reload, or a second build of the same module -
 /// returns `false`, and the caller logs it in its own words.
 pub(crate) fn mark_building(module: &str) -> bool {
+    crate::analytics::record_startup_build_phase_once();
+    crate::analytics::begin_module_prepare(module);
     let build_position = {
         let mut progress = lock();
         let planned = progress

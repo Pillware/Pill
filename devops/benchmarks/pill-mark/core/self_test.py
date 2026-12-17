@@ -45,7 +45,7 @@ from . import (
     window_capture,
 )
 from .processes import TimedLine
-from .startup_timeline import module_spans
+from .startup_timeline import capture_startup_metrics, module_spans
 
 
 def _metric(identifier: str, samples: List[float], better: str = "lower", unit: str = "ms") -> dict:
@@ -131,6 +131,11 @@ def check_verdicts() -> None:
     off = {"benchmark": "x", "parameters": {"scope_profiling": "off"}, "metrics": []}
     assert comparison.compare_documents(standard, off)["level_warning"]
     assert comparison.compare_documents(standard, dict(standard))["level_warning"] is None
+    # A comparison across two timing sources warns; one within a source does not.
+    log_run = {"benchmark": "x", "parameters": {"timing_source": "log"}, "metrics": []}
+    capture_run = {"benchmark": "x", "parameters": {"timing_source": "capture"}, "metrics": []}
+    assert comparison.compare_documents(capture_run, log_run)["timing_source_warning"]
+    assert comparison.compare_documents(capture_run, dict(capture_run))["timing_source_warning"] is None
 
 
 def check_parsers() -> None:
@@ -187,6 +192,38 @@ def check_parsers() -> None:
     names = [row["name"] for row in analytics["modules"]]
     assert names == ["startup batch", "pill_rendering", "ecs_performance_rust"], names
     assert analytics["modules"][2]["load_ms"] == 1389.4
+
+
+def check_capture_startup_metrics() -> None:
+    """The host's startup metrics are read from a capture export by name and label."""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    records = [
+        {"kind": "header", "format": "pill-capture", "version": 2, "pid": 1, "source": "export"},
+        {"kind": "metric", "id": 0, "name": "host.startup.phase_ms", "type": "histogram", "unit": "ms", "label": "phase"},
+        {"kind": "metric", "id": 1, "name": "host.module.prepare_ms", "type": "histogram", "unit": "ms", "label": "module"},
+        {"kind": "metric", "id": 2, "name": "host.module.register_ms", "type": "histogram", "unit": "ms", "label": "module"},
+        {"kind": "metric", "id": 3, "name": "host.memory.rss_mb", "type": "gauge", "unit": "none"},
+        {
+            "kind": "frame",
+            "n": 0,
+            "t_ns": 1,
+            "values": [[0, "engine_welcome", 1.5], [0, "startup_build", 2.0], [1, "proj", 10.0], [2, "proj", 3.0]],
+            "scopes": [],
+        },
+        {"kind": "frame", "n": 1, "t_ns": 2, "values": [[3, 85.5]], "scopes": []},
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "capture.jsonl"
+        path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+        capture = capture_startup_metrics(path)
+    assert capture is not None
+    assert capture["phases"] == {"engine_welcome": 1.5, "startup_build": 2.0}, capture["phases"]
+    assert capture["modules"]["proj"]["prepare"] == 10.0, capture["modules"]
+    assert capture["modules"]["proj"]["register"] == 3.0, capture["modules"]
+    assert capture["rss_mb"] == 85.5, capture["rss_mb"]
 
 
 def check_module_spans() -> None:
@@ -1182,6 +1219,7 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("report tree rows", check_report_tree_rows),
     ("log parsers", check_parsers),
     ("module spans", check_module_spans),
+    ("capture startup metrics", check_capture_startup_metrics),
     ("log tokens", check_log_tokens),
     ("measurement schema", check_measurement_schema),
     ("capture export reader", check_metrics_export_reader),

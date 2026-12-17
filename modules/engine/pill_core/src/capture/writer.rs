@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -224,6 +224,15 @@ static TRACE_METRIC_IDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 static PENDING_RENDER_GRAPHS: OnceLock<Mutex<Vec<RenderGraphData>>> = OnceLock::new();
 static CHANNEL_STATES: OnceLock<Mutex<HashMap<String, ChannelState>>> = OnceLock::new();
 static SPAN_DROPS: AtomicU64 = AtomicU64::new(0);
+static FRAME_WINDOW_ENABLED: AtomicBool = AtomicBool::new(false);
+static FRAME_WINDOW: OnceLock<Mutex<Vec<CapturedFrame>>> = OnceLock::new();
+
+fn frame_window() -> MutexGuard<'static, Vec<CapturedFrame>> {
+    FRAME_WINDOW
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn env_active_flag() -> MutexGuard<'static, bool> {
     ENV_ACTIVE
@@ -289,6 +298,29 @@ pub fn any_sink_active() -> bool {
     environment_active() || is_trace_active()
 }
 
+/// Whether the capture frame window is recording.
+pub fn frame_window_enabled() -> bool {
+    FRAME_WINDOW_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Turns the capture frame window on or off.
+///
+/// While the window is on, capture recording stays active even with no open
+/// sink, and every finished frame is kept for [`take_frame_window_frames`].
+/// Turning it off discards the window in progress.
+pub fn set_frame_window_enabled(enabled: bool) {
+    FRAME_WINDOW_ENABLED.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        frame_window().clear();
+    }
+    refresh_record_activity();
+}
+
+/// Takes the frames recorded since the last call and starts an empty window.
+pub fn take_frame_window_frames() -> Vec<CapturedFrame> {
+    std::mem::take(&mut *frame_window())
+}
+
 /// Whether the active trace or environment output selects `channel_name`.
 pub fn any_sink_selects_channel(channel_name: &str) -> bool {
     if environment_active()
@@ -324,7 +356,7 @@ pub fn wants_spans() -> bool {
 }
 
 fn refresh_record_activity() {
-    recording::set_capture_recording_active(any_sink_active());
+    recording::set_capture_recording_active(any_sink_active() || frame_window_enabled());
 }
 
 // =============================================================================
@@ -524,12 +556,13 @@ pub fn attach_render_graph(surface: u32, graph_json: String) {
 /// into one [`CapturedFrame`], routes it to the sinks and advances the frame.
 pub fn finish_frame() {
     let frame_number = super::frame_index();
-    if !any_sink_active() {
+    let window_active = frame_window_enabled();
+    if !any_sink_active() && !window_active {
         super::advance_frame();
         return;
     }
     let trace_is_owned_here = active_trace_owned_by_current_thread();
-    if is_trace_active() && !environment_active() && !trace_is_owned_here {
+    if is_trace_active() && !environment_active() && !window_active && !trace_is_owned_here {
         super::advance_frame();
         return;
     }
@@ -559,6 +592,9 @@ pub fn finish_frame() {
         render_graphs,
     };
 
+    if window_active {
+        frame_window().push(frame.clone());
+    }
     if environment_active() || (active_trace_has_stream() && trace_is_owned_here) {
         send_command(WriterCommand::Frame(frame.clone()));
     }

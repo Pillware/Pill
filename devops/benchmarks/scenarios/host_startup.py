@@ -19,7 +19,10 @@ DESCRIPTION
     Inside "module loads" every module gets its own span split into the
     build check and DLL load, its registration, and the watchers that follow,
     and the host's own analytics table is recorded beside it, so a slow
-    startup says which module and which step.
+    startup says which module and which step. Each launch writes a capture
+    export; the phases and module spans come from the host's own metrics
+    (`host.startup.phase_ms`, `host.module.*_ms`) and the run records its
+    `timing_source` parameter (`capture`, or `log` when no capture arrived).
 
     One unrecorded warm-up launch comes first, so the cargo batch is a no-op
     in every measured launch; `--no-warmup` measures the first launch too.
@@ -43,6 +46,7 @@ import argparse
 import re
 import sys
 from pathlib import Path
+from typing import List
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pill-mark"))
@@ -57,7 +61,12 @@ from core.host_runs import (  # noqa: E402
     prepare_host,
     resolve_project,
 )
-from core.locations import MODULES_ROOT, repository_relative  # noqa: E402
+from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
+from core.metrics_export import (  # noqa: E402
+    CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
+    EXPORT_ENVIRONMENT_VARIABLE,
+    HOST_METRICS_CAPTURE_CHANNELS,
+)
 from core.processes import TimedProcess  # noqa: E402
 from core.startup_timeline import (  # noqa: E402
     ENGINE_WELCOME,
@@ -65,8 +74,11 @@ from core.startup_timeline import (  # noqa: E402
     MODULE_LOADS,
     STARTUP_BUILD,
     Milestone,
+    capture_startup_metrics,
     milestone_times,
     module_spans,
+    record_capture_module_spans,
+    record_capture_startup_analytics,
     record_milestones,
     record_module_spans,
     record_startup_analytics,
@@ -125,10 +137,20 @@ def run(context: runner.BenchmarkContext) -> None:
             arguments.skip_build,
             build_step="building the host",
         )
-        environment = host_environment(project)
+        capture_path = SCRATCH_ROOT / "host_startup" / "capture.jsonl"
+        capture_path.parent.mkdir(parents=True, exist_ok=True)
+        environment = host_environment(
+            project,
+            extra={
+                EXPORT_ENVIRONMENT_VARIABLE: str(capture_path),
+                CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE: HOST_METRICS_CAPTURE_CHANNELS,
+            },
+        )
+        captured_launches: List[bool] = []
 
         # Each launch runs until the project loop (and the first frame), then stops.
         for _launch_index, is_warmup, repetition in runner.warmup_launches(context, not arguments.no_warmup):
+            capture_path.unlink(missing_ok=True)
             with TimedProcess([str(binary)], MODULES_ROOT, environment, echo=context.verbose) as process:
                 loop_line = process.wait_for(
                     STARTUP_TOKEN, context.timeout(STARTUP_TIMEOUT_SECONDS), description="the project loop"
@@ -145,6 +167,7 @@ def run(context: runner.BenchmarkContext) -> None:
                 context.log(f"  [warm-up] spawn to project loop {loop_line.milliseconds:.0f} ms (not recorded)")
                 continue
 
+            capture = capture_startup_metrics(capture_path)
             times = milestone_times(lines, MILESTONES)
             record_milestones(
                 recorder,
@@ -155,13 +178,21 @@ def run(context: runner.BenchmarkContext) -> None:
                 breakdown_label="Startup phases",
                 total_identifier="spawn_to_ready",
                 total_label="spawn to ready",
+                phase_values=capture["phases"] if capture else None,
             )
             # A headless host presents no frame, so only its own phases are expected.
             expected = MILESTONES if arguments.windowed else [m for m in MILESTONES if m is not FIRST_FRAME]
             context.check_log_tokens(lines, startup_log_tokens(expected))
-            record_module_spans(recorder, module_spans(lines))
-            record_startup_analytics(recorder, lines)
+            if capture:
+                captured_launches.append(True)
+                record_capture_module_spans(recorder, capture["modules"])
+                record_capture_startup_analytics(recorder, capture, lines)
+            else:
+                captured_launches.append(False)
+                record_module_spans(recorder, module_spans(lines))
+                record_startup_analytics(recorder, lines)
             context.progress(repetition, f"spawn to project loop {loop_line.milliseconds:.0f} ms")
+        recorder.parameter("timing_source", "capture" if any(captured_launches) else "log")
 
 
 DEFINITION = runner.BenchmarkDefinition(

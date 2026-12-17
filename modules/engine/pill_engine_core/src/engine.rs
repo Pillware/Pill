@@ -77,6 +77,21 @@ static ECS_SYSTEM_TIME: LabelledMetric = Metric::histogram("ecs.system_time_ms")
     .channel(Channel::SYSTEM_DURATIONS)
     .description("Time one system took")
     .label("system");
+static FRAME_STEP_TIME: LabelledMetric = Metric::histogram("engine.frame_step_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Time one frame step took")
+    .label("step");
+static FRAME_SECTION_TIME: LabelledMetric = Metric::histogram("engine.frame_section_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Time a frontend spent outside the engine frame, by section")
+    .label("section");
+static FRAME_SUBSECTION_TIME: LabelledMetric = Metric::histogram("engine.frame_subsection_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Time one part of a frontend frame section took")
+    .label("subsection");
 
 // =============================================================================
 // SystemOwner
@@ -239,13 +254,6 @@ struct RegisteredSystem {
     /// Execution time in nanoseconds from the most recent frame, used by the
     /// parallel-utilization metrics.
     last_duration_nanos: u64,
-    /// How many times this system ran in the frame-breakdown window.
-    ///
-    /// Reset every time a window is taken. The count keeps a run that costs
-    /// nothing visible apart from a system that never ran at all.
-    window_run_count: u32,
-    /// The system's total time in nanoseconds over the frame-breakdown window.
-    window_run_nanos: u64,
     /// The `run_if` conditions, in declaration order.
     ///
     /// Empty for a plain system. A skipped system keeps its place in the
@@ -751,40 +759,37 @@ impl Engine {
 
     /// Turns the console frame breakdown on or off; it starts off.
     ///
-    /// While it is on, the engine records how long each frame step took, how
-    /// long each system ran and how often, and the sections a frontend adds
-    /// through [`Engine::record_frame_section`]. A frontend asks for the result
-    /// with [`Engine::take_frame_breakdown`], as often as it likes.
+    /// While it is on, the engine records how long each frame step took
+    /// (`engine.frame_step_ms`) and the sections a frontend adds through
+    /// [`Engine::record_frame_section`] (`engine.frame_section_ms`). A
+    /// frontend builds the console block from captured frames with
+    /// [`Engine::frame_breakdown_from_capture`].
     ///
-    /// Turning it off discards the window in progress, so the next report never
-    /// covers frames from before the switch. A build that never turns it on
-    /// pays nothing: while it is off no step reads a clock and no system total
-    /// grows.
+    /// A build that never turns it on pays nothing: while it is off no step
+    /// reads a clock and no section sample is recorded.
     pub fn set_frame_breakdown(&mut self, enabled: bool) {
         self.frame_breakdown.set_enabled(enabled);
     }
 
-    /// Whether the frame breakdown is recording a window.
+    /// Whether the frame breakdown is recording.
     pub fn frame_breakdown_enabled(&self) -> bool {
         self.frame_breakdown.is_enabled()
     }
 
-    /// Adds time a frontend spent outside the engine frame to the breakdown,
-    /// under a name of its own.
+    /// Records time a frontend spent outside the engine frame, under a name of
+    /// its own.
     ///
     /// A display's draw, or a window's present, belongs to no frame step,
-    /// because both run between two [`Engine::process_frame`] calls. Repeated
-    /// calls with one name add up into one row. Does nothing while the
-    /// breakdown is off.
+    /// because both run between two [`Engine::process_frame`] calls. Does
+    /// nothing while the breakdown is off.
     pub fn record_frame_section(&mut self, section_name: &str, duration: Duration) {
-        self.frame_breakdown.record_section(
-            section_name,
-            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
-        );
+        if !self.frame_breakdown.is_enabled() {
+            return;
+        }
+        FRAME_SECTION_TIME.record(section_name, duration.as_secs_f64() * 1000.0);
     }
 
-    /// Adds time a frontend spent inside one of its own sections to the
-    /// breakdown, under a name of its own.
+    /// Records time a frontend spent inside one of its own sections.
     ///
     /// A renderer that splits its draw reports the parts it timed this way. The
     /// block prints them under the section that holds the whole draw, and does
@@ -796,22 +801,35 @@ impl Engine {
         section_name: &str,
         duration: Duration,
     ) {
-        self.frame_breakdown.record_subsection(
-            parent_section_name,
-            section_name,
-            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
-        );
+        if !self.frame_breakdown.is_enabled() {
+            return;
+        }
+        let label = format!("{parent_section_name}::{section_name}");
+        FRAME_SUBSECTION_TIME.record(&label, duration.as_secs_f64() * 1000.0);
     }
 
-    /// Hands out the frame breakdown of the window just finished and starts an
-    /// empty one.
+    /// Builds the console frame breakdown for one report window from the
+    /// captured frames that window holds.
     ///
-    /// The window names every system that ran, with its owner, phase, run count
-    /// and total time, and counts the registered systems that did not run.
-    /// Empty while the breakdown is off.
-    pub fn take_frame_breakdown(&mut self) -> crate::frame_breakdown::FrameBreakdown {
-        let recording = self.frame_breakdown.is_enabled();
-        let mut breakdown = self.frame_breakdown.take();
+    /// Every row comes from the capture metrics the engine records while the
+    /// breakdown is on; the engine adds each system's owner and phase and
+    /// marks the phases whose batches overlap.
+    pub fn frame_breakdown_from_capture(
+        &self,
+        frames: &[pill_core::capture::CapturedFrame],
+    ) -> crate::frame_breakdown::FrameBreakdown {
+        let systems: Vec<crate::frame_breakdown::FrameSystemRegistration> = self
+            .systems
+            .iter()
+            .map(
+                |registered_system| crate::frame_breakdown::FrameSystemRegistration {
+                    name: registered_system.name.clone(),
+                    system_owner: registered_system.system_owner.to_string(),
+                    phase: registered_system.phase,
+                },
+            )
+            .collect();
+        let mut breakdown = crate::frame_breakdown::FrameBreakdown::from_capture(frames, &systems);
         // An embedded device runs its batches on one core, one task after another, so its
         // rows never overlap however many systems a batch holds.
         let thread_count = pill_core::rayon::current_num_threads();
@@ -823,28 +841,10 @@ impl Engine {
                 breakdown.mark_phase_batches_overlapping(phase);
             }
         }
-        for registered_system in &mut self.systems {
-            let run_count = std::mem::take(&mut registered_system.window_run_count);
-            let total_nanos = std::mem::take(&mut registered_system.window_run_nanos);
-            // The per-system totals grow whether or not the breakdown is on, so
-            // a report taken while it is off drops them instead of presenting
-            // frames nobody asked to measure.
-            if !recording || run_count == 0 {
-                continue;
-            }
-            breakdown.push_system(crate::frame_breakdown::SystemTiming {
-                name: registered_system.name.clone(),
-                system_owner: registered_system.system_owner.to_string(),
-                phase: registered_system.phase,
-                run_count,
-                total_nanos,
-            });
-        }
-        breakdown.set_registered_system_count(self.systems.len());
         breakdown
     }
 
-    /// Adds one frame step's wall time to the breakdown.
+    /// Records one frame step's wall time as a metric.
     ///
     /// `started_at` comes from
     /// [`FrameBreakdownState::step_started_at`](crate::frame_breakdown::FrameBreakdownState::step_started_at)
@@ -856,9 +856,9 @@ impl Engine {
         started_at: Option<Instant>,
     ) {
         if let Some(started_at) = started_at {
-            self.frame_breakdown.record_step(
-                step,
-                u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            FRAME_STEP_TIME.record(
+                step.metric_label(),
+                started_at.elapsed().as_secs_f64() * 1000.0,
             );
         }
     }
@@ -1700,8 +1700,6 @@ impl Engine {
             last_run_tick: 0,
             average_duration_nanos: 0,
             last_duration_nanos: 0,
-            window_run_count: 0,
-            window_run_nanos: 0,
             conditions,
         };
         // Step 1: Find the first system that must run after this one - a later
@@ -2118,12 +2116,7 @@ impl Engine {
         } // <- frame scope ends here
 
         // The frame's work is over. What follows is the frontend's pacing, not
-        // part of the frame, so the breakdown counts the frame here.
-        if self.frame_breakdown.is_enabled() {
-            self.frame_breakdown.record_frame(
-                u64::try_from(frame_started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            );
-        }
+        // part of the frame, so the capture finishes the frame here.
         // The recorder's summary is taken after the `frame` scope closed, so
         // that scope is part of the tree it reports. Its end hook also hands
         // the frame to the capture producer; a build without the recorder calls
@@ -2755,12 +2748,8 @@ fn record_system_run(
         as u64;
     // Store instantaneous duration for utilization metric.
     registered_system.last_duration_nanos = elapsed_nanos;
-    // Add to the frame-breakdown window. Two additions always, rather than a
-    // switch the parallel batch closure would have to read on every member.
-    registered_system.window_run_count = registered_system.window_run_count.saturating_add(1);
-    registered_system.window_run_nanos = registered_system
-        .window_run_nanos
-        .saturating_add(elapsed_nanos);
+    // The one timing of this system run: the frame breakdown reads the same
+    // samples from the capture, so a run is not measured a second time for it.
     // Only the paths that ran a system reach here, so the series never carries
     // a stale duration for a system that was skipped. It is recorded through
     // the shared capture module, so a build without a profiling feature still

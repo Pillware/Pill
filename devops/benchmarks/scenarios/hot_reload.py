@@ -19,11 +19,13 @@ DESCRIPTION
       cascade          the same module edit, timed to the cascaded project
                        reload's total line: the whole cost a person waits for
 
-    Each case also records the host's own phases from its
-    `Hot reload finished` lines (build, stage, load, init, migrate), how long
-    the watcher took to notice the edit (the write to the first build line),
-    and the crates cargo rebuilt. The phases are laid out as one breakdown per
-    case, with what is left of the wall time as `rest`.
+    Each case also records the host's own phases (build, stage, load, init,
+    migrate), read from the capture's `host.reload.*_ms` metrics when the
+    export holds them and from the `Hot reload finished` lines otherwise
+    (the run's `timing_source` parameter says which), how long the watcher
+    took to notice the edit (the write to the first build line), and the
+    crates cargo rebuilt. The phases are laid out as one breakdown per case,
+    with what is left of the wall time as `rest`.
 
     Function hot patching is off (`PILL__HOST__FUNCTION_HOT_PATCHING=0`), so
     every edit takes the reload path. Each case runs one unrecorded warm-up
@@ -68,9 +70,16 @@ from core.host_runs import (  # noqa: E402
     host_environment,
     prepare_host,
 )
-from core.locations import MODULES_ROOT, repository_relative  # noqa: E402
+from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
 from core.log_tokens import LogToken  # noqa: E402
 from core.measurement import MeasurementRecorder  # noqa: E402
+from core.metrics_export import (  # noqa: E402
+    CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
+    EXPORT_ENVIRONMENT_VARIABLE,
+    HOST_METRICS_CAPTURE_CHANNELS,
+    MetricsExportReader,
+    MetricsWindow,
+)
 from core.processes import BenchmarkFailure, TimedLine, TimedProcess  # noqa: E402
 
 STARTUP_TIMEOUT_SECONDS = 900.0
@@ -202,6 +211,43 @@ def _finished_events(lines: List[TimedLine]) -> List[Dict]:
         if event is not None:
             events.append(event)
     return events
+
+
+def _capture_events(window: Optional[MetricsWindow]) -> List[Dict]:
+    """The reload events the capture recorded, one per module, in record order."""
+    if window is None:
+        return []
+    by_module: Dict[str, Dict] = {}
+    order: List[str] = []
+    for name, label, value in window.named_samples("host.reload."):
+        if not label or not name.endswith("_ms"):
+            continue
+        step = name[len("host.reload.") : -len("_ms")]
+        if step not in ("build", "stage", "load", "init", "migrate"):
+            continue
+        if label not in by_module:
+            by_module[label] = {"module": label}
+            order.append(label)
+        by_module[label][f"{step}_ms"] = value
+    events = []
+    for module in order:
+        event = by_module[module]
+        for phase in HOST_PHASES:
+            event.setdefault(f"{phase}_ms", 0.0)
+        events.append(event)
+    return events
+
+
+def _capture_cascade_total(window: Optional[MetricsWindow]) -> Optional[float]:
+    """The host's whole-transaction duration from the capture, if it recorded one."""
+    if window is None:
+        return None
+    samples = [
+        value
+        for name, label, value in window.named_samples("host.reload.")
+        if name == "host.reload.cascade_ms"
+    ]
+    return samples[-1] if samples else None
 
 
 def _rebuilt_crates(lines: List[TimedLine]) -> List[Tuple[str, float]]:
@@ -337,8 +383,13 @@ def _last_event_for(events: List[Dict], module: str) -> Optional[Dict]:
 
 
 def _run_project_reload(
-    context: runner.BenchmarkContext, process: TimedProcess, edit_point: EditPoint, project_package: str, record: bool
-) -> Tuple[str, List[Tuple[str, float]]]:
+    context: runner.BenchmarkContext,
+    process: TimedProcess,
+    edit_point: EditPoint,
+    project_package: str,
+    record: bool,
+    capture_reader: Optional[MetricsExportReader] = None,
+) -> Tuple[str, List[Tuple[str, float]], Optional[bool]]:
     """One project edit to its total line; records it unless `record` is false."""
     anchor = process.line_count
     wall, end_line, detection, _ = _reload_once(
@@ -347,10 +398,17 @@ def _run_project_reload(
     lines = process.lines(anchor)
     rebuilt = _rebuilt_crates(lines)
     context.check_log_tokens(lines, [LOG_TOKENS[name] for name in ("build_started", "finished", "total")])
+    capture_window = capture_reader.read_new() if capture_reader is not None else None
+    capture_events = _capture_events(capture_window)
+    used_capture = bool(capture_events)
     if record:
-        event = _last_event_for(_finished_events(lines), project_package)
+        event = _last_event_for(capture_events, project_package) or _last_event_for(
+            _finished_events(lines), project_package
+        )
         _record_case(context.recorder, "project_reload", "Project reload", wall, detection, [(None, event)], rebuilt)
-        host_total = parse_total_reload_milliseconds(end_line.text)
+        host_total = _capture_cascade_total(capture_window)
+        if host_total is None:
+            host_total = parse_total_reload_milliseconds(end_line.text)
         if host_total is not None:
             context.recorder.add_sample(
                 "project_reload.host_total",
@@ -361,12 +419,17 @@ def _run_project_reload(
                 group="Project reload",
                 description="The host's own total for the transaction, from its first build to the swap.",
             )
-    return f"edit to reloaded {wall:.0f} ms", rebuilt
+    return f"edit to reloaded {wall:.0f} ms", rebuilt, used_capture
 
 
 def _run_module_reload(
-    context: runner.BenchmarkContext, process: TimedProcess, edit_point: EditPoint, project_package: str, record: bool
-) -> Tuple[str, List[Tuple[str, float]]]:
+    context: runner.BenchmarkContext,
+    process: TimedProcess,
+    edit_point: EditPoint,
+    project_package: str,
+    record: bool,
+    capture_reader: Optional[MetricsExportReader] = None,
+) -> Tuple[str, List[Tuple[str, float]], Optional[bool]]:
     """One module edit, timed twice: to the module's swap and to the cascade's total line."""
     anchor = process.line_count
     module_wall, module_line, detection, _ = _reload_once(
@@ -381,7 +444,10 @@ def _run_module_reload(
     # Both ends are measured from the same write.
     cascade_wall = module_wall + (cascade_line.milliseconds - module_line.milliseconds)
     lines = process.lines(anchor)
-    events = _finished_events(lines)
+    capture_window = capture_reader.read_new() if capture_reader is not None else None
+    capture_events = _capture_events(capture_window)
+    used_capture = bool(capture_events)
+    events = capture_events or _finished_events(lines)
     rebuilt = _rebuilt_crates(lines)
     context.check_log_tokens(
         lines,
@@ -400,7 +466,7 @@ def _run_module_reload(
             [("module", module_event), ("project", project_event)],
             rebuilt,
         )
-    return f"module {module_wall:.0f} ms, cascade {cascade_wall:.0f} ms", rebuilt
+    return f"module {module_wall:.0f} ms, cascade {cascade_wall:.0f} ms", rebuilt, used_capture
 
 
 def run(context: runner.BenchmarkContext) -> None:
@@ -426,13 +492,22 @@ def run(context: runner.BenchmarkContext) -> None:
     recorder.parameter("function_hot_patching", False)
     recorder.note("Wall times run from the edited file's write, so they include the file watcher's latency.")
 
+    capture_path = SCRATCH_ROOT / "hot_reload" / "capture.jsonl"
+    capture_path.parent.mkdir(parents=True, exist_ok=True)
+    capture_path.unlink(missing_ok=True)
     environment = host_environment(
         MINIMAL_SCENE_PROJECT_ROOT,
-        extra={"PILL__HOST__FUNCTION_HOT_PATCHING": "0", "PILL_CARGO_TIMINGS": "1"},
+        extra={
+            "PILL__HOST__FUNCTION_HOT_PATCHING": "0",
+            "PILL_CARGO_TIMINGS": "1",
+            EXPORT_ENVIRONMENT_VARIABLE: str(capture_path),
+            CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE: HOST_METRICS_CAPTURE_CHANNELS,
+        },
     )
     for edit_point in edit_points.values():
         edit_point.snapshot()
     rebuilt_by_case: Dict[str, List] = {}
+    captured_launches: List[bool] = []
 
     try:
         with exclusive_host():
@@ -445,6 +520,8 @@ def run(context: runner.BenchmarkContext) -> None:
             context.step("starting the host on the minimal scene project")
             with TimedProcess([str(binary)], MODULES_ROOT, environment, echo=context.verbose) as process:
                 process.wait_for(STARTUP_TOKEN, context.timeout(STARTUP_TIMEOUT_SECONDS), description="the project loop")
+                capture_reader = MetricsExportReader(capture_path)
+                capture_reader.wait_until_started(context.timeout(30.0))
                 # The settle lets the startup's watchers come up before the first edit.
                 time.sleep(arguments.settle_seconds)
 
@@ -452,18 +529,25 @@ def run(context: runner.BenchmarkContext) -> None:
                 for case in cases:
                     context.step(f"case {case}")
                     for _launch_index, is_warmup, repetition in runner.warmup_launches(context, warmup=True):
-                        summary, rebuilt = case_runners[case](
-                            context, process, edit_points[case], project_package, not is_warmup
+                        summary, rebuilt, used_capture = case_runners[case](
+                            context,
+                            process,
+                            edit_points[case],
+                            project_package,
+                            not is_warmup,
+                            capture_reader=capture_reader,
                         )
                         if is_warmup:
                             context.log(f"  [warm-up] {case}: {summary} (not recorded)")
                         else:
+                            captured_launches.append(bool(used_capture))
                             context.progress(repetition, f"{case}: {summary}")
                             rebuilt_by_case.setdefault(case, []).append(
                                 [[name, round(duration, 1)] for name, duration in rebuilt]
                             )
                         # A quiet gap keeps one reload's tail out of the next edit's timing.
                         time.sleep(arguments.settle_seconds)
+        recorder.parameter("timing_source", "capture" if any(captured_launches) else "log")
     finally:
         for edit_point in edit_points.values():
             edit_point.restore()

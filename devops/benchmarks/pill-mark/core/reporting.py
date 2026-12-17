@@ -312,6 +312,9 @@ def render_comparison(comparison: Dict[str, Any], top: Optional[int] = None, mar
     level_warning = comparison.get("level_warning")
     if level_warning:
         lines.append(f"  [WARNING] {level_warning}")
+    timing_source_warning = comparison.get("timing_source_warning")
+    if timing_source_warning:
+        lines.append(f"  [WARNING] {timing_source_warning}")
 
     counts = comparison["counts"]
     summary = ", ".join(
