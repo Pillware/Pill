@@ -9,6 +9,7 @@
 //!   serial port (UART).
 //! - Provide the functions that start a future. Native blocks on it and the
 //!   web spawns it.
+//! - Provide the process id where the target has one ([`process_id`]).
 //! - Provide the terminal styling used on the target. The `&str`
 //!   implementation is colored on native and plain on the web. The same layer
 //!   holds the ANSI styling that every log line uses ([`ansi`]).
@@ -36,6 +37,8 @@ pub mod clock;
 pub mod futures;
 /// Where log output goes: terminal and file on native, the console on the web.
 pub mod log_output;
+/// The process id where the target has one.
+pub mod process;
 /// Terminal styling: colored and bold on native, plain on the web.
 pub mod styling;
 /// The background job pool's threads: below frame priority on native, none on the web and the
@@ -50,3 +53,5 @@ pub fn start_thread_pools(ecs_threads: usize, job_threads: usize) {
 
 /// The monotonic clock, re-exported so callers write `platform::Instant`.
 pub use clock::Instant;
+/// The process id, re-exported so callers write `platform::process_id`.
+pub use process::process_id;

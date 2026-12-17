@@ -36,6 +36,9 @@ const MAX_DETAIL_POINTS = 4000;
 // How often the page redraws, whatever arrives, so a flood cannot stall a frame.
 const DRAW_INTERVAL_MS = 66;
 const RECONNECT_DELAY_MS = 2000;
+// How often the capture picker refreshes while the page is open, so an ingest
+// file appears without a reload.
+const CAPTURE_FILES_POLL_MS = 2000;
 // The timeline's geometry.
 const LANE_HEIGHT = 15;
 const LANE_LABEL_WIDTH = 208;
@@ -1369,4 +1372,5 @@ updateSourceControls();
 updatePauseButton();
 refreshSeriesOptions();
 void loadCaptureFiles();
+window.setInterval(() => void loadCaptureFiles(), CAPTURE_FILES_POLL_MS);
 window.requestAnimationFrame(tick);

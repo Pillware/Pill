@@ -28,7 +28,9 @@ web-sys = { version = "0.3", features = [
     "HtmlCanvasElement",
     "HtmlElement",
     "ImageData",
+    "Location",
     "Response",
+    "WebSocket",
     "Window",
 ] }
 # Panic messages in the browser console instead of `unreachable`.

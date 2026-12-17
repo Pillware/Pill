@@ -11,6 +11,8 @@
 //!   focusable and focused at start, so keys reach the game without a click.
 //! - Show a processor renderer's frames on the canvas (`canvas_presenter`): the
 //!   software renderer draws into its own pixel buffer, not on a surface.
+//! - Stream the game's capture to PillMark over a WebSocket when the page query
+//!   asks for it (`capture_stream`).
 //! - Provide the browser editor frontend (`pill_web_editor`) with the start-up
 //!   and canvas helpers it shares with this one.
 //!
@@ -35,6 +37,8 @@
 
 // Showing a processor renderer's frames on the canvas.
 mod canvas_presenter;
+// Streaming a game's capture to PillMark.
+mod capture_stream;
 
 // Standard library
 use std::cell::RefCell;
@@ -239,6 +243,7 @@ impl ApplicationHandler for WebApplication {
 /// runs on its animation frames. Every failure is reported to the browser
 /// console.
 pub fn run(project: StaticProject, canvas_id: &str) {
+    capture_stream::install_capture_stream();
     let canvas_id = canvas_id.to_owned();
     start_project(project, move |runtime| {
         // Step 1: Hand the event loop to the browser. The canvas window and

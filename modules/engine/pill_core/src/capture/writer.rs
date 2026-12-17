@@ -226,6 +226,29 @@ static CHANNEL_STATES: OnceLock<Mutex<HashMap<String, ChannelState>>> = OnceLock
 static SPAN_DROPS: AtomicU64 = AtomicU64::new(0);
 static FRAME_WINDOW_ENABLED: AtomicBool = AtomicBool::new(false);
 static FRAME_WINDOW: OnceLock<Mutex<Vec<CapturedFrame>>> = OnceLock::new();
+static DIRECT_SINK: OnceLock<Mutex<Option<DirectSink>>> = OnceLock::new();
+static DIRECT_SINK_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "profiling")]
+static DIRECT_SPANS_PREVIOUS_LEVEL: OnceLock<Mutex<Option<crate::profiling::level::ScopeLevel>>> =
+    OnceLock::new();
+
+/// An in-process sink that receives the serialized capture lines directly.
+///
+/// Unlike the environment and trace sinks it needs no writer thread, so a
+/// browser frontend can send the lines through its WebSocket while the frame
+/// callback is still on the browser's one thread.
+struct DirectSink {
+    selection: ChannelSelection,
+    callback: fn(&str),
+    tables: SinkTables,
+}
+
+fn direct_sink_slot() -> MutexGuard<'static, Option<DirectSink>> {
+    DIRECT_SINK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn frame_window() -> MutexGuard<'static, Vec<CapturedFrame>> {
     FRAME_WINDOW
@@ -293,9 +316,14 @@ pub fn is_trace_active() -> bool {
     active_trace_slot().is_some()
 }
 
-/// Whether either an environment sink or a trace is open.
+/// Whether a direct in-process line sink is installed.
+pub fn direct_sink_active() -> bool {
+    DIRECT_SINK_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Whether an environment sink, a trace or a direct line sink is open.
 pub fn any_sink_active() -> bool {
-    environment_active() || is_trace_active()
+    environment_active() || is_trace_active() || direct_sink_active()
 }
 
 /// Whether the capture frame window is recording.
@@ -321,12 +349,19 @@ pub fn take_frame_window_frames() -> Vec<CapturedFrame> {
     std::mem::take(&mut *frame_window())
 }
 
-/// Whether the active trace or environment output selects `channel_name`.
+/// Whether the active trace, environment output or direct sink selects `channel_name`.
 pub fn any_sink_selects_channel(channel_name: &str) -> bool {
     if environment_active()
         && env_selection_slot()
             .as_ref()
             .is_some_and(|selection| selection.selects_channel(channel_name))
+    {
+        return true;
+    }
+    if direct_sink_active()
+        && direct_sink_slot()
+            .as_ref()
+            .is_some_and(|sink| sink.selection.selects_channel(channel_name))
     {
         return true;
     }
@@ -341,6 +376,13 @@ pub fn explicitly_requests_channel(channel_name: &str) -> bool {
     if environment_active()
         && env_selection_slot().as_ref().is_some_and(|selection| {
             selection.is_explicit() && selection.selects_channel(channel_name)
+        })
+    {
+        return true;
+    }
+    if direct_sink_active()
+        && direct_sink_slot().as_ref().is_some_and(|sink| {
+            sink.selection.is_explicit() && sink.selection.selects_channel(channel_name)
         })
     {
         return true;
@@ -423,6 +465,7 @@ pub fn report_channel_state(channel_name: &str, state: ChannelState) {
     {
         trace_events_queue().push_back(TraceEvent::Channel(report.clone()));
     }
+    emit_direct_channel_state(&report);
     send_command(WriterCommand::ChannelState(report));
 }
 
@@ -470,6 +513,152 @@ fn warn_missing_build_feature_channels(selection: &ChannelSelection) {
 }
 
 // =============================================================================
+// Direct Line Sink
+// =============================================================================
+
+/// Installs an in-process sink that receives serialized v2 capture lines.
+///
+/// The sink runs synchronously on the thread that finishes a frame or reports
+/// a channel state; it needs no writer thread, so a browser frontend can send
+/// the lines through its WebSocket. It shares the v2 serializer and selection
+/// semantics with the environment and trace sinks. Installing while another
+/// direct sink is active leaves that sink in place and returns `true`.
+pub fn install_direct_sink(selection: ChannelSelection, callback: fn(&str)) -> bool {
+    if direct_sink_active() {
+        return true;
+    }
+    let reports = reports_for_selection(&selection);
+    warn_missing_build_feature_channels(&selection);
+    #[cfg(feature = "profiling")]
+    if selection.is_explicit() && selection.selects_channel(Channel::SPANS.as_str()) {
+        let mut previous = DIRECT_SPANS_PREVIOUS_LEVEL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if previous.is_none() {
+            *previous = Some(crate::profiling::recorder::recording_level());
+            crate::profiling::recorder::set_recording_level(
+                crate::profiling::recorder::RecordingLevel::Standard,
+            );
+        }
+    }
+    recording::reset_capture_session();
+    {
+        let mut slot = direct_sink_slot();
+        *slot = Some(DirectSink {
+            selection,
+            callback,
+            tables: SinkTables::default(),
+        });
+    }
+    DIRECT_SINK_ACTIVE.store(true, Ordering::Relaxed);
+    refresh_record_activity();
+    callback(&header_line("stream", None));
+    for report in &reports {
+        callback(&channel_line(report));
+    }
+    true
+}
+
+fn direct_sink_emit(build: impl FnOnce(&mut DirectSink) -> Option<String>) {
+    let (callback, line) = {
+        let mut slot = direct_sink_slot();
+        let Some(sink) = slot.as_mut() else {
+            return;
+        };
+        let Some(line) = build(sink) else {
+            return;
+        };
+        (sink.callback, line)
+    };
+    callback(&line);
+}
+
+fn emit_direct_frame(frame: &CapturedFrame) {
+    let (callback, lines) = {
+        let mut slot = direct_sink_slot();
+        let Some(sink) = slot.as_mut() else {
+            return;
+        };
+        let lines: Vec<String> = lines_for_frame(frame, &sink.selection, &mut sink.tables)
+            .into_iter()
+            .map(|line| line.line)
+            .collect();
+        (sink.callback, lines)
+    };
+    for line in &lines {
+        callback(line);
+    }
+}
+
+fn emit_direct_channel_state(report: &ChannelReport) {
+    direct_sink_emit(|sink| {
+        sink.selection
+            .selects_channel(report.name.as_str())
+            .then(|| channel_line(report))
+    });
+}
+
+fn emit_direct_call_site(data: &CallSiteData) {
+    direct_sink_emit(|sink| {
+        if !sink.selection.selects_channel(Channel::SPANS.as_str())
+            || !sink.tables.call_site_ids.insert(data.id)
+        {
+            return None;
+        }
+        Some(call_site_line(data))
+    });
+}
+
+fn emit_direct_thread(data: &ThreadData) {
+    direct_sink_emit(|sink| {
+        if !sink.selection.selects_channel(Channel::SPANS.as_str())
+            || !sink.tables.thread_ids.insert(data.id)
+        {
+            return None;
+        }
+        Some(thread_line(data))
+    });
+}
+
+fn emit_direct_scope_node(node: u32, parent: u32, call_site: u32) {
+    direct_sink_emit(|sink| {
+        if !sink.selection.selects_channel(Channel::SPANS.as_str())
+            || !sink.tables.scope_node_ids.insert(node)
+        {
+            return None;
+        }
+        Some(scope_node_line(node, parent, call_site))
+    });
+}
+
+fn emit_direct_span(span: &SpanData) {
+    direct_sink_emit(|sink| {
+        sink.selection
+            .selects_channel(Channel::SPANS.as_str())
+            .then(|| span_line(span))
+    });
+}
+
+/// Closes the direct line sink after a test that installed it.
+#[cfg(test)]
+pub(crate) fn reset_direct_sink_for_test() {
+    direct_sink_slot().take();
+    DIRECT_SINK_ACTIVE.store(false, Ordering::Relaxed);
+    #[cfg(feature = "profiling")]
+    {
+        let mut previous = DIRECT_SPANS_PREVIOUS_LEVEL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(level) = previous.take() {
+            crate::profiling::recorder::set_recording_level(level);
+        }
+    }
+    refresh_record_activity();
+}
+
+// =============================================================================
 // Recording Events from the Recorder and Span Stream
 // =============================================================================
 
@@ -481,6 +670,7 @@ pub fn send_call_site(data: CallSiteData) {
     if wants_spans_trace() {
         trace_events_queue().push_back(TraceEvent::CallSite(data.clone()));
     }
+    emit_direct_call_site(&data);
     send_command(WriterCommand::CallSite(data));
 }
 
@@ -492,6 +682,7 @@ pub fn send_thread(data: ThreadData) {
     if wants_spans_trace() {
         trace_events_queue().push_back(TraceEvent::Thread(data.clone()));
     }
+    emit_direct_thread(&data);
     send_command(WriterCommand::Thread(data));
 }
 
@@ -507,6 +698,7 @@ pub fn send_scope_node(node: u32, parent: u32, call_site: u32) {
             call_site,
         });
     }
+    emit_direct_scope_node(node, parent, call_site);
     send_command(WriterCommand::ScopeNode {
         node,
         parent,
@@ -522,7 +714,8 @@ pub fn send_span(span: SpanData) {
     if wants_spans_trace() {
         trace_events_queue().push_back(TraceEvent::Span(span));
     }
-    if !send_command(WriterCommand::Span(span)) {
+    emit_direct_span(&span);
+    if (environment_active() || is_trace_active()) && !send_command(WriterCommand::Span(span)) {
         let total = SPAN_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
         if wants_spans_trace() {
             trace_events_queue().push_back(TraceEvent::Dropped { total });
@@ -562,7 +755,12 @@ pub fn finish_frame() {
         return;
     }
     let trace_is_owned_here = active_trace_owned_by_current_thread();
-    if is_trace_active() && !environment_active() && !window_active && !trace_is_owned_here {
+    if is_trace_active()
+        && !environment_active()
+        && !direct_sink_active()
+        && !window_active
+        && !trace_is_owned_here
+    {
         super::advance_frame();
         return;
     }
@@ -600,11 +798,12 @@ pub fn finish_frame() {
     }
     if trace_is_owned_here {
         if let Some(selection) = active_trace_selection() {
-            let filtered = filter_frame_for_selection(&selection, frame);
+            let filtered = filter_frame_for_selection(&selection, frame.clone());
             emit_trace_metrics_for_frame(&filtered);
             trace_events_queue().push_back(TraceEvent::Frame(filtered));
         }
     }
+    emit_direct_frame(&frame);
     super::advance_frame();
 }
 
@@ -1503,7 +1702,7 @@ pub fn serialize_trace_event(event: &TraceEvent) -> Vec<String> {
 pub fn header_line(source: &str, trace_name: Option<&str>) -> String {
     let mut line = format!(
         "{{\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":2,\"pid\":{},\"source\":{}}}",
-        std::process::id(),
+        crate::platform::process_id(),
         json_string(source)
     );
     if let Some(trace_name) = trace_name {
