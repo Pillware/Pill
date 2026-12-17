@@ -215,10 +215,6 @@ struct RegisteredSystem {
     window_run_count: u32,
     /// The system's total time in nanoseconds over the frame-breakdown window.
     window_run_nanos: u64,
-    /// The `ecs.system_time_ms` histogram, resolved once at registration so a
-    /// frame records through it without building its name again.
-    #[cfg(feature = "metrics")]
-    system_time_metric: metrics::Histogram,
     /// The `run_if` conditions, in declaration order.
     ///
     /// Empty for a plain system. A skipped system keeps its place in the
@@ -620,8 +616,9 @@ impl Engine {
     /// Creates an engine with no registered systems.
     ///
     /// It adds the resources every build expects (`Time`, `Input`,
-    /// `AssetManager`) and registers the `Scene` asset type before any
-    /// generation starts, so a reload cannot retire that registration.
+    /// `AssetManager`, the profiling manager and its storage) and registers
+    /// the `Scene` asset type before any generation starts, so a reload cannot
+    /// retire that registration.
     pub fn new() -> Self {
         // Name the main thread before any zone runs on it. Tracy registers a
         // thread the first time it sees a zone on it, and the thread list
@@ -664,6 +661,11 @@ impl Engine {
         // The world's restore counter, in the form a system can read. It
         // starts at zero and only a play session's Stop moves it.
         world.insert_resource(crate::resource::RestoreEpoch::default());
+        // Profiling traces: the manager that starts and exports them, and the
+        // storage that keeps every frame a running trace gathered. A run that
+        // starts no trace pays one resource lookup per frame.
+        world.insert_resource(crate::profiling_trace::ProfilingManager::default());
+        world.insert_resource(crate::profiling_trace::ProfilingStorage::default());
         // The scene type belongs to the engine, so every build can list and
         // load a `.scene` file without a module or a project registering it.
         // This runs before any generation starts, so its registration is older
@@ -1652,9 +1654,6 @@ impl Engine {
             system_access.merge(&condition.access);
         }
         let scope_name = crate::profiling::ScopeName::intern(&format!("system: {}", name));
-        #[cfg(feature = "metrics")]
-        let system_time_metric =
-            metrics::histogram!("ecs.system_time_ms", "system" => name.clone());
         let registered_system = RegisteredSystem {
             phase,
             order,
@@ -1672,8 +1671,6 @@ impl Engine {
             last_duration_nanos: 0,
             window_run_count: 0,
             window_run_nanos: 0,
-            #[cfg(feature = "metrics")]
-            system_time_metric,
             conditions,
         };
         // Step 1: Find the first system that must run after this one - a later
@@ -2087,6 +2084,12 @@ impl Engine {
             crate::profile_frame_mark!();
 
             self.emit_frame_telemetry(frame_started_at);
+
+            // Step 12: Gather one frame of the profiling trace that is
+            // running, when one is. It runs after the frame's own telemetry,
+            // so the gathered frame holds this frame's values as well as what
+            // the frontend and the renderer recorded since the last gather.
+            crate::profiling_trace::gather_frame(&mut self.world);
         } // <- frame zone ends here
 
         // The frame's work is over. What follows is the frontend's pacing, not
@@ -2138,8 +2141,8 @@ impl Engine {
             .execute_queued_commands(&mut self.world, self.should_exit_on_error)
     }
 
-    /// Emits the per-frame Tracy plots and the metrics-reporter gauges.
-    #[cfg_attr(not(feature = "profiling"), allow(unused_variables))]
+    /// Emits the per-frame Tracy plots, the metrics-reporter gauges and the
+    /// values a profiling trace gathers.
     fn emit_frame_telemetry(&self, frame_started_at: Instant) {
         // Emit per-frame time-series plots for Tracy (native plot API).
         crate::profile_plot!(entity_count, self.world.entity_count() as f64);
@@ -2171,10 +2174,11 @@ impl Engine {
             self.world.commands_executed_this_frame as f64
         );
 
-        // The same numbers also go through the shared `metrics` recorder,
-        // which passes them to Tracy's plot API while a profiler is attached.
-        // The recorder keeps no copy, so a reader that wants these values reads
-        // Tracy or the logs.
+        // The same numbers also go through the shared capture module, which
+        // hands them to the `metrics` recorder when the build has one and
+        // keeps them for a running profiling trace in every build. The
+        // recorder keeps no copy, so a reader that wants these values reads
+        // Tracy, the logs or a trace.
         //
         // The time recorded here measures this pass only, which is why it sits
         // beside the world numbers instead of being named the frame time. The
@@ -2183,16 +2187,17 @@ impl Engine {
         // (`engine.loop_period_ms`) is the whole span between two frame starts,
         // so it also covers the draw, the present and the wait for the next
         // redraw. The three numbers therefore differ.
-        #[cfg(feature = "metrics")]
-        {
-            metrics::gauge!("ecs.entities").set(self.world.entity_count() as f64);
-            metrics::gauge!("ecs.storage.archetypes")
-                .set(self.world.storage.archetypes.len() as f64);
-            metrics::gauge!("ecs.systems").set(self.systems.len() as f64);
-            metrics::gauge!("ecs.components").set(self.world.component_registry.len() as f64);
-            metrics::histogram!("ecs.frame_time_ms")
-                .record(frame_started_at.elapsed().as_secs_f64() * 1000.0);
-        }
+        crate::set_gauge("ecs.entities", self.world.entity_count() as f64);
+        crate::set_gauge(
+            "ecs.storage.archetypes",
+            self.world.storage.archetypes.len() as f64,
+        );
+        crate::set_gauge("ecs.systems", self.systems.len() as f64);
+        crate::set_gauge("ecs.components", self.world.component_registry.len() as f64);
+        crate::record_histogram(
+            "ecs.frame_time_ms",
+            frame_started_at.elapsed().as_secs_f64() * 1000.0,
+        );
     }
 
     /// Emits one memory-breakdown block when the archetype set has changed.
@@ -2729,11 +2734,16 @@ fn record_system_run(
         .window_run_nanos
         .saturating_add(elapsed_nanos);
     // Only the paths that ran a system reach here, so the series never carries
-    // a stale duration for a system that was skipped.
-    #[cfg(feature = "metrics")]
-    registered_system
-        .system_time_metric
-        .record(elapsed_nanos as f64 / 1_000_000.0);
+    // a stale duration for a system that was skipped. It is recorded through
+    // the shared capture module rather than with a `metrics` handle, so a
+    // build without the `metrics` feature still records it for a running
+    // profiling trace.
+    crate::record_histogram_labelled(
+        "ecs.system_time_ms",
+        "system",
+        &registered_system.name,
+        elapsed_nanos as f64 / 1_000_000.0,
+    );
 }
 
 // =============================================================================

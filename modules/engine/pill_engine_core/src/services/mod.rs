@@ -8,6 +8,7 @@
 //!   ([`input`]).
 //! - Hold the periodic ECS report a frame prints ([`diagnostics`]).
 //! - Re-export the profiling API ([`profiling`]).
+//! - Hold the profiling traces a project records ([`profiling_trace`]).
 //!
 //! # Design
 //!
@@ -34,6 +35,10 @@ pub mod input;
 
 /// Re-exports the profiling API from `pill_core`.
 pub mod profiling;
+
+/// Profiling traces: the measurements a running trace gathers each frame, the
+/// storage that keeps them, and the files they are written to.
+pub mod profiling_trace;
 
 /// Frame timing maintained by the engine and read through `Res<Time>`.
 pub mod time;

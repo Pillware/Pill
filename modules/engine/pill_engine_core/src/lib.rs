@@ -184,7 +184,11 @@ pub use assets::{
 // (`crate::scene::Scene`, `crate::settings::SettingsOutcome`). Only the sibling
 // modules need a re-export here.
 pub use scene::{saved_references, startup_scene};
-pub use services::{diagnostics, input, profiling, time};
+pub use services::profiling_trace::{
+    ProfilingChannel, ProfilingError, ProfilingFrame, ProfilingManager, ProfilingSample,
+    ProfilingStorage, ProfilingTrace, TraceBuilder,
+};
+pub use services::{diagnostics, input, profiling, profiling_trace, time};
 
 // The hot_reload group's modules, under the names callers have always used.
 pub use hot_reload::{hot_patch, persistence};

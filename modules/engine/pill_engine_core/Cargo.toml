@@ -16,7 +16,6 @@ pill_core_macros = { path = "../pill_core_macros" }
 pill_engine_macros = { path = "../pill_engine_macros" }
 trait_type_map = { git = "https://github.com/MattSzymonski/Trait-Type-Map", rev = "25343a9eac856445b0fa8266df5b000326d1574b" }
 tracy-client = { version = "0.18", optional = true, default-features = false }
-metrics = { version = "0.24", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # A maintained fork of `serde_yaml` with the same API; upstream is deprecated.
@@ -80,7 +79,10 @@ profiling-verify = [
 development = []
 
 # Emit repeated numerical measurements through the shared `metrics` recorder.
-metrics = ["dep:metrics", "pill_core/metrics"]
+# The engine records them through `pill_core::capture`, so the recorder comes
+# with `pill_core`; a build without this feature still records for a running
+# profiling trace.
+metrics = ["pill_core/metrics"]
 
 [lib]
 name = "pill_engine_core"

@@ -42,8 +42,9 @@
 //! the export started. A histogram line's `frame` is the frame its first value
 //! was recorded in, so the series names frames instead of relying on the
 //! reader counting values, and a `frames` line says which frames ended during
-//! the flush. Nothing in the engine reads a value back; with the export off,
-//! the recorder keeps no values at all.
+//! the flush. Nothing in the engine reads a value back from here; with the
+//! export off, the recorder keeps no values at all. A profiling trace reads
+//! the numbers a crate records through [`crate::capture`] instead.
 //!
 //! The writer thread lives in `pill_core.dll`, which is never unloaded, and
 //! runs until the process exits.

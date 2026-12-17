@@ -4,6 +4,9 @@
 //!
 //! - Record a histogram sample or a gauge value by name from any DLL
 //!   ([`record_histogram`], [`record_histogram_labelled`], [`set_gauge`]).
+//! - Keep every recorded value for a running profiling trace, in every build,
+//!   until the trace drains it once per frame ([`begin_profiling_collection`],
+//!   [`take_profiling_samples`]).
 //! - Stream the capture's records - the same JSON lines the export files hold -
 //!   to a connected client over a local TCP socket ([`install_from_environment`],
 //!   [`forward`]).
@@ -19,7 +22,10 @@
 //! cannot cross a DLL boundary, because each DLL that calls one resolves the
 //! recorder in its own copy of the `metrics` crate. A module or a project
 //! therefore calls these functions, which live in `pill_core.dll` and reach the
-//! one recorder the host installed.
+//! one recorder the host installed - and the one profiling trace that is
+//! collecting, whenever the build carries no `metrics` feature at all. A
+//! shipped build has no metrics recorder, so this module is what keeps the
+//! engine's own numbers available to a profiling trace in every posture.
 //!
 //! The stream is opt-in. [`install_from_environment`] reads
 //! [`STREAM_PORT_VARIABLE`] and [`STREAM_BIND_VARIABLE`]; with a port set the
@@ -192,12 +198,15 @@ pub fn advance_frame() -> u64 {
 // Recording
 // =============================================================================
 
-/// Records one sample of a histogram, by name, through the process's recorder.
+/// Records one sample of a histogram, by name.
 ///
 /// The name is the metric's full name; a module or a project prefixes its own
-/// namespace (`open_world.rail.progress`). Without the `metrics` feature the
-/// call is a no-op, so a project may record unconditionally.
+/// namespace (`open_world.rail.progress`). A running profiling trace collects
+/// the sample in every build; with the `metrics` feature the host's recorder
+/// receives it too, and without that feature nothing else does, so a project
+/// may record unconditionally.
 pub fn record_histogram(name: &'static str, value: f64) {
+    keep_profiling_sample(|| name.to_owned(), value);
     record_histogram_impl(name, value);
 }
 
@@ -207,20 +216,26 @@ pub fn record_histogram(name: &'static str, value: f64) {
 /// several parts: `renderer.gpu_pass_ms` records `pass=opaque` and
 /// `pass=shadow` separately. The label's key is a constant; its value may be
 /// a name built at run time.
+///
+/// A profiling trace collects the sample under its full name, labels in
+/// braces (`renderer.gpu_pass_ms{pass=opaque}`).
 pub fn record_histogram_labelled(
     name: &'static str,
     label_name: &'static str,
     label_value: &str,
     value: f64,
 ) {
+    keep_profiling_sample(|| format!("{name}{{{label_name}={label_value}}}"), value);
     record_histogram_labelled_impl(name, label_name, label_value, value);
 }
 
-/// Sets a gauge by name through the process's recorder.
+/// Sets a gauge by name.
 ///
 /// A gauge keeps the last value set before a flush, so a series you want one
-/// value per frame from is a histogram ([`record_histogram`]).
+/// value per frame from is a histogram ([`record_histogram`]). A running
+/// profiling trace collects the value in every build, like a histogram sample.
 pub fn set_gauge(name: &'static str, value: f64) {
+    keep_profiling_sample(|| name.to_owned(), value);
     set_gauge_impl(name, value);
 }
 
@@ -260,6 +275,84 @@ fn set_gauge_impl(name: &'static str, value: f64) {
 
 #[cfg(not(feature = "metrics"))]
 fn set_gauge_impl(_name: &'static str, _value: f64) {}
+
+// =============================================================================
+// Profiling Collection
+// =============================================================================
+
+/// One value the module kept for a running profiling trace: the name the
+/// value was recorded under and the number recorded.
+///
+/// See [`begin_profiling_collection`] and [`take_profiling_samples`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectedSample {
+    /// The recorded name, its labels in braces
+    /// (`ecs.system_time_ms{system=physics}`).
+    pub name: String,
+    /// The number recorded.
+    pub value: f64,
+}
+
+/// Whether a profiling trace is collecting the recorded values. Read on every
+/// recording, so a run with no trace pays one atomic load.
+static PROFILING_COLLECTION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// The values collected since the last drain, in the order recorded.
+static PROFILING_SAMPLES: Mutex<Vec<CollectedSample>> = Mutex::new(Vec::new());
+
+/// Starts collecting the recorded values for a running profiling trace.
+///
+/// While collection is on, every histogram sample and gauge value the module
+/// records is kept in the order recorded, and [`take_profiling_samples`]
+/// drains them. Anything collected before this call is dropped, so a trace
+/// never sees a value recorded before it started.
+///
+/// Collection is part of every build, including a shipped one with no
+/// `metrics` feature: it is how a profiling trace reads the engine's own
+/// numbers there.
+pub fn begin_profiling_collection() {
+    PROFILING_SAMPLES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    PROFILING_COLLECTION_ACTIVE.store(true, Ordering::Relaxed);
+}
+
+/// Stops collecting and drops the values that were not drained.
+pub fn end_profiling_collection() {
+    PROFILING_COLLECTION_ACTIVE.store(false, Ordering::Relaxed);
+    PROFILING_SAMPLES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+/// Takes every value collected since the last call, in the order recorded.
+///
+/// The buffer is emptied, so no value is reported twice. Without a running
+/// collection this returns nothing.
+pub fn take_profiling_samples() -> Vec<CollectedSample> {
+    std::mem::take(
+        &mut *PROFILING_SAMPLES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
+
+/// Keeps one value for a running profiling trace, when a trace is collecting.
+///
+/// The name is built by `sample_name` only while something collects, so a run
+/// with no trace builds no name for a value nothing reads.
+fn keep_profiling_sample(sample_name: impl FnOnce() -> String, value: f64) {
+    if !PROFILING_COLLECTION_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let name = sample_name();
+    PROFILING_SAMPLES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(CollectedSample { name, value });
+}
 
 // =============================================================================
 // Sending
@@ -368,4 +461,95 @@ fn bind_address() -> IpAddr {
         .ok()
         .and_then(|value| value.trim().parse::<IpAddr>().ok())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    // Standard library
+    use std::sync::MutexGuard;
+
+    // Current crate
+    use super::*;
+
+    /// Serializes the tests that read the process-wide collection, which other
+    /// tests recording at the same time would otherwise add to.
+    fn collection_test_lock() -> MutexGuard<'static, ()> {
+        static COLLECTION_TEST_LOCK: Mutex<()> = Mutex::new(());
+        COLLECTION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A running collection keeps every recorded value under its name, labels
+    /// included, in the order recorded, and one drain empties it.
+    ///
+    /// Only this test's own names are compared: another test can record while
+    /// this collection is open, and its values are not this test's samples.
+    #[test]
+    fn profiling_collection_keeps_what_is_recorded_until_drained() {
+        let _guard = collection_test_lock();
+        let collected = || -> Vec<CollectedSample> {
+            take_profiling_samples()
+                .into_iter()
+                .filter(|sample| sample.name.starts_with("test.collected"))
+                .collect()
+        };
+
+        begin_profiling_collection();
+        set_gauge("test.collected_gauge", 3.5);
+        record_histogram("test.collected_ms", 1.25);
+        record_histogram("test.collected_ms", 2.0);
+        record_histogram_labelled("test.collected_ms", "part", "gap", 4.0);
+
+        assert_eq!(
+            collected(),
+            vec![
+                CollectedSample {
+                    name: "test.collected_gauge".to_owned(),
+                    value: 3.5,
+                },
+                CollectedSample {
+                    name: "test.collected_ms".to_owned(),
+                    value: 1.25,
+                },
+                CollectedSample {
+                    name: "test.collected_ms".to_owned(),
+                    value: 2.0,
+                },
+                CollectedSample {
+                    name: "test.collected_ms{part=gap}".to_owned(),
+                    value: 4.0,
+                },
+            ]
+        );
+        assert!(collected().is_empty(), "a drain leaves nothing behind");
+
+        record_histogram("test.collected_ms", 9.0);
+        assert!(
+            collected().iter().any(|sample| sample.value == 9.0),
+            "a running collection keeps collecting after a drain"
+        );
+
+        end_profiling_collection();
+        set_gauge("test.collected_gauge", 4.0);
+        record_histogram("test.collected_ms", 9.5);
+        assert!(
+            collected().is_empty(),
+            "nothing is kept once the collection ended"
+        );
+
+        // A new collection drops whatever was left of the one before it.
+        begin_profiling_collection();
+        set_gauge("test.collected_gauge", 1.0);
+        begin_profiling_collection();
+        assert!(
+            collected().is_empty(),
+            "beginning a collection drops what was collected before it"
+        );
+        end_profiling_collection();
+    }
 }
