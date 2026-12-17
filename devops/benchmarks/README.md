@@ -119,7 +119,7 @@ listing reads the store from disk.
 | `pills_iteration` | `devops/benchmarks/projects/ecs_performance/ecs_performance_rust`, 100,000 entities, in the **shipping** posture: the project is linked into `pill_standalone` by `pill.py build` and built in a release profile, so no development host and no reload machinery is in the run. Every frame's time comes from the engine's metrics export (see below), and each `--window-seconds` window records the loop's period (start to start, draw and present included - the rate the demo runs at), the engine frame up to the end of the systems, the engine pass inside it, and the percentiles and worst of both, plus the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced, so the period and the engine frame are the same number. `--windowed` adds the renderer, uncapped, and the draw and present the frame ends before. With `metrics` it also records the frame's scope tree (see "The scope tree" above); `--no-scopes` turns it off for an overhead A/B. `--no-metrics` falls back to the Heartbeat line's window averages, with no `metrics` build. | 10 windows of 3 s after 2 warm-up windows |
 | `pills_windowed` | The same pills demo in its window and the same shipping posture, built `rendering,metrics` with the project's renderer linked in, present mode uncapped. It records the same per-frame metrics - the loop's period is the rate the window shows, and the draw and present is the rest of it the engine frame leaves out - plus each GPU pass's time from the renderer's profiler (`engine.gpu_profiling`, baked in by the build, one report every 120 frames) as a "GPU passes" breakdown, and the surface size. Its history is kept apart from the headless runs, so a comparison never sets a drawn frame against an undrawn one. It opens a window on the desktop while it runs. | 10 windows of 3 s after 2 warm-up windows |
 | `traced_lighting` | `examples/rendering/traced_lighting_rust` in its window and the `pills_windowed` shipping posture, built `rendering,metrics` with present mode uncapped and GPU profiling baked in: the same frame-period and engine-frame metrics per `--window-seconds` window. Per repetition it then reads the window back with `PrintWindow` (`pill-mark/core/window_capture.py`, Windows-only, no third-party imaging) for `--captures` frames and records, per named region of the fixed shot - penumbra, crease, open floor, metal row, static floor - the noise (standard deviation of `luma - 5x5 box mean`, in percent of full luma scale), the flicker (per-pixel standard deviation across the burst) and the mean luma, plus one PNG of the first capture beside the run's JSON. A blank or unchanging capture is refused. `--capture-only` skips the build and the timing windows and captures the development host (`pill.py run`), which is the inner loop of a renderer change. | 5 windows of 3 s after 2 warm-up windows, 8 captures per window |
-| `flythrough` | The `open_world` project, whose camera rides a spline across the world at a fixed rate, recorded as a **capture**. The capture is the engine's metrics export - the frame time and the project's `open_world.rail.progress`, one sample per frame, so a reader pairs "this frame" with "this piece of world" - and, with `--spans`, the span stream of every zone beside it (`attachments.capture` names the files). Each launch is one ride, recorded after a warm-up ride. The ride's frames give the mean, p50, p95, p99 and worst frame, the frame count, the ride time, the frame rate and the frames at least twice the median. Uncapped present mode, hot reload watchers off; `--ride-seconds` sets the pass length, `--headless` drops the renderer, `--isolated-host` builds and launches a private copy of the engine workspace and host (first run cold) without taking the host lock. | 5 rides + 1 warm-up, 30 s each, `devops/benchmarks/projects/open_world/open_world_rust` |
+| `flythrough` | The `open_world` project, whose camera rides a spline across the world at a fixed rate, recorded as a **capture**. The capture is the engine's metrics export - the frame time and the project's `open_world.rail.progress`, one sample per frame, so a reader pairs "this frame" with "this piece of world" - and, with `--spans`, the span stream of every scope beside it (`attachments.capture` names the files). Each launch is one ride, recorded after a warm-up ride. The ride's frames give the mean, p50, p95, p99 and worst frame, the frame count, the ride time, the frame rate and the frames at least twice the median. Uncapped present mode, hot reload watchers off; `--ride-seconds` sets the pass length, `--headless` drops the renderer, `--isolated-host` builds and launches a private copy of the engine workspace and host (first run cold) without taking the host lock. | 5 rides + 1 warm-up, 30 s each, `devops/benchmarks/projects/open_world/open_world_rust` |
 
 ### The benchmark projects
 
@@ -146,12 +146,12 @@ against a run on another project lists that difference beside its verdict.
 ### Live capture
 
 A capture can also be watched while it is recorded, the way Tracy watches a
-zone timeline. The engine listens on a local socket and streams the same JSON
+scope timeline. The engine listens on a local socket and streams the same JSON
 lines the export files hold:
 
 ```powershell
 $env:PILL_STREAM_PORT = "9090"                       # off when unset or 0
-$env:PILL__ENGINE__SCOPE_PROFILING__LEVEL = "standard"  # zones, for spans
+$env:PILL__ENGINE__SCOPE_PROFILING__LEVEL = "standard"  # scopes, for spans
 python devops/benchmarks/pill-mark.py serve           # prints the live URL
 ```
 
@@ -166,12 +166,12 @@ three things:
 - **The capture overview and timeline**, with a whole-capture overview strip
   above the detail chart. Drag on the overview to brush a frame range that
   drives both the detail chart and the timeline; double-click to return to the
-  whole capture. The timeline draws one lane per zone name positioned in real
+  whole capture. The timeline draws one lane per scope name positioned in real
   time under the frame boundaries that hold them; the wheel zooms, a drag pans,
   a double click follows the newest frame again, and hovering a span names it
-  and its time. Without zones (`zones` off in the bar) the timeline stays
+  and its time. Without scopes (`scopes` off in the bar) the timeline stays
   empty and the chart is what is left.
-- **The readouts**: the last frame's zones by self time, the last GPU timing of
+- **The readouts**: the last frame's scopes by self time, the last GPU timing of
   every pass, and the capture's counters.
 
 **Pause** keeps the stream connected while freezing the current view; new
@@ -303,7 +303,7 @@ Every system that ran is in the export as
 
 `PILL__ENGINE__SCOPE_PROFILING__LEVEL=standard` (the `level:` of the
 `engine.scope_profiling` table, unset by default) makes the same export carry
-the frame's tree of zones. The benchmark's own project writes:
+the frame's tree of scopes. The benchmark's own project writes:
 
 ```yaml
 engine:
@@ -323,7 +323,7 @@ engine:
 
 A `scope_node` line is written once per node; every `scope` line carries one
 inclusive, self and calls value per frame the flush covered. `detailed` records
-the per-entity zones too. `PILL_SPAN_EXPORT=<file>` writes each zone as a span
+the per-entity scopes too. `PILL_SPAN_EXPORT=<file>` writes each scope as a span
 line, after a call-site table and a thread table that are written once.
 
 `pills_iteration` and `pills_windowed` record one metric per node (inclusive

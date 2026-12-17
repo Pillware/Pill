@@ -23,7 +23,7 @@
 //! - `engine::dev` - development messages from `log!`/`dev_warn!`/`dev_error!`,
 //!   compiled in only with the `dev-logs` feature.
 //! - `engine::*` - the engine's permanent structured logs.
-//! - `profile::*` - profiling spans. A `TracyZone` asks the Tracy layer's
+//! - `profile::*` - profiling spans. A `ScopeGuard` asks the Tracy layer's
 //!   filter whether its target is on, whatever the terminal verbosity is.
 
 /// Bounded in-process log capture for the editor console.
@@ -95,7 +95,7 @@ pub mod telemetry_target {
     /// Lines forwarded from managed C# code through the bridge.
     pub const CSHARP: &str = "engine::csharp";
 
-    /// The coarse profiling lane, for frame, system and pass zones.
+    /// The coarse profiling lane, for frame, system and pass scopes.
     pub const PROFILE_COARSE: &str = "profile::coarse";
     /// The fine profiling lane, for temporary deep investigation.
     pub const PROFILE_FINE: &str = "profile::fine";
@@ -658,8 +658,8 @@ impl TelemetryBuilder {
     }
 
     /// Turn the Tracy layer on or off. It carries only the `profile::*`
-    /// targets, and a `TracyZone` asks this filter whether the profiler wants
-    /// its zone.
+    /// targets, and a `ScopeGuard` asks this filter whether the profiler wants
+    /// its scope.
     pub fn with_tracy(mut self, enabled: bool) -> Self {
         self.tracy_enabled = enabled;
         self

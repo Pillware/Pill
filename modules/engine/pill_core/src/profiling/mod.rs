@@ -1,11 +1,11 @@
-//! Profiling zones, plots and messages behind compile-time feature gating.
+//! Profiling scopes, plots and messages behind compile-time feature gating.
 //!
 //! # Responsibilities
 //!
 //! - Provide the macros call sites use: `profile_scope!`, `profile_scope_fine!`,
 //!   `profile_frame_mark!`, `profile_plot!` and the rest.
-//! - Own the one zone front: the static call sites, the interned names and the
-//!   guard every zone enters through.
+//! - Own the one scope front: the static call sites, the interned names and the
+//!   guard every scope enters through.
 //! - Carry the Tracy backend and its compile-time fallbacks, and compute the
 //!   parallel-utilization metrics of a frame.
 //! - Hold the process-wide switch that asks a renderer to time its passes on
@@ -16,12 +16,12 @@
 //!
 //! | Capability                                   | `profiling` | `profiling-minimal` |
 //! |----------------------------------------------|-------------|---------------------|
-//! | CPU zones, frame marks, secondary frames     | +           | +                   |
+//! | CPU scopes, frame marks, secondary frames    | +           | +                   |
 //! | Call stack sampling, on-demand collection    | +           | +                   |
-//! | Zone text, native plots, messages, threads   | +           | -                   |
+//! | Scope text, native plots, messages, threads  | +           | -                   |
 //! | Context switches, system info, code transfer | +           | -                   |
 //!
-//! A zone is recorded only when the telemetry builder installed its Tracy
+//! A scope is recorded only when the telemetry builder installed its Tracy
 //! lane (`TelemetryBuilder::with_tracy`) and a profiler is connected; until
 //! then every call returns without recording anything. `profile_init!()`
 //! creates the shared client handle. With no profiling feature at all, every
@@ -37,9 +37,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 // Modules
 // =============================================================================
 
-/// The static call sites profiling zones come from.
+/// The static call sites profiling scopes come from.
 pub mod call_site;
-/// The one guard every profiling zone enters through.
+/// The one guard every profiling scope enters through.
 mod guard;
 /// The scope-profiling level a call site resolves to, and its configuration.
 pub mod level;
@@ -48,7 +48,7 @@ mod macros;
 /// The scope recorder, compiled into `metrics` builds.
 #[cfg(feature = "metrics")]
 pub mod recorder;
-/// Interned zone names.
+/// Interned scope names.
 pub mod scope_name;
 /// The span stream written to `PILL_SPAN_EXPORT`, compiled into `metrics`
 /// builds.
@@ -63,17 +63,11 @@ mod tracy_backend;
 
 pub use call_site::{CallSite, Lane};
 #[cfg(not(any(feature = "profiling-fine", feature = "metrics")))]
-pub use guard::NoZone;
+pub use guard::NoScope;
 pub use guard::ScopeGuard;
 pub use level::{ScopeDecision, ScopeLevel, ScopeProfilingConfiguration};
 pub use scope_name::ScopeName;
 pub use tracy_backend::*;
-
-/// The name the guard had before the profiling front was shared.
-///
-/// Kept for the two places outside this crate that name the guard type; a new
-/// call site uses `profile_scope!` and never names it.
-pub use guard::ScopeGuard as TracyZone;
 
 // `extras` exists only under the `profiling` feature. The macros reach the
 // module through `$crate::profiling::extras::*`, so the alias is cfg-gated the
@@ -90,7 +84,7 @@ pub use tracy_backend::profiling_extras as extras;
 ///
 /// With the `tracy` feature, [`TelemetryBuilder::with_tracy`] adds a layer
 /// that turns this target on at `TRACE`, whatever the terminal's own
-/// verbosity is. A zone checks that filter to learn whether the profiler
+/// verbosity is. A scope checks that filter to learn whether the profiler
 /// wants it.
 ///
 /// [`TelemetryBuilder::with_tracy`]: crate::telemetry::TelemetryBuilder::with_tracy
@@ -100,7 +94,7 @@ pub const PROFILE_COARSE_TARGET: &str = crate::telemetry::telemetry_target::PROF
 /// (`profile::fine`).
 ///
 /// It is turned on only when the telemetry builder was asked for fine
-/// profiling. Fine zones change the timing they measure, so they stay off by
+/// profiling. Fine scopes change the timing they measure, so they stay off by
 /// default.
 pub const PROFILE_FINE_TARGET: &str = crate::telemetry::telemetry_target::PROFILE_FINE;
 
@@ -119,16 +113,16 @@ compile_error!("`profiling` and `profiling-minimal` are mutually exclusive. Enab
 // build and re-exported from whichever backend is compiled. A field added here
 // is compiled by every feature set, including a shipping build's.
 
-/// The zone color that leaves the choice to the Tracy viewer, which by default
-/// colors zones by the thread they ran on.
-pub const DEFAULT_ZONE_COLOR: u32 = 0;
+/// The scope color that leaves the choice to the Tracy viewer, which by default
+/// colors scopes by the thread they ran on.
+pub const DEFAULT_SCOPE_COLOR: u32 = 0;
 
-/// The zone color of an ECS system the project registered, `0xRRGGBB`.
+/// The scope color of an ECS system the project registered, `0xRRGGBB`.
 ///
-/// Tracy colors every uncolored zone by its thread, so a project's ECS systems
+/// Tracy colors every uncolored scope by its thread, so a project's ECS systems
 /// would look like the engine's own work around them. A fixed blue lets a
 /// reader find the project's code on the timeline at a glance.
-pub const PROJECT_SYSTEM_ZONE_COLOR: u32 = 0x2F6FDF;
+pub const PROJECT_SYSTEM_SCOPE_COLOR: u32 = 0x2F6FDF;
 
 /// The graphics API a GPU timeline's timestamps come from, so Tracy can label
 /// the timeline.
@@ -277,20 +271,20 @@ pub fn gpu_profiling_requested() -> bool {
 }
 
 // =============================================================================
-// Zone Wanted
+// Scope Wanted
 // =============================================================================
 
-/// Whether a coarse-lane zone would reach a backend right now.
+/// Whether a coarse-lane scope would reach a backend right now.
 ///
-/// A caller that formats or copies a name before entering a zone asks this
+/// A caller that formats or copies a name before entering a scope asks this
 /// first, so nothing is paid for while nothing records.
-pub fn coarse_zone_wanted() -> bool {
-    guard::zone_wanted(Lane::Coarse)
+pub fn coarse_scope_wanted() -> bool {
+    guard::scope_wanted(Lane::Coarse)
 }
 
-/// Whether a fine-lane zone would reach a backend right now.
-pub fn fine_zone_wanted() -> bool {
-    guard::zone_wanted(Lane::Fine)
+/// Whether a fine-lane scope would reach a backend right now.
+pub fn fine_scope_wanted() -> bool {
+    guard::scope_wanted(Lane::Fine)
 }
 
 // =============================================================================

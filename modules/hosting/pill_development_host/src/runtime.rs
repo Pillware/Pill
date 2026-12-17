@@ -1574,7 +1574,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     }
     // The scope-profiling table is known before the engine starts: a call site
     // resolves its level once and caches it, so the table is applied before
-    // any zone can enter.
+    // any scope can enter.
     match &host_config.scope_profiling {
         Some(scope_profiling) => {
             if scope_profiling.legacy_environment {

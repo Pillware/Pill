@@ -904,7 +904,7 @@ mod tests {
         use crate::profiling::recorder::{self, RecordingLevel};
         use crate::profiling::scope_name::ScopeName;
 
-        static ZONE: CallSite = CallSite::new(
+        static SCOPE: CallSite = CallSite::new(
             "metrics scope test",
             "tests",
             "metrics.rs",
@@ -923,11 +923,11 @@ mod tests {
         recorder::set_recording_level(RecordingLevel::Standard);
         recorder::begin_frame();
         let token = recorder::enter(
-            &ZONE,
-            ScopeName::intern("metrics scope test zone"),
+            &SCOPE,
+            ScopeName::intern("metrics scope test scope"),
             Lane::Coarse,
         )
-        .expect("the zone records");
+        .expect("the scope records");
         recorder::exit(token);
         recorder::end_frame();
         recorder::set_recording_level(RecordingLevel::Off);

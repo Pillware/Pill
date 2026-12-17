@@ -1652,9 +1652,9 @@ impl PillRenderer for Renderer {
         frame: &RenderFrame,
         assets_manager: &AssetManager,
     ) -> Result<FrameOutcome> {
-        // One zone for the whole rendering operation, so the frame's steps
+        // One scope for the whole rendering operation, so the frame's steps
         // appear as its subscopes instead of as siblings of each other.
-        let _frame_zone = pill_core::profile_scope!("renderer: frame");
+        let _frame_scope = pill_core::profile_scope!("renderer: frame");
         self.render_graph_report = RenderGraphReport::new();
         let capture_this_frame = self.state.render_graph_capture_frames_remaining > 0;
         // Step 1: Apply the frame's UI textures. They belong to the update,
@@ -1696,16 +1696,16 @@ impl PillRenderer for Renderer {
         // Step 3: Sync the GPU with the asset store, build the frame's queue
         // and instance list, and upload the instances once for every surface.
         let prepare_started_at = Instant::now();
-        let sync_zone = pill_core::profile_scope!("renderer: sync assets");
+        let sync_scope = pill_core::profile_scope!("renderer: sync assets");
         self.rendering_resources_manager
             .sync(assets_manager, &mut self.state);
-        drop(sync_zone);
-        let queue_zone = pill_core::profile_scope!("renderer: build queue");
+        drop(sync_scope);
+        let queue_scope = pill_core::profile_scope!("renderer: build queue");
         let render_queue = self
             .rendering_resources_manager
             .build_render_queue(frame, &self.state);
-        drop(queue_zone);
-        let instances_zone = pill_core::profile_scope!(
+        drop(queue_scope);
+        let instances_scope = pill_core::profile_scope!(
             "renderer: build instances",
             [("{} instances", render_queue.len())]
         );
@@ -1714,17 +1714,17 @@ impl PillRenderer for Renderer {
             &frame.instances,
             &mut self.queued_instances,
         );
-        drop(instances_zone);
+        drop(instances_scope);
         // Once for the whole frame, before any surface draws: every geometry
         // pass of every surface reads this one buffer, so a frame that draws N
         // surfaces copies the instance bytes once rather than N times.
-        let upload_zone = pill_core::profile_scope!("renderer: upload instances");
+        let upload_scope = pill_core::profile_scope!("renderer: upload instances");
         self.state.mesh_drawer.upload_instances(
             &self.state.device,
             &self.state.queue,
             &self.queued_instances,
         );
-        drop(upload_zone);
+        drop(upload_scope);
         // Step 3b: While ray tracing is on, refresh the acceleration structures
         // it reads: the meshes that appeared or changed, then the frame's
         // instance list over them.
@@ -1797,7 +1797,7 @@ impl PillRenderer for Renderer {
         // line and the metrics describe the frame, not the window. The rendering chain is
         // always present - it is inserted at build time and detaching it is
         // refused - so the `else` cannot be reached.
-        let plan_zone = pill_core::profile_scope!("renderer: plan");
+        let plan_scope = pill_core::profile_scope!("renderer: plan");
         let Some(primary_target) = self.surface_targets.get_mut(&primary_surface_id) else {
             return Ok(FrameOutcome::Skipped);
         };
@@ -1833,10 +1833,10 @@ impl PillRenderer for Renderer {
             .count() as u32;
         self.metrics.passes = primary_plan.len() as u32;
 
-        drop(plan_zone);
+        drop(plan_scope);
 
         let submit_started_at = Instant::now();
-        let submit_zone = pill_core::profile_scope!("renderer: submit");
+        let submit_scope = pill_core::profile_scope!("renderer: submit");
         let mut any_presented = false;
         for (id, view_camera, view_transform) in surfaces_to_draw {
             let Some(target) = self.surface_targets.get_mut(&id) else {
@@ -1848,7 +1848,7 @@ impl PillRenderer for Renderer {
             let surface_plan = if id == primary_surface_id {
                 primary_plan.as_slice()
             } else {
-                let _extra_zone = pill_core::profile_scope!("renderer: extra surface");
+                let _extra_scope = pill_core::profile_scope!("renderer: extra surface");
                 let rendering_chain_context =
                     self.rendering_resources_manager.rendering_chain_context(
                         &mut self.state,
@@ -1951,7 +1951,7 @@ impl PillRenderer for Renderer {
                 ),
             }
         }
-        drop(submit_zone);
+        drop(submit_scope);
         self.metrics.submit_micros = submit_started_at.elapsed().as_micros() as u64;
         if capture_this_frame && self.render_graph_report.has_capture() {
             self.render_graph_report.set_timings_frame_sequence(
@@ -4405,11 +4405,11 @@ impl SharedGpuState {
         // Step 2: Acquire the image and make the view the passes draw into.
         // The surface and the device are borrowed separately, so the surface
         // can reconfigure itself against the device that created it.
-        let acquire_zone = pill_core::profile_scope!("renderer: acquire surface");
+        let acquire_scope = pill_core::profile_scope!("renderer: acquire surface");
         let Some(image) = target.surface.acquire(&self.device)? else {
             return Ok(None);
         };
-        drop(acquire_zone);
+        drop(acquire_scope);
         let size = target.surface.size();
         // Through the sRGB view the pipelines were built for, which is not the
         // texture's own format on a surface without sRGB formats.
@@ -4495,7 +4495,7 @@ impl SharedGpuState {
         target: &SurfaceTarget,
         draw: &SurfaceDraw,
     ) {
-        let _pass_zone = pill_core::profile_scope!(
+        let _pass_scope = pill_core::profile_scope!(
             "renderer pass: {}",
             entry.label();
             [("{} draws", entry.draw_count())]
@@ -5135,7 +5135,7 @@ impl SharedGpuState {
         let surface_id = draw.surface_id;
         // Over the rendering chain's picture: outlines, debug lines and labels, gizmos,
         // and the pick buffer when this surface has picks waiting.
-        let overlay_zone = pill_core::profile_scope!("renderer: overlay");
+        let overlay_scope = pill_core::profile_scope!("renderer: overlay");
         let Some(camera) = self
             .renderer_resource_storage
             .cameras
@@ -5198,7 +5198,7 @@ impl SharedGpuState {
                 icons,
             },
         );
-        drop(overlay_zone);
+        drop(overlay_scope);
         // The debug labels and the game's UI, over the rendering chain's picture,
         // through the [`ui`](crate::ui) painter.
         self.record_ui(
@@ -5232,7 +5232,7 @@ impl SharedGpuState {
         // The providers' work goes first, at this one submission point: a dispatch
         // a provider recorded writes what this frame's passes read, so it has to
         // reach the queue before them.
-        let queue_submit_zone = pill_core::profile_scope!("renderer: queue submit");
+        let queue_submit_scope = pill_core::profile_scope!("renderer: queue submit");
         let SharedGpuState {
             device,
             queue,
@@ -5246,12 +5246,12 @@ impl SharedGpuState {
         .map_err(|detail| RendererError::Other {
             detail: format!("frame submission: {detail}"),
         })?;
-        drop(queue_submit_zone);
+        drop(queue_submit_scope);
         // Step 3: Hand the image to the surface, then close the profiler's
         // frame and log its numbers when this is a report frame.
-        let present_zone = pill_core::profile_scope!("renderer: present");
+        let present_scope = pill_core::profile_scope!("renderer: present");
         self.queue.present(draw.image);
-        drop(present_zone);
+        drop(present_scope);
         if let Some(profiler) = &mut self.gpu_profiler {
             profiler.end_frame();
             self.frames_since_gpu_report += 1;

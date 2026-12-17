@@ -44,9 +44,9 @@ rendering = [
     "pill_player/rendering",
     "pill_development_host?/rendering",
 ]
-# Tracy profiling zones.
+# Tracy profiling scopes.
 profiling = ["pill_player/profiling", "pill_development_host?/profiling"]
-# Fine-grained profiling zones.
+# Fine-grained profiling scopes.
 profiling-fine = [
     "pill_player/profiling-fine",
     "pill_development_host?/profiling-fine",

@@ -92,7 +92,7 @@ wgpu = { version = "30.0.0", default-features = false, features = [
 ] }
 
 [features]
-# Tracy zones for the editor's UI path. `host_posture_features` forwards this
+# Tracy scopes for the editor's UI path. `host_posture_features` forwards this
 # level to every module build anchored on the editor.
 profiling = ["pill_player/profiling", "pill_development_host/profiling"]
 profiling-fine = [

@@ -42,7 +42,7 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 pill_engine = { path = "../pill_engine" }
 
 [features]
-# Tracy zones, text, plots, messages, frame marks, sampling and context switches.
+# Tracy scopes, text, plots, messages, frame marks, sampling and context switches.
 profiling = [
     "dep:tracy-client",
     "tracy-client/enable",
@@ -56,11 +56,11 @@ profiling = [
     "pill_core/profiling",
     "pill_core/tracy",
 ]
-# Fine-grained profiling zones.
+# Fine-grained profiling scopes.
 profiling-fine = ["profiling", "pill_core/profiling-fine"]
 # Tracy's memory view through a profiled allocator; single-image builds only.
 profiling-memory = ["profiling"]
-# Zones and frame marks only.
+# Scopes and frame marks only.
 profiling-minimal = [
     "dep:tracy-client",
     "tracy-client/enable",

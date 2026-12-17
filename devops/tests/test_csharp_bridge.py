@@ -220,10 +220,10 @@ public static class ModuleSplineBridgeDemo
         // component row involved.
         float alpha = global::pill_test.Mirror.TintAlpha();
 
-        // Scope profiling: two zones with one name take the managed cache's
+        // Scope profiling: two scopes with one name take the managed cache's
         // by-id path after the first, and both close with their guards.
-        using (Profiler.Zone("bridge probe zone"))
-        using (Profiler.Zone("bridge probe zone"))
+        using (Profiler.Scope("bridge probe scope"))
+        using (Profiler.Scope("bridge probe scope"))
         {
         }
 

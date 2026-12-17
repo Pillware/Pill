@@ -3,8 +3,8 @@
 //! # Responsibilities
 //!
 //! - Prove nesting, self time and call counts; that an out-of-order end closes
-//!   the zones above it; that a worker's root is tagged as another thread;
-//!   that nothing records while the switch is off; and that a zone left open
+//!   the scopes above it; that a worker's root is tagged as another thread;
+//!   that nothing records while the switch is off; and that a scope left open
 //!   at the frame boundary carries over.
 
 // Current crate
@@ -111,7 +111,7 @@ fn nesting_sets_self_time_and_calls() {
     end_frame();
 
     let frame = took_frame().expect("one frame was recorded");
-    assert!(frame.zones >= 2, "both zones closed");
+    assert!(frame.scopes >= 2, "both scopes closed");
     let inner_node = frame
         .nodes
         .iter()
@@ -131,15 +131,15 @@ fn nesting_sets_self_time_and_calls() {
             .inclusive_ns
             .saturating_sub(inner_node.inclusive_ns)
     );
-    assert!(inner_node.parent != 0, "the inner zone has a parent");
+    assert!(inner_node.parent != 0, "the inner scope has a parent");
 }
 
 #[test]
-fn an_out_of_order_end_closes_the_zones_above_it() {
+fn an_out_of_order_end_closes_the_scopes_above_it() {
     let _lock = begin(RecordingLevel::Standard);
     let outer = enter(&OUTER, name("recorder test order outer"), Lane::Coarse).expect("outer");
     let _inner = enter(&INNER, name("recorder test order inner"), Lane::Coarse).expect("inner");
-    // The managed path can end an earlier zone first; both must close.
+    // The managed path can end an earlier scope first; both must close.
     exit(outer);
     end_frame();
 
@@ -188,7 +188,7 @@ fn nothing_records_while_the_switch_is_off() {
 }
 
 #[test]
-fn a_zone_still_open_at_the_boundary_carries_over() {
+fn a_scope_still_open_at_the_boundary_carries_over() {
     let _lock = begin(RecordingLevel::Standard);
     let token = enter(&OUTER, name("recorder test carried"), Lane::Coarse).expect("open");
     end_frame();
@@ -239,7 +239,7 @@ fn a_call_site_set_to_off_records_nothing_while_another_records() {
     drop(silenced);
     drop(recorded);
     end_frame();
-    let frame = took_frame().expect("the recorded zone hands a frame over");
+    let frame = took_frame().expect("the recorded scope hands a frame over");
     level::clear();
 
     assert!(
@@ -256,17 +256,17 @@ fn a_call_site_set_to_off_records_nothing_while_another_records() {
     );
 }
 
-/// A zone opened from an interned handle carries the name it was interned
+/// A scope opened from an interned handle carries the name it was interned
 /// under, which is what a managed runtime that kept the id relies on.
 #[test]
-fn a_named_dynamic_zone_carries_its_interned_name() {
+fn a_named_dynamic_scope_carries_its_interned_name() {
     let _lock = begin(RecordingLevel::Standard);
     let interned = name("recorder test managed name");
-    let zone = ScopeGuard::new_dynamic_named(interned);
-    drop(zone);
+    let scope = ScopeGuard::new_dynamic_named(interned);
+    drop(scope);
     end_frame();
 
-    let frame = took_frame().expect("the zone hands a frame over");
+    let frame = took_frame().expect("the scope hands a frame over");
     let node = frame
         .nodes
         .iter()

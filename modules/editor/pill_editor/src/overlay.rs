@@ -410,9 +410,9 @@ impl OverlaySurface {
         mut textures: TexturesDelta,
         pixels_per_point: f32,
     ) -> Result<bool, OverlayError> {
-        // One profiled zone covers the paint and the present together: the
+        // One profiled scope covers the paint and the present together: the
         // texture uploads, the recorded pass, its submission and the present.
-        let _zone = pill_core::profile_scope!("overlay paint and present");
+        let _scope = pill_core::profile_scope!("overlay paint and present");
         let has_content = !meshes.is_empty();
         if !has_content && !self.has_drawn_content {
             // Nothing would be drawn, so none of the textures the shell

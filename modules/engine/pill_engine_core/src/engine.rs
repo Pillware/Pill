@@ -178,7 +178,7 @@ struct RegisteredSystem {
     run_in_edit_mode: bool,
     /// Name used for registration, debugging, and profiling.
     name: String,
-    /// The zone name the system's profiling zones use, made once at
+    /// The scope name the system's profiling scopes use, made once at
     /// registration so a run formats nothing per frame.
     scope_name: crate::profiling::ScopeName,
     /// Who registered this system; a hot reload removes systems by owner.
@@ -240,10 +240,10 @@ struct BatchMember<'a> {
     this_run_tick: u32,
     /// Registration name, for the Tracy span and the failure record.
     name: &'a str,
-    /// The zone name made at registration, shared with the sequential path.
+    /// The scope name made at registration, shared with the sequential path.
     scope_name: crate::profiling::ScopeName,
-    /// The Tracy zone color for this system, from its owner.
-    zone_color: u32,
+    /// The Tracy scope color for this system, from its owner.
+    scope_color: u32,
     /// Whether this member runs in this batch.
     runs_this_batch: bool,
 }
@@ -558,7 +558,7 @@ pub struct Engine {
     /// remaining budget after completing the frame's work.
     frame_budget: Option<Duration>,
     /// When true, the sleep that waits for the frame budget is wrapped in a
-    /// Tracy zone named `frame wait`; turn it off to keep the timeline tidy.
+    /// Tracy scope named `frame wait`; turn it off to keep the timeline tidy.
     ///
     /// [`Engine::set_trace_frame_wait`] changes it.
     should_trace_frame_wait: bool,
@@ -620,8 +620,8 @@ impl Engine {
     /// the `Scene` asset type before any generation starts, so a reload cannot
     /// retire that registration.
     pub fn new() -> Self {
-        // Name the main thread before any zone runs on it. Tracy registers a
-        // thread the first time it sees a zone on it, and the thread list
+        // Name the main thread before any scope runs on it. Tracy registers a
+        // thread the first time it sees a scope on it, and the thread list
         // follows registration order, so naming the thread first keeps "main"
         // at the top.
         crate::profile_thread!("main");
@@ -1157,7 +1157,7 @@ impl Engine {
 
     /// Sets whether the frame-rate limiter's sleep is traced.
     ///
-    /// The zone is named `frame wait`; turn it off to keep the timeline tidy.
+    /// The scope is named `frame wait`; turn it off to keep the timeline tidy.
     pub fn set_trace_frame_wait(&mut self, should_trace_frame_wait: bool) {
         self.should_trace_frame_wait = should_trace_frame_wait;
     }
@@ -1897,7 +1897,7 @@ impl Engine {
         let mut deferred_command_flush: Result<(), Vec<CommandError>> = Ok(());
 
         {
-            // Tracy zone: frame = actual work, not including sleep
+            // Tracy scope: frame = actual work, not including sleep
             let _tracy_frame = crate::profile_scope!(
                 "frame",
                 [
@@ -2023,7 +2023,7 @@ impl Engine {
             // their meaning: a paused game runs neither.
             let scripts_started_at = self.frame_breakdown.step_started_at();
             if self.runs_every_system_this_frame || self.run_mode == RunMode::Editing {
-                let _zone = crate::profile_scope!("update scripts");
+                let _scope = crate::profile_scope!("update scripts");
                 self.world
                     .run_script_lifecycle_passes(&mut self.command_queue, self.run_mode);
                 self.world
@@ -2090,7 +2090,7 @@ impl Engine {
             // so the gathered frame holds this frame's values as well as what
             // the frontend and the renderer recorded since the last gather.
             crate::profiling_trace::gather_frame(&mut self.world);
-        } // <- frame zone ends here
+        } // <- frame scope ends here
 
         // The frame's work is over. What follows is the frontend's pacing, not
         // part of the frame, so the breakdown counts the frame here.
@@ -2099,12 +2099,12 @@ impl Engine {
                 u64::try_from(frame_started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
             );
         }
-        // The recorder's summary is taken after the `frame` zone closed, so
-        // that zone is part of the tree it reports.
+        // The recorder's summary is taken after the `frame` scope closed, so
+        // that scope is part of the tree it reports.
         #[cfg(feature = "metrics")]
         crate::profiling::recorder::end_frame();
 
-        // Wait out the rest of the frame budget outside the frame zone.
+        // Wait out the rest of the frame budget outside the frame scope.
         self.wait_for_frame_budget(frame_started_at);
 
         deferred_command_flush
@@ -2130,7 +2130,7 @@ impl Engine {
     /// project phase with the scripts - so the profiling scope and the
     /// error-on-failure rule live here rather than at both call sites.
     fn execute_deferred_commands(&mut self) -> Result<(), Vec<CommandError>> {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "execute commands",
             [(
                 "Commands queued this frame: {}",
@@ -2224,7 +2224,7 @@ impl Engine {
         );
     }
 
-    /// Waits out whatever remains of the frame budget, outside the frame zone.
+    /// Waits out whatever remains of the frame budget, outside the frame scope.
     fn wait_for_frame_budget(&self, frame_started_at: Instant) {
         let Some(budget) = self.frame_budget else {
             return;
@@ -2234,7 +2234,7 @@ impl Engine {
             return;
         }
         if self.should_trace_frame_wait {
-            let _zone = crate::profile_scope!(
+            let _scope = crate::profile_scope!(
                 "frame wait",
                 [
                     ("Frame budget (microseconds): {}", budget.as_micros()),
@@ -2256,7 +2256,7 @@ impl Engine {
     /// [`RunPhase::PostProject`], which always runs on the calling thread after
     /// the frame's last command flush.
     fn run_systems_sequential(&mut self, phase: RunPhase) {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "systems sequential",
             [
                 ("Phase: {}", phase.label()),
@@ -2304,7 +2304,7 @@ impl Engine {
     /// access disjoint state, command-using systems run alone, and every batch
     /// index stays within the `systems` vector.
     fn run_systems_parallel(&mut self, phase: RunPhase) {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "run systems parallel",
             [
                 ("Phase: {}", phase.label()),
@@ -2325,7 +2325,7 @@ impl Engine {
             self.scheduler.execution_graph_of(phase).iter().enumerate()
         {
             let batch_size = systems_batch.len();
-            let _zone: crate::profiling::TracyZone = crate::profile_scope!(
+            let _scope: crate::profiling::ScopeGuard = crate::profile_scope!(
                 "run systems batch";
                 [
                     ("Batch: {}/{}", batch_index + 1, batch_count),
@@ -2370,7 +2370,7 @@ impl Engine {
                 // pointer the workers need. The record keeps the member's
                 // index, its ticks, its name and whether it runs, so the
                 // worker never has to line up separate lists.
-                let _zone = crate::profile_scope!(
+                let _scope = crate::profile_scope!(
                     "setup systems batch",
                     [("Systems in this batch: {}", batch_size)]
                 );
@@ -2391,7 +2391,7 @@ impl Engine {
                         this_run_tick: self.world.increment_change_tick().get(),
                         name: registered_system.name.as_str(),
                         scope_name: registered_system.scope_name,
-                        zone_color: system_zone_color(registered_system.system_owner),
+                        scope_color: system_scope_color(registered_system.system_owner),
                         runs_this_batch: registered_system.enabled
                             && (self.runs_every_system_this_frame
                                 || registered_system.run_in_edit_mode),
@@ -2421,13 +2421,13 @@ impl Engine {
                     crate::query::ptr::SendPtrMut::new(std::ptr::addr_of_mut!(self.world));
                 let command_queue_ptr =
                     crate::query::ptr::SendPtrMut::new(std::ptr::addr_of_mut!(self.command_queue));
-                drop(_zone);
+                drop(_scope);
 
                 // Step 2: Run the batch's systems on Rayon worker threads. One
                 // indexed parallel iterator is used instead of chained `zip()`
                 // calls: deep iterator nesting makes Rayon spend more time
                 // splitting work than running it on small batches.
-                let _zone = crate::profile_scope!(
+                let _scope = crate::profile_scope!(
                     "dispatch systems batch",
                     [("Systems dispatched across rayon: {}", batch_size)]
                 );
@@ -2446,7 +2446,7 @@ impl Engine {
                     }
 
                     // A `run_if` condition decides whether the system runs at
-                    // all. It is evaluated before the zone and the ticks, so a
+                    // all. It is evaluated before the scope and the ticks, so a
                     // skipped member leaves the thread-locals untouched.
                     let conditions_all_hold = {
                         // SAFETY: the same three pointers the system body uses
@@ -2466,8 +2466,8 @@ impl Engine {
                         return;
                     }
 
-                    let _zone = crate::profile_scope!(
-                        color = member.zone_color,
+                    let _scope = crate::profile_scope!(
+                        color = member.scope_color,
                         name = member.scope_name;
                         [("System position in batch: {}", _position), ("Total systems in this batch: {}", batch_size)]
                     );
@@ -2523,7 +2523,7 @@ impl Engine {
                     batch_size,
                     batch_size,
                 );
-                drop(_zone);
+                drop(_scope);
 
                 // Step 3: Fold the batch's failures into the frame record and
                 // advance every system's last-run tick. The failure order follows
@@ -2539,7 +2539,7 @@ impl Engine {
 
                 // After the batch finishes, move every system's
                 // `last_run_tick` to the tick recorded when the batch started.
-                let _advance_zone = crate::profile_scope!(
+                let _advance_scope = crate::profile_scope!(
                     "batch advance ticks",
                     [("Systems advanced: {}", systems_batch.len())]
                 );
@@ -2631,15 +2631,15 @@ impl Default for Engine {
 // Free Functions
 // =============================================================================
 
-/// The Tracy zone color of a system with this owner.
+/// The Tracy scope color of a system with this owner.
 ///
 /// A project's systems are drawn in blue so they stand out from the engine's
 /// and the extensions' work, which keep the viewer's default color.
-fn system_zone_color(system_owner: SystemOwner) -> u32 {
+fn system_scope_color(system_owner: SystemOwner) -> u32 {
     if system_owner == SystemOwner::PROJECT {
-        crate::profiling::PROJECT_SYSTEM_ZONE_COLOR
+        crate::profiling::PROJECT_SYSTEM_SCOPE_COLOR
     } else {
-        crate::profiling::DEFAULT_ZONE_COLOR
+        crate::profiling::DEFAULT_SCOPE_COLOR
     }
 }
 
@@ -2660,13 +2660,13 @@ fn run_registered_system(
     registered_system: &mut RegisteredSystem,
 ) {
     // A condition decides whether the system runs at all, so it is evaluated
-    // before the zone, the change-detection baseline and the timing. A skipped
+    // before the scope, the change-detection baseline and the timing. A skipped
     // system leaves all of them untouched, as if the frame had not reached it.
     if !conditions_hold(registered_system, world, command_queue) {
         return;
     }
     let _tracy_sys = crate::profile_scope!(
-        color = system_zone_color(registered_system.system_owner),
+        color = system_scope_color(registered_system.system_owner),
         name = registered_system.scope_name;
         [("System last ran at tick: {}", registered_system.last_run_tick), ("System splitting hint execution time (ns): {}", registered_system.average_duration_nanos)]
     );

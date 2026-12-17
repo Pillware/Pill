@@ -276,7 +276,7 @@ pub(crate) const ENGINE_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::n
             "scope_profiling",
             "level",
             SettingDefault::Text(""),
-            "What scope profiling records for every zone: off, standard or detailed.",
+            "What scope profiling records for every scope: off, standard or detailed.",
         ),
         SettingSpec::new(
             "scope_profiling",

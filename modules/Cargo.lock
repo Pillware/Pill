@@ -1272,12 +1272,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_project_cube_rust"
+name = "host_project_native"
 version = "0.1.0"
 dependencies = [
- "glam 0.33.7",
+ "pill_core",
  "pill_engine",
+ "pill_renderer_api",
  "pill_rendering",
+ "pill_spline",
+ "serde",
+ "tracing",
 ]
 
 [[package]]
@@ -2684,7 +2688,6 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "hashbrown 0.17.1",
- "metrics",
  "miette",
  "pill_asset_format",
  "pill_core",

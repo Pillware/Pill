@@ -125,7 +125,7 @@ log = "0.4"
 dev-logs = []
 tracy = ["dep:tracing-tracy", "dep:tracy-client"]
 metrics = ["dep:metrics"]
-# Tracy zones, text, plots, messages, frame marks, plus sampling and context
+# Tracy scopes, text, plots, messages, frame marks, plus sampling and context
 # switches.
 profiling = [
     "dep:tracy-client",
@@ -138,9 +138,9 @@ profiling = [
     "tracy-client/callstack-inlines",
     "tracy-client/crash-handler",
 ]
-# Fine-grained zones for `profile_scope_fine!`.
+# Fine-grained scopes for `profile_scope_fine!`.
 profiling-fine = ["profiling"]
-# Zones and frame marks only.
+# Scopes and frame marks only.
 profiling-minimal = [
     "dep:tracy-client",
     "tracy-client/enable",

@@ -99,11 +99,11 @@ public unsafe struct EngineApi
     /// <summary>Emit a managed event through the native tracing subscriber.</summary>
     public delegate* unmanaged[Cdecl]<byte, byte*, uint, byte*, uint, void> CSharpLog;
 
-    /// <summary>Begin a dynamic managed profiling zone and return its token.</summary>
-    public delegate* unmanaged[Cdecl]<byte*, uint, ulong> CSharpZoneBegin;
+    /// <summary>Begin a dynamic managed profiling scope and return its token.</summary>
+    public delegate* unmanaged[Cdecl]<byte*, uint, ulong> CSharpScopeBegin;
 
-    /// <summary>End a dynamic managed profiling zone.</summary>
-    public delegate* unmanaged[Cdecl]<ulong, void> CSharpZoneEnd;
+    /// <summary>End a dynamic managed profiling scope.</summary>
+    public delegate* unmanaged[Cdecl]<ulong, void> CSharpScopeEnd;
 
     /// <summary>
     /// Whether a key, by its <see cref="KeyCode"/> value, is held this frame.
@@ -175,13 +175,13 @@ public unsafe struct EngineApi
     public delegate* unmanaged[Cdecl]<Entity*, ulong*, ulong*, byte> EntityStableId;
 
     /// <summary>
-    /// Intern a managed zone name and return the id zones are opened with, or
+    /// Intern a managed scope name and return the id scopes are opened with, or
     /// <c>0</c> for an empty name.
     /// </summary>
-    public delegate* unmanaged[Cdecl]<byte*, uint, uint> CSharpZoneNameIntern;
+    public delegate* unmanaged[Cdecl]<byte*, uint, uint> CSharpScopeNameIntern;
 
-    /// <summary>Begin a managed zone from an interned name id.</summary>
-    public delegate* unmanaged[Cdecl]<uint, ulong> CSharpZoneBeginNamed;
+    /// <summary>Begin a managed scope from an interned name id.</summary>
+    public delegate* unmanaged[Cdecl]<uint, ulong> CSharpScopeBeginNamed;
 }
 
 /// <summary>

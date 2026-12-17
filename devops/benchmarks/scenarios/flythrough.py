@@ -11,12 +11,12 @@ DESCRIPTION
     Launches the development host on the `open_world` benchmark project, whose
     camera rides a spline from one end to the other at a rate the benchmark
     sets, and records the ride as a **capture**: the engine's metrics export,
-    and with `--spans` also the span stream every zone of every frame.
+    and with `--spans` also the span stream every scope of every frame.
 
     A capture is frames, not a format of its own. The project contributes one
     metric - `open_world.rail.progress`, the camera's place on the rail, one
     sample per frame - and the engine contributes the frame time, the per-system
-    times, gauges and, with `--spans`, one span per zone. The frame time and the
+    times, gauges and, with `--spans`, one span per scope. The frame time and the
     rail progress are two per-frame series in the same file, so "frame 812 of
     the ride" is one frame in both.
 
@@ -133,7 +133,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--spans",
         action="store_true",
-        help="also record every zone as a span (about 16 KB per frame)",
+        help="also record every scope as a span (about 16 KB per frame)",
     )
     parser.add_argument("--skip-build", action="store_true", help="launch the existing binary without building it")
     parser.add_argument(
@@ -251,7 +251,7 @@ def run(context: runner.BenchmarkContext) -> None:
     recorder.parameter("warmup", not arguments.no_warmup)
     recorder.note(
         "The capture is the engine's metrics export: one frame time and one rail progress sample per frame, "
-        "with the zone spans beside it when --spans is on."
+        "with the scope spans beside it when --spans is on."
     )
 
     with isolated_host(project) if arguments.isolated_host else exclusive_host() as host_workspace:

@@ -4,19 +4,19 @@
 // The relay sends newline-delimited JSON, one record per line - the same lines
 // the export files hold. Four kinds matter here:
 //
-//   {"kind":"call_site", ...}      once per zone name, naming the call site
-//   {"kind":"span", ...}           one per zone invocation, begin and end in ns
+//   {"kind":"call_site", ...}      once per scope name, naming the call site
+//   {"kind":"span", ...}           one per scope invocation, begin and end in ns
 //   {"kind":"frame", ...}          the end of one measured frame, with its index
 //   {"metric":"...","kind":"histogram","frame":N,"values":[...]}
 //                                  one value per frame, the first in frame N
 //
 // Because a histogram line names the frame of its first value, two series that
 // record every frame join on the frame number instead of on the order their
-// values arrived in. The frame markers do the same job for the zone spans, so
+// values arrived in. The frame markers do the same job for the scope spans, so
 // the timeline can place a span in the frame it belongs to.
 //
 // Two views: a chart of any per-frame series with a whole-capture overview
-// brush above it, and a Tracy-style timeline of the lanes the zones ran on.
+// brush above it, and a Tracy-style timeline of the lanes the scopes ran on.
 // Samples and frame metadata are bounded so a long capture stays addressable.
 
 // GPU pass names are only used by the side panel; the chart can plot any metric.
@@ -43,7 +43,7 @@ const MIN_VISIBLE_FRAMES = 4;
 const state = {
   // Call-site names, from the span stream's own table.
   callSites: new Map(),
-  // Zone names by node, from the metrics export's `scope_node` records: a span
+  // Scope names by node, from the metrics export's `scope_node` records: a span
   // names its node, and the node's name arrives with the next export flush.
   nodes: new Map(),
   frameNode: null,
@@ -55,7 +55,7 @@ const state = {
   spanTrimCursor: 0,
   pendingSpans: [],
   lastFrameSpans: [],
-  zones: [],
+  scopes: [],
   lastFrameMilliseconds: 0,
   droppedSpans: 0,
   receivedLines: 0,
@@ -100,7 +100,7 @@ const elements = {
   status: document.getElementById('status'),
   stats: document.getElementById('stats'),
   frameSummary: document.getElementById('frame-summary'),
-  zones: document.getElementById('zones'),
+  scopes: document.getElementById('scopes'),
   gpu: document.getElementById('gpu'),
   captureSummary: document.getElementById('capture-summary'),
   timelineSummary: document.getElementById('timeline-summary'),
@@ -188,7 +188,7 @@ function handleRecord(text) {
   }
 }
 
-/** The name of the zone a span recorded. */
+/** The name of the scope a span recorded. */
 function nodeName(span) {
   return state.nodes.get(span.n) || state.callSites.get(span.n) || `node ${span.n}`;
 }
@@ -197,7 +197,7 @@ function nodeName(span) {
 function onSpan(span) {
   if (state.pendingSpans.length < MAX_SPANS_PER_FRAME) state.pendingSpans.push(span);
   // A capture without frame markers still says where a frame ends: the frame's
-  // own zone. It closes last, so it arrives after the frame's other zones.
+  // own scope. It closes last, so it arrives after the frame's other scopes.
   if (state.frameNode !== null && span.n === state.frameNode) {
     commitFrame(null, span.e);
   }
@@ -275,8 +275,8 @@ function commitFrame(index, endNanoseconds) {
   const spans = state.pendingSpans;
   state.pendingSpans = [];
   const previous = state.frames[state.frames.length - 1];
-  // A capture can carry both the frame zone span and the frame marker; the
-  // marker repeats a frame the zone already closed.
+  // A capture can carry both the frame scope span and the frame marker; the
+  // marker repeats a frame the scope already closed.
   if (!spans.length && typeof index === 'number' && previous && previous.index === index) return;
   let begin;
   if (spans.length) {
@@ -316,8 +316,8 @@ function commitFrame(index, endNanoseconds) {
   state.dirty = true;
 }
 
-/** Turns one frame's spans into each zone's self time, largest first. */
-function zoneTotals(spans) {
+/** Turns one frame's spans into each scope's self time, largest first. */
+function scopeTotals(spans) {
   // A span's self time is its own duration minus what its direct children
   // took; a child's inclusive duration already holds its grandchildren.
   const childTime = new Map();
@@ -710,7 +710,7 @@ function clampTimeline() {
   if (state.timeline.endIndex >= newestIndex) state.timeline.endIndex = null;
 }
 
-/** A stable colour per zone name. */
+/** A stable colour per scope name. */
 function laneColour(name) {
   let hash = 0;
   for (let index = 0; index < name.length; index += 1) hash = (hash * 31 + name.charCodeAt(index)) | 0;
@@ -764,7 +764,7 @@ function drawTimeline() {
     }
   });
 
-  // Step 2: One lane per zone name that ran in the window, in the order they
+  // Step 2: One lane per scope name that ran in the window, in the order they
   // first ran, so the rows follow what is on screen.
   const laneNames = new Map();
   for (const frame of visibleFrames) {
@@ -872,19 +872,19 @@ function updateText() {
   };
   if (state.yMetric) elements.legend.append(legendItem(styleValue('--series-this-run', '#4a90d9'), state.yMetric));
 
-  // The zones are named when they are drawn, not when the frame arrived: a
+  // The scopes are named when they are drawn, not when the frame arrived: a
   // node's name reaches the page with the export flush that follows its spans.
-  state.zones = zoneTotals(state.lastFrameSpans);
+  state.scopes = scopeTotals(state.lastFrameSpans);
   elements.frameSummary.textContent = state.lastFrameMilliseconds
-    ? `frame ${state.lastFrameMilliseconds.toFixed(2)} ms, ${state.zones.length} zones`
+    ? `frame ${state.lastFrameMilliseconds.toFixed(2)} ms, ${state.scopes.length} scopes`
     : 'waiting for a frame…';
 
-  // Rebuild the lists with text nodes, so a zone name is never parsed as HTML.
-  elements.zones.replaceChildren();
-  if (!state.zones.length) {
-    elements.zones.append(listItem('no zones yet', ''));
+  // Rebuild the lists with text nodes, so a scope name is never parsed as HTML.
+  elements.scopes.replaceChildren();
+  if (!state.scopes.length) {
+    elements.scopes.append(listItem('no scopes yet', ''));
   } else {
-    for (const zone of state.zones) elements.zones.append(listItem(zone.name, `${zone.milliseconds.toFixed(3)} ms`));
+    for (const scope of state.scopes) elements.scopes.append(listItem(scope.name, `${scope.milliseconds.toFixed(3)} ms`));
   }
 
   // The GPU passes, from the last sample of each pass's series.

@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Expand every zone form into a `static` call site plus one guard entry.
+//! - Expand every scope form into a `static` call site plus one guard entry.
 //! - Provide the `name = <ScopeName>` forms for names made once at
 //!   registration, and the lazy form for a name built only when wanted.
 //! - Keep the frame marks, plots, messages and thread-name macros, with their
@@ -11,34 +11,34 @@
 //! # Design
 //!
 //! A `macro_rules!` chooses its `#[cfg]` at the point it is defined, so the
-//! features of `pill_core` decide what every DLL's zones expand to. The
+//! features of `pill_core` decide what every DLL's scopes expand to. The
 //! macros never name a backend: they build a call site (which carries the
 //! lane, the colour and the source position) and enter the one guard. A build
 //! with no backend compiles the guard to an empty inline stub, so the whole
 //! expansion disappears.
 
 // =============================================================================
-// Zones
+// Scopes
 // =============================================================================
 
-/// Creates a scoped CPU profiling zone on the `profile::coarse` lane.
+/// Creates a CPU profiling scope on the `profile::coarse` lane.
 ///
-/// Zone details (the `[...]` form) are recorded only under `profiling`.
+/// Scope details (the `[...]` form) are recorded only under `profiling`.
 ///
-/// The zone opens through the shared guard, which asks the lanes whether any
-/// backend wants the zone before doing any work. A dynamic name is formatted
-/// only when the zone is wanted.
+/// The scope opens through the shared guard, which asks the lanes whether any
+/// backend wants it before doing any work. A dynamic name is formatted only
+/// when the scope is wanted.
 ///
 /// ```ignore
-/// let _zone = profile_scope!("movement");                        // static name
-/// let _zone = profile_scope!("movement", [("entities: {}", n)]); // with details
-/// let _zone = profile_scope!("system: {}", name);                // dynamic name
-/// let _zone = profile_scope!(color = 0x2F6FDF, "system: {}", name; [("tick: {}", t)]);
-/// let _zone = profile_scope!(color = 0x2F6FDF, name = system_name); // interned name
+/// let _scope = profile_scope!("movement");                        // static name
+/// let _scope = profile_scope!("movement", [("entities: {}", n)]); // with details
+/// let _scope = profile_scope!("system: {}", name);                // dynamic name
+/// let _scope = profile_scope!(color = 0x2F6FDF, "system: {}", name; [("tick: {}", t)]);
+/// let _scope = profile_scope!(color = 0x2F6FDF, name = system_name); // interned name
 /// ```
 ///
-/// The `color = ...` form draws the zone in that color (`0xRRGGBB`) instead of
-/// the viewer's default, which colors zones by thread. `DEFAULT_ZONE_COLOR`
+/// The `color = ...` form draws the scope in that color (`0xRRGGBB`) instead
+/// of the viewer's default, which colors scopes by thread. `DEFAULT_SCOPE_COLOR`
 /// keeps the viewer's choice. The `name = ...` form takes a
 /// [`ScopeName`](crate::profiling::ScopeName) made once at registration, so
 /// nothing is formatted per entry.
@@ -51,12 +51,12 @@ macro_rules! profile_scope {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Coarse,
         );
-        let zone = $crate::profiling::ScopeGuard::enter_named_colored(&CALL_SITE, $name, $color);
-        $( $crate::profile_scope_detail!(zone, $detail); )*
-        zone
+        let scope = $crate::profiling::ScopeGuard::enter_named_colored(&CALL_SITE, $name, $color);
+        $( $crate::profile_scope_detail!(scope, $detail); )*
+        scope
     }};
     (color = $color:expr, name = $name:expr $(,)?) => {{
         static CALL_SITE: $crate::profiling::CallSite = $crate::profiling::CallSite::new(
@@ -65,7 +65,7 @@ macro_rules! profile_scope {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Coarse,
         );
         $crate::profiling::ScopeGuard::enter_named_colored(&CALL_SITE, $name, $color)
@@ -77,12 +77,12 @@ macro_rules! profile_scope {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Coarse,
         );
-        let zone = $crate::profiling::ScopeGuard::enter_named(&CALL_SITE, $name);
-        $( $crate::profile_scope_detail!(zone, $detail); )*
-        zone
+        let scope = $crate::profiling::ScopeGuard::enter_named(&CALL_SITE, $name);
+        $( $crate::profile_scope_detail!(scope, $detail); )*
+        scope
     }};
     (name = $name:expr $(,)?) => {{
         static CALL_SITE: $crate::profiling::CallSite = $crate::profiling::CallSite::new(
@@ -91,7 +91,7 @@ macro_rules! profile_scope {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Coarse,
         );
         $crate::profiling::ScopeGuard::enter_named(&CALL_SITE, $name)
@@ -103,16 +103,16 @@ macro_rules! profile_scope {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Coarse,
         );
-        let zone = $crate::profiling::ScopeGuard::enter_lazy_colored(
+        let scope = $crate::profiling::ScopeGuard::enter_lazy_colored(
             &CALL_SITE,
             $color,
             || format!($fmt, $($fmt_arg),*),
         );
-        $( $crate::profile_scope_detail!(zone, $detail); )*
-        zone
+        $( $crate::profile_scope_detail!(scope, $detail); )*
+        scope
     }};
     (color = $color:expr, $fmt:literal $(, $fmt_arg:expr)* $(,)?) => {{
         static CALL_SITE: $crate::profiling::CallSite = $crate::profiling::CallSite::new(
@@ -121,7 +121,7 @@ macro_rules! profile_scope {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Coarse,
         );
         $crate::profiling::ScopeGuard::enter_lazy_colored(
@@ -137,7 +137,7 @@ macro_rules! profile_scope {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Coarse,
         );
         $crate::profiling::ScopeGuard::enter(&CALL_SITE)
@@ -149,12 +149,12 @@ macro_rules! profile_scope {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Coarse,
         );
-        let zone = $crate::profiling::ScopeGuard::enter(&CALL_SITE);
-        $( $crate::profile_scope_detail!(zone, $detail); )*
-        zone
+        let scope = $crate::profiling::ScopeGuard::enter(&CALL_SITE);
+        $( $crate::profile_scope_detail!(scope, $detail); )*
+        scope
     }};
     ($fmt:literal $(, $fmt_arg:expr)* ; [ $( $detail:tt ),* $(,)? ]) => {{
         static CALL_SITE: $crate::profiling::CallSite = $crate::profiling::CallSite::new(
@@ -163,12 +163,12 @@ macro_rules! profile_scope {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Coarse,
         );
-        let zone = $crate::profiling::ScopeGuard::enter_lazy(&CALL_SITE, || format!($fmt, $($fmt_arg),*));
-        $( $crate::profile_scope_detail!(zone, $detail); )*
-        zone
+        let scope = $crate::profiling::ScopeGuard::enter_lazy(&CALL_SITE, || format!($fmt, $($fmt_arg),*));
+        $( $crate::profile_scope_detail!(scope, $detail); )*
+        scope
     }};
     ($fmt:literal $(, $fmt_arg:expr)* $(,)?) => {{
         static CALL_SITE: $crate::profiling::CallSite = $crate::profiling::CallSite::new(
@@ -177,21 +177,21 @@ macro_rules! profile_scope {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Coarse,
         );
         $crate::profiling::ScopeGuard::enter_lazy(&CALL_SITE, || format!($fmt, $($fmt_arg),*))
     }};
 }
 
-/// Creates a fine-grained investigative CPU zone on the `profile::fine` lane.
+/// Creates a fine-grained investigative CPU scope on the `profile::fine` lane.
 ///
 /// Active under `profiling-fine`, and under `metrics` once the scope recorder
-/// is compiled in. Fine zones perturb the timing they measure and are meant
+/// is compiled in. Fine scopes perturb the timing they measure and are meant
 /// for detailed investigation, so they compile away completely otherwise.
 ///
 /// A `profiling-fine` build records nothing here unless the telemetry builder
-/// also turned the fine lane on (`with_fine_profiling`), because the zone asks
+/// also turned the fine lane on (`with_fine_profiling`), because the scope asks
 /// that filter first.
 #[cfg(any(feature = "profiling-fine", feature = "metrics"))]
 #[macro_export]
@@ -203,12 +203,12 @@ macro_rules! profile_scope_fine {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Fine,
         );
-        let zone = $crate::profiling::ScopeGuard::enter_named(&CALL_SITE, $name);
-        $( $crate::profile_scope_detail!(zone, $detail); )*
-        zone
+        let scope = $crate::profiling::ScopeGuard::enter_named(&CALL_SITE, $name);
+        $( $crate::profile_scope_detail!(scope, $detail); )*
+        scope
     }};
     (name = $name:expr $(,)?) => {{
         static CALL_SITE: $crate::profiling::CallSite = $crate::profiling::CallSite::new(
@@ -217,7 +217,7 @@ macro_rules! profile_scope_fine {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Fine,
         );
         $crate::profiling::ScopeGuard::enter_named(&CALL_SITE, $name)
@@ -229,7 +229,7 @@ macro_rules! profile_scope_fine {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Fine,
         );
         $crate::profiling::ScopeGuard::enter(&CALL_SITE)
@@ -241,12 +241,12 @@ macro_rules! profile_scope_fine {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Fine,
         );
-        let zone = $crate::profiling::ScopeGuard::enter(&CALL_SITE);
-        $( $crate::profile_scope_detail!(zone, $detail); )*
-        zone
+        let scope = $crate::profiling::ScopeGuard::enter(&CALL_SITE);
+        $( $crate::profile_scope_detail!(scope, $detail); )*
+        scope
     }};
     ($fmt:literal $(, $arg:expr)* $(,)?) => {{
         static CALL_SITE: $crate::profiling::CallSite = $crate::profiling::CallSite::new(
@@ -255,7 +255,7 @@ macro_rules! profile_scope_fine {
             file!(),
             line!(),
             column!(),
-            $crate::profiling::DEFAULT_ZONE_COLOR,
+            $crate::profiling::DEFAULT_SCOPE_COLOR,
             $crate::profiling::Lane::Fine,
         );
         $crate::profiling::ScopeGuard::enter_lazy(&CALL_SITE, || format!($fmt, $($arg),*))
@@ -265,26 +265,26 @@ macro_rules! profile_scope_fine {
 /// Compile-time no-op of [`profile_scope_fine!`].
 ///
 /// It expands to an empty guard value, not to nothing, because call sites bind
-/// the guard with `let _zone = ...` and may add detail text to it.
+/// the guard with `let _scope = ...` and may add detail text to it.
 #[cfg(not(any(feature = "profiling-fine", feature = "metrics")))]
 #[macro_export]
 macro_rules! profile_scope_fine {
     ($($any:tt)*) => {
-        $crate::profiling::NoZone
+        $crate::profiling::NoScope
     };
 }
 
-/// Internal helper: dispatches a single detail element to `zone.text()`.
+/// Internal helper: dispatches a single detail element to `scope.text()`.
 /// Only active under `profiling` (no-op under `profiling-minimal`).
 #[cfg(feature = "profiling")]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! profile_scope_detail {
-    ($zone:ident, ($fmt:literal $(, $arg:expr)* $(,)?)) => {
-        $zone.text(format_args!($fmt, $($arg),*));
+    ($scope:ident, ($fmt:literal $(, $arg:expr)* $(,)?)) => {
+        $scope.text(format_args!($fmt, $($arg),*));
     };
-    ($zone:ident, $text:literal) => {
-        $zone.text(format_args!($text));
+    ($scope:ident, $text:literal) => {
+        $scope.text(format_args!($text));
     };
 }
 
@@ -294,8 +294,8 @@ macro_rules! profile_scope_detail {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! profile_scope_detail {
-    ($zone:ident, ($fmt:literal $(, $arg:expr)* $(,)?)) => {};
-    ($zone:ident, $text:literal) => {};
+    ($scope:ident, ($fmt:literal $(, $arg:expr)* $(,)?)) => {};
+    ($scope:ident, $text:literal) => {};
 }
 
 // =============================================================================

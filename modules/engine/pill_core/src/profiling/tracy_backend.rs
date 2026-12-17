@@ -4,8 +4,8 @@
 //!
 //! - Own the shared Tracy client handle and the one place the profiler is
 //!   started.
-//! - Open and close CPU zones, and add their detail text.
-//! - Show GPU work as timeline zones, and report whether a profiler is
+//! - Open and close CPU scopes, and add their detail text.
+//! - Show GPU work as timeline scopes, and report whether a profiler is
 //!   connected.
 //! - Provide the plot, message and thread-name helpers that need the full
 //!   `profiling` feature.
@@ -17,9 +17,10 @@
 //! Every call into Tracy's C API is made from a function in this crate marked
 //! `#[inline(never)]`. The C functions exist only inside `pill_core.dll`,
 //! which exports Rust symbols alone, so a call the compiler inlined into an
-//! extension or project DLL would fail to link there. The zone value is
+//! extension or project DLL would fail to link there. The scope value is
 //! wrapped in `ManuallyDrop` for the same reason: its drop runs in the guard's
-//! `Drop` here, never in drop code generated wherever a caller's zone ends.
+//! `Drop` here, never in drop code generated wherever a caller's scope ends.
+//! Tracy's API and UI call a scope a zone.
 
 // =============================================================================
 // Tracy-Enabled Implementation (Either Profiling Feature)
@@ -57,16 +58,16 @@ mod enabled {
         let _ = client();
     }
 
-    /// An open Tracy CPU zone.
+    /// An open Tracy CPU scope.
     ///
-    /// The zone closes when this value drops; the drop runs in the guard's
+    /// The scope closes when this value drops; the drop runs in the guard's
     /// `Drop`, inside this crate.
-    pub(crate) struct Zone {
+    pub(crate) struct Scope {
         context: sys::___tracy_c_zone_context,
     }
 
-    impl Zone {
-        /// Opens a zone for `call_site` under `name`, drawn in `color`
+    impl Scope {
+        /// Opens a scope for `call_site` under `name`, drawn in `color`
         /// (`0xRRGGBB`, or `0` for the viewer's own choice), or `None` when
         /// Tracy is not running.
         #[inline(never)]
@@ -84,11 +85,11 @@ mod enabled {
             Some(Self { context })
         }
 
-        /// Appends `text` to the zone, shown in Tracy's zone detail view.
+        /// Appends `text` to the scope, shown in Tracy's zone detail view.
         #[cfg(feature = "profiling")]
         #[inline(never)]
         pub(crate) fn text(&self, text: &str) {
-            // SAFETY: the context is live until this zone drops, and the bytes
+            // SAFETY: the context is live until this scope drops, and the bytes
             // are read during the call alone.
             unsafe {
                 sys::___tracy_emit_zone_text(self.context, text.as_ptr().cast(), text.len());
@@ -101,11 +102,11 @@ mod enabled {
         pub(crate) fn text(&self, _text: &str) {}
     }
 
-    impl Drop for Zone {
+    impl Drop for Scope {
         #[inline(never)]
         fn drop(&mut self) {
             // SAFETY: the context was begun on this thread and is ended once,
-            // here, as this zone is dropped.
+            // here, as this scope is dropped.
             unsafe { sys::___tracy_emit_zone_end(self.context) }
         }
     }
@@ -124,7 +125,7 @@ mod enabled {
     }
 
     impl OwnedLocation {
-        /// The record Tracy's zone entry point reads.
+        /// The record Tracy's scope entry point reads.
         pub(crate) fn data(&self) -> &sys::___tracy_source_location_data {
             &self.data
         }
@@ -143,7 +144,7 @@ mod enabled {
     ///
     /// The first entry copies the name, function and file into memory this
     /// crate owns and leaks the record; every later entry reads it. The line
-    /// is the call site's latest, so a hot patch that moves the zone updates
+    /// is the call site's latest, so a hot patch that moves the scope updates
     /// the location it already has.
     pub(crate) fn location(
         call_site: &'static CallSite,
@@ -223,7 +224,7 @@ mod enabled {
         CString::new(text).unwrap_or_default()
     }
 
-    /// Whether a zone on the fine (`profile::fine`) or coarse
+    /// Whether a scope on the fine (`profile::fine`) or coarse
     /// (`profile::coarse`) lane would reach a connected profiler.
     ///
     /// The lanes are switched by the telemetry stack's `tracing` filter. The
@@ -244,11 +245,11 @@ mod enabled {
         }
     }
 
-    /// Shows GPU work as zones on a track of its own in Tracy, beside the CPU
+    /// Shows GPU work as scopes on a track of its own in Tracy, beside the CPU
     /// threads.
     ///
     /// Every call into Tracy's C API happens in a function of this crate that
-    /// is never inlined, for the reason given on [`Zone`]: those functions
+    /// is never inlined, for the reason given on [`Scope`]: those functions
     /// exist only inside `pill_core.dll`.
     pub struct GpuTimeline {
         context: ManuallyDrop<tracy_client::GpuContext>,
@@ -281,7 +282,7 @@ mod enabled {
             })
         }
 
-        /// Opens a GPU zone called `name`, recorded now on the calling thread.
+        /// Opens a GPU scope called `name`, recorded now on the calling thread.
         /// Its GPU start and end arrive later through
         /// [`GpuTimelineSpan::upload`]. `None` when Tracy has too many spans
         /// waiting for their timestamps.
@@ -303,33 +304,33 @@ mod enabled {
         }
     }
 
-    /// One GPU zone of a [`GpuTimeline`].
+    /// One GPU scope of a [`GpuTimeline`].
     ///
     /// It is begun and ended as its commands are recorded, and it is timed
     /// once the GPU's timestamps are read back. A span dropped before its
     /// timestamps are uploaded is placed at the start of the timeline, so it
-    /// does not overlap the real zones.
+    /// does not overlap the real scopes.
     pub struct GpuTimelineSpan {
         span: ManuallyDrop<tracy_client::GpuSpan>,
     }
 
     impl GpuTimelineSpan {
-        /// Marks the end of the zone's commands, recorded now.
+        /// Marks the end of the scope's commands, recorded now.
         #[inline(never)]
         pub fn end(&mut self) {
             self.span.end_zone();
         }
 
-        /// Gives the zone the GPU timestamps, in ticks, of its start and end.
+        /// Gives the scope the GPU timestamps, in ticks, of its start and end.
         #[inline(never)]
         pub fn upload(&self, start_timestamp: i64, end_timestamp: i64) {
             self.span.upload_timestamp_start(start_timestamp);
             self.span.upload_timestamp_end(end_timestamp);
         }
 
-        /// Drops the zone without reporting anything to Tracy.
+        /// Drops the scope without reporting anything to Tracy.
         ///
-        /// It is for a zone whose timeline the profiler no longer knows: a
+        /// It is for a scope whose timeline the profiler no longer knows: a
         /// normal drop would send its end there.
         pub fn discard(self) {
             std::mem::forget(self);
@@ -351,7 +352,7 @@ mod enabled {
     /// event. So a one-time setup event, such as a GPU timeline's context,
     /// has to wait for a connection and be sent again after a reconnect.
     /// Otherwise later events refer to something the profiler never saw, and
-    /// `tracy-capture` crashes on GPU zones of an unknown context.
+    /// `tracy-capture` crashes on GPU scopes of an unknown context.
     #[inline(never)]
     pub fn profiler_connected() -> bool {
         Client::is_running() && Client::is_connected()
@@ -451,14 +452,14 @@ mod enabled {
             None
         }
 
-        /// Compile-time no-op: opens no zone.
+        /// Compile-time no-op: opens no scope.
         #[inline(always)]
         pub fn begin_span(&self, _name: &str, _file: &str, _line: u32) -> Option<GpuTimelineSpan> {
             None
         }
     }
 
-    /// Compile-time no-op GPU zone.
+    /// Compile-time no-op GPU scope.
     pub struct GpuTimelineSpan;
 
     impl GpuTimelineSpan {

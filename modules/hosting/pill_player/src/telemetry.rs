@@ -246,7 +246,7 @@ fn file_defaults() -> LoggingConfig {
 /// given a new filter while the process runs, through the returned handles.
 ///
 /// With the `profiling` feature on, `profile::*` spans go to Tracy through a
-/// filter of their own. `profiling-fine` also sends the fine-grained zones.
+/// filter of their own. `profiling-fine` also sends the fine-grained scopes.
 ///
 /// The stack installs once per process. A later call returns the first
 /// install's handles instead of installing a second subscriber.
