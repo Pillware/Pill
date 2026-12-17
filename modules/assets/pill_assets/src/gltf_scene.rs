@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 // External crates
 use goth_gltf::{ComponentType, NodeTransform, PrimitiveMode};
@@ -72,14 +72,34 @@ pub enum TextureKind {
     Normal,
 }
 
-/// One decoded texture, RGBA8, base level only.
+/// One texture: the size its image header declares, and the image, not yet
+/// decoded.
 #[derive(Clone, Debug)]
 pub struct SceneTexture {
     pub name: String,
     pub kind: TextureKind,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub image: SceneImage,
+}
+
+/// An encoded image, shared by every texture that uses it.
+#[derive(Clone)]
+pub struct SceneImage {
+    bytes: Arc<[u8]>,
+}
+
+impl SceneImage {
+    /// The base level as RGBA8: `(texels, width, height)`.
+    pub fn decode(&self) -> Result<(Vec<u8>, u32, u32), String> {
+        decode_image(&self.bytes)
+    }
+}
+
+impl std::fmt::Debug for SceneImage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "SceneImage({} bytes)", self.bytes.len())
+    }
 }
 
 /// glTF `alphaMode`; `Mask` carries `alphaCutoff`.
@@ -151,6 +171,7 @@ pub fn parse(bytes: &[u8], mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, Str
     let mut materials = Vec::with_capacity(document.materials.len() + 1);
     for (index, material) in document.materials.iter().enumerate() {
         let pbr = &material.pbr_metallic_roughness;
+        // Bistro's conversion keeps occlusion/roughness/metal (R/G/B) in the specular texture.
         let specular = material
             .extensions
             .khr_materials_specular
@@ -178,10 +199,10 @@ pub fn parse(bytes: &[u8], mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, Str
         });
     }
 
-    // Step 3: Read each used image once, then decode every use in parallel.
-    let mut image_bytes: HashMap<usize, Vec<u8>> = HashMap::new();
+    // Step 3: Read each used image once, and its size from its header.
+    let mut images: HashMap<usize, (SceneImage, u32, u32)> = HashMap::new();
     for &(image, _) in &jobs {
-        if image_bytes.contains_key(&image) {
+        if images.contains_key(&image) {
             continue;
         }
         let entry = &document.images[image];
@@ -191,19 +212,20 @@ pub fn parse(bytes: &[u8], mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, Str
             (None, Some(view)) => buffer_view_bytes(&document, &buffers, view)?.to_vec(),
             (None, None) => return Err(format!("image {image} has neither uri nor buffer view")),
         };
-        image_bytes.insert(image, bytes);
+        let (width, height) = image_size(&bytes).map_err(|error| format!("image {image}: {error}"))?;
+        images.insert(image, (SceneImage { bytes: bytes.into() }, width, height));
     }
-    let decoded = decode_in_parallel(&jobs, &image_bytes)?;
-    drop(image_bytes);
     let textures = jobs
         .iter()
-        .zip(decoded)
-        .map(|(&(image, kind), (rgba, width, height))| SceneTexture {
-            name: image_name(&document, image, kind),
-            kind,
-            width,
-            height,
-            rgba,
+        .map(|&(image, kind)| {
+            let (scene_image, width, height) = &images[&image];
+            SceneTexture {
+                name: image_name(&document, image, kind),
+                kind,
+                width: *width,
+                height: *height,
+                image: scene_image.clone(),
+            }
         })
         .collect();
 
@@ -337,49 +359,28 @@ fn image_name(document: &Document, image: usize, kind: TextureKind) -> String {
     }
 }
 
-/// Decodes every job on all cores; results come back in job order.
-fn decode_in_parallel(
-    jobs: &[(usize, TextureKind)],
-    image_bytes: &HashMap<usize, Vec<u8>>,
-) -> Result<Vec<(Vec<u8>, u32, u32)>, String> {
-    let threads = std::thread::available_parallelism().map_or(4, |count| count.get()).min(jobs.len()).max(1);
-    let next = AtomicUsize::new(0);
-    let mut results: Vec<Option<Result<(Vec<u8>, u32, u32), String>>> = (0..jobs.len()).map(|_| None).collect();
-    let mut panicked = false;
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let job = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(image, _)) = jobs.get(job) else {
-                            break;
-                        };
-                        done.push((job, decode_image(&image_bytes[&image]).map_err(|error| format!("image {image}: {error}"))));
-                    }
-                    done
-                })
-            })
-            .collect();
-        for worker in workers {
-            match worker.join() {
-                Ok(done) => {
-                    for (job, result) in done {
-                        results[job] = Some(result);
-                    }
-                }
-                Err(_) => panicked = true,
-            }
-        }
-    });
-    if panicked {
-        return Err("an image decoder thread panicked".to_string());
+/// The width and height a PNG, JPEG or (with the `ktx2` feature) KTX2 header
+/// declares, read without decoding the texels.
+fn image_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+    #[cfg(feature = "ktx2")]
+    if crate::ktx2::is_ktx2(bytes) {
+        return crate::ktx2::ktx2_size(bytes);
     }
-    results
-        .into_iter()
-        .map(|result| result.unwrap_or_else(|| Err("an image was not decoded".to_string())))
-        .collect()
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        let reader = png::Decoder::new(Cursor::new(bytes))
+            .read_info()
+            .map_err(|error| format!("PNG header: {error}"))?;
+        Ok((reader.info().width, reader.info().height))
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        let mut decoder = zune_jpeg::JpegDecoder::new(Cursor::new(bytes));
+        decoder.decode_headers().map_err(|error| format!("JPEG header: {error}"))?;
+        let info = decoder.info().ok_or_else(|| "the JPEG declares no frame".to_string())?;
+        Ok((u32::from(info.width), u32::from(info.height)))
+    } else if bytes.get(1..4) == Some(b"KTX".as_slice()) {
+        Err("a KTX2 image needs pill_assets' `ktx2` feature".to_string())
+    } else {
+        Err("unsupported image (expected PNG, JPEG or KTX2)".to_string())
+    }
 }
 
 /// Decodes PNG, JPEG or (with the `ktx2` feature) KTX2 into RGBA8.

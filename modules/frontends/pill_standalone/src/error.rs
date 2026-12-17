@@ -52,6 +52,13 @@ pub enum WindowedFrontendError {
         #[source]
         source: winit::error::OsError,
     },
+
+    /// The thread that sets the project up could not be started.
+    #[message("failed to start the setup thread")]
+    SetupThread {
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 // =============================================================================

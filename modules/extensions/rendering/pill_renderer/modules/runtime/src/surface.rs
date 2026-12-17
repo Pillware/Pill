@@ -58,44 +58,27 @@ pub struct Surface {
     gpu_backend: wgpu::Backend,
 }
 
+/// What [`Surface::create_from`] returns. The instance and adapter are kept for
+/// [`Surface::create_additional_surface`].
+pub type CreatedSurface = (
+    Surface,
+    wgpu::Device,
+    wgpu::Queue,
+    wgpu::Instance,
+    wgpu::Adapter,
+    crate::providers::ProviderHost,
+);
+
+/// The instance and a window's surface, made on the window's thread.
+pub(crate) struct SurfaceSeed {
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+}
+
 impl Surface {
-    /// Builds the GPU bootstrap: instance, surface, adapter, device and queue.
-    ///
-    /// Returns the surface beside the device and queue it was configured with,
-    /// the instance and adapter it was built from, and the provider host it built
-    /// from the providers' declarations:
-    /// [`Surface::create_additional_surface`] needs the instance and the adapter
-    /// to
-    /// build further surfaces.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`RendererError`] when a creation step fails: the window
-    /// cannot give its handles, surface or adapter acquisition, device
-    /// creation, a surface advertising no texture format or alpha mode, or a
-    /// configuration every candidate was refused for.
-    ///
-    /// # Safety
-    ///
-    /// `window` must name a live window, and that window must outlive the
-    /// returned surface: nothing here keeps it alive.
-    pub async unsafe fn create(
-        window: RawWindowData,
-        width: u32,
-        height: u32,
-    ) -> Result<(
-        Self,
-        wgpu::Device,
-        wgpu::Queue,
-        wgpu::Instance,
-        wgpu::Adapter,
-        crate::providers::ProviderHost,
-    )> {
-        // Step 1: Clamp the requested size, then build the instance and the
-        // window surface. A zero-sized window still needs a surface it can
-        // configure, and the first resize replaces the clamped size.
-        let clamped_width = width.max(1);
-        let clamped_height = height.max(1);
+    /// The instance and the window's surface, made on the window's thread. `window` must name a
+    /// live window that outlives the returned surface: nothing here keeps it alive.
+    pub(crate) unsafe fn seed(window: RawWindowData) -> Result<SurfaceSeed> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             // Vulkan, DX12, Metal or WebGPU, never OpenGL unless `WGPU_BACKEND`
             // asks for it. On Windows, wgpu's GL backend leaves a hidden helper
@@ -128,6 +111,17 @@ impl Surface {
         .map_err(|error| RendererError::SurfaceCreation {
             detail: error.to_string(),
         })?;
+        Ok(SurfaceSeed { instance, surface })
+    }
+
+    /// The adapter, device and surface configuration, built from `seed` on any thread. The
+    /// window's thread applies the configuration later in [`Self::apply_first_configuration`].
+    pub(crate) async fn create_from(seed: SurfaceSeed, width: u32, height: u32) -> Result<CreatedSurface> {
+        let SurfaceSeed { instance, surface } = seed;
+        // Step 1: Clamp the requested size. A zero-sized window still needs a configurable
+        // surface; the first resize replaces the clamped size.
+        let clamped_width = width.max(1);
+        let clamped_height = height.max(1);
         // Step 2: Pick the adapter and the device, asking only for the
         // features the renderer uses.
         let adapter = instance
@@ -250,7 +244,7 @@ impl Surface {
         // for it after the attach ([`Self::set_present_preference`]), which
         // falls back to `Fifo` when the driver refuses the mode.
         let present_mode = wgpu::PresentMode::Fifo;
-        let mut surface_configuration = wgpu::SurfaceConfiguration {
+        let surface_configuration = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: color_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
@@ -261,8 +255,6 @@ impl Surface {
             alpha_mode,
             view_formats: vec![render_format],
         };
-        configure_first(&surface, &device, &mut surface_configuration).await?;
-        info!(target: telemetry_target::RENDERING, present_mode = ?surface_configuration.present_mode, "present mode chosen");
         Ok((
             Self {
                 surface,
@@ -276,6 +268,14 @@ impl Surface {
             adapter,
             provider_host,
         ))
+    }
+
+    /// Configures the surface the first time, falling back through the alpha modes the driver
+    /// refuses. Runs on the window's thread.
+    pub(crate) async fn apply_first_configuration(&mut self, device: &wgpu::Device) -> Result<()> {
+        configure_first(&self.surface, device, &mut self.surface_configuration).await?;
+        info!(target: telemetry_target::RENDERING, present_mode = ?self.surface_configuration.present_mode, "present mode chosen");
+        Ok(())
     }
 
     /// Builds a surface for another window on the device the first surface

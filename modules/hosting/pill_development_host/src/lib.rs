@@ -138,6 +138,8 @@ pub use project_settings::{
 /// The project's assets as an editor tool sees them, plus the standalone asset
 /// types a new asset can be created for.
 pub use asset_browser::{standalone_file_name, standalone_types, AssetEntry, StandaloneType};
+/// Stops the builds still running when the process exits.
+pub use build_runner::stop_builds_for_exit;
 /// One entry in a patched function's history, as returned by
 /// [`DevHost::patch_generations`](runtime::DevHost::patch_generations).
 pub use hot_patch::PatchGeneration;
@@ -165,4 +167,6 @@ pub use pill_renderer_api::{RenderViewport, RendererError};
 /// Rendering-only entry points: the windowed host, and attaching the renderer
 /// to a frontend's window.
 #[cfg(feature = "rendering")]
-pub use runtime::{attach_renderer, setup_rendering, setup_rendering_with_tick, RenderingHost};
+pub use runtime::{
+    attach_renderer, setup_rendering, setup_rendering_with_tick, start_renderer, RenderingHost,
+};

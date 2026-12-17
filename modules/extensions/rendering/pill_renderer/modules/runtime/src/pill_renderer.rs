@@ -63,6 +63,10 @@ mod providers;
 /// The window surface, its swapchain, and the lifecycle that keeps it live.
 mod surface;
 
+/// The renderer a window gets at once, built off the frame.
+#[cfg(not(target_arch = "wasm32"))]
+mod starting;
+
 /// The wgpu renderer: the surfaces, the GPU caches and the frame submission.
 pub mod renderer;
 

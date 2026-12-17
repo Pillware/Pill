@@ -13,6 +13,17 @@ pub fn is_ktx2(bytes: &[u8]) -> bool {
     bytes.starts_with(&KTX2_MAGIC)
 }
 
+/// The `pixelWidth` and `pixelHeight` a KTX2 header declares.
+pub fn ktx2_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let field = |offset: usize| {
+        bytes
+            .get(offset..offset + 4)
+            .map(|field| u32::from_le_bytes([field[0], field[1], field[2], field[3]]))
+            .ok_or_else(|| format!("KTX2: the header ends before byte {}", offset + 4))
+    };
+    Ok((field(20)?, field(24)?))
+}
+
 /// The base level of a KTX2 file as RGBA8: `(texels, width, height)`.
 pub fn ktx2_to_rgba8(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     let transcoder = basisu::Transcoder::new(bytes).map_err(|error| format!("KTX2: {error:?}"))?;

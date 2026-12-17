@@ -80,7 +80,7 @@ pub(crate) fn rail_system(
     pill_engine::record_histogram("open_world.rail.progress", f64::from(progress));
     if progress >= 1.0 && !rail.complete {
         rail.complete = true;
-        pill_engine::tracing::info!("[open_world] rail complete");
+        pill_core::info!(target: "project", "[open_world] rail complete");
     }
 
     let length = *rail.distances.last().unwrap_or(&0.0);
