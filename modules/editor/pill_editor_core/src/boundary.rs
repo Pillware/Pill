@@ -461,9 +461,9 @@ pub fn build_shell_frame(egui_context: &Context, egui_output: FullOutput) -> Edi
         .filter(|repaint_delay| *repaint_delay != Duration::MAX)
         .min();
     // Tessellation is the shell's heaviest CPU step and runs in this shared
-    // dylib, so its zone belongs here rather than in each caller.
+    // dylib, so its scope belongs here rather than in each caller.
     let meshes = {
-        let _zone = pill_core::profile_scope!("egui tessellate");
+        let _scope = pill_core::profile_scope!("egui tessellate");
         egui_context
             .tessellate(egui_output.shapes, pixels_per_point)
             .into_iter()

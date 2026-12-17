@@ -1,10 +1,10 @@
-//! The span stream: every recorded zone as one line in `PILL_SPAN_EXPORT`.
+//! The span stream: every recorded scope as one line in `PILL_SPAN_EXPORT`.
 //!
 //! # Responsibilities
 //!
 //! - Open the file named by `PILL_SPAN_EXPORT`, once, and write its header.
 //! - Write the call-site and thread tables once each, then one span line per
-//!   zone.
+//!   scope.
 //! - Drain per-thread senders on a writer thread of this crate's own, which
 //!   never blocks a recording thread: a full buffer drops spans and counts
 //!   them.
@@ -13,7 +13,7 @@
 //!
 //! # Design
 //!
-//! A zone closes on an arbitrary thread, so it formats its line and hands it
+//! A scope closes on an arbitrary thread, so it formats its line and hands it
 //! to a bounded channel; when the channel is full the span is dropped and a
 //! counter moves. The writer thread belongs to `pill_core.dll`, which never
 //! unloads, exactly like the metrics writer.
@@ -51,7 +51,7 @@ const BUFFER_LINES: usize = 8192;
 enum Message {
     /// A table line, written once.
     Table(String),
-    /// One zone's span.
+    /// One scope's span.
     Span(String),
     /// The end of one measured frame.
     Marker(String),

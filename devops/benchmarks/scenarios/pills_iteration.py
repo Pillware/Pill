@@ -277,7 +277,7 @@ def _record_scope_tree(recorder: MeasurementRecorder, window: MetricsWindow) -> 
             unit="ms",
             better="lower",
             group=group,
-            description=f"Every root zone recorded on {kind_label}, added up: CPU time, one group per thread kind.",
+            description=f"Every root scope recorded on {kind_label}, added up: CPU time, one group per thread kind.",
         )
         recorder.breakdown(
             f"scope.roots.{kind}",

@@ -1,8 +1,8 @@
-//! Interned zone names.
+//! Interned scope names.
 //!
 //! # Responsibilities
 //!
-//! - Give every distinct zone name one small, `Copy` handle: [`ScopeName`].
+//! - Give every distinct scope name one small, `Copy` handle: [`ScopeName`].
 //! - Store each name's text once, owned by this crate, for the process.
 //! - Answer a lookup of a `&'static str` label by address first and by
 //!   content second, so a reloaded image's copy of a label finds the existing
@@ -11,7 +11,7 @@
 //! # Design
 //!
 //! A system name or a query label is built once when the system or query is
-//! registered, so a zone can carry a handle instead of formatting its name on
+//! registered, so a scope can carry a handle instead of formatting its name on
 //! every entry. A dynamic name is looked up through a small per-thread cache
 //! first, so a hot name takes no shared lock after its first entry. Both the
 //! cache and the table live in `pill_core.dll`, the one copy every DLL shares,
@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-/// A handle to a zone name stored once in this crate.
+/// A handle to a scope name stored once in this crate.
 ///
 /// The text is `&'static str` because the table leaks its copies and never
 /// frees them: a name outlives every image that asked for it.
@@ -33,7 +33,7 @@ pub struct ScopeName {
 }
 
 impl ScopeName {
-    /// The handle nothing points at, for a zone with no interned name.
+    /// The handle nothing points at, for a scope with no interned name.
     pub const NONE: Self = Self { id: 0, text: "" };
 
     /// Interns `text`, returning the handle the same text always gets.
@@ -72,7 +72,7 @@ impl ScopeName {
     /// The handle an interned id names, or `None` for `0` and for an id this
     /// table never handed out.
     ///
-    /// A zone that arrives **by id** - one a managed runtime interned once and
+    /// A scope that arrives **by id** - one a managed runtime interned once and
     /// kept - is opened with this handle, so the text it was interned under
     /// reaches the backends without being sent again.
     pub fn from_id(id: u32) -> Option<Self> {

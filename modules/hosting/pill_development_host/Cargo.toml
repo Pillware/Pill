@@ -48,13 +48,13 @@ default = []
 # A windowed host: loads the renderer module and attaches it to the frontend's
 # window. Nothing is forwarded to `pill_engine` or `pill_core`.
 rendering = ["dep:renderer_dependency_graph", "pill_player/rendering"]
-# Tracy profiling zones.
+# Tracy profiling scopes.
 profiling = [
     "pill_engine/profiling",
     "pill_core/tracy",
     "pill_player/profiling",
 ]
-# Fine-grained profiling zones.
+# Fine-grained profiling scopes.
 profiling-fine = [
     "profiling",
     "pill_engine/profiling-fine",

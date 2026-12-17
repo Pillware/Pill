@@ -112,7 +112,7 @@ impl SceneData {
     /// Applies every change the world made since the last sync: removals,
     /// asset edits, then additions, restyles and moves, one table row at a time.
     pub fn sync(&mut self, world: &World, assets: &AssetManager) {
-        let _zone = pill_core::profile_scope!("scene: sync");
+        let _scope = pill_core::profile_scope!("scene: sync");
         // Step 1: A restored world swapped its whole storage, ticks included.
         if world.restore_epoch() != self.sync.restore_epoch {
             self.clear();

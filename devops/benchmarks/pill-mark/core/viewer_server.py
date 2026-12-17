@@ -242,7 +242,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
 
     def _relay_live(self, query: Dict[str, str]) -> None:
         """Relays a running app's capture stream or a capture file, as it grows."""
-        # `spans=0` asks for the numbers only: the zone stream is the heavy
+        # `spans=0` asks for the numbers only: the scope stream is the heavy
         # part, and a chart of frame times does not need it.
         self.send_spans = query.get("spans", "1") != "0"
         if query.get("source", "stream") == "file":

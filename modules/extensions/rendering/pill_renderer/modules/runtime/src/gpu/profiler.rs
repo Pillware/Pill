@@ -134,7 +134,7 @@ pub struct GpuProfiler {
     gpu_timeline: Option<GpuTimeline>,
     gpu_timeline_api: Option<GpuApi>,
     // Counts the timelines created, one per profiler connection. A frame's
-    // zones are only uploaded to the timeline they began on.
+    // scopes are only uploaded to the timeline they began on.
     gpu_timeline_generation: u64,
     // What each ring slot's frame recorded, until it is read back.
     frame_records: Vec<FrameRecord>,
@@ -282,7 +282,7 @@ impl GpuProfiler {
     ///
     /// The timeline is created later, when a profiler connects. Tracy drops
     /// every event until one connects, so a timeline created earlier would
-    /// never be announced. Tracy would then receive zones for a timeline it
+    /// never be announced. Tracy would then receive scopes for a timeline it
     /// does not know. [`Self::sync_gpu_timeline_with_profiler_connection`]
     /// creates it.
     ///
@@ -321,7 +321,7 @@ impl GpuProfiler {
             self.gpu_timeline_api = None;
             return;
         };
-        // Zones still waiting belong to the previous connection.
+        // Scopes still waiting belong to the previous connection.
         self.forget_pending_spans();
         self.gpu_timeline = GpuTimeline::new(
             "GPU",
@@ -332,8 +332,8 @@ impl GpuProfiler {
         self.gpu_timeline_generation += 1;
     }
 
-    /// Drops every zone that is still waiting for its timestamps, without
-    /// telling Tracy. These zones belong to a timeline the profiler no longer
+    /// Drops every scope that is still waiting for its timestamps, without
+    /// telling Tracy. These scopes belong to a timeline the profiler no longer
     /// knows, so their end cannot be sent anywhere.
     fn forget_pending_spans(&mut self) {
         for record in &mut self.frame_records {
@@ -409,14 +409,14 @@ impl GpuProfiler {
     }
 
     /// Collects every ring slot whose readbacks are done. It uploads the
-    /// slot's timestamps to their Tracy zones, plots its statistics, and keeps
+    /// slot's timestamps to their scopes, plots its statistics, and keeps
     /// the timings, statistics and occlusion counts for [`Self::log_latest_measurements`].
     fn collect_finished_frames(&mut self) {
         for frame_slot_index in 0..FRAMES_IN_FLIGHT {
             if !self.frame_records[frame_slot_index].has_finished_readbacks() {
                 continue;
             }
-            // Step 1: Take the finished record, and drop the zones that belong
+            // Step 1: Take the finished record, and drop the scopes that belong
             // to an older timeline.
             let mut record = std::mem::take(&mut self.frame_records[frame_slot_index]);
             if record.gpu_timeline_generation != self.gpu_timeline_generation
@@ -427,7 +427,7 @@ impl GpuProfiler {
                 }
             }
 
-            // Step 2: Give the timestamps to their zones and keep the section
+            // Step 2: Give the timestamps to their scopes and keep the section
             // times.
             if let (Some(map_state), Some(resolve_slot)) = (
                 &record.timestamp_map,
@@ -933,10 +933,10 @@ impl GpuProfiler {
 struct FrameRecord {
     /// The render frame sequence this record belongs to.
     frame_sequence: u64,
-    /// The Tracy zone for each timestamp pair, or `None` when there was no
-    /// timeline, or Tracy had no room for the zone, when the pair began.
+    /// The scope for each timestamp pair, or `None` when there was no
+    /// timeline, or Tracy had no room for the scope, when the pair began.
     spans: Vec<Option<GpuTimelineSpan>>,
-    /// The timeline generation the zones began on.
+    /// The timeline generation the scopes began on.
     gpu_timeline_generation: u64,
     timestamp_query_names: Vec<String>,
     timestamp_query_count: u32,

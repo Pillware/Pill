@@ -33,9 +33,9 @@ rendering = []
 # A windowless runtime: the renderer draws into its own pixel buffer and the
 # frames go to the display output the project registered.
 display = []
-# Tracy profiling zones.
+# Tracy profiling scopes.
 profiling = ["pill_engine/profiling", "pill_core/tracy"]
-# Fine-grained profiling zones.
+# Fine-grained profiling scopes.
 profiling-fine = ["profiling", "pill_engine/profiling-fine"]
 # Per-frame numerical measurements through the shared metrics recorder. A
 # frame's numbers are recorded through `pill_engine` in every build - a

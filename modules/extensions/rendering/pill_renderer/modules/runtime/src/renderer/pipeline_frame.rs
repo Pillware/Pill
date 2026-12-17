@@ -365,7 +365,7 @@ impl Renderer {
         frame: &RenderFrame,
         assets: &AssetManager,
     ) -> Result<FrameOutcome> {
-        let upload_zone = pill_core::profile_scope!("renderer: upload queries");
+        let upload_scope = pill_core::profile_scope!("renderer: upload queries");
         self.update_pass_pipelines();
         self.written_buffer_bytes = 0;
         pipelines.shared.upload(self, frame, assets);
@@ -397,9 +397,9 @@ impl Renderer {
         let drawables = picture.map_or(0, |picture| picture.read(|p| p.drawables(shared)));
         self.metrics.instances = drawables as u32;
         self.metrics.instance_bytes = self.written_buffer_bytes;
-        drop(upload_zone);
+        drop(upload_scope);
 
-        let _submit_zone = pill_core::profile_scope!("renderer: submit");
+        let _submit_scope = pill_core::profile_scope!("renderer: submit");
         self.drawn_surfaces.clear();
         let mut outcome = FrameOutcome::Skipped;
         for (id, camera, transform) in surfaces {

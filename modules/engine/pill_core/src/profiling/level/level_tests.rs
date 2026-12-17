@@ -118,7 +118,7 @@ fn the_longest_matching_target_wins() {
 }
 
 #[test]
-fn nothing_configured_accepts_every_zone() {
+fn nothing_configured_accepts_every_scope() {
     let _lock = test_lock();
     clear();
     assert_eq!(resolve("pill_physics::sync"), ScopeDecision::Unset);

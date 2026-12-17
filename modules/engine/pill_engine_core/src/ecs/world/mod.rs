@@ -667,7 +667,7 @@ impl World {
     /// }
     /// ```
     pub fn reserve_entities(&mut self, additional: usize) {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "reserve entities",
             [("Additional entities to reserve: {}", additional)]
         );
@@ -778,7 +778,7 @@ impl World {
     /// generation stored for it, so old handles to the slot stay invalid.
     /// Otherwise it takes an id that was never used.
     pub(crate) fn allocate_entity(&mut self) -> Entity {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "allocate entity",
             [
                 (
@@ -927,7 +927,7 @@ impl World {
         &mut self,
         component_ids: Vec<ComponentId>,
     ) -> ArchetypeId {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "get or create archetype",
             [("Component types in archetype: {}", component_ids.len())]
         );
@@ -1034,7 +1034,7 @@ impl World {
     ) where
         F: FnOnce(&mut ComponentColumns),
     {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "insert entity",
             [("Target entity being inserted: {:?}", entity)]
         );
@@ -1172,7 +1172,7 @@ impl World {
     where
         F: FnOnce(&mut ComponentColumns) -> Result<(), WorldError>,
     {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "move entity to archetype",
             [(
                 "Entity being migrated: {:?}, New component type count: {}",
@@ -1483,7 +1483,7 @@ impl World {
     /// Returns `true` if the entity was found and removed, `false` otherwise.
     #[must_use]
     pub fn destroy_entity(&mut self, entity: Entity) -> bool {
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "destroy entity",
             [("Target entity being destroyed: {:?}", entity)]
         );
@@ -1596,7 +1596,7 @@ impl World {
             .map(|(id, _)| *id)
             .collect();
 
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "cleanup empty archetypes",
             [("removed: {}", empty_archetype_ids.len())]
         );
@@ -1753,7 +1753,7 @@ impl<'w> EntityBuilder<'w> {
             .iter()
             .map(|component_inserter| component_inserter.component_id())
             .collect();
-        let _zone = crate::profile_scope_fine!(
+        let _scope = crate::profile_scope_fine!(
             "entity build",
             [("Component types on entity: {}", component_ids.len())]
         );

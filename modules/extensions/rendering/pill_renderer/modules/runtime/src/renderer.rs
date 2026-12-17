@@ -500,9 +500,9 @@ impl PillRenderer for Renderer {
         frame: &RenderFrame,
         assets_manager: &AssetManager,
     ) -> Result<FrameOutcome> {
-        // One zone for the whole rendering operation, so the frame's steps
+        // One scope for the whole rendering operation, so the frame's steps
         // appear as its subscopes instead of as siblings of each other.
-        let _frame_zone = pill_core::profile_scope!("renderer: frame");
+        let _frame_scope = pill_core::profile_scope!("renderer: frame");
         let capture_this_frame = self.state.render_graph_capture_frames_remaining > 0;
         // Step 1: Apply the frame's UI textures. They belong to the update,
         // not to a surface, so they are applied here once, before any surface
@@ -541,10 +541,10 @@ impl PillRenderer for Renderer {
         }
         // Step 3: Sync the GPU with the asset store, once for every surface.
         let prepare_started_at = Instant::now();
-        let sync_zone = pill_core::profile_scope!("renderer: sync assets");
+        let sync_scope = pill_core::profile_scope!("renderer: sync assets");
         self.rendering_resources_manager
             .sync(assets_manager, &mut self.state);
-        drop(sync_zone);
+        drop(sync_scope);
         self.metrics.prepare_micros = prepare_started_at.elapsed().as_micros() as u64;
         let submit_started_at = Instant::now();
         let outcome = self.draw_pipelines(&surfaces_to_draw, frame, assets_manager)?;
@@ -1049,16 +1049,16 @@ impl SharedGpuState {
             return Err(RendererError::Other { detail });
         }
         // Step 2: Acquire the image and make the view the passes draw into.
-        let gate_zone = pill_core::profile_scope!("renderer: frame gate");
+        let gate_scope = pill_core::profile_scope!("renderer: frame gate");
         if !target.frame_gate.wait(&self.device) {
             return Ok(None);
         }
-        drop(gate_zone);
-        let acquire_zone = pill_core::profile_scope!("renderer: acquire surface");
+        drop(gate_scope);
+        let acquire_scope = pill_core::profile_scope!("renderer: acquire surface");
         let Some(image) = target.surface.acquire(&self.device)? else {
             return Ok(None);
         };
-        drop(acquire_zone);
+        drop(acquire_scope);
         let size = target.surface.size();
         // Through the sRGB view the pipelines were built for, which is not the
         // texture's own format on a surface without sRGB formats.
@@ -1145,7 +1145,7 @@ impl SharedGpuState {
         // frame that can fail while creating GPU objects. wgpu validates a
         // command buffer when it is submitted, and a validation failure would
         // otherwise reach the uncaptured-error handler as a panic.
-        let queue_submit_zone = pill_core::profile_scope!("renderer: queue submit");
+        let queue_submit_scope = pill_core::profile_scope!("renderer: queue submit");
         let SharedGpuState {
             device,
             queue,
@@ -1165,12 +1165,12 @@ impl SharedGpuState {
         submitted.map_err(|detail| RendererError::Other {
             detail: format!("frame submission: {detail}"),
         })?;
-        drop(queue_submit_zone);
+        drop(queue_submit_scope);
         // Step 3: Hand the image to the surface, then close the profiler's
         // frame and log its numbers when this is a report frame.
-        let present_zone = pill_core::profile_scope!("renderer: present");
+        let present_scope = pill_core::profile_scope!("renderer: present");
         frame_image.present(&self.queue);
-        drop(present_zone);
+        drop(present_scope);
         if let Some(profiler) = &mut self.gpu_profiler {
             profiler.end_frame();
             self.frames_since_gpu_report += 1;

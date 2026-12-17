@@ -574,10 +574,10 @@ pub fn run_frame(
             viewer.ui_debugger.picking,
         );
     }
-    // The whole egui pass - layout, widgets and the dock - as one Tracy zone.
+    // The whole egui pass - layout, widgets and the dock - as one scope.
     // It closes before the settle stage below, so the span is the pass itself.
     let egui_output = {
-        let _zone = pill_core::profile_scope!("egui pass");
+        let _scope = pill_core::profile_scope!("egui pass");
         egui_context.run_ui(raw_input, |ui| {
             // Drop the row and badge caches to what the previous frame drew.
             // The tabs and badges a pass draws are the entries these caches
@@ -958,10 +958,10 @@ pub fn build_panel_title(
 /// tab's widest label.
 #[pill_hot_fn]
 pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: EditorPanel) {
-    // One Tracy zone per tab, named for it, so the profiler timeline shows
+    // One scope per tab, named for it, so the profiler timeline shows
     // the same work the Statistics tab times. The name formats only when a
     // profiler is connected.
-    let _zone = pill_core::profile_scope!("panel: {}", tab.wire_name());
+    let _scope = pill_core::profile_scope!("panel: {}", tab.wire_name());
     let started_at = pill_core::platform::Instant::now();
     // A tab has no horizontal scrolling, so text too long for the room left
     // ends in an ellipsis instead of running past the tab's edge.

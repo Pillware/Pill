@@ -159,9 +159,9 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
             .collect();
         let requested_filter_pairs = F::archetype_filter_pairs();
 
-        // Step 2: Open a Tracy profiling zone around the rest of the
+        // Step 2: Open a Tracy profiling scope around the rest of the
         // construction, so this time shows up in the profiler.
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "create query",
             [
                 ("Query target component types: {}", component_ids.len()),
@@ -284,7 +284,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
         world: &World,
         requested_filter_pairs: Vec<(Vec<ComponentId>, Vec<ComponentId>)>,
     ) -> (Vec<(ComponentMask, ComponentMask)>, bool) {
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "build component query filter mask",
             [(
                 "Filter archetype mask pairs to evaluate: {}",
@@ -394,7 +394,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
         if self.cached_generation != Some(self.world.storage.archetype_generation) {
             // Step 3: Scan every archetype and keep the ones that match the
             // target mask and the filter pairs.
-            let _zone = crate::profile_scope!(
+            let _scope = crate::profile_scope!(
                 "find matching archetypes",
                 [
                     (
@@ -444,8 +444,8 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
     /// for the calling system when it runs in a parallel batch.
     #[inline]
     pub fn iter_mut(&mut self) -> QueryIterMut<'_, Q, F> {
-        // Step 1: Open a Tracy profiling zone around the iterator construction.
-        let _zone = crate::profile_scope!(
+        // Step 1: Open a Tracy profiling scope around the iterator construction.
+        let _scope = crate::profile_scope!(
             "create sequential query iterator",
             [(
                 "Archetypes matching this query: {}",
@@ -598,7 +598,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
         // only when the archetype generation moved. The per-archetype states are
         // built fresh below, so they capture the current tick.
         let matching_archetype_ids = self.matching_archetype_ids().to_vec();
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "create parallel query iterator",
             [(
                 "Archetypes matching this query: {}",

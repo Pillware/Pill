@@ -770,7 +770,7 @@ impl Pipeline {
             return Ok(());
         };
         for entry in &mut self.passes {
-            let _pass_zone = pill_core::profile_scope!("renderer pass: {}", entry.name);
+            let _pass_scope = pill_core::profile_scope!("renderer pass: {}", entry.name);
             gpu.pass_started(&entry.name);
             let targets = PassTargets {
                 pass: &entry.name,

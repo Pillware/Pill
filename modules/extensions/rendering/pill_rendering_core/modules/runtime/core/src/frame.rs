@@ -733,7 +733,7 @@ pub fn update_frame(
             .collect(),
     };
     if frame.rendering_chain_source.as_ref() != Some(&rendering_chain_source) {
-        let _passes_zone = pill_core::profile_scope!("frame: resolve passes");
+        let _passes_scope = pill_core::profile_scope!("frame: resolve passes");
         frame.passes = resolve_passes(assets, frame_input.pipeline);
         frame.append_passes = resolve_append_passes(assets, frame_input.append_pipelines);
         frame.rendering_chain_source = Some(rendering_chain_source);
@@ -783,7 +783,7 @@ pub fn update_frame(
 
     // Step 3: Choose a camera for each surface, and the surfaces the editor
     // draws on.
-    let cameras_zone = pill_core::profile_scope!("frame: cameras");
+    let cameras_scope = pill_core::profile_scope!("frame: cameras");
     let world_cameras: Vec<(Entity, CameraComponent, TransformComponent)> =
         cameras.into_iter().collect();
     // A binding for the primary surface chooses its camera outright. Without
@@ -852,7 +852,7 @@ pub fn update_frame(
         .surface_cameras
         .filter(|_| !frame.editor_views.is_empty())
         .and_then(|surface_cameras| surface_cameras.gbuffer_debug_view);
-    drop(cameras_zone);
+    drop(cameras_scope);
 
     // Step 4: Publish the frame's UI.
     // The frame's UI comes from the world's only producer. When a producer did
