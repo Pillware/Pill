@@ -44,14 +44,19 @@ rendering = [
     "pill_player/rendering",
     "pill_development_host?/rendering",
 ]
-# Tracy profiling scopes.
+# The scope recorder, the scope tree and spans for captures.
 profiling = ["pill_player/profiling", "pill_development_host?/profiling"]
-# Fine-grained profiling scopes.
+# Adds the Tracy backend: scopes, plots, frame marks and log lines.
+profiling-tracy = [
+    "profiling",
+    "pill_player/profiling-tracy",
+    "pill_development_host?/profiling-tracy",
+]
+# Adds the fine-grained per-entity lane.
 profiling-fine = [
+    "profiling",
     "pill_player/profiling-fine",
     "pill_development_host?/profiling-fine",
 ]
-# The shared metrics recorder.
-metrics = ["pill_player/metrics", "pill_development_host?/metrics"]
 # The developer scratch log macros (`log!`, `dev_warn!`, `dev_error!`).
 dev-logs = ["pill_core/dev-logs"]

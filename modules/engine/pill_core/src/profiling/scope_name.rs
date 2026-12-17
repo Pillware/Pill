@@ -188,7 +188,7 @@ fn intern_global(text: &str, address: Option<usize>) -> (&'static str, u32) {
 /// Returns the text of an interned name, or `""` for an id never handed out.
 ///
 /// Only the recorder's node lines ask for it.
-#[cfg(feature = "metrics")]
+#[cfg(feature = "profiling")]
 pub(crate) fn text_by_id(id: u32) -> &'static str {
     ScopeName::from_id(id).map_or("", ScopeName::text)
 }

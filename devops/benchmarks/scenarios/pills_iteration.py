@@ -43,8 +43,11 @@ DESCRIPTION
                             engine frame - the tail is where hitches show
       world                 entities, archetypes, systems, components
 
-    `--no-metrics` skips the feature (no rebuild) and samples the binary's
-    Heartbeat line instead: one window-average frame rate every three seconds.
+    The capture export needs no profiling feature. Only a run that records the
+    scope tree (`--no-scopes` is off) builds with `profiling`; the build is
+    recorded as the `profiling_feature` parameter so a comparison across builds
+    is flagged. `--no-metrics` samples the binary's Heartbeat line instead of the
+    capture export: one window-average frame rate every three seconds.
 
     The first `--warmup-windows` windows are discarded. The profile is always a
     release profile (`release` by default, `release-fast` for throughput):
@@ -156,7 +159,7 @@ def add_shared_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--no-metrics",
         action="store_true",
-        help="sample the Heartbeat line instead of the capture export (no `metrics` feature build)",
+        help="sample the Heartbeat line instead of the capture export",
     )
     parser.add_argument(
         "--no-scopes",
@@ -633,20 +636,26 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
     recorder = context.recorder
     project = resolve_project(arguments.project)
     use_metrics = not arguments.no_metrics
-    features: List[str] = (["rendering"] if windowed else []) + (["metrics"] if use_metrics else [])
+    use_scopes = use_metrics and not arguments.no_scopes
+    features: List[str] = ["rendering"] if windowed else []
+    if use_scopes:
+        features.append("profiling")
     feature_arguments = ("--features", ",".join(features)) if features else ()
     recorder.parameter("project", repository_relative(project))
     recorder.parameter("windowed", windowed)
     recorder.parameter("posture", "shipping")
     recorder.parameter("profile", arguments.profile)
     recorder.parameter("source", "capture export" if use_metrics else "heartbeat")
-    use_scopes = use_metrics and not arguments.no_scopes
     recorder.parameter("scope_profiling", "standard" if use_scopes else "off")
+    recorder.parameter("profiling_feature", "on" if "profiling" in features else "off")
     recorder.parameter("window_seconds", arguments.window_seconds if use_metrics else 3.0)
     recorder.parameter("warmup_windows", arguments.warmup_windows)
     recorder.note("The shipping binary runs the project linked in: no development host, no reload machinery.")
     if use_metrics:
-        recorder.note("One sample is one window of frames; every frame's time comes from the engine's capture export.")
+        recorder.note(
+            "One sample is one window of frames; every frame's time comes from the engine's capture export, "
+            "which needs no profiling feature. A scope-tree run builds with the profiling feature."
+        )
     else:
         recorder.note("One sample is one Heartbeat window of about three seconds: its frame count over its duration.")
 
@@ -676,7 +685,10 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
                         "and no cargo output to fall back on"
                     )
             else:
-                context.step("building the shipping binary" + (" with the metrics feature" if use_metrics else ""))
+                context.step(
+                    "building the shipping binary"
+                    + (" with the profiling feature" if "profiling" in features else "")
+                )
                 binary = build_shipping_binary(
                     project,
                     feature_arguments,

@@ -22,12 +22,11 @@ trait_type_map = { git = "https://github.com/MattSzymonski/Trait-Type-Map", rev 
 # Every feature forwards to `pill_engine_core`.
 [features]
 profiling = ["pill_engine_core/profiling"]
+profiling-tracy = ["profiling", "pill_engine_core/profiling-tracy"]
 profiling-fine = ["profiling", "pill_engine_core/profiling-fine"]
-profiling-memory = ["profiling", "pill_engine_core/profiling-memory"]
-profiling-minimal = ["pill_engine_core/profiling-minimal"]
-profiling-verify = ["profiling", "pill_engine_core/profiling-verify"]
+profiling-memory = ["profiling-tracy", "pill_engine_core/profiling-memory"]
+profiling-tracy-verify = ["profiling-tracy", "pill_engine_core/profiling-tracy-verify"]
 development = ["pill_engine_core/development"]
-metrics = ["pill_engine_core/metrics"]
 
 [lib]
 name = "pill_engine"

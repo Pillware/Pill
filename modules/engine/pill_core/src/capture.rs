@@ -24,14 +24,13 @@
 //! # Design
 //!
 //! Two needs share this module because both are "a number the process reports".
-//! A recording is a histogram sample or a gauge value: the `metrics` macros
-//! cannot cross a DLL boundary, because each DLL that calls one resolves the
-//! recorder in its own copy of the `metrics` crate. A module or a project
-//! therefore calls these functions, which live in `pill_core.dll` and reach the
-//! one recorder the host installed - and the one profiling trace that is
-//! collecting, whenever the build carries no `metrics` feature at all. A
-//! shipped build has no metrics recorder, so this module is what keeps the
-//! engine's own numbers available to a profiling trace in every posture.
+//! A recording is a histogram sample or a gauge value, recorded by name through
+//! these functions, which live in `pill_core.dll` so a module or a project
+//! reaches the one recorder the process shares. A running profiling trace
+//! collects every value in every build, and a `profiling-tracy` build also
+//! sends it to a Tracy plot while a profiler is connected. A shipped build has
+//! no Tracy, so this module is what keeps the engine's own numbers available
+//! to a profiling trace in every posture.
 //!
 //! The stream is opt-in. [`install_from_environment`] reads
 //! [`STREAM_PORT_VARIABLE`] and [`STREAM_BIND_VARIABLE`]; with a port set the
@@ -228,13 +227,13 @@ pub fn advance_frame() -> u64 {
 ///
 /// The name is the metric's full name; a module or a project prefixes its own
 /// namespace (`open_world.rail.progress`). A running profiling trace collects
-/// the sample in every build; with the `metrics` feature the host's recorder
-/// receives it too, and without that feature nothing else does, so a project
-/// may record unconditionally.
+/// the sample in every build; a `profiling-tracy` build also sends it to a
+/// Tracy plot while a profiler is connected, so a project may record
+/// unconditionally.
 pub fn record_histogram(name: &'static str, value: f64) {
     record_compatibility_value(name, None, InternalMetricType::Histogram, None, value);
     keep_profiling_sample(|| name.to_owned(), value);
-    record_histogram_impl(name, value);
+    forward_metric_update(InternalMetricType::Histogram, name, None, None, value);
 }
 
 /// Records one histogram sample for a run-time metric name and optional channel.
@@ -297,7 +296,13 @@ pub fn record_histogram_labelled(
         value,
     );
     keep_profiling_sample(|| format!("{name}{{{label_name}={label_value}}}"), value);
-    record_histogram_labelled_impl(name, label_name, label_value, value);
+    forward_metric_update(
+        InternalMetricType::Histogram,
+        name,
+        Some(label_name),
+        Some(label_value),
+        value,
+    );
 }
 
 /// Sets a gauge by name.
@@ -308,7 +313,7 @@ pub fn record_histogram_labelled(
 pub fn set_gauge(name: &'static str, value: f64) {
     record_compatibility_value(name, None, InternalMetricType::Gauge, None, value);
     keep_profiling_sample(|| name.to_owned(), value);
-    set_gauge_impl(name, value);
+    forward_metric_update(InternalMetricType::Gauge, name, None, None, value);
 }
 
 fn record_compatibility_value(
@@ -331,7 +336,8 @@ fn record_compatibility_value(
     );
 }
 
-/// Forwards one declared metric's value to the feature-gated Tracy recorder.
+/// Forwards one declared metric's value to Tracy's plots when that build has
+/// the Tracy backend and a profiler is connected.
 pub(crate) fn forward_metric_update(
     metric_type: InternalMetricType,
     name: &'static str,
@@ -339,53 +345,25 @@ pub(crate) fn forward_metric_update(
     label_value: Option<&str>,
     value: f64,
 ) {
-    match metric_type {
-        InternalMetricType::Histogram => match (label_key, label_value) {
+    #[cfg(feature = "profiling-tracy")]
+    {
+        let _ = metric_type;
+        if !crate::profiling::profiler_connected() {
+            return;
+        }
+        let resolved_name = match (label_key, label_value) {
             (Some(label_key), Some(label_value)) => {
-                record_histogram_labelled_impl(name, label_key, label_value, value)
+                format!("{name}{{{label_key}={label_value}}}")
             }
-            _ => record_histogram_impl(name, value),
-        },
-        InternalMetricType::Gauge => set_gauge_impl(name, value),
+            _ => name.to_owned(),
+        };
+        crate::profiling::extras::plot_metric(&resolved_name, value);
+    }
+    #[cfg(not(feature = "profiling-tracy"))]
+    {
+        let _ = (metric_type, name, label_key, label_value, value);
     }
 }
-
-#[cfg(feature = "metrics")]
-fn record_histogram_impl(name: &'static str, value: f64) {
-    // The leading `::` selects the external crate, not this crate's `metrics`
-    // module.
-    ::metrics::histogram!(name).record(value);
-}
-
-#[cfg(not(feature = "metrics"))]
-fn record_histogram_impl(_name: &'static str, _value: f64) {}
-
-#[cfg(feature = "metrics")]
-fn record_histogram_labelled_impl(
-    name: &'static str,
-    label_name: &'static str,
-    label_value: &str,
-    value: f64,
-) {
-    ::metrics::histogram!(name, label_name => label_value.to_owned()).record(value);
-}
-
-#[cfg(not(feature = "metrics"))]
-fn record_histogram_labelled_impl(
-    _name: &'static str,
-    _label_name: &'static str,
-    _label_value: &str,
-    _value: f64,
-) {
-}
-
-#[cfg(feature = "metrics")]
-fn set_gauge_impl(name: &'static str, value: f64) {
-    ::metrics::gauge!(name).set(value);
-}
-
-#[cfg(not(feature = "metrics"))]
-fn set_gauge_impl(_name: &'static str, _value: f64) {}
 
 // =============================================================================
 // Profiling Collection
@@ -419,7 +397,7 @@ static PROFILING_SAMPLES: Mutex<Vec<CollectedSample>> = Mutex::new(Vec::new());
 /// never sees a value recorded before it started.
 ///
 /// Collection is part of every build, including a shipped one with no
-/// `metrics` feature: it is how a profiling trace reads the engine's own
+/// `profiling` feature: it is how a profiling trace reads the engine's own
 /// numbers there.
 pub fn begin_profiling_collection() {
     PROFILING_SAMPLES
@@ -813,7 +791,7 @@ mod tests {
         static FUTURE: Metric = Metric::histogram("test.capture.future_ms");
         static LATE: Metric = Metric::histogram("test.capture.late_ms");
         let _guard = begin_capture_recording_test();
-        #[cfg(feature = "metrics")]
+        #[cfg(feature = "profiling")]
         let _recorder_guard = crate::profiling::recorder::test_lock();
         let saved_frame_index = FRAME_INDEX.load(Ordering::Relaxed);
 
@@ -895,7 +873,7 @@ mod tests {
         };
         assert_eq!(missing.as_str(), "missing");
         assert_eq!(missing.reason(), Some("no renderer in this build"));
-        #[cfg(not(feature = "metrics"))]
+        #[cfg(not(feature = "profiling"))]
         assert_eq!(
             channel_report("spans").state.reason(),
             Some("this build has no scope recording")
@@ -910,7 +888,7 @@ mod tests {
             .unit(Unit::Milliseconds)
             .channel(Channel::FRAME_TIME);
         let _guard = collection_test_lock();
-        #[cfg(feature = "metrics")]
+        #[cfg(feature = "profiling")]
         let _recorder_guard = crate::profiling::recorder::test_lock();
         let path = std::env::temp_dir().join(format!(
             "pill_capture_export_test_{}.jsonl",
@@ -969,7 +947,7 @@ mod tests {
             .channel(Channel::GPU_PASS_TIMES)
             .label("pass");
         let _guard = collection_test_lock();
-        #[cfg(feature = "metrics")]
+        #[cfg(feature = "profiling")]
         let _recorder_guard = crate::profiling::recorder::test_lock();
         let path = std::env::temp_dir().join(format!(
             "pill_capture_late_export_test_{}.jsonl",
@@ -1005,7 +983,7 @@ mod tests {
             .unit(Unit::Count)
             .channel(Channel::ENTITY_COUNT);
         let _guard = collection_test_lock();
-        #[cfg(feature = "metrics")]
+        #[cfg(feature = "profiling")]
         let _recorder_guard = crate::profiling::recorder::test_lock();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a loopback test port");
         let port = listener.local_addr().expect("local address").port();

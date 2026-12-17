@@ -50,7 +50,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 ] }
 tracing-tracy = { version = "0.11", optional = true }
 tracy-client = { version = "0.18", optional = true }
-metrics = { version = "0.24", optional = true }
 
 # Feature pins: each keeps a crate every posture links resolved the same way.
 # `test_engine_feature_drift.py` reports a pin nothing else reaches.
@@ -123,11 +122,13 @@ log = "0.4"
 
 [features]
 dev-logs = []
-tracy = ["dep:tracing-tracy", "dep:tracy-client"]
-metrics = ["dep:metrics"]
-# Tracy scopes, text, plots, messages, frame marks, plus sampling and context
-# switches.
-profiling = [
+# The scope recorder, the scope tree and spans for captures.
+profiling = []
+# Adds the Tracy backend: scopes, text, plots, messages, frame marks, log
+# lines, sampling and context switches.
+profiling-tracy = [
+    "profiling",
+    "dep:tracing-tracy",
     "dep:tracy-client",
     "tracy-client/enable",
     "tracy-client/sampling",
@@ -138,14 +139,7 @@ profiling = [
     "tracy-client/callstack-inlines",
     "tracy-client/crash-handler",
 ]
-# Fine-grained scopes for `profile_scope_fine!`.
+# Adds the fine-grained per-entity lane (`profile_scope_fine!`).
 profiling-fine = ["profiling"]
-# Scopes and frame marks only.
-profiling-minimal = [
-    "dep:tracy-client",
-    "tracy-client/enable",
-    "tracy-client/sampling",
-    "tracy-client/ondemand",
-]
-# Profiling plus instrumentation checks.
-profiling-verify = ["profiling", "tracy-client/verify"]
+# Adds Tracy's verification instrumentation checks.
+profiling-tracy-verify = ["profiling-tracy", "tracy-client/verify"]

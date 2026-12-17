@@ -37,9 +37,9 @@ DESCRIPTION
     measuring each tab in one block. The first round is a warm-up and is not
     recorded (`--no-warmup` records it).
 
-    The editor is built with the `metrics` cargo feature and started with
-    `PILL_METRICS_EXPORT`, so every frame's numbers reach a file beside the
-    measurement. Its present mode is uncapped (`--present-mode`), GPU timing is
+    The editor is started with `PILL_CAPTURE_EXPORT`, so every frame's numbers
+    reach a file beside the measurement; the capture export needs no cargo
+    feature. Its present mode is uncapped (`--present-mode`), GPU timing is
     on (`PILL__ENGINE__GPU_PROFILING=1`), the hot reload watchers are off, and
     the `editor.continuous_redraw` setting is on so the editor draws every
     frame instead of only when something changes. Every launch reads and
@@ -48,8 +48,6 @@ DESCRIPTION
 
     The editor binary is built right before it is launched: a narrower build
     in between re-splits the shared DLLs and the launch would fail at load.
-    The `metrics` build differs from a plain `cargo build -p pill_editor`, so
-    the next plain build rebuilds the editor.
 
 USAGE
     python devops/benchmarks/scenarios/editor_viewports.py [shared options]
@@ -490,9 +488,8 @@ def run(context: runner.BenchmarkContext) -> None:
         binary = prepare_host(
             context,
             "pill_editor",
-            feature_arguments=("--features", "metrics"),
             skip_build=arguments.skip_build,
-            build_step="building the editor with the metrics recorder",
+            build_step="building the editor",
         )
         environment = editor_environment(project, sandbox, commands_path, safety_seconds=safety_seconds, extra=launch_settings)
         commands_path.write_text("# PillMark editor viewports\n", encoding="utf-8")

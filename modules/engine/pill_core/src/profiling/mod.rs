@@ -11,19 +11,19 @@
 //! - Hold the process-wide switch that asks a renderer to time its passes on
 //!   the graphics device ([`set_gpu_profiling_requested`]).
 //! - Compile every entry point away to a no-op when no backend is enabled.
+//! - Report the compiled capabilities as one startup line.
 //!
 //! # Design
 //!
-//! | Capability                                   | `profiling` | `profiling-minimal` |
-//! |----------------------------------------------|-------------|---------------------|
-//! | CPU scopes, frame marks, secondary frames    | +           | +                   |
-//! | Call stack sampling, on-demand collection    | +           | +                   |
-//! | Scope text, native plots, messages, threads  | +           | -                   |
-//! | Context switches, system info, code transfer | +           | -                   |
+//! `profiling` compiles the scope recorder, the scope tree and the spans a
+//! capture can record. `profiling-tracy` adds the Tracy backend (scopes, text,
+//! plots, messages, frame marks and the Tracy log layer) and implies
+//! `profiling`. `profiling-fine` adds the per-entity lane and implies
+//! `profiling`; its fine Tracy filter turns on when Tracy is also compiled in.
 //!
-//! A scope is recorded only when the telemetry builder installed its Tracy
-//! lane (`TelemetryBuilder::with_tracy`) and a profiler is connected; until
-//! then every call returns without recording anything. `profile_init!()`
+//! A Tracy scope is recorded only when the telemetry builder installed its
+//! Tracy lane (`TelemetryBuilder::with_tracy`) and a profiler is connected;
+//! until then every call returns without recording anything. `profile_init!()`
 //! creates the shared client handle. With no profiling feature at all, every
 //! entry point is a no-op stub the compiler drops.
 //!
@@ -45,14 +45,14 @@ mod guard;
 pub mod level;
 /// The `profile_*` macros.
 mod macros;
-/// The scope recorder, compiled into `metrics` builds.
-#[cfg(feature = "metrics")]
+/// The scope recorder, compiled with the `profiling` feature.
+#[cfg(feature = "profiling")]
 pub mod recorder;
 /// Interned scope names.
 pub mod scope_name;
-/// The span bridge to the unified capture sinks, compiled into `metrics`
-/// builds.
-#[cfg(feature = "metrics")]
+/// The span bridge to the unified capture sinks, compiled with the
+/// `profiling` feature.
+#[cfg(feature = "profiling")]
 pub mod span_export;
 /// The Tracy backend, and its no-op fallback.
 mod tracy_backend;
@@ -62,17 +62,17 @@ mod tracy_backend;
 // =============================================================================
 
 pub use call_site::{CallSite, Lane};
-#[cfg(not(any(feature = "profiling-fine", feature = "metrics")))]
+#[cfg(not(feature = "profiling-fine"))]
 pub use guard::NoScope;
 pub use guard::ScopeGuard;
 pub use level::{ScopeDecision, ScopeLevel, ScopeProfilingConfiguration};
 pub use scope_name::ScopeName;
 pub use tracy_backend::*;
 
-// `extras` exists only under the `profiling` feature. The macros reach the
-// module through `$crate::profiling::extras::*`, so the alias is cfg-gated the
-// same way.
-#[cfg(feature = "profiling")]
+// `extras` exists only under `profiling-tracy`. The macros reach the module
+// through `$crate::profiling::extras::*`, so the alias is cfg-gated the same
+// way.
+#[cfg(feature = "profiling-tracy")]
 pub use tracy_backend::profiling_extras as extras;
 
 // =============================================================================
@@ -82,8 +82,8 @@ pub use tracy_backend::profiling_extras as extras;
 /// The `tracing` target that filters the coarse profiling lane
 /// (`profile::coarse`).
 ///
-/// With the `tracy` feature, [`TelemetryBuilder::with_tracy`] adds a layer
-/// that turns this target on at `TRACE`, whatever the terminal's own
+/// With the `profiling-tracy` feature, [`TelemetryBuilder::with_tracy`] adds a
+/// layer that turns this target on at `TRACE`, whatever the terminal's own
 /// verbosity is. A scope checks that filter to learn whether the profiler
 /// wants it.
 ///
@@ -99,11 +99,33 @@ pub const PROFILE_COARSE_TARGET: &str = crate::telemetry::telemetry_target::PROF
 pub const PROFILE_FINE_TARGET: &str = crate::telemetry::telemetry_target::PROFILE_FINE;
 
 // =============================================================================
-// Compile-Time Safeguards
+// Compiled Capabilities
 // =============================================================================
 
-#[cfg(all(feature = "profiling", feature = "profiling-minimal"))]
-compile_error!("`profiling` and `profiling-minimal` are mutually exclusive. Enable only one.");
+/// Logs the profiling capabilities this build compiled in.
+///
+/// Every run prints one line naming what is on: the scope recorder
+/// (`profiling`), the Tracy backend (`profiling-tracy`) and the fine-grained
+/// per-entity lane (`profiling-fine`). A command written for an older feature
+/// name reads this line instead of silently not connecting.
+pub fn log_compiled_profiling() {
+    crate::info!(
+        target: "engine",
+        "profiling | scopes={} tracy={} fine={}",
+        on_off(cfg!(feature = "profiling")),
+        on_off(cfg!(feature = "profiling-tracy")),
+        on_off(cfg!(feature = "profiling-fine")),
+    );
+}
+
+/// Turns a compiled feature switch into the word the startup line prints.
+fn on_off(enabled: bool) -> &'static str {
+    if enabled {
+        "on"
+    } else {
+        "off"
+    }
+}
 
 // =============================================================================
 // Shared Profiling Data
@@ -191,7 +213,7 @@ pub fn apply_scope_profiling_configuration(configuration: ScopeProfilingConfigur
             target_level.as_str()
         );
     }
-    #[cfg(feature = "metrics")]
+    #[cfg(feature = "profiling")]
     recorder::set_recording_level(level);
     level::apply(configuration);
 }
@@ -200,7 +222,7 @@ pub fn apply_scope_profiling_configuration(configuration: ScopeProfilingConfigur
 /// gate.
 pub fn clear_scope_profiling() {
     level::clear();
-    #[cfg(feature = "metrics")]
+    #[cfg(feature = "profiling")]
     recorder::set_recording_level(ScopeLevel::Off);
     crate::info!(target: "engine", "scope profiling | level=off");
 }
@@ -234,15 +256,15 @@ pub fn apply_scope_profiling(value: &str) -> bool {
         return true;
     }
     apply_scope_profiling_configuration(ScopeProfilingConfiguration::new(level, Vec::new()));
-    #[cfg(feature = "metrics")]
+    #[cfg(feature = "profiling")]
     {
         true
     }
-    #[cfg(not(feature = "metrics"))]
+    #[cfg(not(feature = "profiling"))]
     {
         crate::warn!(
             target: "engine",
-            "scope profiling | level={} requested, but this build has no recorder (metrics feature)",
+            "scope profiling | level={} requested, but this build has no recorder (profiling feature)",
             level.as_str()
         );
         false
@@ -313,7 +335,6 @@ pub fn fine_scope_wanted() -> bool {
 /// let utilization = compute_parallel_utilization(&system_durations_ns, 20_000_000, 2);
 /// assert_eq!(utilization, 75.0);
 /// ```
-#[cfg(any(feature = "profiling", feature = "profiling-minimal"))]
 pub fn compute_parallel_utilization(
     system_durations_ns: &[u64],
     frame_wall_time_ns: u64,
@@ -354,7 +375,6 @@ pub fn compute_parallel_utilization(
 /// let efficiency = compute_batch_packing_efficiency(&system_durations_ns, &execution_graph);
 /// assert_eq!(efficiency, 75.0);
 /// ```
-#[cfg(any(feature = "profiling", feature = "profiling-minimal"))]
 pub fn compute_batch_packing_efficiency(
     system_durations_ns: &[u64],
     execution_graph: &[Vec<usize>],
@@ -392,7 +412,7 @@ pub fn compute_batch_packing_efficiency(
 /// Computes the frame's parallel-utilization and batch-packing percentages and
 /// emits them as native Tracy plots.
 ///
-/// Compiled only under `profiling`: `profiling-minimal` has no native plots.
+/// Compiled only under `profiling-tracy`.
 ///
 /// # Examples
 ///
@@ -406,7 +426,7 @@ pub fn compute_batch_packing_efficiency(
 ///     &[vec![0], vec![1]],
 /// );
 /// ```
-#[cfg(feature = "profiling")]
+#[cfg(feature = "profiling-tracy")]
 pub fn emit_parallel_utilization_plots(
     system_durations_ns: &[u64],
     frame_wall_time_ns: u64,

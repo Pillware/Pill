@@ -99,17 +99,19 @@ wgpu = { version = "30.0.0", default-features = false, features = [
 ] }
 
 [features]
-# Tracy scopes for the editor's UI path. `host_posture_features` forwards this
-# level to every module build anchored on the editor.
+# Scope recording for the editor's UI path. `host_posture_features` forwards
+# these levels to every module build anchored on the editor.
 profiling = ["pill_player/profiling", "pill_development_host/profiling"]
+profiling-tracy = [
+    "profiling",
+    "pill_player/profiling-tracy",
+    "pill_development_host/profiling-tracy",
+]
 profiling-fine = [
+    "profiling",
     "pill_player/profiling-fine",
     "pill_development_host/profiling-fine",
 ]
-# The shared metrics recorder, so `PILL_METRICS_EXPORT` writes every frame's
-# numbers for a benchmark. `host_posture_features` forwards it to every module
-# build anchored on the editor, like the profiling levels.
-metrics = ["pill_player/metrics", "pill_development_host/metrics"]
 # egui's own callstack for the editor UI debugger's pins. `pill.py run --editor
 # --editor-ui-debugger-callstack` turns it on.
 editor_ui_debugger_callstack = [

@@ -9,11 +9,13 @@ REQUIREMENTS
 
 DESCRIPTION
     The windowed twin of `pills_iteration`: the same 100,000 pills, with the
-    renderer drawing every one. The shipping binary is built with
-    `rendering,metrics` in a release profile - the project and its renderer
-    linked in, no development host - with an uncapped present mode baked in
+    renderer drawing every one. The shipping binary is built with `rendering`
+    in a release profile - the project and its renderer linked in, no
+    development host - with an uncapped present mode baked in
     (`PILL__ENGINE__PRESENT_MODE=immediate` given to the build), so a frame is
-    the update plus the draw and nothing waits for vsync.
+    the update plus the draw and nothing waits for vsync. The capture export
+    needs no profiling feature; a scope-tree run adds `profiling`, and every run
+    records that build as its `profiling_feature` parameter.
 
     From the engine's capture export, every window of frames records the loop's
     period (one frame's start to the next: the rate the demo runs at), the

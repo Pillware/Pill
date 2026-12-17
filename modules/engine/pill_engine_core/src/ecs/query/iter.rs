@@ -595,7 +595,7 @@ where
     /// This is the fallback below the parallel threshold. Tracked and untracked
     /// calls both run this path, so the rows run the same way whichever result
     /// the caller asked for.
-    #[cfg_attr(not(feature = "profiling"), allow(unused_variables))]
+    #[cfg_attr(not(feature = "profiling-tracy"), allow(unused_variables))]
     fn run_sequential<Func>(
         &self,
         visit_row: &Func,

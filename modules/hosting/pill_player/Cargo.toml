@@ -22,23 +22,15 @@ tracing = "0.1"
 [target.'cfg(not(target_os = "espidf"))'.dependencies]
 sysinfo = { version = "0.39", default-features = false, features = ["system", "disk"] }
 
-[dev-dependencies]
-# The test recorder that counts what a frame reports; the runtime itself
-# records through `pill_engine`, never through this crate.
-metrics = "0.24"
-
 [features]
 # A windowed runtime: renderer attached to a window, drawing frames.
 rendering = []
 # A windowless runtime: the renderer draws into its own pixel buffer and the
 # frames go to the display output the project registered.
 display = []
-# Tracy profiling scopes.
-profiling = ["pill_engine/profiling", "pill_core/tracy"]
-# Fine-grained profiling scopes.
+# The scope recorder, the scope tree and spans for captures.
+profiling = ["pill_engine/profiling"]
+# Adds the Tracy backend: scopes, plots, frame marks and log lines.
+profiling-tracy = ["profiling", "pill_engine/profiling-tracy", "pill_core/profiling-tracy"]
+# Adds the fine-grained per-entity lane.
 profiling-fine = ["profiling", "pill_engine/profiling-fine"]
-# Per-frame numerical measurements through the shared metrics recorder. A
-# frame's numbers are recorded through `pill_engine` in every build - a
-# profiling trace gathers them without this feature - so this turns on the
-# recorder they reach.
-metrics = ["pill_engine/metrics"]

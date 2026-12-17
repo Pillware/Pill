@@ -19,25 +19,17 @@
 //! client and the recorder live in the one `pill_core.dll` the process loads.
 
 // Standard library
-#[cfg(any(
-    feature = "profiling",
-    feature = "profiling-minimal",
-    feature = "metrics"
-))]
+#[cfg(feature = "profiling")]
 use std::fmt::Arguments;
 
 // Current crate
 use crate::profiling::call_site::{CallSite, Lane};
-#[cfg(any(
-    feature = "profiling",
-    feature = "profiling-minimal",
-    feature = "metrics"
-))]
+#[cfg(feature = "profiling")]
 use crate::profiling::level::ScopeDecision;
 use crate::profiling::scope_name::ScopeName;
 
 // =============================================================================
-// Enabled Guard - a Profiling Feature or the Metrics Recorder
+// Enabled Guard - Scope Recorder and/or Tracy
 // =============================================================================
 
 /// Keeps a CPU scope open until it is dropped.
@@ -45,25 +37,16 @@ use crate::profiling::scope_name::ScopeName;
 /// `profile_scope!` and `profile_scope_fine!` create one, and the scope closes
 /// when the guard drops. It is the one type every backend shares; a build with
 /// no backend compiles it to an empty stub instead.
-#[cfg(any(
-    feature = "profiling",
-    feature = "profiling-minimal",
-    feature = "metrics"
-))]
+#[cfg(feature = "profiling")]
 #[must_use = "scope closes on drop - bind to a variable"]
 pub struct ScopeGuard {
-    #[cfg(any(feature = "profiling", feature = "profiling-minimal"))]
+    #[cfg(feature = "profiling-tracy")]
     tracy: Option<crate::profiling::tracy_backend::Scope>,
-    #[cfg(feature = "metrics")]
     recorder: Option<u64>,
 }
 
 /// The call site every managed scope shares until the ABI interns names.
-#[cfg(any(
-    feature = "profiling",
-    feature = "profiling-minimal",
-    feature = "metrics"
-))]
+#[cfg(feature = "profiling")]
 static MANAGED_CALL_SITE: CallSite = CallSite::new(
     "csharp",
     "csharp",
@@ -74,11 +57,7 @@ static MANAGED_CALL_SITE: CallSite = CallSite::new(
     Lane::Coarse,
 );
 
-#[cfg(any(
-    feature = "profiling",
-    feature = "profiling-minimal",
-    feature = "metrics"
-))]
+#[cfg(feature = "profiling")]
 impl ScopeGuard {
     /// Opens a scope for `call_site` under the name the call site carries.
     #[inline(never)]
@@ -177,13 +156,13 @@ impl ScopeGuard {
     /// tooltip and detail view.
     #[inline]
     pub fn text(&self, message_text: Arguments<'_>) {
-        #[cfg(feature = "profiling")]
+        #[cfg(feature = "profiling-tracy")]
         {
             if let Some(scope) = &self.tracy {
                 scope.text(&message_text.to_string());
             }
         }
-        #[cfg(not(feature = "profiling"))]
+        #[cfg(not(feature = "profiling-tracy"))]
         {
             let _ = message_text;
         }
@@ -192,13 +171,13 @@ impl ScopeGuard {
     /// Adds a diagnostic message that is built only when the scope records it.
     #[inline]
     pub fn text_lazy(&self, build_message_text: impl FnOnce() -> String) {
-        #[cfg(feature = "profiling")]
+        #[cfg(feature = "profiling-tracy")]
         {
             if let Some(scope) = &self.tracy {
                 scope.text(&build_message_text());
             }
         }
-        #[cfg(not(feature = "profiling"))]
+        #[cfg(not(feature = "profiling-tracy"))]
         {
             let _ = build_message_text;
         }
@@ -206,94 +185,51 @@ impl ScopeGuard {
 
     #[inline(never)]
     fn open(call_site: &'static CallSite, name: ScopeName, color: u32) -> Self {
-        if let Some(guard) = Self::open_tracy(call_site, name, color) {
-            return guard;
-        }
-        Self::open_recorder(call_site, name)
-    }
-
-    #[cfg(any(feature = "profiling", feature = "profiling-minimal"))]
-    #[inline(never)]
-    fn open_tracy(call_site: &'static CallSite, name: ScopeName, color: u32) -> Option<Self> {
+        #[cfg(feature = "profiling-tracy")]
         let tracy = crate::profiling::tracy_backend::Scope::open(call_site, name, color);
-        #[cfg(feature = "metrics")]
+        #[cfg(not(feature = "profiling-tracy"))]
+        let _ = color;
         let recorder = crate::profiling::recorder::enter(call_site, name, call_site.lane());
-        #[cfg(not(feature = "metrics"))]
-        let recorder = 0;
-        let _ = recorder;
-        Some(Self {
-            tracy,
-            #[cfg(feature = "metrics")]
-            recorder,
-        })
-    }
-
-    #[cfg(not(any(feature = "profiling", feature = "profiling-minimal")))]
-    #[inline(never)]
-    fn open_tracy(_call_site: &'static CallSite, _name: ScopeName, _color: u32) -> Option<Self> {
-        None
-    }
-
-    #[cfg(feature = "metrics")]
-    #[inline(never)]
-    fn open_recorder(call_site: &'static CallSite, name: ScopeName) -> Self {
         Self {
-            #[cfg(any(feature = "profiling", feature = "profiling-minimal"))]
-            tracy: None,
-            recorder: crate::profiling::recorder::enter(call_site, name, call_site.lane()),
+            #[cfg(feature = "profiling-tracy")]
+            tracy,
+            recorder,
         }
-    }
-
-    #[cfg(not(feature = "metrics"))]
-    #[inline(never)]
-    fn open_recorder(_call_site: &'static CallSite, _name: ScopeName) -> Self {
-        // `open_tracy` always answers when there is no recorder to fall back
-        // to, so this never runs.
-        Self::empty()
     }
 
     #[inline]
     fn empty() -> Self {
         Self {
-            #[cfg(any(feature = "profiling", feature = "profiling-minimal"))]
+            #[cfg(feature = "profiling-tracy")]
             tracy: None,
-            #[cfg(feature = "metrics")]
             recorder: None,
         }
     }
 
     #[inline(never)]
     fn close(&mut self) {
-        #[cfg(any(feature = "profiling", feature = "profiling-minimal"))]
+        #[cfg(feature = "profiling-tracy")]
         {
             // Taking the scope drops it, and its `Drop` ends the span here,
             // inside this crate.
             self.tracy.take();
         }
-        #[cfg(feature = "metrics")]
         if let Some(token) = self.recorder.take() {
             crate::profiling::recorder::exit(token);
         }
     }
 }
 
-#[cfg(any(
-    feature = "profiling",
-    feature = "profiling-minimal",
-    feature = "metrics"
-))]
+#[cfg(feature = "profiling")]
 impl Drop for ScopeGuard {
     #[inline]
     fn drop(&mut self) {
         let mut recorded = false;
-        #[cfg(any(feature = "profiling", feature = "profiling-minimal"))]
+        #[cfg(feature = "profiling-tracy")]
         {
             recorded |= self.tracy.is_some();
         }
-        #[cfg(feature = "metrics")]
-        {
-            recorded |= self.recorder.is_some();
-        }
+        recorded |= self.recorder.is_some();
         if recorded {
             self.close();
         }
@@ -308,41 +244,27 @@ impl Drop for ScopeGuard {
 /// Tracy: a module set to `off` draws no Tracy scope either. With nothing
 /// configured the two backends answer for themselves, exactly as they did
 /// before scope profiling had a table.
-#[cfg(any(
-    feature = "profiling",
-    feature = "profiling-minimal",
-    feature = "metrics"
-))]
+#[cfg(feature = "profiling")]
 #[inline(never)]
 fn backend_wanted_for(decision: ScopeDecision, lane: Lane) -> bool {
     if !decision.allows(lane) {
         return false;
     }
     let tracy = {
-        #[cfg(any(feature = "profiling", feature = "profiling-minimal"))]
+        #[cfg(feature = "profiling-tracy")]
         {
             crate::profiling::tracy_backend::lane_wanted(lane == Lane::Fine)
         }
-        #[cfg(not(any(feature = "profiling", feature = "profiling-minimal")))]
+        #[cfg(not(feature = "profiling-tracy"))]
         {
             false
         }
     };
-    let recorder = {
-        #[cfg(feature = "metrics")]
-        {
-            match decision.level() {
-                // The call site's level already says yes, so the recorder takes
-                // it; with nothing configured the recorder's own switch
-                // answers.
-                Some(_) => true,
-                None => crate::profiling::recorder::wants(lane),
-            }
-        }
-        #[cfg(not(feature = "metrics"))]
-        {
-            false
-        }
+    let recorder = match decision.level() {
+        // The call site's level already says yes, so the recorder takes it;
+        // with nothing configured the recorder's own switch answers.
+        Some(_) => true,
+        None => crate::profiling::recorder::wants(lane),
     };
     tracy || recorder
 }
@@ -353,11 +275,7 @@ fn backend_wanted_for(decision: ScopeDecision, lane: Lane) -> bool {
 /// managed name - asks this first. It has no call site, so a configured
 /// default level answers, and with nothing configured the backends answer for
 /// themselves.
-#[cfg(any(
-    feature = "profiling",
-    feature = "profiling-minimal",
-    feature = "metrics"
-))]
+#[cfg(feature = "profiling")]
 pub(crate) fn scope_wanted(lane: Lane) -> bool {
     crate::profiling::level::default_decision().map_or_else(
         || backend_wanted_for(ScopeDecision::Unset, lane),
@@ -366,11 +284,7 @@ pub(crate) fn scope_wanted(lane: Lane) -> bool {
 }
 
 /// No backend is compiled in, so no scope is wanted.
-#[cfg(not(any(
-    feature = "profiling",
-    feature = "profiling-minimal",
-    feature = "metrics"
-)))]
+#[cfg(not(feature = "profiling"))]
 pub(crate) fn scope_wanted(_lane: Lane) -> bool {
     false
 }
@@ -383,10 +297,10 @@ pub(crate) fn scope_wanted(_lane: Lane) -> bool {
 ///
 /// It keeps `let _scope = profile_scope_fine!(...)` compiling, and its
 /// `text`/`text_lazy` calls do nothing.
-#[cfg(not(any(feature = "profiling-fine", feature = "metrics")))]
+#[cfg(not(feature = "profiling-fine"))]
 pub struct NoScope;
 
-#[cfg(not(any(feature = "profiling-fine", feature = "metrics")))]
+#[cfg(not(feature = "profiling-fine"))]
 impl NoScope {
     /// Compile-time no-op: records nothing on this scope.
     #[inline(always)]
@@ -405,19 +319,11 @@ impl NoScope {
 ///
 /// Compiled when no backend is enabled; every entry point is an empty stub so
 /// instrumentation compiles away to zero cost.
-#[cfg(not(any(
-    feature = "profiling",
-    feature = "profiling-minimal",
-    feature = "metrics"
-)))]
+#[cfg(not(feature = "profiling"))]
 #[must_use = "scope closes on drop - bind to a variable"]
 pub struct ScopeGuard;
 
-#[cfg(not(any(
-    feature = "profiling",
-    feature = "profiling-minimal",
-    feature = "metrics"
-)))]
+#[cfg(not(feature = "profiling"))]
 impl ScopeGuard {
     /// Compile-time no-op: opens no scope.
     #[doc(hidden)]

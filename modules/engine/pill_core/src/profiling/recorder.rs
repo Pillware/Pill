@@ -1,5 +1,5 @@
 //! The scope recorder: a per-frame tree of scope timings, compiled into
-//! `metrics` builds and switched by `engine.scope_profiling`.
+//! `profiling` builds and switched by `engine.scope_profiling`.
 //!
 //! # Responsibilities
 //!
