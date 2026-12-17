@@ -16,12 +16,15 @@ DESCRIPTION
 import argparse
 import copy
 import threading
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # Current package
 from . import comparison, registry, storage
 from .locations import (
+    BENCHMARK_PROJECTS_ROOT,
     BENCHMARK_SCRIPT_GLOB,
+    REPOSITORY_ROOT,
     SCENARIOS_ROOT,
     VIEWER_ROOT,
     measurements_root,
@@ -30,6 +33,31 @@ from .locations import (
 
 # Capture file entries the live page's picker lists in one response.
 MAXIMUM_CAPTURE_FILES = 200
+# Whole-file captures the live page loads in one piece.
+MAXIMUM_WHOLE_FILE_BYTES = 64 * 1024 * 1024
+WHOLE_FILE_BUDGET_LABEL = "64 MiB"
+# Paths the server remembers from opens by path, newest first.
+MAXIMUM_OPENED_CAPTURE_FILES = 20
+
+
+class CaptureFileError(RuntimeError):
+    """A whole-file capture read failed before its text was served."""
+
+
+class CaptureFileNotFound(CaptureFileError):
+    """No capture file exists at the requested path."""
+
+
+class CaptureFileTooLarge(CaptureFileError):
+    """A capture file exceeds the whole-file budget."""
+
+    def __init__(self, size_bytes: int, limit_bytes: int) -> None:
+        self.size_bytes = size_bytes
+        self.limit_bytes = limit_bytes
+        super().__init__(
+            f"the capture is {_byte_size_text(size_bytes)}; the whole-file view loads up to "
+            f"{_byte_budget_label(limit_bytes)}"
+        )
 
 
 def _script_signature() -> Tuple[Any, ...]:
@@ -58,6 +86,114 @@ def _store_signature() -> Tuple[Any, ...]:
                 continue
             entries.append((str(path.relative_to(root)), stat.st_mtime_ns, stat.st_size))
     return (str(root), tuple(entries))
+
+
+_OPENED_CAPTURE_LOCK = threading.Lock()
+_OPENED_CAPTURE_FILES: List[Dict[str, str]] = []
+_SKIPPED_PROJECT_DIRECTORIES = {"target", "build", ".git", "node_modules"}
+
+
+def _byte_size_text(size_bytes: int) -> str:
+    """A short human size for a capture-file message."""
+    if size_bytes < 1024:
+        return f"{size_bytes} bytes"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KiB"
+    return f"{size_bytes / (1024 * 1024):.1f} MiB"
+
+
+def _byte_budget_label(limit_bytes: int) -> str:
+    """The budget text named in whole-file refusals."""
+    if limit_bytes == MAXIMUM_WHOLE_FILE_BYTES and limit_bytes % (1024 * 1024) == 0:
+        return WHOLE_FILE_BUDGET_LABEL
+    if limit_bytes % (1024 * 1024) == 0:
+        return f"{limit_bytes // (1024 * 1024)} MiB"
+    if limit_bytes % 1024 == 0:
+        return f"{limit_bytes // 1024} KiB"
+    return f"{limit_bytes} bytes"
+
+
+def _project_capture_paths() -> List[Path]:
+    """Capture files found under the benchmark projects tree, in path order."""
+    if not BENCHMARK_PROJECTS_ROOT.is_dir():
+        return []
+    found: List[Path] = []
+    for path in sorted(BENCHMARK_PROJECTS_ROOT.rglob("*.jsonl")):
+        relative_parts = path.relative_to(BENCHMARK_PROJECTS_ROOT).parts
+        if any(part in _SKIPPED_PROJECT_DIRECTORIES for part in relative_parts[:-1]):
+            continue
+        if path.is_file():
+            found.append(path)
+        if len(found) >= MAXIMUM_CAPTURE_FILES:
+            break
+    return found
+
+
+def _capture_sources_signature() -> Tuple[Any, ...]:
+    """The project capture files and remembered opened paths: the capture-list key."""
+    project_entries = []
+    for path in _project_capture_paths():
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        project_entries.append((repository_relative(path), stat.st_mtime_ns, stat.st_size))
+    with _OPENED_CAPTURE_LOCK:
+        opened = tuple(item["path"] for item in _OPENED_CAPTURE_FILES)
+    return (tuple(project_entries), opened)
+
+
+def remember_opened_capture(path: Path) -> None:
+    """Records a capture path the server opened, newest first, without duplicates."""
+    relative = repository_relative(path)
+    entry = {"name": Path(relative).name, "path": relative, "source": "opened"}
+    with _OPENED_CAPTURE_LOCK:
+        _OPENED_CAPTURE_FILES[:] = [item for item in _OPENED_CAPTURE_FILES if item["path"] != relative]
+        _OPENED_CAPTURE_FILES.insert(0, entry)
+        del _OPENED_CAPTURE_FILES[MAXIMUM_OPENED_CAPTURE_FILES:]
+
+
+def clear_opened_capture_files() -> None:
+    """Forgets every path opened by path (used by the self-tests)."""
+    with _OPENED_CAPTURE_LOCK:
+        _OPENED_CAPTURE_FILES.clear()
+
+
+def opened_capture_files() -> List[Dict[str, str]]:
+    """The capture paths opened by path so far, newest first."""
+    with _OPENED_CAPTURE_LOCK:
+        return [dict(item) for item in _OPENED_CAPTURE_FILES]
+
+
+def resolve_capture_path(path_value: Any) -> Path:
+    """Resolves a page-supplied capture path from the repository root when relative."""
+    path = Path(str(path_value)).expanduser()
+    return path.resolve() if path.is_absolute() else (REPOSITORY_ROOT / path).resolve()
+
+
+def read_capture_file(path_value: Any, limit_bytes: Optional[int] = None) -> Dict[str, Any]:
+    """Reads one whole capture file under the configured whole-file budget.
+
+    Raises `CaptureFileNotFound` when the path is not a file, and
+    `CaptureFileTooLarge` naming the budget when it is larger than the limit.
+    A successfully read path joins the opened-file list.
+    """
+    path = resolve_capture_path(path_value)
+    if not path.is_file():
+        raise CaptureFileNotFound(f"no capture file at {path_value}")
+    size_bytes = path.stat().st_size
+    limit = MAXIMUM_WHOLE_FILE_BYTES if limit_bytes is None else limit_bytes
+    if size_bytes > limit:
+        raise CaptureFileTooLarge(size_bytes, limit)
+    text = path.read_text(encoding="utf-8", errors="replace")
+    remember_opened_capture(path)
+    return {
+        "path": repository_relative(path),
+        "name": path.name,
+        "size": size_bytes,
+        "limit": limit,
+        "text": text,
+    }
 
 
 _CACHE_LOCK = threading.Lock()
@@ -261,6 +397,15 @@ def _build_capture_files(benchmark: Optional[str]) -> Dict[str, Any]:
     pairs.sort(key=lambda pair: (pair[1].get("timestamp", ""), pair[1].get("run_id", "")), reverse=True)
     captures = []
     problems: List[Dict[str, str]] = []
+    flat_files: List[Dict[str, Any]] = []
+    seen_paths = set()
+
+    def add_flat(entry: Dict[str, Any]) -> None:
+        if entry["path"] in seen_paths:
+            return
+        seen_paths.add(entry["path"])
+        flat_files.append(entry)
+
     file_count = 0
     for folder, entry in pairs:
         if file_count >= MAXIMUM_CAPTURE_FILES:
@@ -281,7 +426,20 @@ def _build_capture_files(benchmark: Optional[str]) -> Dict[str, Any]:
                 break
             path = run_folder / str(name)
             if path.is_file():
-                files.append({"name": str(name), "path": repository_relative(path)})
+                relative = repository_relative(path)
+                files.append({"name": str(name), "path": relative})
+                add_flat(
+                    {
+                        "name": str(name),
+                        "path": relative,
+                        "source": "run",
+                        "benchmark": folder,
+                        "run_id": entry["run_id"],
+                        "title": entry.get("title", ""),
+                        "label": entry.get("label", ""),
+                        "timestamp": entry.get("timestamp", ""),
+                    }
+                )
                 file_count += 1
         if files:
             captures.append(
@@ -294,14 +452,26 @@ def _build_capture_files(benchmark: Optional[str]) -> Dict[str, Any]:
                     "files": files,
                 }
             )
-    return {"captures": captures, "problems": problems}
+    for path in _project_capture_paths():
+        if file_count >= MAXIMUM_CAPTURE_FILES:
+            break
+        add_flat({"name": path.name, "path": repository_relative(path), "source": "project"})
+        file_count += 1
+    for opened in opened_capture_files():
+        if file_count >= MAXIMUM_CAPTURE_FILES:
+            break
+        if not resolve_capture_path(opened["path"]).is_file():
+            continue
+        add_flat(dict(opened))
+        file_count += 1
+    return {"captures": captures, "files": flat_files, "problems": problems}
 
 
 def capture_files(benchmark: Optional[str] = None) -> Dict[str, Any]:
-    """Capture files listed from stored runs' `attachments.capture.files`."""
+    """Capture and trace files from stored runs, project folders and opened paths."""
     return _cached(
         _CAPTURE_CACHE,
-        (benchmark or "", _script_signature(), _store_signature()),
+        (benchmark or "", _script_signature(), _store_signature(), _capture_sources_signature()),
         lambda: _build_capture_files(benchmark),
     )
 

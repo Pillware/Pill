@@ -84,6 +84,7 @@ def check_summary() -> None:
     assert summary is not None
     assert summary["median"] == 3.0 and summary["minimum"] == 1.0 and summary["maximum"] == 5.0
     assert summary["quartile_low"] == 2.0 and summary["quartile_high"] == 4.0
+    assert summary["percentile_95"] == 4.8 and summary["percentile_99"] == 4.96, summary
     assert summary["confidence_low"] <= 3.0 <= summary["confidence_high"]
     assert statistics.summarize([]) is None
 
@@ -679,7 +680,7 @@ def check_viewer_static_files() -> None:
         if not path.is_file():
             raise AssertionError(f"viewer file {name} is missing")
         text = path.read_text(encoding="utf-8")
-        if name.endswith(".js"):
+        if name.endswith(".js") or name.endswith(".mjs"):
             referenced.update(re.findall(r"""from\s+['"]\./([^'"]+)['"]""", text))
         elif name.endswith(".html"):
             for source in re.findall(r"""src=['"]([^'"]+\.js)['"]""", text):
@@ -700,7 +701,7 @@ def check_viewer_server() -> None:
     from pathlib import Path
     from urllib.parse import quote
 
-    from . import viewer_jobs, viewer_server
+    from . import viewer_api, viewer_jobs, viewer_server
 
     previous_jobs = viewer_server.ViewerRequestHandler.jobs
     viewer_server.ViewerRequestHandler.jobs = viewer_jobs.JobRegistry()
@@ -821,6 +822,9 @@ def check_viewer_server() -> None:
                     break
                 time.sleep(0.02)
             assert not lingering, f"file relay kept {len(lingering)} thread(s) after the page closed"
+            opened = viewer_api.opened_capture_files()
+            assert any(entry["name"] == "capture.jsonl" for entry in opened), opened
+            viewer_api.clear_opened_capture_files()
 
         # The output buffer keeps offsets and trims old text incrementally.
         original_cap = viewer_jobs.MAXIMUM_JOB_OUTPUT_CHARACTERS
@@ -860,10 +864,13 @@ def check_viewer_api() -> None:
     import threading
     import time
     from pathlib import Path
+    from urllib.parse import quote
 
     from . import locations, measurement, storage, viewer_api, viewer_jobs, viewer_server
 
     original_cap = viewer_jobs.MAXIMUM_JOB_HISTORY
+    original_projects_root = viewer_api.BENCHMARK_PROJECTS_ROOT
+    original_whole_file_budget = viewer_api.MAXIMUM_WHOLE_FILE_BYTES
     previous_jobs = viewer_server.ViewerRequestHandler.jobs
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -871,6 +878,7 @@ def check_viewer_api() -> None:
         viewer_api._CATALOG_CACHE.clear()
         viewer_api._TREND_CACHE.clear()
         viewer_api._CAPTURE_CACHE.clear()
+        viewer_api.clear_opened_capture_files()
         try:
             recorder = measurement.MeasurementRecorder()
             recorder.add_sample("frame_time", 1.0, label="frame time", unit="ms")
@@ -905,6 +913,47 @@ def check_viewer_api() -> None:
             assert captures["captures"], captures
             listed = captures["captures"][0]["files"]
             assert listed and listed[0]["path"].endswith("ride_1.metrics.jsonl"), listed
+            run_files = [entry for entry in captures["files"] if entry["source"] == "run"]
+            assert any(entry["path"].endswith("ride_1.metrics.jsonl") for entry in run_files), run_files
+
+            # Project .jsonl traces join the flat list; target/build trees are skipped.
+            project_root = root / "projects"
+            project_capture = project_root / "open_world" / "open_world_trace.jsonl"
+            project_capture.parent.mkdir(parents=True)
+            project_capture.write_text('{"kind":"header","format":"pill-capture","version":2}\n', encoding="utf-8")
+            ignored_capture = project_root / "open_world" / "target" / "ignored.jsonl"
+            ignored_capture.parent.mkdir(parents=True)
+            ignored_capture.write_text('{"kind":"frame","n":0}\n', encoding="utf-8")
+            viewer_api.BENCHMARK_PROJECTS_ROOT = project_root
+            viewer_api._CAPTURE_CACHE.clear()
+            project_payload = viewer_api.capture_files("flythrough")
+            project_paths = [entry["path"] for entry in project_payload["files"]]
+            assert any(entry["source"] == "project" and entry["name"] == "open_world_trace.jsonl" for entry in project_payload["files"])
+            assert not any("ignored.jsonl" in path for path in project_paths), project_paths
+
+            # Whole-file reads return the text, record the path and refuse a missing or oversized file.
+            whole_capture = root / "whole_capture.jsonl"
+            whole_text = '{"kind":"frame","n":1}\n'
+            whole_capture.write_text(whole_text, encoding="utf-8")
+            whole = viewer_api.read_capture_file(whole_capture)
+            assert whole["text"] == whole_text and whole["size"] == whole_capture.stat().st_size, whole
+            opened_payload = viewer_api.capture_files("flythrough")
+            opened_entries = [entry for entry in opened_payload["files"] if entry.get("source") == "opened"]
+            assert any(entry["path"] == viewer_api.repository_relative(whole_capture) for entry in opened_entries), opened_entries
+            try:
+                viewer_api.read_capture_file(root / "missing_capture.jsonl")
+                raise AssertionError("a missing capture was read")
+            except viewer_api.CaptureFileNotFound:
+                pass
+            viewer_api.MAXIMUM_WHOLE_FILE_BYTES = 4
+            try:
+                viewer_api.read_capture_file(whole_capture)
+                raise AssertionError("an oversized capture was read")
+            except viewer_api.CaptureFileTooLarge as error:
+                assert "4 bytes" in str(error), str(error)
+            finally:
+                viewer_api.MAXIMUM_WHOLE_FILE_BYTES = original_whole_file_budget
+            assert viewer_api.WHOLE_FILE_BUDGET_LABEL == "64 MiB"
 
             # Catalog is cached until the store changes.
             original_builder = viewer_api._build_catalog
@@ -952,6 +1001,27 @@ def check_viewer_api() -> None:
                     response = connection.getresponse()
                     captured = json.loads(response.read())
                     assert response.status == 200 and captured["captures"], captured
+                    connection.request("GET", f"/api/capture?file={quote(str(whole_capture), safe='')}")
+                    response = connection.getresponse()
+                    body = response.read()
+                    assert response.status == 200 and body == whole_text.encode("utf-8"), (response.status, body[:80])
+                    assert response.getheader("X-Capture-Size") == str(whole_capture.stat().st_size)
+                    connection.request("GET", "/api/captures?benchmark=flythrough")
+                    response = connection.getresponse()
+                    opened_after = json.loads(response.read())
+                    assert any(entry.get("source") == "opened" for entry in opened_after["files"]), opened_after
+                    connection.request("GET", f"/api/capture?file={quote(str(root / 'missing_capture.jsonl'), safe='')}")
+                    response = connection.getresponse()
+                    missing_payload = json.loads(response.read())
+                    assert response.status == 404 and "error" in missing_payload, (response.status, missing_payload)
+                    viewer_api.MAXIMUM_WHOLE_FILE_BYTES = 4
+                    try:
+                        connection.request("GET", f"/api/capture?file={quote(str(whole_capture), safe='')}")
+                        response = connection.getresponse()
+                        too_large = json.loads(response.read())
+                        assert response.status == 413 and "4 bytes" in too_large["error"], (response.status, too_large)
+                    finally:
+                        viewer_api.MAXIMUM_WHOLE_FILE_BYTES = original_whole_file_budget
                     connection.request("GET", "/api/catalog")
                     response = connection.getresponse()
                     catalog_payload = json.loads(response.read())
@@ -970,11 +1040,137 @@ def check_viewer_api() -> None:
                 server_thread.join(timeout=2)
         finally:
             viewer_jobs.MAXIMUM_JOB_HISTORY = original_cap
+            viewer_api.BENCHMARK_PROJECTS_ROOT = original_projects_root
+            viewer_api.MAXIMUM_WHOLE_FILE_BYTES = original_whole_file_budget
+            viewer_api.clear_opened_capture_files()
             viewer_server.ViewerRequestHandler.jobs = previous_jobs
             locations.use_measurements_root(None)
             viewer_api._CATALOG_CACHE.clear()
             viewer_api._TREND_CACHE.clear()
             viewer_api._CAPTURE_CACHE.clear()
+
+
+def check_capture_import() -> None:
+    """Importing captures: metrics, gauges, channels, scopes, attachments and history."""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    from . import capture_import, comparison, locations, measurement, storage, viewer_api
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        locations.use_measurements_root(str(root))
+        viewer_api._CATALOG_CACHE.clear()
+        viewer_api._CAPTURE_CACHE.clear()
+        try:
+            capture = root / "synthetic_trace.jsonl"
+            lines = [
+                json.dumps({"kind": "header", "format": "pill-capture", "version": 2, "source": "trace", "trace": "synthetic_trace"}),
+                json.dumps({"kind": "channel", "name": "frame_time", "state": "gathered"}),
+                json.dumps({"kind": "channel", "name": "spans", "state": "gathered"}),
+                json.dumps({"kind": "metric", "id": 1, "name": "engine.frame_time_ms", "type": "histogram", "unit": "ms", "description": "Frame time", "channel": "frame_time"}),
+                json.dumps({"kind": "metric", "id": 2, "name": "ecs.entities", "type": "gauge", "unit": "count", "description": "Entities", "channel": "entity_count"}),
+                json.dumps({"kind": "call_site", "id": 2, "name": "frame", "function": "run", "file": "src/lib.rs", "line": 20, "lane": "coarse"}),
+                json.dumps({"kind": "call_site", "id": 3, "name": "physics", "function": "step", "file": "src/physics.rs", "line": 42, "lane": "coarse"}),
+                json.dumps({"kind": "scope_node", "node": 1, "parent": 0, "call_site": 2}),
+                json.dumps({"kind": "scope_node", "node": 2, "parent": 1, "call_site": 3}),
+            ]
+            for frame in range(10):
+                values = [[1, 1.0 + frame]]
+                if frame in (0, 5):
+                    values.append([2, 5 if frame == 0 else 8])
+                scopes = [[1, 1.2, 0.8, 1], [2, 0.4, 0.4, 1]] if frame == 9 else []
+                lines.append(json.dumps({"kind": "frame", "n": frame, "t_ns": frame * 1000000, "values": values, "scopes": scopes}))
+            lines.append(json.dumps({"kind": "end", "frames": 10}))
+            capture.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            first = capture_import.import_capture(capture, label="first", notes=["synthetic import"])
+            document = first["document"]
+            assert measurement.validate_document(document) == [], document
+            assert document["benchmark"] == "synthetic_trace", document["benchmark"]
+            assert document["label"] == "first" and "synthetic import" in document["notes"]
+            metrics = {metric["id"]: metric for metric in document["metrics"]}
+            frame_time = metrics["engine.frame_time_ms"]
+            assert frame_time["unit"] == "ms" and frame_time["better"] == "lower", frame_time
+            for key in ("mean", "median", "percentile_95", "percentile_99", "maximum"):
+                assert key in frame_time["summary"], (key, frame_time["summary"])
+            assert len(frame_time["samples"]) == 10 and frame_time["samples"][-1] == 10.0, frame_time["samples"]
+            entities = metrics["ecs.entities"]
+            assert entities["unit"] == "count" and entities["better"] is None, entities
+            assert entities["samples"] == [5.0] * 5 + [8.0] * 5, entities["samples"]
+            breakdown_ids = {breakdown["id"] for breakdown in document["breakdowns"]}
+            assert "channel_frame_time" in breakdown_ids, breakdown_ids
+            assert any("physics" in identifier and identifier.endswith(".inclusive") for identifier in metrics), metrics
+            assert any("physics" in identifier and identifier.endswith(".calls") for identifier in metrics), metrics
+            attachment_path = root / "synthetic_trace" / first["run_id"] / capture.name
+            assert attachment_path.is_file(), attachment_path
+            assert attachment_path.read_text(encoding="utf-8") == capture.read_text(encoding="utf-8")
+            assert document["attachments"]["capture"]["files"] == [capture.name], document["attachments"]
+
+            second = capture_import.import_capture(capture, label="second")
+            assert second["run_id"] != first["run_id"], (first["run_id"], second["run_id"])
+            compared = comparison.compare_documents(second["document"], first["document"])
+            assert compared["metrics"] and all(row["verdict"] != "regressed" for row in compared["metrics"]), compared
+
+            runs, problems = storage.list_runs("synthetic_trace")
+            assert not problems and len(runs.get("synthetic_trace", [])) == 2, (runs, problems)
+            viewer_api._CATALOG_CACHE.clear()
+            catalog = viewer_api.catalog()
+            imported_benchmark = next(
+                item for item in catalog["benchmarks"] if item["name"] == "synthetic_trace"
+            )
+            assert len(imported_benchmark["runs"]) == 2, imported_benchmark
+            viewer_api._CAPTURE_CACHE.clear()
+            listed = viewer_api.capture_files("synthetic_trace")
+            source_paths = [entry["path"] for entry in listed["files"] if entry["source"] == "run"]
+            assert any(path.endswith(capture.name) for path in source_paths), source_paths
+
+            sample = Path(__file__).resolve().parent.parent / "sample_capture.jsonl"
+            imported_sample = capture_import.import_capture(sample, label="sample")
+            sample_doc = imported_sample["document"]
+            assert measurement.validate_document(sample_doc) == [], sample_doc
+            sample_ids = {metric["id"] for metric in sample_doc["metrics"]}
+            assert "engine.frame_time_ms" in sample_ids and "ecs.entities" in sample_ids, sample_ids
+            assert any("gpu_pass_ms" in identifier for identifier in sample_ids), sample_ids
+            assert any("physics" in identifier and identifier.endswith(".self") for identifier in sample_ids), sample_ids
+            sample_summary = next(
+                metric["summary"] for metric in sample_doc["metrics"] if metric["id"] == "engine.frame_time_ms"
+            )
+            for key in ("mean", "median", "percentile_95", "percentile_99", "maximum"):
+                assert key in sample_summary, (key, sample_summary)
+
+            broken = root / "not_a_capture.txt"
+            broken.write_text("this is not a capture\n", encoding="utf-8")
+            try:
+                capture_import.import_capture(broken)
+                raise AssertionError("a non-capture file was imported")
+            except capture_import.CaptureImportError as error:
+                assert "pill-capture" in str(error), str(error)
+        finally:
+            locations.use_measurements_root(None)
+            viewer_api._CATALOG_CACHE.clear()
+            viewer_api._CAPTURE_CACHE.clear()
+
+
+def check_live_page_model() -> None:
+    """The live page's JS capture model: whole files, gauges, channels and v1 lines."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    assert node, "Node.js is required for the live page model checks"
+    script = Path(__file__).with_name("live_page_checks.mjs")
+    result = subprocess.run(
+        [node, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
 
 
 CHECKS: List[Tuple[str, Callable[[], None]]] = [
@@ -998,6 +1194,8 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("viewer static files", check_viewer_static_files),
     ("viewer server", check_viewer_server),
     ("viewer API", check_viewer_api),
+    ("capture import", check_capture_import),
+    ("live page model", check_live_page_model),
 ]
 
 

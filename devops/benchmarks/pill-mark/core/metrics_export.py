@@ -76,14 +76,40 @@ class MetricsWindow:
         records: List[Dict[str, Any]],
         scope_nodes: Optional[Dict[int, Dict[str, Any]]] = None,
         metric_definitions: Optional[Dict[int, Dict[str, Any]]] = None,
+        header: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.records = records
         self._scope_nodes = scope_nodes or {}
         self._metric_definitions = metric_definitions or {}
+        self.header = dict(header or {})
 
     def scope_nodes(self) -> List[Dict[str, Any]]:
         """Every scope node described so far, in the order the capture described them."""
         return list(self._scope_nodes.values())
+
+    def metric_definitions(self) -> Dict[int, Dict[str, Any]]:
+        """The capture's metric table by metric id."""
+        return {key: dict(value) for key, value in self._metric_definitions.items()}
+
+    def metric_definition(self, metric: str) -> Optional[Dict[str, Any]]:
+        """The metric table entry for a resolved metric name (labels stripped)."""
+        base_name = metric.split("{", 1)[0]
+        for definition in self._metric_definitions.values():
+            if str(definition.get("name", "")) in (metric, base_name):
+                return dict(definition)
+        return None
+
+    def channels(self) -> List[Dict[str, Any]]:
+        """The capture's channel records, with their gathered/missing state."""
+        return [dict(record) for record in self.records if record.get("kind") == "channel"]
+
+    def frame_numbers(self) -> List[int]:
+        """Every frame number a frame or late-values record named, sorted."""
+        frames = set()
+        for record in self.records:
+            if record.get("kind") in ("frame", "late_values") and isinstance(record.get("n"), int):
+                frames.add(record["n"])
+        return sorted(frames)
 
     def scope_samples(self, node: int) -> List[Tuple[float, float, int]]:
         """One `(inclusive_ms, self_ms, calls)` per frame `node` recorded in the window."""
@@ -167,6 +193,42 @@ class MetricsWindow:
         """Every metric that recorded something in the window, sorted."""
         return sorted({name for _frame, name, _type, _number in self._resolved_values()})
 
+    def metric_type(self, metric: str) -> Optional[str]:
+        """Whether `metric` is a histogram or a gauge, from its recorded values."""
+        for _frame, name, metric_type, _number in self._resolved_values():
+            if name == metric:
+                return metric_type
+        return None
+
+    def gauge_samples(self, metric: str) -> List[float]:
+        """Gauge values carried forward across every capture frame, in frame order.
+
+        A gauge is only written in a frame where its value changed, so its
+        samples are the change values repeated until the next change.
+        """
+        changes = self.gauge_by_frame(metric)
+        if not changes:
+            return []
+        frames = sorted(set(self.frame_numbers()) | set(changes))
+        if not frames:
+            return [changes[frame] for frame in sorted(changes)]
+        samples: List[float] = []
+        current: Optional[float] = None
+        for frame in frames:
+            if frame in changes:
+                current = changes[frame]
+            if current is not None:
+                samples.append(current)
+        return samples
+
+    def metric_samples(self, metric: str) -> List[float]:
+        """Every sample of `metric`: histogram frames or gauge values carried forward."""
+        metric_type = self.metric_type(metric)
+        if metric_type == "gauge":
+            return self.gauge_samples(metric)
+        samples = self.histogram_by_frame(metric)
+        return [samples[frame] for frame in sorted(samples)]
+
 
 class MetricsExportReader:
     """Reads a capture export file incrementally, one complete line at a time."""
@@ -181,6 +243,7 @@ class MetricsExportReader:
         self._threads: Dict[int, Dict[str, Any]] = {}
         self._scope_nodes: Dict[int, Dict[str, Any]] = {}
         self._node_roots: Dict[int, str] = {}
+        self._header: Dict[str, Any] = {}
 
     def wait_until_started(self, timeout_seconds: float) -> None:
         """Blocks until the process created the file with its header line.
@@ -222,7 +285,7 @@ class MetricsExportReader:
     def read_new(self) -> MetricsWindow:
         """The records appended since the last call (complete lines only)."""
         if not self.path.is_file():
-            return MetricsWindow([], self._scope_nodes, self._metric_definitions)
+            return MetricsWindow([], self._scope_nodes, self._metric_definitions, self._header)
         with self.path.open("rb") as handle:
             handle.seek(self._position)
             data = handle.read()
@@ -230,7 +293,7 @@ class MetricsExportReader:
         # only lines that end in a newline are taken, the rest waits.
         end = data.rfind(b"\n")
         if end < 0:
-            return MetricsWindow([], self._scope_nodes, self._metric_definitions)
+            return MetricsWindow([], self._scope_nodes, self._metric_definitions, self._header)
         self._position += end + 1
         records: List[Dict[str, Any]] = []
         for line in data[: end + 1].decode("utf-8", errors="replace").splitlines():
@@ -241,13 +304,15 @@ class MetricsExportReader:
             except ValueError as error:
                 raise BenchmarkFailure(f"the capture export holds a line that is not JSON: {line[:120]!r}") from error
             self._ingest_record(record, records)
-        return MetricsWindow(records, self._scope_nodes, self._metric_definitions)
+        return MetricsWindow(records, self._scope_nodes, self._metric_definitions, self._header)
 
     def _ingest_record(self, record: Dict[str, Any], records: List[Dict[str, Any]]) -> None:
         """Updates the cached tables and keeps the records a window exposes."""
         kind = record.get("kind")
         if kind == "header" or "format" in record:
             self._check_header(record)
+            if kind == "header":
+                self._header = dict(record)
         elif kind == "metric" and isinstance(record.get("id"), int):
             self._metric_definitions[record["id"]] = record
         elif kind == "call_site" and isinstance(record.get("id"), int):

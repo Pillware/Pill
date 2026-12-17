@@ -5,7 +5,7 @@ JSON file, and a zero-build web viewer browses and compares the stored runs.
 
 ```
 devops/benchmarks/
-├── pill-mark.py              the CLI: run, list, show, compare, serve, self-test
+├── pill-mark.py              the CLI: run, list, show, compare, import, serve, self-test
 ├── scenarios/                one `<name>.py` per benchmark, found by its name
 ├── pill-mark/
 │   ├── core/                 what every benchmark shares (PillMark's own `core`)
@@ -159,29 +159,46 @@ The socket streams the same pill-capture version 2 lines the export files
 hold. Naming a channel there turns its source on, so `spans` switches scope
 recording on for the connection; with no list it takes what is already on.
 
-The page is `http://127.0.0.1:<port>/live` (also linked from the sidebar). It
-connects to `127.0.0.1:9090` by default, or to a capture file as it grows
-(pick a stored capture from the server's list or type a path), and draws
-three things:
+The page is `http://127.0.0.1:<port>/live` (also linked from the sidebar). The
+source picker connects a running app on `127.0.0.1:9090` by default, follows a
+capture file as it grows, or loads a whole capture file once:
+
+- **Whole capture file** reads the file through `GET /api/capture?file=…` up
+  to the named 64 MiB whole-file budget. It keeps every frame, span and series
+  sample (the rolling limits are only for a streaming capture), so the
+  overview, chart and timeline cover the whole trace. A larger file is refused
+  with an error naming the 64 MiB budget.
+- **The capture list** is filled by `/api/captures`: stored run captures,
+  project `.jsonl` traces under `devops/benchmarks/projects/` (skipping build
+  trees), and files previously opened by path. A file dropped onto the page is
+  loaded with `File.text()` and stays in a session-only "dropped" group.
+- Typing a path or picking a list entry fills the same source field. Dropped
+  files have no server path, so they remain session-only.
+
+The page draws three things:
 
 - **The selected series**, chosen from every per-frame metric the capture
   records (frame time, GPU passes, system and project metrics), over frame
-  numbers or any other observed metric as the x axis.
+  numbers or any other observed metric as the x axis. Gauges are recorded only
+  when they change; they draw as carry-forward step lines in the chart and the
+  overview.
 - **The capture overview and timeline**, with a whole-capture overview strip
   above the detail chart. Drag on the overview to brush a frame range that
   drives both the detail chart and the timeline; double-click to return to the
   whole capture. The timeline draws one lane per scope name positioned in real
   time under the frame boundaries that hold them; the wheel zooms, a drag pans,
   a double click follows the newest frame again, and hovering a span names it
-  and its time. Without scopes (`scopes` off in the bar) the timeline stays
-  empty and the chart is what is left.
+  and its time. When there are no spans, the timeline panel says why: the
+  `spans` channel's missing reason first, otherwise `no spans recorded` while
+  the charts still draw.
 - **The readouts**: the last frame's scopes by self time, the last GPU timing of
-  every pass, and the capture's counters.
+  every pass, the channel states (gathered or missing, with the reason the
+  engine gave), and the capture's counters.
 
 **Pause** keeps the stream connected while freezing the current view; new
-records keep arriving in the background and **Resume** catches up. Sample and
-frame metadata are bounded, and the oldest span lists are released first when
-the budget is full.
+records keep arriving in the background and **Resume** catches up. Streaming
+captures bound sample and frame metadata and release the oldest span lists
+first when the budget is full; whole-file captures are not trimmed.
 
 Every record names its frame, so the views agree on what "frame 812" is:
 
@@ -270,6 +287,29 @@ the editor, which are development tools.
   `<store>/<benchmark>/<run id>/repetition_<n>/` (under `local/pill-mark/`
   with `--no-save`). The run's `attachments` name each copy, with every unit
   and the critical path of each build.
+
+### Importing a capture or trace
+
+Any pill-capture version 2 export or game trace can become a stored PillMark
+run, so the dashboard, history and `compare` see it beside the benchmarks:
+
+```powershell
+python devops/benchmarks/pill-mark.py import open_world_trace.jsonl --label "before lighting"
+python devops/benchmarks/pill-mark.py import open_world_trace.jsonl --json --measurements-dir D:/bench_results
+```
+
+`import` derives the benchmark name from the header's `trace` name (or the
+file stem, sanitized), writes one measurement metric per capture metric with
+its samples and summary (mean, median/p50, p95, p99 and worst), and records
+`percentile_95` and `percentile_99` beside the summary's existing fields. Units
+come from the capture's metric table (or an `_ms` name suffix); timing and byte
+units default to lower-is-better, `fps` to higher, and counts and ratios to no
+direction. Every metric channel becomes one breakdown, and a scope node table
+adds per-scope inclusive, self and calls metrics. The capture file is copied
+into the run's attachment folder and named in `attachments.capture.files`, so
+the viewer's capture list can open it. A file that is not a readable
+pill-capture version 2 capture is refused with a clear error and nothing is
+stored.
 
 ### The engine's capture export
 
