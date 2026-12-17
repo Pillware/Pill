@@ -215,21 +215,21 @@ def check_build_defaults_to_standalone(failures: list) -> None:
         "--build-target",
         "standalone",
         "--features",
-        "metrics",
+        "profiling",
         "--timings",
         "--print-command",
     )
     check(
         forwarded.returncode == 0
         and "--features shipping" in forwarded.stdout
-        and "--features metrics" in forwarded.stdout
+        and "--features profiling" in forwarded.stdout
         and "--timings" in forwarded.stdout,
         f"a build forwards the cargo flags a measurement adds: {forwarded.stdout.strip()}",
         failures,
     )
     check(
         "takes no --features"
-        in refused("run", str(RENDERING_PROJECT), "--features", "metrics"),
+        in refused("run", str(RENDERING_PROJECT), "--features", "profiling"),
         "a run refuses cargo's --features: the host reads the features from the settings",
         failures,
     )

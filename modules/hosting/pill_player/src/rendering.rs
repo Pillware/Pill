@@ -584,7 +584,7 @@ impl AttachedRenderer {
         };
         let outcome = self.renderer.render(frame, assets)?;
         let metrics = self.renderer.metrics();
-        // Step 1b: Report what a drawn frame drew to the shared metrics
+        // Step 1b: Report what a drawn frame drew to the shared capture
         // recorder, so a profiling trace gathering the renderer's channels
         // sees it. The renderer has no recorder of its own; the host that
         // draws through it is the one that reports its numbers. A frame that
@@ -838,12 +838,12 @@ impl WindowedFrameDriver for RenderingRuntime {
 // Free Functions
 // =============================================================================
 
-/// Reports what the renderer drew this frame, for the `metrics` recorder and
-/// for a running profiling trace.
+/// Reports what the renderer drew this frame to the capture module, for a
+/// running profiling trace and for a connected Tracy profiler.
 ///
 /// A profiling trace gathering [`pill_engine::ProfilingChannel::GpuDrawCalls`]
-/// reads these values in every build; with the `metrics` feature the recorder
-/// receives them too.
+/// reads these values in every build; a `profiling-tracy` build also sends
+/// them to Tracy plots while a profiler is connected.
 fn record_renderer_metrics(render_metrics: pill_renderer_api::RenderMetrics) {
     pill_core::capture::report_channel_state("gpu_draw_calls", ChannelState::Gathered);
     RENDERER_PASSES.set(render_metrics.passes as f64);

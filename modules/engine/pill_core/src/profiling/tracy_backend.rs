@@ -7,10 +7,9 @@
 //! - Open and close CPU scopes, and add their detail text.
 //! - Show GPU work as timeline scopes, and report whether a profiler is
 //!   connected.
-//! - Provide the plot, message and thread-name helpers that need the full
-//!   `profiling` feature.
-//! - Compile every entry point away to a no-op when no profiling feature is
-//!   enabled.
+//! - Provide the plot, message and thread-name helpers that need the
+//!   `profiling-tracy` feature.
+//! - Compile every entry point away to a no-op when Tracy is not enabled.
 //!
 //! # Design
 //!
@@ -23,10 +22,10 @@
 //! Tracy's API and UI call a scope a zone.
 
 // =============================================================================
-// Tracy-Enabled Implementation (Either Profiling Feature)
+// Tracy-Enabled Implementation (`profiling-tracy`)
 // =============================================================================
 
-#[cfg(any(feature = "profiling", feature = "profiling-minimal"))]
+#[cfg(feature = "profiling-tracy")]
 mod enabled {
     // Standard library
     use std::collections::HashMap;
@@ -86,7 +85,6 @@ mod enabled {
         }
 
         /// Appends `text` to the scope, shown in Tracy's zone detail view.
-        #[cfg(feature = "profiling")]
         #[inline(never)]
         pub(crate) fn text(&self, text: &str) {
             // SAFETY: the context is live until this scope drops, and the bytes
@@ -95,11 +93,6 @@ mod enabled {
                 sys::___tracy_emit_zone_text(self.context, text.as_ptr().cast(), text.len());
             }
         }
-
-        /// No-op detail recording under `profiling-minimal`.
-        #[cfg(not(feature = "profiling"))]
-        #[inline(never)]
-        pub(crate) fn text(&self, _text: &str) {}
     }
 
     impl Drop for Scope {
@@ -418,10 +411,10 @@ mod enabled {
 }
 
 // =============================================================================
-// Disabled (No-Op) Implementation - Neither Feature Enabled
+// Disabled (No-Op) Implementation - Tracy Not Compiled In
 // =============================================================================
 
-#[cfg(not(any(feature = "profiling", feature = "profiling-minimal")))]
+#[cfg(not(feature = "profiling-tracy"))]
 mod enabled {
     // Current crate
     pub use super::super::{GpuApi, GpuStatistics};
@@ -508,21 +501,22 @@ mod enabled {
 pub use enabled::*;
 
 // =============================================================================
-// Full `profiling` Feature - Plots, Messages, Thread Names
+// `profiling-tracy` Feature - Plots, Messages, Thread Names
 // =============================================================================
 
-/// Helpers that need the full `profiling` feature: plots, messages and thread
-/// names.
-#[cfg(feature = "profiling")]
+/// Helpers that need the Tracy backend: plots, messages and thread names.
+#[cfg(feature = "profiling-tracy")]
 pub mod profiling_extras {
     // Standard library
+    use std::collections::HashMap;
     use std::fmt::Arguments;
+    use std::sync::{Mutex, OnceLock};
 
     // External crates
     use tracy_client::Client;
 
     // Current crate
-    use super::enabled::client;
+    use super::enabled::{client, profiler_connected};
 
     /// Adds one value to a named time-series plot.
     ///
@@ -582,7 +576,47 @@ pub mod profiling_extras {
             client().set_thread_name(name);
         }
     }
+
+    /// Sends one recorded capture metric value to a named Tracy plot.
+    ///
+    /// The plot name is interned once per resolved metric name and owned by
+    /// this crate, so a reloaded module never leaves Tracy reading its image.
+    #[inline]
+    pub fn plot_metric(metric_name: &str, value: f64) {
+        if !profiler_connected() {
+            return;
+        }
+        static PLOT_NAMES: OnceLock<Mutex<HashMap<String, tracy_client::PlotName>>> =
+            OnceLock::new();
+        let mut plot_names = PLOT_NAMES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let plot_name = match plot_names.get(metric_name) {
+            Some(existing) => *existing,
+            None => {
+                let created = tracy_client::PlotName::new_leak(sanitize_plot_name(metric_name));
+                plot_names.insert(metric_name.to_owned(), created);
+                created
+            }
+        };
+        client().plot(plot_name, value);
+    }
+
+    /// Turns a metric name into the identifier Tracy plot names use.
+    fn sanitize_plot_name(metric_name: &str) -> String {
+        metric_name
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || character == '_' {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
 }
 
-#[cfg(all(test, any(feature = "profiling", feature = "profiling-minimal")))]
+#[cfg(all(test, feature = "profiling-tracy"))]
 mod tracy_backend_tests;

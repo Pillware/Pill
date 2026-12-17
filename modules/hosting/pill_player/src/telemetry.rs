@@ -8,7 +8,6 @@
 //! - Apply a project's logging settings - the `logging:` section of its
 //!   `project_settings.yaml` - over those defaults once the project is known
 //!   ([`apply_logging_settings`]).
-//! - Install the shared metrics recorder when the `metrics` feature is on.
 //! - Report a frontend failure with its whole cause chain ([`report_failure`]).
 //! - Run the start-up every game frontend shares: the report handler, the
 //!   telemetry stack with the `ECS_LOG_DIR` file lane
@@ -21,8 +20,8 @@
 //! that all frontends share.
 //!
 //! Terminal and file verbosity are set independently of Tracy. `profile::*`
-//! spans reach Tracy only when the `profiling` feature is active, and the
-//! Tracy filter never looks at a terminal log level.
+//! spans reach Tracy only when the `profiling-tracy` feature is active, and
+//! the Tracy filter never looks at a terminal log level.
 //!
 //! Telemetry starts before the project's settings are read, so nothing logged
 //! while finding the project is lost. The settings are applied afterwards and
@@ -245,8 +244,9 @@ fn file_defaults() -> LoggingConfig {
 /// (`engine::dev`) off and the rendering target at `debug`. Both lanes can be
 /// given a new filter while the process runs, through the returned handles.
 ///
-/// With the `profiling` feature on, `profile::*` spans go to Tracy through a
-/// filter of their own. `profiling-fine` also sends the fine-grained scopes.
+/// With the `profiling-tracy` feature on, `profile::*` spans go to Tracy
+/// through a filter of their own. `profiling-fine` also sends the
+/// fine-grained scopes when Tracy is compiled in.
 ///
 /// The stack installs once per process. A later call returns the first
 /// install's handles instead of installing a second subscriber.
@@ -277,15 +277,15 @@ pub fn init_telemetry_with_capture(
     let mut builder = TelemetryBuilder::new().with_logging_config(terminal_defaults());
 
     // Step 1: add the console's capture ring when one was supplied, a rolling
-    // file lane when a log directory was given, and Tracy when the `profiling`
-    // feature is active.
+    // file lane when a log directory was given, and Tracy when the
+    // `profiling-tracy` feature is active.
     if let Some(buffer) = capture {
         builder = builder.with_capture(buffer);
     }
     if let Some(directory) = file_log_directory {
         builder = builder.with_file_output(file_defaults(), directory);
     }
-    #[cfg(feature = "profiling")]
+    #[cfg(feature = "profiling-tracy")]
     {
         builder = builder.with_tracy(true);
         #[cfg(feature = "profiling-fine")]
@@ -301,13 +301,6 @@ pub fn init_telemetry_with_capture(
 
     // Step 3: start the environment capture sinks in every build.
     let _ = pill_core::capture::install_from_environment();
-    #[cfg(feature = "metrics")]
-    {
-        // The recorder is process-wide, so the engine and host share one
-        // store. The result is ignored because a foreign recorder that is
-        // already installed wins by design.
-        let _ = pill_core::metrics::install_metrics();
-    }
 
     Ok(handles)
 }

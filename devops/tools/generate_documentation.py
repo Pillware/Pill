@@ -57,13 +57,11 @@ MANIFEST_PATH = WORKSPACE_ROOT / "Cargo.toml"
 LIBRARY_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
 
 # Some declared features are alternatives that cannot be enabled together, and
-# Cargo's ``--all-features`` would turn every one of them on. ``profiling`` and
-# ``profiling-minimal`` configure incompatible instrumentation modes in
-# pill_core and pill_engine, and pill_standalone refuses to compile with both
-# its ``dev`` and ``shipping`` postures selected. Documentation therefore
-# enables the full ``profiling`` mode and the default ``dev`` posture, and
+# Cargo's ``--all-features`` would turn every one of them on. pill_standalone
+# refuses to compile with both its ``development`` and ``shipping`` postures
+# selected. Documentation therefore keeps the default development posture and
 # omits only the alternative features listed here.
-EXCLUDED_DOCUMENTATION_FEATURES = {"profiling-minimal", "shipping"}
+EXCLUDED_DOCUMENTATION_FEATURES = {"shipping"}
 
 # The development host writes and prunes these launcher crates on every start
 # under the gitignored ``generated/`` folders. They only re-export a project or
@@ -215,8 +213,8 @@ def documentation_feature_arguments(package: Dict[str, Any]) -> List[str]:
 
     Cargo metadata exposes the package's complete feature-name map. Expanding
     that map into ``--features`` arguments gives this script the coverage of an
-    all-features documentation build while allowing the full ``profiling`` mode
-    to win over ``profiling-minimal``.
+    all-features documentation build while omitting the alternative features in
+    ``EXCLUDED_DOCUMENTATION_FEATURES``.
 
     Packages without declared features need no feature-selection arguments.
     """
@@ -290,8 +288,8 @@ def generate_html_documentation(
         "--no-deps",
     ]
 
-    # Enable every compatible workspace feature, retaining full profiling while
-    # excluding only the mutually exclusive profiling-minimal alternative.
+    # Enable every compatible workspace feature, excluding only the alternative
+    # postures in EXCLUDED_DOCUMENTATION_FEATURES.
     command.extend(workspace_documentation_feature_arguments(packages))
 
     # Cargo exposes private-item documentation as a normal stable doc option.
@@ -342,9 +340,8 @@ def generate_json_package(
         # Unlike --lib, --bin must be followed by the exact Cargo target name.
         command.append(target_name)
 
-    # Enable every compatible feature before adding output options. This keeps
-    # full ``profiling`` enabled but excludes the mutually exclusive
-    # ``profiling-minimal`` mode in packages that declare it.
+    # Enable every compatible feature before adding output options, excluding
+    # the alternative postures in EXCLUDED_DOCUMENTATION_FEATURES.
     command.extend(documentation_feature_arguments(package))
 
     # Options before ``--`` belong to Cargo. Options after it are forwarded

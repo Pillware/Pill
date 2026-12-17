@@ -61,7 +61,7 @@ fn the_none_id_and_an_unknown_id_answer_no_handle() {
     );
 }
 
-#[cfg(feature = "metrics")]
+#[cfg(feature = "profiling")]
 #[test]
 fn the_recorder_text_lookup_reads_through_the_handle() {
     let interned = ScopeName::intern("scope name test recorder text");

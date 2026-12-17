@@ -209,13 +209,13 @@ struct ActiveTraceState {
     selection: ChannelSelection,
     has_stream: bool,
     owner_thread: std::thread::ThreadId,
-    #[cfg(feature = "metrics")]
+    #[cfg(feature = "profiling")]
     previous_scope_level: Option<crate::profiling::recorder::RecordingLevel>,
 }
 
 static ENV_ACTIVE: OnceLock<Mutex<bool>> = OnceLock::new();
 static ENV_SELECTION: OnceLock<Mutex<Option<ChannelSelection>>> = OnceLock::new();
-#[cfg(feature = "metrics")]
+#[cfg(feature = "profiling")]
 static ENV_SPANS_PREVIOUS_LEVEL: OnceLock<Mutex<Option<crate::profiling::level::ScopeLevel>>> =
     OnceLock::new();
 static ACTIVE_TRACE: OnceLock<Mutex<Option<ActiveTraceState>>> = OnceLock::new();
@@ -336,7 +336,7 @@ pub fn channel_report(channel_name: &str) -> ChannelReport {
     let state = if let Some(state) = channel_states().get(channel_name).cloned() {
         state
     } else if channel_name == Channel::SPANS.as_str() {
-        if cfg!(feature = "metrics") {
+        if cfg!(feature = "profiling") {
             ChannelState::Gathered
         } else {
             ChannelState::Missing {
@@ -426,12 +426,12 @@ fn reports_summary(reports: &[ChannelReport]) -> String {
 fn warn_missing_build_feature_channels(selection: &ChannelSelection) {
     if selection.is_explicit()
         && selection.selects_channel(Channel::SPANS.as_str())
-        && !cfg!(feature = "metrics")
+        && !cfg!(feature = "profiling")
     {
         crate::warn!(
             target: telemetry_target::ENGINE,
             channel = Channel::SPANS.as_str(),
-            feature = "metrics",
+            feature = "profiling",
             "capture channel unavailable in this build; run continues without it"
         );
     }
@@ -537,7 +537,7 @@ pub fn finish_frame() {
     let frame_values = recording::take_frame_values();
     #[allow(unused_mut)]
     let mut scopes = Vec::new();
-    #[cfg(feature = "metrics")]
+    #[cfg(feature = "profiling")]
     if let Some(summary) = crate::profiling::recorder::took_frame() {
         scopes.reserve(summary.nodes.len());
         for node in summary.nodes {
@@ -680,7 +680,7 @@ pub fn start_trace(
 
     // Step 3: Switch spans on for an explicit spans request and remember the
     // previous scope level for the trace's end.
-    #[cfg(feature = "metrics")]
+    #[cfg(feature = "profiling")]
     let previous_scope_level = if configuration.selection.is_explicit()
         && configuration
             .selection
@@ -715,7 +715,7 @@ pub fn start_trace(
         selection: configuration.selection.clone(),
         has_stream: stream_file.is_some(),
         owner_thread: std::thread::current().id(),
-        #[cfg(feature = "metrics")]
+        #[cfg(feature = "profiling")]
         previous_scope_level,
     });
     refresh_record_activity();
@@ -748,7 +748,7 @@ pub fn end_trace(frames_gathered: u64, duration_ms: f64) {
     let Some(mut active) = active_trace_slot().take() else {
         return;
     };
-    #[cfg(feature = "metrics")]
+    #[cfg(feature = "profiling")]
     if let Some(previous) = active.previous_scope_level.take() {
         crate::profiling::recorder::set_recording_level(previous);
     }
@@ -868,7 +868,7 @@ pub(crate) fn install_environment_capture(
 
     // Step 4: Switch spans on for an explicit spans request from the environment.
     if selection.is_explicit() && selection.selects_channel(Channel::SPANS.as_str()) {
-        #[cfg(feature = "metrics")]
+        #[cfg(feature = "profiling")]
         {
             let mut previous = ENV_SPANS_PREVIOUS_LEVEL
                 .get_or_init(|| Mutex::new(None))

@@ -320,9 +320,9 @@ impl Runtime {
             Some(finished_window) => finished_window,
             None => {
                 // The same numbers also go through the shared capture module,
-                // which hands them to the `metrics` recorder when the build
-                // has one and keeps them for a running profiling trace in
-                // every build. The recorder keeps no copy a caller can read
+                // which keeps them for a running profiling trace in every
+                // build and sends them to a Tracy plot while a profiler is
+                // connected. The capture keeps no copy a caller can read
                 // back, so the printed line stays the record.
                 self.record_frame_metrics(
                     frame_start.elapsed().as_secs_f64() * 1000.0,
@@ -398,8 +398,8 @@ impl Runtime {
         }
     }
 
-    /// Report one frame's numbers, for the `metrics` recorder and for a
-    /// running profiling trace.
+    /// Report one frame's numbers to the capture module, for a running
+    /// profiling trace and for a connected Tracy profiler.
     ///
     /// Each histogram covers one span, so no series mixes two meanings.
     ///
@@ -950,166 +950,35 @@ mod tests {
 
     use super::*;
 
-    #[cfg(feature = "metrics")]
     use std::collections::HashMap;
-    #[cfg(feature = "metrics")]
-    use std::sync::Arc;
 
     /// Held by every test that runs a frame.
     ///
-    /// The metrics recorder is process-wide, so a test that counts what one
-    /// frame records must be the only test running a frame while it counts.
+    /// The capture recording switch is process-wide, so a test that counts
+    /// what one frame records must be the only test running a frame while it
+    /// counts.
     static FRAME_LOCK: Mutex<()> = Mutex::new(());
 
-    /// How often each metric was updated, keyed by its name.
-    #[cfg(feature = "metrics")]
-    type MetricSampleCounts = Arc<Mutex<HashMap<String, usize>>>;
-
-    /// A `metrics` recorder that counts updates per name.
+    /// Counts the capture values recorded under each metric name.
     ///
-    /// The engine's recorder keeps nothing, so a test that asks how many
-    /// samples one frame records - and under which names - has to install a
-    /// recorder of its own. `metrics` allows one per process, which is why it
-    /// is installed once behind a `OnceLock` and shared by this binary.
-    #[cfg(feature = "metrics")]
-    struct CountingRecorder {
-        sample_counts: MetricSampleCounts,
-    }
-
-    /// A handle for one metric name. Every update is counted in the shared
-    /// map.
-    #[cfg(feature = "metrics")]
-    struct CountingHandle {
-        name: String,
-        sample_counts: MetricSampleCounts,
-    }
-
-    #[cfg(feature = "metrics")]
-    impl CountingHandle {
-        fn count(&self) {
-            *self
-                .sample_counts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(self.name.clone())
-                .or_insert(0) += 1;
+    /// Late values join the frame they measured, which is why both halves are
+    /// counted: the engine's own pass finishes before the frontend's metrics
+    /// are recorded, so it arrives in the drained frame's late values.
+    fn sample_counts_by_name(
+        frame_values: pill_core::capture::FrameValues,
+    ) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        let values = frame_values
+            .values
+            .into_iter()
+            .chain(frame_values.late_values.into_values().flatten());
+        for value in values {
+            let Some(definition) = pill_core::capture::metric_definition(value.metric_id) else {
+                continue;
+            };
+            *counts.entry(definition.name).or_insert(0) += 1;
         }
-    }
-
-    #[cfg(feature = "metrics")]
-    impl metrics::CounterFn for CountingHandle {
-        fn increment(&self, _value: u64) {
-            self.count();
-        }
-
-        fn absolute(&self, _value: u64) {
-            self.count();
-        }
-    }
-
-    #[cfg(feature = "metrics")]
-    impl metrics::GaugeFn for CountingHandle {
-        fn increment(&self, _value: f64) {
-            self.count();
-        }
-
-        fn decrement(&self, _value: f64) {
-            self.count();
-        }
-
-        fn set(&self, _value: f64) {
-            self.count();
-        }
-    }
-
-    #[cfg(feature = "metrics")]
-    impl metrics::HistogramFn for CountingHandle {
-        fn record(&self, _value: f64) {
-            self.count();
-        }
-
-        fn record_many(&self, _value: f64, _count: usize) {
-            self.count();
-        }
-    }
-
-    #[cfg(feature = "metrics")]
-    impl metrics::Recorder for CountingRecorder {
-        fn describe_counter(
-            &self,
-            _key: metrics::KeyName,
-            _unit: Option<metrics::Unit>,
-            _description: metrics::SharedString,
-        ) {
-        }
-
-        fn describe_gauge(
-            &self,
-            _key: metrics::KeyName,
-            _unit: Option<metrics::Unit>,
-            _description: metrics::SharedString,
-        ) {
-        }
-
-        fn describe_histogram(
-            &self,
-            _key: metrics::KeyName,
-            _unit: Option<metrics::Unit>,
-            _description: metrics::SharedString,
-        ) {
-        }
-
-        fn register_counter(
-            &self,
-            key: &metrics::Key,
-            _metadata: &metrics::Metadata<'_>,
-        ) -> metrics::Counter {
-            metrics::Counter::from_arc(Arc::new(CountingHandle {
-                name: key.name().to_owned(),
-                sample_counts: self.sample_counts.clone(),
-            }))
-        }
-
-        fn register_gauge(
-            &self,
-            key: &metrics::Key,
-            _metadata: &metrics::Metadata<'_>,
-        ) -> metrics::Gauge {
-            metrics::Gauge::from_arc(Arc::new(CountingHandle {
-                name: key.name().to_owned(),
-                sample_counts: self.sample_counts.clone(),
-            }))
-        }
-
-        fn register_histogram(
-            &self,
-            key: &metrics::Key,
-            _metadata: &metrics::Metadata<'_>,
-        ) -> metrics::Histogram {
-            metrics::Histogram::from_arc(Arc::new(CountingHandle {
-                name: key.name().to_owned(),
-                sample_counts: self.sample_counts.clone(),
-            }))
-        }
-    }
-
-    /// The counting recorder's map, installed on first use.
-    #[cfg(feature = "metrics")]
-    fn metric_sample_counts() -> MetricSampleCounts {
-        static SAMPLE_COUNTS: OnceLock<MetricSampleCounts> = OnceLock::new();
-        SAMPLE_COUNTS
-            .get_or_init(|| {
-                let sample_counts: MetricSampleCounts = Arc::new(Mutex::new(HashMap::new()));
-                let installed = metrics::set_global_recorder(CountingRecorder {
-                    sample_counts: sample_counts.clone(),
-                });
-                assert!(
-                    installed.is_ok(),
-                    "a recorder was installed before this binary's first metrics test"
-                );
-                sample_counts
-            })
-            .clone()
+        counts
     }
 
     /// A project that registers nothing.
@@ -1184,13 +1053,6 @@ mod tests {
     fn capture_ring() -> pill_core::telemetry::capture::LogBuffer {
         CAPTURE
             .get_or_init(|| {
-                // The stack installs the engine's metrics recorder, and a
-                // process keeps only the recorder installed first. The metrics
-                // tests need the counting one, so it goes first here - whichever
-                // test asks for the stack installs it - and the engine's install
-                // then yields to it by design.
-                #[cfg(feature = "metrics")]
-                let _ = metric_sample_counts();
                 let buffer = pill_core::telemetry::capture::LogBuffer::with_capacity(1024);
                 crate::telemetry::init_telemetry_with_capture(None, Some(buffer.clone()))
                     .expect("the engine's default filter builds");
@@ -1309,54 +1171,78 @@ mod tests {
     /// - the draw and the present, which a windowed driver reports afterwards.
     ///
     /// One histogram carrying two of them mixes two meanings into one series.
-    #[cfg(feature = "metrics")]
     #[test]
     fn a_frame_records_one_sample_per_metric() {
         let _frame_guard = FRAME_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let sample_counts = metric_sample_counts();
-        sample_counts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        pill_core::capture::set_capture_recording_active(true);
 
         let mut runtime = Runtime::new();
         runtime.run_frame_from(Instant::now());
+        let first_frame = sample_counts_by_name(pill_core::capture::take_frame_values());
         // The second frame is the first with a previous start to measure from.
         runtime.run_frame_from(Instant::now());
         #[cfg(feature = "rendering")]
         runtime.record_present_time(Duration::from_millis(4));
+        let second_frame = sample_counts_by_name(pill_core::capture::take_frame_values());
+        pill_core::capture::set_capture_recording_active(false);
 
-        let counts = sample_counts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
         assert_eq!(
-            counts.get("engine.frame_time_ms").copied().unwrap_or(0),
-            2,
-            "the frontend's frame is recorded once per frame: {counts:?}"
-        );
-        assert_eq!(
-            counts.get("ecs.frame_time_ms").copied().unwrap_or(0),
-            2,
-            "the engine's pass is recorded once, under its own name: {counts:?}"
-        );
-        assert_eq!(
-            counts.get("ecs.entities").copied().unwrap_or(0),
-            2,
-            "the entity count is reported once per frame: {counts:?}"
-        );
-        assert_eq!(
-            counts.get("engine.loop_period_ms").copied().unwrap_or(0),
+            first_frame
+                .get("engine.frame_time_ms")
+                .copied()
+                .unwrap_or(0),
             1,
-            "the loop's period starts on the second frame, the first with a previous start: {counts:?}"
+            "the frontend's frame is recorded once per frame: {first_frame:?}"
+        );
+        assert_eq!(
+            first_frame.get("ecs.frame_time_ms").copied().unwrap_or(0),
+            1,
+            "the engine's pass is recorded once, under its own name: {first_frame:?}"
+        );
+        assert_eq!(
+            first_frame.get("ecs.entities").copied().unwrap_or(0),
+            1,
+            "the entity count is reported once per frame: {first_frame:?}"
+        );
+        assert_eq!(
+            first_frame
+                .get("engine.loop_period_ms")
+                .copied()
+                .unwrap_or(0),
+            0,
+            "the loop's period starts on the second frame: {first_frame:?}"
+        );
+        assert_eq!(
+            second_frame
+                .get("engine.frame_time_ms")
+                .copied()
+                .unwrap_or(0),
+            1,
+            "the frontend's frame is recorded once per frame: {second_frame:?}"
+        );
+        assert_eq!(
+            second_frame.get("ecs.frame_time_ms").copied().unwrap_or(0),
+            1,
+            "the engine's pass is recorded once, under its own name: {second_frame:?}"
+        );
+        assert_eq!(
+            second_frame
+                .get("engine.loop_period_ms")
+                .copied()
+                .unwrap_or(0),
+            1,
+            "the loop's period starts on the second frame, the first with a previous start: {second_frame:?}"
         );
         #[cfg(feature = "rendering")]
         assert_eq!(
-            counts.get("engine.present_time_ms").copied().unwrap_or(0),
+            second_frame
+                .get("engine.present_time_ms")
+                .copied()
+                .unwrap_or(0),
             1,
-            "the draw and the present are recorded once per windowed frame: {counts:?}"
+            "the draw and the present are recorded once per windowed frame: {second_frame:?}"
         );
     }
 

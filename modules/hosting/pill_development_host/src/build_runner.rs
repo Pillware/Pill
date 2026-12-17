@@ -206,11 +206,22 @@ const HOST_MODULE_FEATURE_SET: &str = if cfg!(feature = "rendering") {
 /// This is identity-only too: like [`HOST_MODULE_FEATURE_SET`] it is read by
 /// [`host_build_identity`] and never passed to a build. What a build receives
 /// is [`host_engine_features`], and that is why that list has
-/// `profiling-verify` while this const and the anchored
+/// `profiling-tracy-verify` while this const and the anchored
 /// [`host_posture_features`] list do not. The anchored list may only name
 /// features the anchor package declares, and no frontend declares
-/// `profiling-verify`.
-const HOST_PROFILING_FEATURE_SET: &str = if cfg!(feature = "profiling-fine") {
+/// `profiling-tracy-verify`.
+const HOST_PROFILING_FEATURE_SET: &str = if cfg!(all(
+    feature = "profiling-tracy-verify",
+    feature = "profiling-fine"
+)) {
+    "profiling-tracy-verify+fine"
+} else if cfg!(feature = "profiling-tracy-verify") {
+    "profiling-tracy-verify"
+} else if cfg!(all(feature = "profiling-tracy", feature = "profiling-fine")) {
+    "profiling-tracy+fine"
+} else if cfg!(feature = "profiling-tracy") {
+    "profiling-tracy"
+} else if cfg!(feature = "profiling-fine") {
     "profiling-fine"
 } else if cfg!(feature = "profiling") {
     "profiling"
@@ -281,15 +292,17 @@ fn host_build_identity() -> String {
 fn host_engine_features() -> Vec<&'static str> {
     let mut engine_feature_names = Vec::new();
     engine_feature_names.push("pill_engine/development");
-    if cfg!(feature = "profiling-fine") {
-        engine_feature_names.push("pill_engine/profiling-fine");
-    } else if cfg!(feature = "profiling-verify") {
-        engine_feature_names.push("pill_engine/profiling-verify");
-    } else if cfg!(feature = "profiling") {
+    if cfg!(feature = "profiling") {
         engine_feature_names.push("pill_engine/profiling");
     }
-    if cfg!(feature = "metrics") {
-        engine_feature_names.push("pill_engine/metrics");
+    if cfg!(feature = "profiling-tracy") {
+        engine_feature_names.push("pill_engine/profiling-tracy");
+    }
+    if cfg!(feature = "profiling-fine") {
+        engine_feature_names.push("pill_engine/profiling-fine");
+    }
+    if cfg!(feature = "profiling-tracy-verify") {
+        engine_feature_names.push("pill_engine/profiling-tracy-verify");
     }
     if cfg!(feature = "dev-logs") {
         engine_feature_names.push("pill_core/dev-logs");
@@ -659,28 +672,28 @@ fn is_editor_anchor(package_name: &str) -> bool {
 /// editor, a windowed standalone, or one started by the dioxus CLI. The
 /// anchor's dependency graph then picks the engine features. That is why the
 /// list uses the frontend's feature names (`dev`, `rendering`, `profiling`,
-/// `metrics`) rather than cargo's (`pill_engine/development`, ...). Every
-/// feature that reaches the engine dylibs belongs here, `metrics` included
-/// (it turns on `pill_engine/metrics`). A missing one makes the anchored
-/// module build resolve an engine the host does not run, and the module cannot
-/// load.
+/// `profiling-tracy`, `profiling-fine`) rather than cargo's
+/// (`pill_engine/development`, ...). Every feature that reaches the engine
+/// dylibs belongs here. A missing one makes the anchored module build resolve
+/// an engine the host does not run, and the module cannot load.
 ///
 /// The explicit-feature path uses [`host_engine_features`] instead, and the two
 /// lists are not meant to be equal: this one may name only features the anchor
-/// declares, and no frontend declares `profiling-verify`, so it has none. The
-/// caller passes only such names.
+/// declares, and no frontend declares `profiling-tracy-verify`, so it has
+/// none. The caller passes only such names.
 fn host_posture_features() -> Vec<&'static str> {
     let mut frontend_feature_names = vec!["dev", "development"];
     if cfg!(feature = "rendering") {
         frontend_feature_names.push("rendering");
     }
-    if cfg!(feature = "profiling-fine") {
-        frontend_feature_names.push("profiling-fine");
-    } else if cfg!(feature = "profiling") {
+    if cfg!(feature = "profiling") {
         frontend_feature_names.push("profiling");
     }
-    if cfg!(feature = "metrics") {
-        frontend_feature_names.push("metrics");
+    if cfg!(feature = "profiling-tracy") {
+        frontend_feature_names.push("profiling-tracy");
+    }
+    if cfg!(feature = "profiling-fine") {
+        frontend_feature_names.push("profiling-fine");
     }
     frontend_feature_names
 }

@@ -94,7 +94,7 @@ impl LogBuffer {
     /// A poisoned lock still holds every line written before the panic. The
     /// console exists to show what went wrong, so a panic in another thread
     /// must not leave the panel empty for the rest of the session. Every
-    /// accessor here recovers the same way, as the locks in `metrics` and
+    /// accessor here recovers the same way, as the locks in `profiling` and
     /// `native_buffer` do.
     fn lock_ring(&self) -> std::sync::MutexGuard<'_, Ring> {
         self.shared_ring

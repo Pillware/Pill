@@ -659,7 +659,7 @@ impl TelemetryBuilder {
 
     /// Turn the Tracy layer on or off. It carries only the `profile::*`
     /// targets, and a `ScopeGuard` asks this filter whether the profiler wants
-    /// its scope.
+    /// its scope. The layer exists only in a `profiling-tracy` build.
     pub fn with_tracy(mut self, enabled: bool) -> Self {
         self.tracy_enabled = enabled;
         self
@@ -752,7 +752,7 @@ impl TelemetryBuilder {
 
         // Step 3: Build the optional Tracy layer, restricted to `profile::*`
         // targets and controlled independently of terminal verbosity.
-        #[cfg(feature = "tracy")]
+        #[cfg(feature = "profiling-tracy")]
         let tracy_layer = if self.tracy_enabled {
             let mut tracy_filter = Targets::new().with_target(PROFILE_COARSE_TARGET, Level::TRACE);
             if self.fine_profiling_enabled {
@@ -763,7 +763,7 @@ impl TelemetryBuilder {
             None
         };
 
-        #[cfg(not(feature = "tracy"))]
+        #[cfg(not(feature = "profiling-tracy"))]
         let tracy_layer: Option<tracing_subscriber::layer::Identity> = None;
 
         // Step 4: Build the optional capture layer, which feeds the editor
@@ -780,6 +780,9 @@ impl TelemetryBuilder {
             .with(capture_layer)
             .with(tracy_layer);
         registry.init();
+
+        // Step 5b: Say which profiling capabilities this build compiled in.
+        crate::profiling::log_compiled_profiling();
 
         // Step 6: Send `log` records into tracing too, so a dependency that
         // still logs through `log` (winit, wgpu, notify, ...) reaches the same

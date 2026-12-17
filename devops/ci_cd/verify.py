@@ -330,20 +330,20 @@ STEPS: List[Step] = [
         [["cargo", "test", "-p", "pill_engine_core"]],
     ),
     Step(
-        "test-metrics",
-        "Unit tests (metrics posture)",
-        # The metrics feature is off everywhere by default, so the per-frame
-        # measurements - and the recorder tests that count them - are compiled
-        # by no other step. `pill_core` holds the recorder and the export
-        # writer, the engine emits from its own pass, and the runtime records
-        # the frontend's frame.
+        "test-profiling",
+        "Unit tests (profiling posture)",
+        # The profiling feature is off everywhere by default, so the scope
+        # recorder tests - and the recorder tests that count the per-frame
+        # measurements - are compiled by no other step. `pill_core` holds the
+        # recorder and the export writer, the engine emits from its own pass,
+        # and the runtime records the frontend's frame.
         [
             [
                 "cargo", "test",
                 "-p", "pill_core",
                 "-p", "pill_engine_core",
                 "-p", "pill_player",
-                "--features", "metrics",
+                "--features", "profiling",
             ],
         ],
     ),

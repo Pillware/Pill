@@ -14,11 +14,12 @@ DESCRIPTION
     single-sided quad and an orbiting box, lit by three directional lights.
 
     The timing half is the `pills_windowed` shape: the shipping binary is built
-    with `rendering,metrics` in a release profile, an uncapped present mode and
-    the renderer's GPU profiling baked into the build. From the engine's
-    capture export one sample per repetition is one `--window-seconds` window
-    of frames: the loop's period (one frame's start to the next: the rate the
-    shot runs at), the engine frame and its percentiles.
+    with `rendering` in a release profile, an uncapped present mode and the
+    renderer's GPU profiling baked into the build; capture export needs no
+    profiling feature, and the run records that as `profiling_feature=off`. From
+    the engine's capture export one sample per repetition is one
+    `--window-seconds` window of frames: the loop's period (one frame's start to
+    the next: the rate the shot runs at), the engine frame and its percentiles.
 
     The picture half reads a window back with `PrintWindow`
     (`pill-mark/core/window_capture.py`). In every mode it does so on the
@@ -418,6 +419,7 @@ def _run_shipping(
     recorder.parameter("profile", arguments.profile)
     recorder.parameter("window_seconds", arguments.window_seconds)
     recorder.parameter("warmup_windows", arguments.warmup_windows)
+    recorder.parameter("profiling_feature", "off")
     recorder.note("The shipping binary links the project and its renderer in: no development host, no reload machinery.")
 
     scratch_directory = SCRATCH_ROOT / "traced_lighting"
@@ -443,10 +445,10 @@ def _run_shipping(
                             "and no cargo output to fall back on"
                         )
                 else:
-                    context.step("building the shipping binary with the metrics feature")
+                    context.step("building the shipping binary")
                     binary = build_shipping_binary(
                         project,
-                        ("--features", "rendering,metrics"),
+                        ("--features", "rendering"),
                         arguments.profile,
                         artifacts_directory,
                         echo=context.verbose,
@@ -569,6 +571,7 @@ def run(context: runner.BenchmarkContext) -> None:
     )
     if arguments.capture_only:
         context.recorder.parameter("posture", "development host")
+        context.recorder.parameter("profiling_feature", "off")
         context.recorder.note(
             "--capture-only: the development host runs the project and only the picture metrics are recorded."
         )

@@ -1284,7 +1284,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    #[cfg(feature = "metrics")]
+    #[cfg(feature = "profiling")]
     #[test]
     fn requesting_spans_switches_scope_recording_on_and_restores_it() {
         let _guard = trace_test_lock();

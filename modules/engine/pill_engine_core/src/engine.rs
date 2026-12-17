@@ -1923,7 +1923,7 @@ impl Engine {
         let frame_started_at = Instant::now();
         // The scope recorder groups the frame's roots by thread kind, and the
         // thread that runs the frame is the one that marks it here.
-        #[cfg(feature = "metrics")]
+        #[cfg(feature = "profiling")]
         crate::profiling::recorder::begin_frame();
         let mut deferred_command_flush: Result<(), Vec<CommandError>> = Ok(());
 
@@ -2021,7 +2021,7 @@ impl Engine {
             self.record_step_since(FrameStep::Project, project_started_at);
 
             // Compute parallel-utilization metrics and emit Tracy plots.
-            #[cfg(feature = "profiling")]
+            #[cfg(feature = "profiling-tracy")]
             if !self.systems.is_empty() {
                 let last_run_durations_nanos: Vec<u64> =
                     self.systems.iter().map(|s| s.last_duration_nanos).collect();
@@ -2128,9 +2128,9 @@ impl Engine {
         // that scope is part of the tree it reports. Its end hook also hands
         // the frame to the capture producer; a build without the recorder calls
         // the producer directly.
-        #[cfg(feature = "metrics")]
+        #[cfg(feature = "profiling")]
         crate::profiling::recorder::end_frame();
-        #[cfg(not(feature = "metrics"))]
+        #[cfg(not(feature = "profiling"))]
         pill_core::capture::finish_frame();
 
         // Step 12: Gather one frame of the profiling trace that is running,
@@ -2208,10 +2208,11 @@ impl Engine {
         );
 
         // The same numbers also go through the shared capture module, which
-        // hands them to the `metrics` recorder when the build has one and
-        // keeps them for a running profiling trace in every build. The
-        // recorder keeps no copy, so a reader that wants these values reads
-        // Tracy, the logs or a trace.
+        // keeps them for a running profiling trace in every build and sends
+        // them to a Tracy plot while a profiler is connected in a
+        // `profiling-tracy` build. The capture keeps no copy a caller can read
+        // back, so a reader that wants these values reads Tracy, the logs or
+        // a trace.
         //
         // The time recorded here measures this pass only, which is why it sits
         // beside the world numbers instead of being named the frame time. The
@@ -2228,7 +2229,7 @@ impl Engine {
     }
 
     /// Emits one memory-breakdown block when the archetype set has changed.
-    #[cfg_attr(not(feature = "profiling"), allow(unused_variables))]
+    #[cfg_attr(not(feature = "profiling-tracy"), allow(unused_variables))]
     fn emit_archetype_memory_breakdown(&mut self) {
         let current_generation = self.world.storage.archetype_generation;
         if current_generation == self.last_archetype_generation {
@@ -2762,9 +2763,8 @@ fn record_system_run(
         .saturating_add(elapsed_nanos);
     // Only the paths that ran a system reach here, so the series never carries
     // a stale duration for a system that was skipped. It is recorded through
-    // the shared capture module rather than with a `metrics` handle, so a
-    // build without the `metrics` feature still records it for a running
-    // profiling trace.
+    // the shared capture module, so a build without a profiling feature still
+    // records it for a running profiling trace.
     ECS_SYSTEM_TIME.record(&registered_system.name, elapsed_nanos as f64 / 1_000_000.0);
 }
 

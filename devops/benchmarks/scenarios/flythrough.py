@@ -39,9 +39,12 @@ DESCRIPTION
     started with an uncapped present mode (`PILL__ENGINE__PRESENT_MODE=immediate`)
     so a frame is the work and not the display's refresh. A windowed run also
     turns GPU profiling on (`PILL__ENGINE__GPU_PROFILING=1`), which records every
-    pass's GPU time as a per-frame series beside the frame time. Hot reload
-    watchers are off, so nothing polls the disk while frames are measured. The
-    live stream is off: a benchmark file is the durable form.
+    pass's GPU time as a per-frame series beside the frame time. The capture
+    export needs no profiling feature; only `--spans` builds with `profiling`,
+    and every run records that build as the `profiling_feature` parameter so a
+    comparison across builds is flagged. Hot reload watchers are off, so nothing
+    polls the disk while frames are measured. The live stream is off: a
+    benchmark file is the durable form.
 
     With `--isolated-host`, the benchmark mirrors the engine workspace and the
     project to `local/pill-mark/isolated_host/`, builds `pill_standalone` there
@@ -159,7 +162,7 @@ def _ride_frames(window) -> Tuple[List[float], List[float]]:
     if not frame_times or not progress:
         raise BenchmarkFailure(
             f"the capture holds no {FRAME_TIME_METRIC} or {PROGRESS_METRIC} samples; "
-            "is the host built with the `metrics` feature?"
+            "was the capture export active for the host?"
         )
     shared = sorted(set(frame_times) & set(progress))
     if not shared:
@@ -240,17 +243,22 @@ def run(context: runner.BenchmarkContext) -> None:
     if ride_seconds <= 0.0:
         raise BenchmarkFailure("--ride-seconds must be greater than zero")
     windowed = not arguments.headless
-    features = ("--features", "rendering,metrics" if windowed else "metrics")
+    host_features: List[str] = ["rendering"] if windowed else []
+    if arguments.spans:
+        host_features.append("profiling")
+    features = ("--features", ",".join(host_features)) if host_features else ()
     recorder.parameter("project", repository_relative(project))
     recorder.parameter("ride_seconds", ride_seconds)
     recorder.parameter("windowed", windowed)
     recorder.parameter("spans", arguments.spans)
     recorder.parameter("profile", arguments.profile)
     recorder.parameter("isolated_host", arguments.isolated_host)
+    recorder.parameter("profiling_feature", "on" if arguments.spans else "off")
     recorder.parameter("warmup", not arguments.no_warmup)
     recorder.note(
         "The capture is the engine's pill-capture version 2 file: one frame time and one rail progress "
-        "sample per frame, with the spans channel in the same file when --spans is on."
+        "sample per frame, with the spans channel in the same file when --spans is on. Capture export "
+        "needs no profiling feature; --spans builds the host with the profiling feature."
     )
 
     with isolated_host(project) if arguments.isolated_host else exclusive_host() as host_workspace:
