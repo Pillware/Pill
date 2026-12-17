@@ -160,16 +160,28 @@ impl Renderer {
         if self.drawn_surfaces.is_empty() {
             return None;
         }
-        let surfaces = self.drawn_surfaces.iter();
+        Some(self.write_document(self.drawn_surfaces.iter()))
+    }
+
+    /// The document of one surface's last frame, or `None` when it was not drawn.
+    pub(super) fn surface_document(&self, surface: u32) -> Option<String> {
+        let drawn = self.drawn_surfaces.get_key_value(&surface)?;
+        Some(self.write_document(std::iter::once(drawn)))
+    }
+
+    fn write_document<'a>(
+        &self,
+        surfaces: impl Iterator<Item = (&'a u32, &'a DrawnSurface)>,
+    ) -> String {
         let surfaces = surfaces.map(|(id, drawn)| self.surface_json(SurfaceId(*id), drawn));
-        Some(object([
+        object([
             ("schema_version", "1".to_owned()),
             (
                 "timings",
                 object([("frame_sequence", optional(self.timed_frame()))]),
             ),
             ("surfaces", array(surfaces)),
-        ]))
+        ])
     }
 
     /// The frame the GPU times belong to; they arrive a few frames late.

@@ -15,7 +15,7 @@ DESCRIPTION
     (`PILL__ENGINE__PRESENT_MODE=immediate` given to the build), so a frame is
     the update plus the draw and nothing waits for vsync.
 
-    From the engine's metrics export, every window of frames records the loop's
+    From the engine's capture export, every window of frames records the loop's
     period (one frame's start to the next: the rate the demo runs at), the
     engine frame and the engine pass inside it, the draw and the present the
     windowed driver times after the frame, the percentiles and the worst of

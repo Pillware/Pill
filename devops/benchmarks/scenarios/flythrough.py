@@ -10,8 +10,8 @@ REQUIREMENTS
 DESCRIPTION
     Launches the development host on the `open_world` benchmark project, whose
     camera rides a spline from one end to the other at a rate the benchmark
-    sets, and records the ride as a **capture**: the engine's metrics export,
-    and with `--spans` also the span stream every scope of every frame.
+    sets, and records the ride as a **capture**: the engine's pill-capture
+    version 2 file, with the spans channel included when `--spans` is on.
 
     A capture is frames, not a format of its own. The project contributes one
     metric - `open_world.rail.progress`, the camera's place on the rail, one
@@ -31,9 +31,9 @@ DESCRIPTION
       slow frames     frames of 1 ms or more
 
     The capture files stay beside the measurement, and `attachments.capture`
-    names them. `--spans` is off by default: a standard-level span stream is
-    about 16 KB per frame, so a 30 s ride at 60 fps is a 30 MB file, while the
-    metrics export of the same ride is well under a megabyte.
+    names them. `--spans` is off by default: the spans channel is about 16 KB
+    per frame, so a 30 s ride at 60 fps is a 30 MB file, while the frame metrics
+    of the same ride are well under a megabyte.
 
     The host is built with the renderer unless `--headless` is passed, and is
     started with an uncapped present mode (`PILL__ENGINE__PRESENT_MODE=immediate`)
@@ -41,7 +41,7 @@ DESCRIPTION
     turns GPU profiling on (`PILL__ENGINE__GPU_PROFILING=1`), which records every
     pass's GPU time as a per-frame series beside the frame time. Hot reload
     watchers are off, so nothing polls the disk while frames are measured. The
-    capture stream is off: a benchmark file is the durable form.
+    live stream is off: a benchmark file is the durable form.
 
     `--present-mode fifo` waits for the display instead, as a player sees it.
     `--profile release|release-fast` builds the shipping binary (`pill.py
@@ -108,10 +108,10 @@ from core.host_runs import (  # noqa: E402
 )
 from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
 from core.metrics_export import (  # noqa: E402
+    CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
     EXPORT_ENVIRONMENT_VARIABLE,
     FRAME_TIME_METRIC,
-    SCOPE_PROFILING_ENVIRONMENT_VARIABLE,
-    SPAN_EXPORT_ENVIRONMENT_VARIABLE,
+    SPAN_CAPTURE_CHANNELS,
     MetricsExportReader,
 )
 from core.processes import BenchmarkFailure, TimedLine, TimedProcess  # noqa: E402
@@ -128,7 +128,6 @@ DEFAULT_RIDE_SECONDS = 30.0
 PROGRESS_METRIC = "open_world.rail.progress"
 # The project's line for the frame that reaches the end of the rail.
 RIDE_COMPLETE_TOKEN = "[open_world] rail complete"
-SCOPE_LEVEL = "standard"
 # The first launch compiles the project and its modules.
 STARTUP_TIMEOUT_SECONDS = 900.0
 # Long enough for a stall to be reported rather than waited out.
@@ -643,16 +642,14 @@ def run(context: runner.BenchmarkContext) -> None:
     recorder.parameter("swap_at_s", arguments.swap_at_s)
     recorder.parameter("max_texture", arguments.max_texture)
     recorder.note(
-        "The capture is the engine's metrics export: one frame time and one rail progress sample per frame, "
-        "with the scope spans beside it when --spans is on."
+        "The capture is the engine's pill-capture version 2 file: one frame time and one rail progress "
+        "sample per frame, with the spans channel in the same file when --spans is on."
     )
     shipping = arguments.profile in SHIPPING_PROFILES
     if shipping and (arguments.isolated_host or arguments.reload_edits > 0 or arguments.headless):
         raise BenchmarkFailure("a shipping profile is windowed with no development host: --isolated-host, --reload-edits and --headless need dev")
     # Baked in at build time for a shipping binary; read at launch by a development host.
     settings = {**WINDOWED_SETTINGS_OVERRIDES, "PILL__ENGINE__PRESENT_MODE": arguments.present_mode} if windowed else {}
-    if arguments.spans:
-        settings[SCOPE_PROFILING_ENVIRONMENT_VARIABLE] = SCOPE_LEVEL
 
     with isolated_host(project) if arguments.isolated_host else exclusive_host() as host_workspace, _shipping_stub(shipping and not arguments.skip_build):
         modules_root = host_workspace.modules_root if host_workspace is not None else MODULES_ROOT
@@ -675,7 +672,6 @@ def run(context: runner.BenchmarkContext) -> None:
         timelines: List[Tuple[Optional[Path], str]] = []
         for launch_index, is_warmup, repetition in runner.warmup_launches(context, not arguments.no_warmup):
             metrics_path = output_directory / f"ride_{launch_index + 1}.metrics.jsonl"
-            spans_path = output_directory / f"ride_{launch_index + 1}.spans.jsonl"
             extra = {
                 EXPORT_ENVIRONMENT_VARIABLE: str(metrics_path),
                 "OPEN_WORLD_RIDE_SECONDS": repr(ride_seconds),
@@ -686,7 +682,7 @@ def run(context: runner.BenchmarkContext) -> None:
             if arguments.max_texture > 0:
                 extra["PILL_BISTRO_MAX_TEXTURE"] = str(arguments.max_texture)
             if arguments.spans:
-                extra[SPAN_EXPORT_ENVIRONMENT_VARIABLE] = str(spans_path)
+                extra[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = SPAN_CAPTURE_CHANNELS
             if shipping:
                 environment = shipping_environment(extra)
             else:
@@ -715,7 +711,6 @@ def run(context: runner.BenchmarkContext) -> None:
             if is_warmup:
                 context.log(f"  [warm-up] {len(frame_times)} frames, not recorded")
                 metrics_path.unlink(missing_ok=True)
-                spans_path.unlink(missing_ok=True)
                 continue
             summary = _record_ride(context, frame_times)
             _record_gpu_passes(context, window, frames)
@@ -734,8 +729,6 @@ def run(context: runner.BenchmarkContext) -> None:
             )
             context.progress(repetition, summary)
             capture_files.append(metrics_path.name)
-            if arguments.spans:
-                capture_files.append(spans_path.name)
 
         if arguments.reload_edits > 0:
             timelines.append(_measure_reloads(
@@ -757,13 +750,13 @@ def run(context: runner.BenchmarkContext) -> None:
         {
             "files": capture_files,
             "spans": arguments.spans,
-            "scope_level": SCOPE_LEVEL if arguments.spans else None,
+            "capture_channels": SPAN_CAPTURE_CHANNELS if arguments.spans else None,
             "frame_time_metric": FRAME_TIME_METRIC,
             "progress_metric": PROGRESS_METRIC,
             "reads": (
-                "One metrics export per recorded ride (and, with --spans, one span stream beside it), in this "
-                "run's folder. The frame time, the rail progress and - in a windowed run - every GPU pass's time "
-                "are per-frame series in the metrics export, each naming the frame of its first value."
+                "One capture per recorded ride in this run's folder; with --spans the spans channel is in the "
+                "same pill-capture version 2 file. The frame time, the rail progress and - in a windowed run - "
+                "every GPU pass's time are per-frame series naming the frame they belong to."
             ),
         },
     )

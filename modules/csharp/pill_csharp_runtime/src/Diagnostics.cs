@@ -46,6 +46,14 @@ public static class Profiler
         return new ScopeGuard(Engine.BeginScopeNamed(nameId));
     }
 
+    /// <summary>Record one histogram sample under a managed metric name.</summary>
+    public static void RecordHistogram(string name, double value, string? channel = null)
+        => Engine.RecordHistogram(name, channel, value);
+
+    /// <summary>Set a gauge under a managed metric name.</summary>
+    public static void SetGauge(string name, double value, string? channel = null)
+        => Engine.SetGauge(name, channel, value);
+
     private sealed class ScopeGuard : IDisposable
     {
         private ulong _token;

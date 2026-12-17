@@ -1,29 +1,34 @@
 """
-Reading the engine's metrics export: every frame's numbers, not a log line's.
+Reading the engine's capture export: every frame's numbers, not a log line's.
 
 REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
-    A host built with the `metrics` cargo feature and started with
-    `PILL_METRICS_EXPORT=<file>` appends every `metrics` value the engine
-    records to that file as JSON lines (`pill_core/src/metrics.rs` owns the
-    format), flushed every quarter second:
+    A host started with `PILL_CAPTURE_EXPORT=<file>` writes pill-capture
+    version 2 JSON lines (`pill_core/src/capture/writer.rs` owns the format);
+    `PILL_CAPTURE_CHANNELS` selects channels (for example `spans` and the
+    built-in metric channels):
 
-        {"format":"pill-metrics","version":1,"pid":4242,"flush_interval_ms":250}
-        {"t":1.25,"metric":"engine.frame_time_ms","kind":"histogram","frame":61,"values":[16.6,16.7]}
-        {"t":1.25,"kind":"frames","first":61,"count":15}
-        {"t":1.25,"metric":"ecs.entities","kind":"gauge","value":200001}
-        {"t":1.25,"metric":"assets.loaded","kind":"counter","total":42}
+        {"kind":"header","format":"pill-capture","version":2,"pid":4242,"source":"export"}
+        {"kind":"channel","name":"frame_time","state":"gathered"}
+        {"kind":"metric","id":5,"name":"engine.frame_time_ms","type":"histogram","unit":"ms",
+         "description":"...","channel":"frame_time"}
+        {"kind":"frame","n":61,"t_ns":250000,"values":[[5,16.6],[1,256]],"scopes":[]}
+        {"kind":"late_values","n":58,"values":[[7,"opaque",0.42]]}
+        {"kind":"scope_node","node":17,"parent":4,"call_site":3}
 
-    A histogram line's `frame` is the frame its first value was recorded in, so
-    `histogram_by_frame()` names the frame of every sample instead of relying
-    on a reader counting them, and a `frames` line says which frames ended
-    during the flush.
+    A frame's `values` entries are `[metric_id, value]` or
+    `[metric_id, label_value, value]`; the metric table names the id, type,
+    unit and label key. `late_values` carries values for an earlier frame,
+    such as GPU timings read back after that frame was written. A frame's
+    `scopes` rows are `[node_id, inclusive_ms, self_ms, calls]`. Span table
+    records (`call_site`, `thread`, `scope_node`) and `span` records update the
+    reader's caches; tables may be repeated across windows.
 
-    The file is only appended to and each histogram line holds the samples
-    recorded since the previous one, so `MetricsExportReader.read_new()`
-    returns exactly what was recorded since the last call. A benchmark calls
-    it once to discard the warm-up, then once per measuring window.
+    The file is only appended to, so `MetricsExportReader.read_new()` returns
+    exactly what arrived since the last call. A benchmark calls it once to
+    discard the warm-up, then once per measuring window. Metric definitions,
+    scope nodes and span tables are kept across windows.
 
     Every histogram the engine records - the loop's period
     (`engine.loop_period_ms`), the frontend's frame up to the end of the
@@ -44,117 +49,180 @@ from typing import Any, Dict, List, Optional, Tuple
 # Current package
 from .processes import BenchmarkFailure
 
-EXPORT_ENVIRONMENT_VARIABLE = "PILL_METRICS_EXPORT"
-EXPORT_FORMAT_NAME = "pill-metrics"
-SUPPORTED_EXPORT_VERSION = 1
+EXPORT_ENVIRONMENT_VARIABLE = "PILL_CAPTURE_EXPORT"
+CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE = "PILL_CAPTURE_CHANNELS"
+EXPORT_FORMAT_NAME = "pill-capture"
+SUPPORTED_EXPORT_VERSION = 2
 FRAME_TIME_METRIC = "engine.frame_time_ms"
 ENGINE_PASS_METRIC = "ecs.frame_time_ms"
-SCOPE_PROFILING_ENVIRONMENT_VARIABLE = "PILL__ENGINE__SCOPE_PROFILING__LEVEL"
-SPAN_EXPORT_ENVIRONMENT_VARIABLE = "PILL_SPAN_EXPORT"
+# The engine's built-in metric channels, plus spans when scopes are wanted.
+FRAME_CAPTURE_CHANNELS = (
+    "fps,frame_time,entity_count,archetype_count,component_count,"
+    "system_count,system_durations,gpu_pass_times,gpu_draw_calls,gpu_render_graph"
+)
+SPAN_CAPTURE_CHANNELS = FRAME_CAPTURE_CHANNELS + ",spans"
 
 
 class MetricsWindow:
     """The records one `read_new()` returned, with lookups by metric name.
 
     `scope_nodes` is the run's whole node table, including nodes described in
-    an earlier window (the warm-up ones too), so a reader that sees only a
-    node's `scope` lines can still name it.
+    an earlier window (the warm-up ones too). `_metric_definitions` is the
+    reader's metric table, cached across windows by id.
     """
 
-    def __init__(self, records: List[Dict[str, Any]], scope_nodes: Optional[Dict[int, Dict[str, Any]]] = None) -> None:
+    def __init__(
+        self,
+        records: List[Dict[str, Any]],
+        scope_nodes: Optional[Dict[int, Dict[str, Any]]] = None,
+        metric_definitions: Optional[Dict[int, Dict[str, Any]]] = None,
+    ) -> None:
         self.records = records
         self._scope_nodes = scope_nodes or {}
+        self._metric_definitions = metric_definitions or {}
 
     def scope_nodes(self) -> List[Dict[str, Any]]:
-        """Every scope node described so far, in the order the export described them."""
+        """Every scope node described so far, in the order the capture described them."""
         return list(self._scope_nodes.values())
 
     def scope_samples(self, node: int) -> List[Tuple[float, float, int]]:
         """One `(inclusive_ms, self_ms, calls)` per frame `node` recorded in the window."""
         samples: List[Tuple[float, float, int]] = []
         for record in self.records:
-            if record.get("kind") != "scope" or record.get("node") != node:
+            if record.get("kind") != "frame":
                 continue
-            inclusive = record.get("inclusive_ms") or []
-            self_time = record.get("self_ms") or []
-            calls = record.get("calls") or []
-            for index in range(min(len(inclusive), len(self_time), len(calls))):
-                samples.append((float(inclusive[index]), float(self_time[index]), int(calls[index])))
+            for scope in record.get("scopes") or []:
+                if not isinstance(scope, (list, tuple)) or len(scope) < 4 or scope[0] != node:
+                    continue
+                samples.append((float(scope[1]), float(scope[2]), int(scope[3])))
         return samples
 
-    def histogram(self, metric: str) -> List[float]:
-        """Every sample `metric` recorded in the window, in order (nulls dropped)."""
-        values: List[float] = []
+    def _resolved_values(self):
+        """Yields `(frame, metric_name, metric_type, value)` for every recorded value."""
         for record in self.records:
-            if record.get("metric") == metric and record.get("kind") == "histogram":
-                values.extend(float(value) for value in record.get("values", []) if value is not None)
-        return values
+            kind = record.get("kind")
+            if kind == "frame":
+                frame = record.get("n")
+                values = record.get("values") or []
+            elif kind == "late_values":
+                frame = record.get("n")
+                values = record.get("values") or []
+            else:
+                continue
+            if not isinstance(frame, int):
+                continue
+            for value in values:
+                if not isinstance(value, (list, tuple)) or len(value) not in (2, 3):
+                    continue
+                metric_id = value[0]
+                label = value[1] if len(value) == 3 else None
+                number = value[2] if len(value) == 3 else value[1]
+                if number is None:
+                    continue
+                definition = self._metric_definitions.get(metric_id, {})
+                name = str(definition.get("name", f"metric_{metric_id}"))
+                if label is not None:
+                    label_key = definition.get("label")
+                    name = f"{name}{{{label_key}={label}}}" if label_key else f"{name}{{{label}}}"
+                yield frame, name, str(definition.get("type", "histogram")), float(number)
+
+    def histogram(self, metric: str) -> List[float]:
+        """Every histogram sample `metric` recorded in the window, in order."""
+        return [
+            number
+            for _frame, name, metric_type, number in self._resolved_values()
+            if name == metric and metric_type == "histogram"
+        ]
 
     def histogram_by_frame(self, metric: str) -> Dict[int, float]:
-        """Every sample of `metric` keyed by the frame it was recorded in.
+        """Every histogram sample of `metric` keyed by the frame it was recorded in.
 
-        A histogram line names the frame its first value came from, so value
-        `n` of a line belongs to frame `frame + n`: two series align even when
-        one of them skipped a frame. A line written without a frame number (an
-        older export) is skipped.
+        A value in `late_values` is merged into the frame that record names, and
+        the last sample of a metric in one frame wins, so two series align on
+        frame numbers even when one skipped a frame.
         """
         samples: Dict[int, float] = {}
-        for record in self.records:
-            if record.get("metric") != metric or record.get("kind") != "histogram":
-                continue
-            first_frame = record.get("frame")
-            if not isinstance(first_frame, int):
-                continue
-            for offset, value in enumerate(record.get("values") or []):
-                if value is not None:
-                    samples[first_frame + offset] = float(value)
+        for frame, name, metric_type, number in self._resolved_values():
+            if name == metric and metric_type == "histogram":
+                samples[frame] = number
         return samples
 
     def gauge(self, metric: str) -> Optional[float]:
         """The last value `metric` was set to in the window, if it was set."""
         value = None
-        for record in self.records:
-            if record.get("metric") == metric and record.get("kind") == "gauge" and record.get("value") is not None:
-                value = float(record["value"])
+        for _frame, name, metric_type, number in self._resolved_values():
+            if name == metric and metric_type == "gauge":
+                value = number
         return value
+
+    def gauge_by_frame(self, metric: str) -> Dict[int, float]:
+        """Every gauge value of `metric` keyed by the frame it was set in."""
+        samples: Dict[int, float] = {}
+        for frame, name, metric_type, number in self._resolved_values():
+            if name == metric and metric_type == "gauge":
+                samples[frame] = number
+        return samples
 
     def metric_names(self) -> List[str]:
         """Every metric that recorded something in the window, sorted."""
-        return sorted({str(record.get("metric")) for record in self.records if record.get("metric")})
+        return sorted({name for _frame, name, _type, _number in self._resolved_values()})
 
 
 class MetricsExportReader:
-    """Reads an export file incrementally, one complete line at a time."""
+    """Reads a capture export file incrementally, one complete line at a time."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._position = 0
-        # Kept across reads, warm-up windows included: a node is described once,
-        # in the first window that recorded it.
+        # Kept across reads, warm-up windows included: tables are written once,
+        # in the first window that recorded them.
+        self._metric_definitions: Dict[int, Dict[str, Any]] = {}
+        self._call_sites: Dict[int, Dict[str, Any]] = {}
+        self._threads: Dict[int, Dict[str, Any]] = {}
         self._scope_nodes: Dict[int, Dict[str, Any]] = {}
+        self._node_roots: Dict[int, str] = {}
 
     def wait_until_started(self, timeout_seconds: float) -> None:
-        """Blocks until the process created the file with its format line.
+        """Blocks until the process created the file with its header line.
 
-        Raises `BenchmarkFailure` when it does not, which means the binary was
-        built without the `metrics` feature or the variable did not reach it.
+        Raises `BenchmarkFailure` when it does not, which means
+        `PILL_CAPTURE_EXPORT` did not reach the process.
         """
         deadline = time.monotonic() + timeout_seconds
-        # A short poll: the file appears once, when the recorder installs.
+        # A short poll: the file appears once, when the capture installs.
         while time.monotonic() < deadline:
             if self.path.is_file() and self.path.stat().st_size > 0:
                 self.read_new()
                 return
             time.sleep(0.2)
         raise BenchmarkFailure(
-            f"no metrics export appeared at {self.path} within {timeout_seconds:.0f} s; "
-            "is the host built with the `metrics` feature?"
+            f"no capture export appeared at {self.path} within {timeout_seconds:.0f} s; "
+            "did PILL_CAPTURE_EXPORT reach the host?"
         )
+
+    def _node_record(self, node_id: int) -> Dict[str, Any]:
+        """The cached node entry, created when a table described the node first."""
+        node = self._scope_nodes.get(node_id)
+        if node is None:
+            node = {"node": node_id}
+            if node_id in self._node_roots:
+                node["root"] = self._node_roots[node_id]
+            self._scope_nodes[node_id] = node
+        return node
+
+    def _merge_call_site(self, node: Dict[str, Any]) -> None:
+        """Copies the call-site fields a node names into the node's dictionary."""
+        site = self._call_sites.get(node.get("call_site"))
+        if not site:
+            return
+        for key in ("name", "function", "file", "line", "lane"):
+            if key in site:
+                node[key] = site[key]
 
     def read_new(self) -> MetricsWindow:
         """The records appended since the last call (complete lines only)."""
         if not self.path.is_file():
-            return MetricsWindow([])
+            return MetricsWindow([], self._scope_nodes, self._metric_definitions)
         with self.path.open("rb") as handle:
             handle.seek(self._position)
             data = handle.read()
@@ -162,7 +230,7 @@ class MetricsExportReader:
         # only lines that end in a newline are taken, the rest waits.
         end = data.rfind(b"\n")
         if end < 0:
-            return MetricsWindow([])
+            return MetricsWindow([], self._scope_nodes, self._metric_definitions)
         self._position += end + 1
         records: List[Dict[str, Any]] = []
         for line in data[: end + 1].decode("utf-8", errors="replace").splitlines():
@@ -171,17 +239,44 @@ class MetricsExportReader:
             try:
                 record = json.loads(line)
             except ValueError as error:
-                raise BenchmarkFailure(f"the metrics export holds a line that is not JSON: {line[:120]!r}") from error
-            if "format" in record:
-                self._check_header(record)
-                continue
-            if record.get("kind") == "scope_node" and isinstance(record.get("node"), int):
-                self._scope_nodes[record["node"]] = record
-                continue
+                raise BenchmarkFailure(f"the capture export holds a line that is not JSON: {line[:120]!r}") from error
+            self._ingest_record(record, records)
+        return MetricsWindow(records, self._scope_nodes, self._metric_definitions)
+
+    def _ingest_record(self, record: Dict[str, Any], records: List[Dict[str, Any]]) -> None:
+        """Updates the cached tables and keeps the records a window exposes."""
+        kind = record.get("kind")
+        if kind == "header" or "format" in record:
+            self._check_header(record)
+        elif kind == "metric" and isinstance(record.get("id"), int):
+            self._metric_definitions[record["id"]] = record
+        elif kind == "call_site" and isinstance(record.get("id"), int):
+            self._call_sites[record["id"]] = record
+            for node in self._scope_nodes.values():
+                if node.get("call_site") == record["id"]:
+                    self._merge_call_site(node)
+        elif kind == "thread" and isinstance(record.get("id"), int):
+            self._threads[record["id"]] = record
+        elif kind == "scope_node" and isinstance(record.get("node"), int):
+            node = self._node_record(record["node"])
+            for key in ("parent", "name", "function", "file", "line", "lane", "root"):
+                if key in record:
+                    node[key] = record[key]
+            if "call_site" in record:
+                node["call_site"] = record["call_site"]
+                self._merge_call_site(node)
+        elif kind == "span":
+            node_id = record.get("n")
+            thread = self._threads.get(record.get("th"))
+            root = thread.get("root") if thread else None
+            if isinstance(node_id, int) and root:
+                self._node_roots.setdefault(node_id, root)
+                if node_id in self._scope_nodes:
+                    self._scope_nodes[node_id].setdefault("root", root)
+        else:
             records.append(record)
-        return MetricsWindow(records, self._scope_nodes)
 
     def _check_header(self, record: Dict[str, Any]) -> None:
-        """Refuses an export of another format or a newer version."""
-        if record.get("format") != EXPORT_FORMAT_NAME or int(record.get("version", 0)) > SUPPORTED_EXPORT_VERSION:
-            raise BenchmarkFailure(f"unsupported metrics export: {record}")
+        """Refuses a capture of another format or version."""
+        if record.get("format") != EXPORT_FORMAT_NAME or int(record.get("version", 0)) != SUPPORTED_EXPORT_VERSION:
+            raise BenchmarkFailure(f"unsupported capture export: {record}")

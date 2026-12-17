@@ -182,6 +182,12 @@ public unsafe struct EngineApi
 
     /// <summary>Begin a managed scope from an interned name id.</summary>
     public delegate* unmanaged[Cdecl]<uint, ulong> CSharpScopeBeginNamed;
+
+    /// <summary>Record a managed histogram sample, with an optional channel name.</summary>
+    public delegate* unmanaged[Cdecl]<byte*, uint, byte*, uint, double, void> CSharpRecordHistogram;
+
+    /// <summary>Set a managed gauge value, with an optional channel name.</summary>
+    public delegate* unmanaged[Cdecl]<byte*, uint, byte*, uint, double, void> CSharpSetGauge;
 }
 
 /// <summary>

@@ -3,53 +3,23 @@
 //! # Responsibilities
 //!
 //! - Define [`ProfilingManager`], the resource that starts, stops, snapshots
-//!   and exports measurement traces, and the [`TraceBuilder`] that configures
-//!   one.
+//!   and exports traces, and the [`TraceBuilder`] that configures one.
 //! - Define [`ProfilingStorage`], the resource that keeps every trace gathered
-//!   so far, one record per gathered frame.
-//! - Gather one frame of the trace that is running per engine frame, from the
-//!   values the shared capture module kept, for the [`ProfilingChannel`]s the
-//!   trace asked for.
-//! - Write a trace to a file: while it runs
-//!   ([`TraceBuilder::stream_to_file`]) and once it ended
-//!   ([`ProfilingManager::export_trace`]).
+//!   so far, with the first stored frames kept up to a configurable cap.
+//! - Register the active trace with `pill_core::capture`, so the one capture
+//!   producer feeds the trace and the trace file uses pill-capture version 2.
+//! - Drain structured trace events once per frame into storage and compute the
+//!   trace's elapsed time and duration end.
 //!
 //! # Design
 //!
-//! A trace is a named recording. While one runs, `pill_core::capture` keeps
-//! every value recorded through it - in every build, a shipped one included,
-//! which carries no `metrics` feature - and once per frame the engine hands
-//! the values collected since the previous gather to the running trace. The
-//! gather is a step of the engine's own frame rather than a registered system,
-//! so it is in no systems list, no reload can remove it, and it runs after
-//! the frame's own telemetry was recorded.
-//!
-//! Each gathered frame becomes one [`ProfilingFrame`]: the engine frame number,
-//! the time since the trace started, and one [`ProfilingSample`] per value a
-//! selected channel names. The frames stay in [`ProfilingStorage`] after the
-//! trace ended, so a trace can be exported later.
-//!
-//! A channel whose source this build does not have is skipped, never refused:
-//! the GPU pass times are recorded only while the renderer's GPU profiling is
-//! on, the draw statistics only when a renderer draws, and the render graph
-//! document arrives only when a host hands the captured document to the trace
-//! ([`ProfilingManager::attach_render_graph`]).
-//!
-//! # Trace file
-//!
-//! The streamed file and an exported trace are both JSON Lines with the same
-//! three line shapes: a header, one line per frame the file takes, and an end
-//! line.
-//!
-//! ```text
-//! {"format":"pill-profiling-trace","version":1,"name":"physics","channels":["frame_time"]}
-//! {"frame":61,"elapsed_ms":0.3,"samples":[{"name":"engine.frame_time_ms","value":16.61}]}
-//! {"end":true,"frames":300,"duration_ms":5000.2}
-//! ```
-//!
-//! A frame line carries the render graph document of the frame the renderer
-//! drew, as the renderer's own JSON object, under `render_graph` when the
-//! trace gathers it and a host attached one.
+//! A trace is a channel/pattern selection plus start/stop bounds and a name.
+//! The capture producer owns the record pipeline and the writer thread; the
+//! engine manager owns the storage resource and the duration rules. A trace
+//! appears in [`ProfilingStorage`] with its first gathered frame and stays after
+//! it ends. The streamed file and an exported trace use the same v2 records:
+//! a header, channel/metric/call-site/thread/scope-node/span table lines, one
+//! frame line plus any late-value and render-graph lines, and an end line.
 
 // Standard library
 use std::fs::File;
@@ -58,46 +28,33 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 // External crates
+use pill_core::capture::{
+    self, CapturedFrame, ChannelSelection, TraceEvent, TraceStartConfiguration, TraceStreamOptions,
+    TRACE_DEFAULT_MAX_STORED_FRAMES,
+};
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
-use pill_core::{info, warn};
+use pill_core::warn;
 
 // Current crate
 use crate::resource::{PlayState, Resource};
 use crate::world::World;
 
 // =============================================================================
-// Constants
-// =============================================================================
-
-/// The format name written into a trace file's header line.
-const TRACE_FORMAT_NAME: &str = "pill-profiling-trace";
-
-/// The format version written into a trace file's header line.
-const TRACE_FORMAT_VERSION: u32 = 1;
-
-/// The name a trace gets when it is started without one.
-const DEFAULT_TRACE_NAME: &str = "trace";
-
-/// The name a snapshot trace gathers under.
-const SNAPSHOT_TRACE_NAME: &str = "snapshot";
-
-// =============================================================================
 // Channels
 // =============================================================================
 
-/// One kind of measurement a profiling trace gathers.
+/// One built-in measurement channel a trace can gather.
 ///
-/// A channel whose source this build does not have is skipped: the trace
-/// gathers what is there and holds no sample for the rest.
+/// A channel is a name; this enum names the engine's built-in channels, while
+/// [`TraceBuilder::gather`] also accepts channel names and metric-name patterns
+/// for project channels and undeclared metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProfilingChannel {
     /// The measured frame rate (`engine.fps`).
     Fps,
-    /// The frame timings: the frontend's frame, the loop's period, the draw
-    /// and present, and the engine's own pass (`engine.frame_time_ms`,
-    /// `engine.loop_period_ms`, `engine.present_time_ms`,
-    /// `ecs.frame_time_ms`).
+    /// The frame timings (`engine.frame_time_ms`, `engine.loop_period_ms`,
+    /// `engine.present_time_ms`, `ecs.frame_time_ms`).
     FrameTime,
     /// Entities in the world (`ecs.entities`).
     EntityCount,
@@ -110,23 +67,18 @@ pub enum ProfilingChannel {
     /// How long each system took (`ecs.system_time_ms{system=…}`).
     SystemDurations,
     /// GPU time of the frame and of each pass (`renderer.gpu_ms`,
-    /// `renderer.gpu_pass_ms{pass=…}`). The renderer records these only while
-    /// its GPU profiling is on.
+    /// `renderer.gpu_pass_ms{pass=…}`).
     GpuPassTimes,
-    /// What the renderer drew: the passes it ran, the passes that drew, the
-    /// triangles and the instance bytes (`renderer.passes`,
-    /// `renderer.passes_with_draws`, `renderer.triangles`,
-    /// `renderer.instance_bytes`). A build with no renderer draws nothing and
-    /// records none of them.
+    /// What the renderer drew.
     GpuDrawCalls,
-    /// The render graph of a frame the renderer drew, as the renderer's JSON
-    /// document. A host hands it to the trace when it draws through a renderer
-    /// that builds a graph.
+    /// The render graph of a frame the renderer drew.
     GpuRenderGraph,
+    /// Scope spans and the scope tree.
+    Spans,
 }
 
 impl ProfilingChannel {
-    /// Every channel, in the order a trace file lists them.
+    /// Every built-in channel, in the order a capture lists them.
     pub const ALL: &'static [ProfilingChannel] = &[
         Self::Fps,
         Self::FrameTime,
@@ -138,9 +90,10 @@ impl ProfilingChannel {
         Self::GpuPassTimes,
         Self::GpuDrawCalls,
         Self::GpuRenderGraph,
+        Self::Spans,
     ];
 
-    /// The name a trace file uses for this channel.
+    /// The channel name a capture record uses.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Fps => "fps",
@@ -153,46 +106,35 @@ impl ProfilingChannel {
             Self::GpuPassTimes => "gpu_pass_times",
             Self::GpuDrawCalls => "gpu_draw_calls",
             Self::GpuRenderGraph => "gpu_render_graph",
+            Self::Spans => "spans",
         }
-    }
-
-    /// The bit that marks this channel in a [`ChannelSelection`].
-    const fn bit(self) -> u16 {
-        1u16 << self as u16
     }
 }
 
-/// Which channels one trace gathers: one bit per [`ProfilingChannel`].
-///
-/// The gather pass copies this, so it reads the selection without cloning a
-/// list, and a trace keeps its own copy however the next trace is configured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChannelSelection(u16);
+/// A trace gather entry: a built-in channel or a channel/pattern name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfilingChannelSelector {
+    /// A built-in engine channel.
+    Channel(ProfilingChannel),
+    /// A channel name or metric-name pattern.
+    Name(String),
+}
 
-impl ChannelSelection {
-    /// Every channel: what a trace gathers when it names none.
-    const ALL: Self = Self((1u16 << ProfilingChannel::ALL.len()) - 1);
-
-    /// The selection holding `channels`.
-    fn from_channels(channels: impl IntoIterator<Item = ProfilingChannel>) -> Self {
-        channels.into_iter().fold(Self(0), |selection, channel| {
-            Self(selection.0 | channel.bit())
-        })
+impl From<ProfilingChannel> for ProfilingChannelSelector {
+    fn from(channel: ProfilingChannel) -> Self {
+        Self::Channel(channel)
     }
+}
 
-    /// Whether `channel` is selected.
-    fn contains(self, channel: ProfilingChannel) -> bool {
-        self.0 & channel.bit() != 0
+impl From<&str> for ProfilingChannelSelector {
+    fn from(name: &str) -> Self {
+        Self::Name(name.to_owned())
     }
+}
 
-    /// The selected channels, in the order [`ProfilingChannel::ALL`] lists
-    /// them.
-    fn channels(self) -> Vec<ProfilingChannel> {
-        ProfilingChannel::ALL
-            .iter()
-            .copied()
-            .filter(|channel| self.contains(*channel))
-            .collect()
+impl From<String> for ProfilingChannelSelector {
+    fn from(name: String) -> Self {
+        Self::Name(name)
     }
 }
 
@@ -200,8 +142,7 @@ impl ChannelSelection {
 // Gathered Data
 // =============================================================================
 
-/// One measurement gathered for one frame: the metric's name, its labels
-/// included, and the value recorded.
+/// One measurement gathered for one frame: the metric's name and value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfilingSample {
     /// The metric's full name (`ecs.entities`,
@@ -214,58 +155,69 @@ pub struct ProfilingSample {
 /// What one frame of a trace gathered.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfilingFrame {
-    /// The engine frame number the frame was gathered in
-    /// ([`Time::frame_count`](crate::Time::frame_count)).
+    /// The engine frame number the frame was gathered in.
     pub frame_number: u64,
     /// Milliseconds since the trace started.
     pub elapsed_ms: f64,
-    /// The measurements gathered this frame, in the order they were recorded.
+    /// The measurements gathered this frame.
     pub samples: Vec<ProfilingSample>,
-    /// The render graph document of a frame the renderer drew, when the trace
-    /// gathers [`ProfilingChannel::GpuRenderGraph`] and a host attached one.
-    ///
-    /// It is the renderer's own JSON object, kept as text so the engine never
-    /// has to know its shape.
+    /// The first render graph document attached to the frame, when any.
     pub render_graph: Option<String>,
 }
 
-/// One trace: the channels it gathers and the frames it recorded.
+/// One trace: the channels it gathers and the records/frames it recorded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfilingTrace {
     trace_name: String,
-    channels: Vec<ProfilingChannel>,
+    channels: Vec<String>,
     frames: Vec<ProfilingFrame>,
+    records: Vec<TraceEvent>,
+    total_frames: u64,
+    last_elapsed_ms: f64,
+    max_stored_frames: usize,
+    cap_warned: bool,
 }
 
 impl ProfilingTrace {
+    fn new(trace_name: &str, channels: Vec<String>, max_stored_frames: usize) -> Self {
+        Self {
+            trace_name: trace_name.to_owned(),
+            channels,
+            frames: Vec::new(),
+            records: Vec::new(),
+            total_frames: 0,
+            last_elapsed_ms: 0.0,
+            max_stored_frames,
+            cap_warned: false,
+        }
+    }
+
     /// The name the trace was started with.
     pub fn trace_name(&self) -> &str {
         &self.trace_name
     }
 
-    /// The channels the trace gathers.
-    pub fn channels(&self) -> &[ProfilingChannel] {
+    /// The channel names and patterns the trace asked for.
+    pub fn channels(&self) -> &[String] {
         &self.channels
     }
 
-    /// The frames gathered so far, oldest first.
+    /// The frames stored so far, oldest first (the first frames up to the cap).
     pub fn frames(&self) -> &[ProfilingFrame] {
         &self.frames
     }
 
-    /// How long the trace covers, in milliseconds: the elapsed time of its
-    /// last frame, or `0.0` when it gathered none.
+    /// How many frames the trace gathered, including frames past the storage cap.
+    pub fn gathered_frames(&self) -> u64 {
+        self.total_frames
+    }
+
+    /// How long the trace covers, in milliseconds.
     pub fn duration_ms(&self) -> f64 {
-        self.frames.last().map_or(0.0, |frame| frame.elapsed_ms)
+        self.last_elapsed_ms
     }
 }
-
 /// Every trace the profiling system gathered, finished or still running.
-///
-/// A trace appears here with its first gathered frame and stays after it ends,
-/// so [`ProfilingManager::export_trace`] can write it later. The resource is
-/// not serializable: it holds the measurement buffers themselves, and a trace
-/// leaves the process only as the file it streamed or was exported to.
 #[derive(Debug, Default)]
 pub struct ProfilingStorage {
     traces: Vec<ProfilingTrace>,
@@ -285,9 +237,6 @@ impl ProfilingStorage {
     }
 
     /// The newest trace named `trace_name`.
-    ///
-    /// Two traces can carry one name; the one started last is the one this
-    /// returns.
     pub fn trace(&self, trace_name: &str) -> Option<&ProfilingTrace> {
         self.traces
             .iter()
@@ -306,41 +255,96 @@ impl ProfilingStorage {
     }
 
     /// Drops every trace.
-    ///
-    /// A trace that is still running loses the frames it gathered before this
-    /// call and begins a fresh entry with its next one.
     pub fn clear(&mut self) {
         self.traces.clear();
     }
 
-    /// Adds `frame` to the trace that is gathering.
-    ///
-    /// `starts_trace` is true for the first frame of a trace: that always
-    /// begins a new entry, so a trace whose name was used before never grows
-    /// the older trace with the same name.
-    fn record_frame(
-        &mut self,
-        trace_name: &str,
-        channels: ChannelSelection,
-        frame: ProfilingFrame,
-        starts_trace: bool,
-    ) {
-        if !starts_trace {
-            if let Some(trace) = self
-                .traces
-                .iter_mut()
-                .rev()
-                .find(|trace| trace.trace_name() == trace_name)
-            {
-                trace.frames.push(frame);
-                return;
-            }
+    fn append_event(&mut self, trace_name: &str, event: TraceEvent) {
+        if let Some(trace) = self
+            .traces
+            .iter_mut()
+            .rev()
+            .find(|trace| trace.trace_name() == trace_name)
+        {
+            trace.records.push(event);
         }
-        self.traces.push(ProfilingTrace {
-            trace_name: trace_name.to_owned(),
-            channels: channels.channels(),
-            frames: vec![frame],
-        });
+    }
+
+    fn record_frame(&mut self, frame: StoredFrame) {
+        let StoredFrame {
+            trace_name,
+            channels,
+            captured,
+            elapsed_ms,
+            starts_trace,
+            max_stored_frames,
+            pending_events,
+        } = frame;
+        // Step 1: begin a new trace when this is its first frame or no trace exists.
+        if starts_trace || self.trace(&trace_name).is_none() {
+            self.traces.push(ProfilingTrace::new(
+                &trace_name,
+                channels,
+                max_stored_frames,
+            ));
+        }
+        let Some(trace) = self
+            .traces
+            .iter_mut()
+            .rev()
+            .find(|trace| trace.trace_name() == trace_name)
+        else {
+            return;
+        };
+        // Step 2: keep the start-of-trace records and count the gathered frame.
+        trace.records.extend(pending_events);
+        trace.total_frames = trace.total_frames.saturating_add(1);
+        trace.last_elapsed_ms = elapsed_ms;
+        // Step 3: store the frame only while under the cap, warning once past it.
+        if trace.frames.len() < trace.max_stored_frames {
+            trace
+                .frames
+                .push(profiling_frame_from_captured(&captured, elapsed_ms));
+            trace.records.push(TraceEvent::Frame(captured));
+        } else if !trace.cap_warned {
+            trace.cap_warned = true;
+            warn!(
+                target: telemetry_target::ENGINE,
+                trace = trace_name,
+                cap = trace.max_stored_frames,
+                "profiling trace stored frame cap reached; keeping the first frames"
+            );
+        }
+    }
+}
+
+fn profiling_frame_from_captured(captured: &CapturedFrame, elapsed_ms: f64) -> ProfilingFrame {
+    let samples = captured
+        .values
+        .iter()
+        .filter_map(|value| {
+            let definition = capture::metric_definition(value.metric_id)?;
+            let name = match (&value.label, &definition.label) {
+                (Some(label_value), Some(label_key)) => {
+                    format!("{}{{{}={}}}", definition.name, label_key, label_value)
+                }
+                _ => definition.name.clone(),
+            };
+            Some(ProfilingSample {
+                name,
+                value: value.value,
+            })
+        })
+        .collect();
+    let render_graph = captured
+        .render_graphs
+        .first()
+        .map(|graph| graph.graph_json.clone());
+    ProfilingFrame {
+        frame_number: captured.frame,
+        elapsed_ms,
+        samples,
+        render_graph,
     }
 }
 
@@ -349,34 +353,8 @@ impl ProfilingStorage {
 // =============================================================================
 
 /// Starts, stops, snapshots and exports profiling traces.
-///
-/// The engine inserts this resource with the world, so every project has one.
-/// A started trace gathers the channels it asked for, one [`ProfilingFrame`]
-/// per engine frame, into [`ProfilingStorage`]:
-///
-/// ```no_run
-/// # use pill_engine::*;
-/// # fn start_a_trace(world: &mut World) {
-/// let Some(manager) = world.get_resource_mut::<ProfilingManager>() else {
-///     return;
-/// };
-/// manager
-///     .start_trace()
-///     .trace_name("physics")
-///     .frame_duration(300)
-///     .gather([ProfilingChannel::FrameTime, ProfilingChannel::SystemDurations])
-///     .stream_to_file("traces/physics.jsonl", 250, 1)
-///     .start()
-///     .expect("the trace file is creatable");
-/// # }
-/// ```
-///
-/// A trace ends when its frame or millisecond duration is reached or when
-/// [`ProfilingManager::end_trace`] is called; a trace that names neither
-/// duration runs until then. After it ends it stays in the storage.
 #[derive(Debug, Default)]
 pub struct ProfilingManager {
-    /// The trace that is gathering, when one is running.
     active: Option<ActiveTrace>,
 }
 
@@ -389,8 +367,6 @@ impl Resource for ProfilingManager {
 
 impl ProfilingManager {
     /// Starts building a trace; call [`TraceBuilder::start`] to begin it.
-    ///
-    /// A trace that is already running ends first and stays in the storage.
     pub fn start_trace(&mut self) -> TraceBuilder<'_> {
         TraceBuilder {
             manager: self,
@@ -398,14 +374,13 @@ impl ProfilingManager {
             ms_duration: None,
             frame_duration: None,
             stream: None,
-            selection: None,
+            channel_selection: None,
+            metric_patterns: Vec::new(),
+            max_stored_frames: TRACE_DEFAULT_MAX_STORED_FRAMES,
         }
     }
 
     /// Ends the trace that is running and writes its stream file's end line.
-    ///
-    /// Does nothing when no trace is running. The trace stays in
-    /// [`ProfilingStorage`].
     pub fn end_trace(&mut self) {
         self.end_active_trace();
     }
@@ -424,9 +399,6 @@ impl ProfilingManager {
 
     /// Starts a trace that gathers one frame and writes it to `file_path`.
     ///
-    /// It gathers every channel and stays in [`ProfilingStorage`] under the
-    /// name `snapshot`.
-    ///
     /// # Errors
     ///
     /// Returns [`ProfilingError::FileIo`] when `file_path` cannot be created
@@ -434,16 +406,13 @@ impl ProfilingManager {
     /// keeps running.
     pub fn snapshot(&mut self, file_path: impl AsRef<Path>) -> Result<(), ProfilingError> {
         self.start_trace()
-            .trace_name(SNAPSHOT_TRACE_NAME)
+            .trace_name("snapshot")
             .frame_duration(1)
             .stream_to_file(file_path.as_ref(), 0, 1)
             .start()
     }
 
     /// Writes the stored trace named `trace_name` to `file_path`.
-    ///
-    /// The file holds the lines [`TraceBuilder::stream_to_file`] writes: a
-    /// header, the trace's frames, and an end line.
     ///
     /// # Errors
     ///
@@ -462,141 +431,101 @@ impl ProfilingManager {
                 trace_name: trace_name.to_owned(),
             })?;
         let path = file_path.as_ref();
-        let mut text = header_line(trace.trace_name(), trace.channels());
-        text.push('\n');
-        for frame in trace.frames() {
-            text.push_str(&frame_line(frame));
-            text.push('\n');
+        let mut text = format!(
+            "{}\n",
+            capture::header_line("trace", Some(trace.trace_name()))
+        );
+        for event in &trace.records {
+            for line in capture::serialize_trace_event(event) {
+                text.push_str(&line);
+                text.push('\n');
+            }
         }
-        text.push_str(&end_line(trace.frames().len() as u64, trace.duration_ms()));
-        text.push('\n');
+        text.push_str(&format!(
+            "{{\"kind\":\"end\",\"frames\":{},\"duration_ms\":{}}}\n",
+            trace.gathered_frames(),
+            json_number(trace.duration_ms())
+        ));
         write_file(path, &text)
     }
 
-    /// Whether the trace that is running gathers the render graph, so a host
-    /// knows to ask the renderer for a capture of the frame it draws next.
+    /// Whether the running trace gathers the render graph.
     pub fn gathers_render_graph(&self) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|active| active.channels.contains(ProfilingChannel::GpuRenderGraph))
+            .is_some_and(|active| active.selection.selects_channel("gpu_render_graph"))
     }
 
     /// Hands the render graph document of a frame the renderer drew to the
     /// trace that is running.
-    ///
-    /// The next frame the trace gathers carries the document. A call made
-    /// while no trace gathers the render graph is ignored.
     pub fn attach_render_graph(&mut self, render_graph_json: String) {
-        let Some(active) = self.active.as_mut() else {
-            return;
-        };
-        if active.channels.contains(ProfilingChannel::GpuRenderGraph) {
-            active.pending_render_graph = Some(render_graph_json);
+        if self.gathers_render_graph() {
+            capture::attach_render_graph(0, render_graph_json);
         }
     }
 
-    /// What one gather pass needs from the running trace, copied out so the
-    /// manager is not borrowed while the storage is written.
-    fn gather_settings(&self) -> Option<GatherSettings> {
-        let active = self.active.as_ref()?;
-        Some(GatherSettings {
-            trace_name: Arc::clone(&active.trace_name),
-            channels: active.channels,
-            starts_trace: active.frames_gathered == 0,
-        })
-    }
-
-    /// Stamps and records one gathered frame: its time since the trace
-    /// started, the render graph a host handed over, the stream write, and the
-    /// trace's end once its duration is up. Answers the frame for the storage.
-    fn record_gathered_frame(
-        &mut self,
-        frame_number: u64,
-        samples: Vec<ProfilingSample>,
-    ) -> Option<ProfilingFrame> {
-        let (frame, reached_duration) = {
-            let active = self.active.as_mut()?;
-            let elapsed_ms = active.started_at.elapsed().as_secs_f64() * 1000.0;
-            active.frames_gathered = active.frames_gathered.saturating_add(1);
-            active.last_elapsed_ms = elapsed_ms;
-            let frame = ProfilingFrame {
-                frame_number,
-                elapsed_ms,
-                samples,
-                render_graph: active.pending_render_graph.take(),
-            };
-            if let Some(stream) = active.stream.as_mut() {
-                stream.write_frame(&frame, active.frames_gathered);
-            }
-            let reached_duration = active.duration_reached(elapsed_ms);
-            (frame, reached_duration)
-        };
-        if reached_duration {
-            self.end_active_trace();
-        }
-        Some(frame)
-    }
-
-    /// Starts a trace with the options a builder collected.
     fn start_configured_trace(
         &mut self,
-        trace_name: Arc<str>,
-        channels: ChannelSelection,
-        ms_duration: Option<f64>,
-        frame_duration: Option<u64>,
-        stream: Option<StreamOptions>,
+        configuration: ConfiguredTrace,
     ) -> Result<(), ProfilingError> {
-        // Step 1: Open the stream file and write its header first, so a trace
-        // whose file cannot be written starts nothing and leaves a trace that
-        // is already running alone.
-        let stream = match stream {
-            Some(options) => Some(TraceStream::create(&options, &trace_name, channels)?),
-            None => None,
-        };
-        // Step 2: End the trace that is running before the new one starts.
+        let ConfiguredTrace {
+            trace_name,
+            selection,
+            channel_names,
+            ms_duration,
+            frame_duration,
+            stream,
+            max_stored_frames,
+        } = configuration;
+        // Step 1: preflight the stream path before ending a running trace.
+        if let Some(options) = &stream {
+            let path = options.path.clone();
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|source| file_io_error(&path, source))?;
+                }
+            }
+            File::create(&path).map_err(|source| file_io_error(&path, source))?;
+        }
+        // Step 2: end the trace that is running.
         self.end_active_trace();
-        // Step 3: Begin gathering for the new trace.
-        start_recording_samples();
-        let channel_list: Vec<&str> = channels
-            .channels()
-            .iter()
-            .map(|channel| channel.as_str())
-            .collect();
-        let stream_path = stream
-            .as_ref()
-            .map_or_else(String::new, |stream| stream.path.display().to_string());
-        info!(
-            target: telemetry_target::ENGINE,
-            trace = %trace_name,
-            channels = %channel_list.join(","),
-            stream = %stream_path,
-            "[engine] profiling trace started"
-        );
+        // Step 3: start the capture trace and its stream.
+        let configuration = TraceStartConfiguration {
+            trace_name: trace_name.to_string(),
+            selection: selection.clone(),
+        };
+        let stream_path = stream.as_ref().map(|options| options.path.clone());
+        let stream_options = stream.map(|options| TraceStreamOptions {
+            path: options.path,
+            flush_frequency_ms: options.flush_frequency_ms,
+            frame_frequency: options.frame_frequency.max(1),
+        });
+        capture::start_trace(&configuration, stream_options).map_err(|source| {
+            let path = stream_path.unwrap_or_default();
+            ProfilingError::FileIo { path, source }
+        })?;
         self.active = Some(ActiveTrace {
             trace_name,
-            channels,
+            selection,
+            channel_names,
             started_at: Instant::now(),
             ms_duration,
             frame_duration,
             frames_gathered: 0,
             last_elapsed_ms: 0.0,
-            stream,
-            pending_render_graph: None,
+            max_stored_frames,
+            pending_events: Vec::new(),
         });
         Ok(())
     }
 
-    /// Ends the running trace, writing its stream file's end line and stopping
-    /// the recorder's collection.
     fn end_active_trace(&mut self) {
-        let Some(mut active) = self.active.take() else {
+        let Some(active) = self.active.take() else {
             return;
         };
-        if let Some(stream) = active.stream.as_mut() {
-            stream.finish(active.frames_gathered, active.last_elapsed_ms);
-        }
-        stop_recording_samples();
-        info!(
+        capture::end_trace(active.frames_gathered, active.last_elapsed_ms);
+        pill_core::info!(
             target: telemetry_target::ENGINE,
             trace = %active.trace_name,
             frames = active.frames_gathered,
@@ -609,30 +538,19 @@ impl ProfilingManager {
 /// The trace the manager is running.
 #[derive(Debug)]
 struct ActiveTrace {
-    /// The name the trace is stored and exported under.
     trace_name: Arc<str>,
-    /// Which channels the trace gathers.
-    channels: ChannelSelection,
-    /// When the trace started, on the platform clock.
+    selection: ChannelSelection,
+    channel_names: Vec<String>,
     started_at: Instant,
-    /// End the trace after this many milliseconds, when set.
     ms_duration: Option<f64>,
-    /// End the trace after this many gathered frames, when set.
     frame_duration: Option<u64>,
-    /// Frames gathered so far.
     frames_gathered: u64,
-    /// Milliseconds since the trace started at its last gathered frame; the
-    /// duration the trace covers.
     last_elapsed_ms: f64,
-    /// The file the frames stream to, when they do.
-    stream: Option<TraceStream>,
-    /// The render graph document a host handed over since the last gather.
-    pending_render_graph: Option<String>,
+    max_stored_frames: usize,
+    pending_events: Vec<TraceEvent>,
 }
 
 impl ActiveTrace {
-    /// Whether the trace gathered what it asked for: its millisecond duration
-    /// has passed or its frame count is reached.
     fn duration_reached(&self, elapsed_ms: f64) -> bool {
         let time_reached = self
             .ms_duration
@@ -643,34 +561,21 @@ impl ActiveTrace {
         time_reached || frames_reached
     }
 }
-
-/// What one gather pass copies out of the running trace.
-struct GatherSettings {
-    /// The name of the trace the frame belongs to.
-    trace_name: Arc<str>,
-    /// The channels the trace gathers.
-    channels: ChannelSelection,
-    /// Whether this frame is the trace's first, which begins a new entry in
-    /// the storage.
-    starts_trace: bool,
-}
-
 // =============================================================================
 // TraceBuilder
 // =============================================================================
 
 /// Configures a trace before it starts; see
 /// [`ProfilingManager::start_trace`].
-///
-/// Every option has a default: the trace is named `trace`, runs until
-/// [`ProfilingManager::end_trace`], writes no file and gathers every channel.
 pub struct TraceBuilder<'a> {
     manager: &'a mut ProfilingManager,
     trace_name: Option<String>,
     ms_duration: Option<f64>,
     frame_duration: Option<u64>,
     stream: Option<StreamOptions>,
-    selection: Option<ChannelSelection>,
+    channel_selection: Option<Vec<String>>,
+    metric_patterns: Vec<String>,
+    max_stored_frames: usize,
 }
 
 /// Where and how a trace streams while it runs.
@@ -682,42 +587,25 @@ struct StreamOptions {
 }
 
 impl TraceBuilder<'_> {
-    /// Names the trace. [`ProfilingStorage`] and
-    /// [`ProfilingManager::export_trace`] find a trace by this name.
-    ///
-    /// Defaults to `trace`.
+    /// Names the trace.
     pub fn trace_name(mut self, trace_name: impl Into<String>) -> Self {
         self.trace_name = Some(trace_name.into());
         self
     }
 
-    /// Ends the trace once `duration_ms` milliseconds have passed since it
-    /// started.
-    ///
-    /// The trace ends on the first frame gathered after that, so it covers at
-    /// least that long and up to one frame more. Without it the trace runs
-    /// until [`ProfilingManager::end_trace`].
+    /// Ends the trace once `duration_ms` milliseconds have passed.
     pub fn ms_duration(mut self, duration_ms: f64) -> Self {
         self.ms_duration = Some(duration_ms);
         self
     }
 
     /// Ends the trace once it has gathered `frames` frames.
-    ///
-    /// Without it the trace runs until [`ProfilingManager::end_trace`].
     pub fn frame_duration(mut self, frames: u64) -> Self {
         self.frame_duration = Some(frames);
         self
     }
 
     /// Streams the trace to `file_path` while it runs.
-    ///
-    /// The file holds the trace file's header at once, then one JSON line per
-    /// frame the stream takes: every `frame_frequency`th gathered frame,
-    /// counting from the first (`1` writes every frame), and the file is
-    /// flushed to disk whenever `flush_frequency_ms` milliseconds have passed
-    /// since the previous flush (`0` flushes every write). The end line is
-    /// written and flushed when the trace ends.
     pub fn stream_to_file(
         mut self,
         file_path: impl Into<PathBuf>,
@@ -732,23 +620,47 @@ impl TraceBuilder<'_> {
         self
     }
 
-    /// Gathers only `channels`.
+    /// Gathers only the selected channels and/or channel names.
     ///
-    /// A channel whose source this build does not have is skipped. Without
-    /// this call the trace gathers every channel.
-    pub fn gather(mut self, channels: impl IntoIterator<Item = ProfilingChannel>) -> Self {
-        self.selection = Some(ChannelSelection::from_channels(channels));
+    /// Entries may be built-in [`ProfilingChannel`] values or channel/pattern
+    /// names. Without this call (and without `gather_metrics`) the trace takes
+    /// every channel already switched on and switches no source on.
+    pub fn gather(
+        mut self,
+        channels: impl IntoIterator<Item = impl Into<ProfilingChannelSelector>>,
+    ) -> Self {
+        let names = channels
+            .into_iter()
+            .map(|selector| match selector.into() {
+                ProfilingChannelSelector::Channel(channel) => channel.as_str().to_owned(),
+                ProfilingChannelSelector::Name(name) => name,
+            })
+            .collect();
+        self.channel_selection = Some(names);
         self
     }
 
-    /// Starts the trace; it is kept in [`ProfilingStorage`] from its first
-    /// gathered frame.
+    /// Adds a metric-name pattern for undeclared metrics.
+    pub fn gather_metrics(mut self, pattern: impl Into<String>) -> Self {
+        self.metric_patterns.push(pattern.into());
+        self
+    }
+
+    /// Sets the maximum frames kept in [`ProfilingStorage`] for this trace.
+    ///
+    /// Past the cap the trace keeps the first frames and warns once; a file
+    /// stream is not capped.
+    pub fn max_stored_frames(mut self, max_stored_frames: usize) -> Self {
+        self.max_stored_frames = max_stored_frames;
+        self
+    }
+
+    /// Starts the trace.
     ///
     /// # Errors
     ///
     /// Returns [`ProfilingError::FileIo`] when the stream file cannot be
-    /// created or its header cannot be written. Nothing starts then, and a
-    /// trace that was already running keeps running.
+    /// created or its header cannot be written.
     pub fn start(self) -> Result<(), ProfilingError> {
         let TraceBuilder {
             manager,
@@ -756,129 +668,35 @@ impl TraceBuilder<'_> {
             ms_duration,
             frame_duration,
             stream,
-            selection,
+            channel_selection,
+            metric_patterns,
+            max_stored_frames,
         } = self;
-        manager.start_configured_trace(
-            Arc::from(trace_name.unwrap_or_else(|| DEFAULT_TRACE_NAME.to_owned())),
-            selection.unwrap_or(ChannelSelection::ALL),
+        let explicit = channel_selection.is_some() || !metric_patterns.is_empty();
+        let selection = if explicit {
+            let mut names = channel_selection.unwrap_or_default();
+            names.extend(metric_patterns);
+            ChannelSelection::from_names(names)
+        } else {
+            ChannelSelection::all()
+        };
+        let channel_names = if selection.is_explicit() {
+            selection.selectors().to_vec()
+        } else {
+            ProfilingChannel::ALL
+                .iter()
+                .map(|channel| channel.as_str().to_owned())
+                .collect()
+        };
+        manager.start_configured_trace(ConfiguredTrace {
+            trace_name: Arc::from(trace_name.unwrap_or_else(|| "trace".to_owned())),
+            selection,
+            channel_names,
             ms_duration,
             frame_duration,
             stream,
-        )
-    }
-}
-
-// =============================================================================
-// TraceStream
-// =============================================================================
-
-/// The file a trace streams its frames to while it runs.
-#[derive(Debug)]
-struct TraceStream {
-    /// The file's path, for the warning a failed write produces.
-    path: PathBuf,
-    file: BufWriter<File>,
-    /// Milliseconds between flushes to disk.
-    flush_frequency_ms: u64,
-    /// Every Nth gathered frame is written; `1` writes every frame.
-    frame_frequency: u64,
-    /// Milliseconds since the trace started at the last flush.
-    last_flush_elapsed_ms: f64,
-    /// Whether a write failed; a failed stream logs once and writes no more.
-    failed: bool,
-}
-
-impl TraceStream {
-    /// Creates (or truncates) the file at `options.path` and writes the
-    /// trace file's header line into it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProfilingError::FileIo`] when the file cannot be created or
-    /// the header cannot be written.
-    fn create(
-        options: &StreamOptions,
-        trace_name: &str,
-        channels: ChannelSelection,
-    ) -> Result<Self, ProfilingError> {
-        let path = options.path.clone();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|source| file_io_error(&path, source))?;
-            }
-        }
-        let mut file = File::create(&path).map_err(|source| file_io_error(&path, source))?;
-        let mut header = header_line(trace_name, &channels.channels());
-        header.push('\n');
-        file.write_all(header.as_bytes())
-            .map_err(|source| file_io_error(&path, source))?;
-        file.flush()
-            .map_err(|source| file_io_error(&path, source))?;
-        Ok(Self {
-            path,
-            file: BufWriter::new(file),
-            flush_frequency_ms: options.flush_frequency_ms,
-            frame_frequency: u64::from(options.frame_frequency.max(1)),
-            last_flush_elapsed_ms: 0.0,
-            failed: false,
+            max_stored_frames,
         })
-    }
-
-    /// Writes one gathered frame's line, when its number is one the stream
-    /// takes, and flushes the file when a flush is due.
-    fn write_frame(&mut self, frame: &ProfilingFrame, frames_gathered: u64) {
-        let takes_frame = frames_gathered
-            .saturating_sub(1)
-            .is_multiple_of(self.frame_frequency);
-        if takes_frame {
-            let mut line = frame_line(frame);
-            line.push('\n');
-            self.write_text(&line);
-        }
-        if frame.elapsed_ms - self.last_flush_elapsed_ms >= self.flush_frequency_ms as f64 {
-            self.flush();
-            self.last_flush_elapsed_ms = frame.elapsed_ms;
-        }
-    }
-
-    /// Writes the trace file's end line and flushes the file.
-    fn finish(&mut self, frames_gathered: u64, duration_ms: f64) {
-        let mut line = end_line(frames_gathered, duration_ms);
-        line.push('\n');
-        self.write_text(&line);
-        self.flush();
-    }
-
-    /// Appends `text` to the file, noting a failure once.
-    fn write_text(&mut self, text: &str) {
-        if self.failed {
-            return;
-        }
-        if let Err(error) = self.file.write_all(text.as_bytes()) {
-            self.failed = true;
-            warn!(
-                target: telemetry_target::ENGINE,
-                path = %self.path.display(),
-                %error,
-                "[engine] profiling trace stream cannot write"
-            );
-        }
-    }
-
-    /// Flushes the lines buffered so far to disk, noting a failure once.
-    fn flush(&mut self) {
-        if self.failed {
-            return;
-        }
-        if let Err(error) = self.file.flush() {
-            self.failed = true;
-            warn!(
-                target: telemetry_target::ENGINE,
-                path = %self.path.display(),
-                %error,
-                "[engine] profiling trace stream cannot flush"
-            );
-        }
     }
 }
 
@@ -886,172 +704,141 @@ impl TraceStream {
 // Gathering
 // =============================================================================
 
-/// Gathers one frame for the trace that is running, when one is.
-///
-/// [`Engine::process_frame`](crate::Engine::process_frame) calls this at the
-/// end of every frame, after the frame's own telemetry was recorded, so the
-/// frame holds every value the recorder took since the previous gather.
+struct StoredFrame {
+    trace_name: String,
+    channels: Vec<String>,
+    captured: CapturedFrame,
+    elapsed_ms: f64,
+    starts_trace: bool,
+    max_stored_frames: usize,
+    pending_events: Vec<TraceEvent>,
+}
+
+struct ConfiguredTrace {
+    trace_name: Arc<str>,
+    selection: ChannelSelection,
+    channel_names: Vec<String>,
+    ms_duration: Option<f64>,
+    frame_duration: Option<u64>,
+    stream: Option<StreamOptions>,
+    max_stored_frames: usize,
+}
+
+enum StorageAction {
+    Event {
+        trace_name: String,
+        event: TraceEvent,
+    },
+    Frame(StoredFrame),
+}
+
+/// Drains the capture trace events into storage once per engine frame.
 pub(crate) fn gather_frame(world: &mut World) {
-    // Step 1: Copy out what the running trace gathers and how its frame is
-    // named. Nothing is borrowed across the steps below, because the storage
-    // and the manager are two resources of one world.
-    let Some(settings) = world
-        .get_resource::<ProfilingManager>()
-        .and_then(ProfilingManager::gather_settings)
-    else {
-        return;
-    };
-    // Step 2: Take the values the recorder kept since the last gather and
-    // keep the ones a selected channel names.
-    let samples = take_selected_samples(settings.channels);
-    // Step 3: Stamp the frame and hand it to the stream.
-    let frame_number = world
-        .get_resource::<crate::time::Time>()
-        .map_or(0, |time| time.frame_count());
-    let Some(frame) = world
-        .get_resource_mut::<ProfilingManager>()
-        .and_then(|manager| manager.record_gathered_frame(frame_number, samples))
-    else {
-        return;
-    };
-    // Step 4: Keep the frame, so it survives the trace's end.
-    if let Some(storage) = world.get_resource_mut::<ProfilingStorage>() {
-        storage.record_frame(
-            &settings.trace_name,
-            settings.channels,
-            frame,
-            settings.starts_trace,
+    let mut actions = Vec::new();
+    let mut ended = None;
+
+    // Step 1: update the active trace and turn events into storage actions.
+    {
+        let Some(manager) = world.get_resource_mut::<ProfilingManager>() else {
+            return;
+        };
+        if manager.active.is_none() {
+            return;
+        }
+        let events = capture::take_trace_events();
+        let reached_duration = {
+            let Some(active) = manager.active.as_mut() else {
+                return;
+            };
+            for event in events {
+                match event {
+                    TraceEvent::Frame(captured) => {
+                        let elapsed_ms = active.started_at.elapsed().as_secs_f64() * 1000.0;
+                        active.frames_gathered = active.frames_gathered.saturating_add(1);
+                        active.last_elapsed_ms = elapsed_ms;
+                        let starts_trace = active.frames_gathered == 1;
+                        let pending_events = std::mem::take(&mut active.pending_events);
+                        actions.push(StorageAction::Frame(StoredFrame {
+                            trace_name: active.trace_name.to_string(),
+                            channels: active.channel_names.clone(),
+                            captured,
+                            elapsed_ms,
+                            starts_trace,
+                            max_stored_frames: active.max_stored_frames,
+                            pending_events,
+                        }));
+                    }
+                    other => {
+                        if active.frames_gathered == 0 {
+                            active.pending_events.push(other);
+                        } else {
+                            actions.push(StorageAction::Event {
+                                trace_name: active.trace_name.to_string(),
+                                event: other,
+                            });
+                        }
+                    }
+                }
+            }
+            active.frames_gathered > 0 && active.duration_reached(active.last_elapsed_ms)
+        };
+        if reached_duration {
+            if let Some(finished) = manager.active.take() {
+                ended = Some((
+                    finished.trace_name,
+                    finished.frames_gathered,
+                    finished.last_elapsed_ms,
+                ));
+            }
+        }
+    }
+
+    // Step 2: end the capture trace before applying its last frame to storage.
+    if let Some((trace_name, frames, duration_ms)) = ended {
+        capture::end_trace(frames, duration_ms);
+        pill_core::info!(
+            target: telemetry_target::ENGINE,
+            trace = %trace_name,
+            frames,
+            duration_ms = %format_args!("{duration_ms:.3}"),
+            "[engine] profiling trace ended"
         );
     }
-}
 
-/// The recorded values a selected channel names, in the order recorded.
-fn take_selected_samples(channels: ChannelSelection) -> Vec<ProfilingSample> {
-    pill_core::capture::take_profiling_samples()
-        .into_iter()
-        .filter_map(|sample| {
-            let channel = channel_of_metric_name(&sample.name)?;
-            channels.contains(channel).then_some(ProfilingSample {
-                name: sample.name,
-                value: sample.value,
-            })
-        })
-        .collect()
-}
-
-/// The channel a recorded metric belongs to, or `None` for a metric no
-/// channel gathers.
-fn channel_of_metric_name(metric_name: &str) -> Option<ProfilingChannel> {
-    if metric_name.starts_with("ecs.system_time_ms") {
-        return Some(ProfilingChannel::SystemDurations);
-    }
-    if metric_name.starts_with("renderer.gpu_pass_ms") {
-        return Some(ProfilingChannel::GpuPassTimes);
-    }
-    match metric_name {
-        "engine.fps" => Some(ProfilingChannel::Fps),
-        "engine.frame_time_ms"
-        | "engine.loop_period_ms"
-        | "engine.present_time_ms"
-        | "ecs.frame_time_ms" => Some(ProfilingChannel::FrameTime),
-        "ecs.entities" => Some(ProfilingChannel::EntityCount),
-        "ecs.storage.archetypes" => Some(ProfilingChannel::ArchetypeCount),
-        "ecs.components" => Some(ProfilingChannel::ComponentCount),
-        "ecs.systems" => Some(ProfilingChannel::SystemCount),
-        "renderer.gpu_ms" => Some(ProfilingChannel::GpuPassTimes),
-        "renderer.passes"
-        | "renderer.passes_with_draws"
-        | "renderer.triangles"
-        | "renderer.instance_bytes" => Some(ProfilingChannel::GpuDrawCalls),
-        _ => None,
-    }
-}
-
-/// Starts the shared capture module keeping values for a running trace,
-/// dropping whatever it kept before.
-fn start_recording_samples() {
-    pill_core::capture::begin_profiling_collection();
-}
-
-/// Stops the shared capture module keeping values and drops the ones not
-/// drained.
-fn stop_recording_samples() {
-    pill_core::capture::end_profiling_collection();
-}
-
-// =============================================================================
-// Trace File
-// =============================================================================
-
-/// The trace file's header line: the format, the trace's name and the
-/// channels it gathers.
-fn header_line(trace_name: &str, channels: &[ProfilingChannel]) -> String {
-    let channel_names: Vec<String> = channels
-        .iter()
-        .map(|channel| json_string(channel.as_str()))
-        .collect();
-    format!(
-        "{{\"format\":\"{TRACE_FORMAT_NAME}\",\"version\":{TRACE_FORMAT_VERSION},\"name\":{},\"channels\":[{}]}}",
-        json_string(trace_name),
-        channel_names.join(",")
-    )
-}
-
-/// One gathered frame as a trace file line.
-fn frame_line(frame: &ProfilingFrame) -> String {
-    let mut line = format!(
-        "{{\"frame\":{},\"elapsed_ms\":{},\"samples\":[",
-        frame.frame_number,
-        json_number(frame.elapsed_ms)
-    );
-    for (index, sample) in frame.samples.iter().enumerate() {
-        if index > 0 {
-            line.push(',');
+    // Step 3: apply the actions in the order the events arrived.
+    if let Some(storage) = world.get_resource_mut::<ProfilingStorage>() {
+        for action in actions {
+            match action {
+                StorageAction::Event { trace_name, event } => {
+                    storage.append_event(&trace_name, event);
+                }
+                StorageAction::Frame(frame) => storage.record_frame(frame),
+            }
         }
-        line.push_str("{\"name\":");
-        line.push_str(&json_string(&sample.name));
-        line.push_str(",\"value\":");
-        line.push_str(&json_number(sample.value));
-        line.push('}');
     }
-    line.push(']');
-    if let Some(render_graph) = &frame.render_graph {
-        line.push_str(",\"render_graph\":");
-        line.push_str(render_graph);
-    }
-    line.push('}');
-    line
 }
 
-/// The trace file's end line: how many frames the trace gathered and how long
-/// it ran.
-fn end_line(frames_gathered: u64, duration_ms: f64) -> String {
-    format!(
-        "{{\"end\":true,\"frames\":{frames_gathered},\"duration_ms\":{}}}",
-        json_number(duration_ms)
-    )
-}
+// =============================================================================
+// Trace File Helpers, Errors
+// =============================================================================
 
-/// Creates (or truncates) `path` and writes `text` into it.
-///
-/// # Errors
-///
-/// Returns [`ProfilingError::FileIo`] when the parent directory cannot be
-/// created, or the file cannot be created or written.
 fn write_file(path: &Path, text: &str) -> Result<(), ProfilingError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|source| file_io_error(path, source))?;
         }
     }
-    let mut file = File::create(path).map_err(|source| file_io_error(path, source))?;
-    file.write_all(text.as_bytes())
+    let file = File::create(path).map_err(|source| file_io_error(path, source))?;
+    let mut writer = BufWriter::new(file);
+    writer
+        .write_all(text.as_bytes())
         .map_err(|source| file_io_error(path, source))?;
-    file.flush().map_err(|source| file_io_error(path, source))?;
+    writer
+        .flush()
+        .map_err(|source| file_io_error(path, source))?;
     Ok(())
 }
 
-/// The error a failed file operation on `path` returns.
 fn file_io_error(path: &Path, source: std::io::Error) -> ProfilingError {
     ProfilingError::FileIo {
         path: path.to_path_buf(),
@@ -1059,8 +846,6 @@ fn file_io_error(path: &Path, source: std::io::Error) -> ProfilingError {
     }
 }
 
-/// Formats `number` for JSON. JSON has no NaN or infinity, so those become
-/// `null`.
 fn json_number(number: f64) -> String {
     if number.is_finite() {
         format!("{number}")
@@ -1068,15 +853,6 @@ fn json_number(number: f64) -> String {
         "null".to_owned()
     }
 }
-
-/// Quotes one string for a JSON line.
-fn json_string(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_else(|_| "\"?\"".to_owned())
-}
-
-// =============================================================================
-// Errors
-// =============================================================================
 
 /// Why a trace could not be started or exported.
 #[derive(Debug, thiserror::Error)]
@@ -1097,7 +873,6 @@ pub enum ProfilingError {
         trace_name: String,
     },
 }
-
 // =============================================================================
 // Tests
 // =============================================================================
@@ -1109,23 +884,19 @@ mod tests {
 
     // External crates
     use crate::engine::Engine;
+    use pill_core::capture::{Channel, Metric, Unit};
 
     // Current crate
     use super::*;
 
-    /// Held by every test that starts a trace: the recorder's collection and
-    /// the buffer it fills are process-wide, so two traces must not gather at
-    /// the same time.
     static TRACE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Serializes the tests that start a trace.
     fn trace_test_lock() -> MutexGuard<'static, ()> {
         TRACE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// A trace file path in the temporary directory that no other test uses.
     fn temp_trace_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "pill_profiling_trace_{}_{name}.jsonl",
@@ -1133,7 +904,6 @@ mod tests {
         ))
     }
 
-    /// The engine's profiling manager.
     fn manager(engine: &Engine) -> &ProfilingManager {
         engine
             .world()
@@ -1141,7 +911,6 @@ mod tests {
             .expect("the engine inserts the profiling manager")
     }
 
-    /// The engine's profiling storage.
     fn storage(engine: &Engine) -> &ProfilingStorage {
         engine
             .world()
@@ -1149,7 +918,6 @@ mod tests {
             .expect("the engine inserts the profiling storage")
     }
 
-    /// Starts a trace through the builder `configure` finishes.
     fn start_trace(
         engine: &mut Engine,
         configure: impl FnOnce(TraceBuilder<'_>) -> TraceBuilder<'_>,
@@ -1161,8 +929,10 @@ mod tests {
         configure(manager.start_trace()).start()
     }
 
-    /// Frames gather into the storage and the trace ends at its frame
-    /// duration, lasting past it.
+    fn record(engine: &mut Engine) {
+        engine.process_frame().expect("the frame runs");
+    }
+
     #[test]
     fn frames_gather_into_the_storage_and_end_at_the_frame_duration() {
         let _guard = trace_test_lock();
@@ -1171,32 +941,22 @@ mod tests {
             builder.trace_name("gathered").frame_duration(2)
         })
         .expect("a trace without a file cannot fail to start");
+        record(&mut engine);
+        assert!(manager(&engine).is_tracing());
+        record(&mut engine);
+        assert!(!manager(&engine).is_tracing());
 
-        engine.process_frame().expect("the frame runs");
-        assert!(
-            manager(&engine).is_tracing(),
-            "one frame is not the trace's duration"
-        );
-        engine.process_frame().expect("the frame runs");
-        assert!(
-            !manager(&engine).is_tracing(),
-            "the trace ends on the frame that reaches its frame duration"
-        );
-
-        let storage = storage(&engine);
-        assert_eq!(storage.len(), 1, "the trace is kept after it ended");
-        let trace = storage.trace("gathered").expect("the trace is stored");
-        assert_eq!(trace.channels(), ProfilingChannel::ALL);
+        let trace = storage(&engine).trace("gathered").expect("stored");
+        assert_eq!(trace.gathered_frames(), 2);
         let frame_numbers: Vec<u64> = trace
             .frames()
             .iter()
             .map(|frame| frame.frame_number)
             .collect();
-        assert_eq!(frame_numbers, vec![1, 2]);
+        assert_eq!(frame_numbers.len(), 2);
+        assert!(frame_numbers[1] > frame_numbers[0]);
     }
 
-    /// A millisecond duration ends the trace at the first gather after it
-    /// passed.
     #[test]
     fn a_millisecond_duration_ends_the_trace_at_the_first_gather_after_it_passed() {
         let _guard = trace_test_lock();
@@ -1205,48 +965,37 @@ mod tests {
             builder.trace_name("timed").ms_duration(0.0)
         })
         .expect("a trace without a file cannot fail to start");
-
-        engine.process_frame().expect("the frame runs");
-
+        record(&mut engine);
         assert!(!manager(&engine).is_tracing());
-        let trace = storage(&engine)
-            .trace("timed")
-            .expect("the trace is stored");
-        assert_eq!(trace.frames().len(), 1);
+        assert_eq!(
+            storage(&engine)
+                .trace("timed")
+                .expect("stored")
+                .frames()
+                .len(),
+            1
+        );
     }
 
-    /// Starting a trace ends the one that was running, and a reused name
-    /// begins a new trace instead of growing the older one.
     #[test]
     fn starting_a_trace_ends_the_one_that_is_running() {
         let _guard = trace_test_lock();
         let mut engine = Engine::new();
-        start_trace(&mut engine, |builder| builder.trace_name("first"))
-            .expect("a trace without a file cannot fail to start");
-        engine.process_frame().expect("the frame runs");
-
+        start_trace(&mut engine, |builder| builder.trace_name("first")).expect("start");
+        record(&mut engine);
         start_trace(&mut engine, |builder| {
             builder.trace_name("first").frame_duration(1)
         })
-        .expect("a trace without a file cannot fail to start");
+        .expect("start");
         assert_eq!(manager(&engine).active_trace_name(), Some("first"));
-        engine.process_frame().expect("the frame runs");
+        record(&mut engine);
 
         let storage = storage(&engine);
-        assert_eq!(storage.len(), 2, "the reused name begins a second trace");
-        let trace = storage
-            .trace("first")
-            .expect("the newest trace is looked up");
-        assert_eq!(
-            trace.frames().len(),
-            1,
-            "the new trace never grows the older one"
-        );
+        assert_eq!(storage.len(), 2);
+        assert_eq!(storage.trace("first").expect("newest").gathered_frames(), 1);
         assert!(!manager(&engine).is_tracing());
     }
 
-    /// The stream writes every Nth frame, counting from the first, and ends
-    /// with the trace file's end line.
     #[test]
     fn the_streamed_file_holds_every_nth_frame_and_ends_with_the_end_line() {
         let _guard = trace_test_lock();
@@ -1260,31 +1009,30 @@ mod tests {
         })
         .expect("the trace file is creatable");
         for _ in 0..4 {
-            engine.process_frame().expect("the frame runs");
+            record(&mut engine);
         }
 
         let text = std::fs::read_to_string(&path).expect("the trace file is readable");
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 4, "{text}");
         assert!(
-            lines[0].starts_with(
-                "{\"format\":\"pill-profiling-trace\",\"version\":1,\"name\":\"streamed\""
-            ),
-            "{}",
-            lines[0]
+            lines.iter().any(|line| line
+                .starts_with("{\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":2")),
+            "{text}"
         );
-        assert!(lines[1].contains("\"frame\":1,"), "{}", lines[1]);
-        assert!(lines[2].contains("\"frame\":3,"), "{}", lines[2]);
+        let frame_lines = lines
+            .iter()
+            .filter(|line| line.contains("\"kind\":\"frame\","))
+            .count();
+        assert_eq!(frame_lines, 2, "every second frame only: {text}");
         assert!(
-            lines[3].starts_with("{\"end\":true,\"frames\":4,"),
-            "{}",
-            lines[3]
+            lines
+                .iter()
+                .any(|line| line.starts_with("{\"kind\":\"end\",\"frames\":4,")),
+            "{text}"
         );
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A snapshot gathers one frame into the file and a trace in the storage,
-    /// and ends there.
     #[test]
     fn a_snapshot_writes_one_frame_and_ends_the_trace() {
         let _guard = trace_test_lock();
@@ -1293,31 +1041,26 @@ mod tests {
         engine
             .world_mut()
             .get_resource_mut::<ProfilingManager>()
-            .expect("the engine inserts the profiling manager")
+            .expect("manager")
             .snapshot(&path)
-            .expect("the snapshot file is creatable");
-        engine.process_frame().expect("the frame runs");
-        engine.process_frame().expect("the frame runs");
-
+            .expect("snapshot");
+        record(&mut engine);
+        record(&mut engine);
         assert!(!manager(&engine).is_tracing());
-        let text = std::fs::read_to_string(&path).expect("the snapshot file is readable");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3, "{text}");
-        assert!(lines[1].contains("\"frame\":1,"), "{}", lines[1]);
-        assert!(
-            lines[2].starts_with("{\"end\":true,\"frames\":1,"),
-            "{}",
-            lines[2]
+        let text = std::fs::read_to_string(&path).expect("readable");
+        assert!(text.contains("\"kind\":\"frame\","), "{text}");
+        assert!(text.contains("\"kind\":\"end\",\"frames\":1,"), "{text}");
+        assert_eq!(
+            storage(&engine)
+                .trace("snapshot")
+                .expect("stored")
+                .frames()
+                .len(),
+            1
         );
-        let trace = storage(&engine)
-            .trace("snapshot")
-            .expect("the snapshot is kept in the storage");
-        assert_eq!(trace.frames().len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 
-    /// An exported trace holds the same lines the stream writes, and an
-    /// unknown name is refused by name.
     #[test]
     fn export_trace_writes_the_stored_trace_and_refuses_an_unknown_name() {
         let _guard = trace_test_lock();
@@ -1326,45 +1069,36 @@ mod tests {
         start_trace(&mut engine, |builder| {
             builder.trace_name("exported").frame_duration(2)
         })
-        .expect("a trace without a file cannot fail to start");
-        engine.process_frame().expect("the frame runs");
-        engine.process_frame().expect("the frame runs");
-
+        .expect("start");
+        record(&mut engine);
+        record(&mut engine);
         manager(&engine)
             .export_trace(storage(&engine), "exported", &export_path)
-            .expect("a stored trace is exportable");
+            .expect("export");
         match manager(&engine).export_trace(storage(&engine), "missing", &export_path) {
             Err(ProfilingError::TraceNotFound { trace_name }) => assert_eq!(trace_name, "missing"),
-            other => panic!("an unknown trace is refused by name, got {other:?}"),
+            other => panic!("unknown trace refused, got {other:?}"),
         }
-
-        let text = std::fs::read_to_string(&export_path).expect("the export is readable");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 4, "{text}");
+        let text = std::fs::read_to_string(&export_path).expect("readable");
         assert!(
-            lines[0].starts_with(
-                "{\"format\":\"pill-profiling-trace\",\"version\":1,\"name\":\"exported\""
-            ),
-            "{}",
-            lines[0]
+            text.contains("\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":2"),
+            "{text}"
         );
-        assert!(lines[1].contains("\"frame\":1,"), "{}", lines[1]);
-        assert!(lines[2].contains("\"frame\":2,"), "{}", lines[2]);
-        assert!(
-            lines[3].starts_with("{\"end\":true,\"frames\":2,"),
-            "{}",
-            lines[3]
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains("\"kind\":\"frame\","))
+                .count(),
+            2,
+            "{text}"
         );
-        for line in &lines {
-            let value: serde_json::Value =
-                serde_json::from_str(line).expect("every trace line is one JSON object");
+        assert!(text.contains("\"kind\":\"end\",\"frames\":2,"), "{text}");
+        for line in text.lines() {
+            let value: serde_json::Value = serde_json::from_str(line).expect("JSON line");
             assert!(value.is_object());
         }
         let _ = std::fs::remove_file(&export_path);
     }
 
-    /// A render graph handed to the trace lands on the next frame it gathers
-    /// and on no other.
     #[test]
     fn the_render_graph_attaches_to_the_next_gathered_frame() {
         let _guard = trace_test_lock();
@@ -1375,32 +1109,23 @@ mod tests {
                 .frame_duration(2)
                 .gather([ProfilingChannel::GpuRenderGraph])
         })
-        .expect("a trace without a file cannot fail to start");
+        .expect("start");
         assert!(manager(&engine).gathers_render_graph());
         engine
             .world_mut()
             .get_resource_mut::<ProfilingManager>()
-            .expect("the engine inserts the profiling manager")
+            .expect("manager")
             .attach_render_graph("{\"schema_version\":1}".to_owned());
-        engine.process_frame().expect("the frame runs");
-        engine.process_frame().expect("the frame runs");
-
-        let trace = storage(&engine)
-            .trace("graphed")
-            .expect("the trace is stored");
+        record(&mut engine);
+        record(&mut engine);
+        let trace = storage(&engine).trace("graphed").expect("stored");
         assert_eq!(
             trace.frames()[0].render_graph.as_deref(),
             Some("{\"schema_version\":1}")
         );
-        assert_eq!(
-            trace.frames()[1].render_graph,
-            None,
-            "the document belongs to one frame only"
-        );
+        assert_eq!(trace.frames()[1].render_graph, None);
     }
 
-    /// A trace that does not gather the render graph neither asks a host for
-    /// it nor keeps one handed over.
     #[test]
     fn a_trace_that_does_not_gather_the_render_graph_ignores_it() {
         let _guard = trace_test_lock();
@@ -1411,95 +1136,37 @@ mod tests {
                 .frame_duration(1)
                 .gather([ProfilingChannel::EntityCount])
         })
-        .expect("a trace without a file cannot fail to start");
+        .expect("start");
         assert!(!manager(&engine).gathers_render_graph());
         engine
             .world_mut()
             .get_resource_mut::<ProfilingManager>()
-            .expect("the engine inserts the profiling manager")
+            .expect("manager")
             .attach_render_graph("{\"schema_version\":1}".to_owned());
-        engine.process_frame().expect("the frame runs");
-
-        let trace = storage(&engine)
-            .trace("no_graph")
-            .expect("the trace is stored");
-        assert_eq!(trace.frames()[0].render_graph, None);
+        record(&mut engine);
+        assert_eq!(
+            storage(&engine).trace("no_graph").expect("stored").frames()[0].render_graph,
+            None
+        );
     }
 
-    /// Every channel names the metrics it gathers, and a metric no channel
-    /// names stays out of a trace.
     #[test]
-    fn channels_name_the_metrics_they_gather() {
-        assert_eq!(
-            channel_of_metric_name("engine.fps"),
-            Some(ProfilingChannel::Fps)
-        );
-        assert_eq!(
-            channel_of_metric_name("engine.frame_time_ms"),
-            Some(ProfilingChannel::FrameTime)
-        );
-        assert_eq!(
-            channel_of_metric_name("ecs.frame_time_ms"),
-            Some(ProfilingChannel::FrameTime)
-        );
-        assert_eq!(
-            channel_of_metric_name("ecs.entities"),
-            Some(ProfilingChannel::EntityCount)
-        );
-        assert_eq!(
-            channel_of_metric_name("ecs.storage.archetypes"),
-            Some(ProfilingChannel::ArchetypeCount)
-        );
-        assert_eq!(
-            channel_of_metric_name("ecs.components"),
-            Some(ProfilingChannel::ComponentCount)
-        );
-        assert_eq!(
-            channel_of_metric_name("ecs.systems"),
-            Some(ProfilingChannel::SystemCount)
-        );
-        assert_eq!(
-            channel_of_metric_name("ecs.system_time_ms{system=physics}"),
-            Some(ProfilingChannel::SystemDurations)
-        );
-        assert_eq!(
-            channel_of_metric_name("renderer.gpu_ms"),
-            Some(ProfilingChannel::GpuPassTimes)
-        );
-        assert_eq!(
-            channel_of_metric_name("renderer.gpu_pass_ms{pass=shadow}"),
-            Some(ProfilingChannel::GpuPassTimes)
-        );
-        assert_eq!(
-            channel_of_metric_name("renderer.passes_with_draws"),
-            Some(ProfilingChannel::GpuDrawCalls)
-        );
-        assert_eq!(channel_of_metric_name("open_world.rail.progress"), None);
-    }
-
-    /// The gather keeps only what a selected channel names, and the engine's
-    /// own numbers reach it in every build - without the `metrics` feature
-    /// too, which is the only posture a shipped game has.
-    ///
-    /// Other tests run frames on their own threads while this trace collects,
-    /// so their values can join this frame; the assertions therefore check
-    /// which names appear, never how many.
-    #[test]
-    fn a_channel_selection_gathers_only_the_selected_metrics() {
+    fn channel_selection_gathers_only_the_selected_metrics() {
         let _guard = trace_test_lock();
+        static ENTITIES: Metric = Metric::gauge("ecs.entities")
+            .unit(Unit::Count)
+            .channel(Channel::ENTITY_COUNT);
         let mut engine = Engine::new();
-
+        let _ = ENTITIES.id();
         start_trace(&mut engine, |builder| {
             builder
                 .trace_name("entities_only")
                 .frame_duration(1)
                 .gather([ProfilingChannel::EntityCount])
         })
-        .expect("a trace without a file cannot fail to start");
-        engine.process_frame().expect("the frame runs");
-        let trace = storage(&engine)
-            .trace("entities_only")
-            .expect("the trace is stored");
+        .expect("start");
+        record(&mut engine);
+        let trace = storage(&engine).trace("entities_only").expect("stored");
         let sample_names: Vec<&str> = trace.frames()[0]
             .samples
             .iter()
@@ -1507,11 +1174,11 @@ mod tests {
             .collect();
         assert!(
             sample_names.contains(&"ecs.entities"),
-            "the entity-count channel gathers the engine's own count: {sample_names:?}"
+            "entity count gathered: {sample_names:?}"
         );
         assert!(
             sample_names.iter().all(|name| *name == "ecs.entities"),
-            "no other channel's value joins an entity-count trace: {sample_names:?}"
+            "no other channel joins an entity-count trace: {sample_names:?}"
         );
 
         start_trace(&mut engine, |builder| {
@@ -1520,23 +1187,144 @@ mod tests {
                 .frame_duration(1)
                 .gather([ProfilingChannel::FrameTime])
         })
-        .expect("a trace without a file cannot fail to start");
-        engine.process_frame().expect("the frame runs");
-        let trace = storage(&engine)
+        .expect("start");
+        record(&mut engine);
+        let frame_names: Vec<&str> = storage(&engine)
             .trace("frame_time_only")
-            .expect("the trace is stored");
-        let sample_names: Vec<&str> = trace.frames()[0]
+            .expect("stored")
+            .frames()[0]
             .samples
             .iter()
             .map(|sample| sample.name.as_str())
             .collect();
         assert!(
-            sample_names.contains(&"ecs.frame_time_ms"),
-            "the frame-time channel gathers the engine's own pass: {sample_names:?}"
+            frame_names.contains(&"ecs.frame_time_ms"),
+            "{frame_names:?}"
         );
+        assert!(!frame_names.contains(&"ecs.entities"), "{frame_names:?}");
+    }
+
+    #[test]
+    fn a_project_channel_and_metric_patterns_reach_the_trace() {
+        let _guard = trace_test_lock();
+        static PROJECT: Metric = Metric::histogram("test.capture.project_progress")
+            .channel(Channel::new("project_channel"));
+        let mut engine = Engine::new();
+        let _ = PROJECT.id();
+        start_trace(&mut engine, |builder| {
+            builder
+                .trace_name("project")
+                .frame_duration(1)
+                .gather(["project_channel"])
+        })
+        .expect("start");
+        PROJECT.record(1.5);
+        record(&mut engine);
+        let trace = storage(&engine).trace("project").expect("stored");
+        assert!(trace.frames()[0]
+            .samples
+            .iter()
+            .any(|sample| sample.name == "test.capture.project_progress"));
+
+        start_trace(&mut engine, |builder| {
+            builder
+                .trace_name("pattern")
+                .frame_duration(1)
+                .gather_metrics("open_world.*")
+        })
+        .expect("start");
+        pill_core::capture::record_histogram("open_world.rail.progress", 0.5);
+        record(&mut engine);
+        let pattern = storage(&engine).trace("pattern").expect("stored");
+        assert!(pattern.frames()[0]
+            .samples
+            .iter()
+            .any(|sample| sample.name == "open_world.rail.progress"));
+    }
+
+    #[test]
+    fn the_storage_cap_keeps_the_first_frames_and_counts_all_gathered_frames() {
+        let _guard = trace_test_lock();
+        let mut engine = Engine::new();
+        start_trace(&mut engine, |builder| {
+            builder
+                .trace_name("capped")
+                .frame_duration(4)
+                .max_stored_frames(2)
+        })
+        .expect("start");
+        for _ in 0..4 {
+            record(&mut engine);
+        }
+        let trace = storage(&engine).trace("capped").expect("stored");
+        assert_eq!(trace.frames().len(), 2);
+        assert!(trace.frames()[0].frame_number < trace.frames()[1].frame_number);
+        assert_eq!(trace.gathered_frames(), 4);
+    }
+
+    #[test]
+    fn a_missing_gpu_channel_is_reported_in_trace_channel_records() {
+        let _guard = trace_test_lock();
+        let path = temp_trace_path("channel_state");
+        let mut engine = Engine::new();
+        start_trace(&mut engine, |builder| {
+            builder
+                .trace_name("channel_state")
+                .frame_duration(1)
+                .gather([ProfilingChannel::GpuPassTimes])
+                .stream_to_file(&path, 0, 1)
+        })
+        .expect("start");
+        record(&mut engine);
+        let text = std::fs::read_to_string(&path).expect("readable");
         assert!(
-            !sample_names.contains(&"ecs.entities"),
-            "the entity count stays out of a frame-time trace: {sample_names:?}"
+            text.contains("\"kind\":\"channel\",\"name\":\"gpu_pass_times\",\"state\":\"missing\""),
+            "{text}"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn requesting_spans_switches_scope_recording_on_and_restores_it() {
+        let _guard = trace_test_lock();
+        let previous_level = pill_core::profiling::recorder::recording_level();
+        pill_core::profiling::recorder::set_recording_level(
+            pill_core::profiling::recorder::RecordingLevel::Off,
+        );
+        let path = temp_trace_path("spans_switch");
+        let mut engine = Engine::new();
+        start_trace(&mut engine, |builder| {
+            builder
+                .trace_name("spans_switch")
+                .frame_duration(60_000)
+                .gather([ProfilingChannel::Spans])
+                .stream_to_file(&path, 0, 1)
+        })
+        .expect("start");
+        assert_eq!(
+            pill_core::profiling::recorder::recording_level(),
+            pill_core::profiling::recorder::RecordingLevel::Standard,
+            "requesting spans turns scope recording on"
+        );
+        record(&mut engine);
+        let text = std::fs::read_to_string(&path).expect("readable");
+        assert!(
+            text.contains("\"kind\":\"channel\",\"name\":\"spans\",\"state\":\"gathered\""),
+            "{text}"
+        );
+
+        engine
+            .world_mut()
+            .get_resource_mut::<ProfilingManager>()
+            .expect("manager")
+            .end_trace();
+        assert_eq!(
+            pill_core::profiling::recorder::recording_level(),
+            pill_core::profiling::recorder::RecordingLevel::Off,
+            "ending the trace restores the previous scope level"
+        );
+        pill_core::profiling::recorder::set_recording_level(previous_level);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -50,7 +50,7 @@ mod macros;
 pub mod recorder;
 /// Interned scope names.
 pub mod scope_name;
-/// The span stream written to `PILL_SPAN_EXPORT`, compiled into `metrics`
+/// The span bridge to the unified capture sinks, compiled into `metrics`
 /// builds.
 #[cfg(feature = "metrics")]
 pub mod span_export;

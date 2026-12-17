@@ -226,6 +226,10 @@ pub(super) struct CsEngineApi {
     csharp_scope_name_intern: extern "C" fn(*const u8, u32) -> u32,
     /// Open a managed scope from an interned name id and return its token.
     csharp_scope_begin_named: extern "C" fn(u32) -> u64,
+    /// Record a managed histogram sample, with an optional channel name.
+    csharp_record_histogram: extern "C" fn(*const u8, u32, *const u8, u32, f64),
+    /// Set a managed gauge value, with an optional channel name.
+    csharp_set_gauge: extern "C" fn(*const u8, u32, *const u8, u32, f64),
 }
 
 impl CsEngineApi {
@@ -272,6 +276,8 @@ impl CsEngineApi {
             entity_stable_id: ffi_entity_stable_id,
             csharp_scope_name_intern: ffi_csharp_scope_name_intern,
             csharp_scope_begin_named: ffi_csharp_scope_begin_named,
+            csharp_record_histogram: ffi_csharp_record_histogram,
+            csharp_set_gauge: ffi_csharp_set_gauge,
         }
     }
 }
@@ -517,6 +523,44 @@ extern "C" fn ffi_csharp_scope_begin_named(name_id: u32) -> u64 {
     let scope = pill_core::profiling::ScopeGuard::new_dynamic_named(name);
     CSHARP_SCOPES.with(|scopes| scopes.borrow_mut().push((token, scope)));
     token
+}
+
+/// Records a managed histogram sample, copying the optional channel name.
+extern "C" fn ffi_csharp_record_histogram(
+    name: *const u8,
+    name_len: u32,
+    channel: *const u8,
+    channel_len: u32,
+    value: f64,
+) {
+    let name_bytes = copy_managed_bytes(name, name_len);
+    let name = String::from_utf8_lossy(&name_bytes);
+    let channel = if channel_len == 0 {
+        None
+    } else {
+        let channel_bytes = copy_managed_bytes(channel, channel_len);
+        Some(String::from_utf8_lossy(&channel_bytes).into_owned())
+    };
+    pill_core::capture::record_histogram_named(&name, channel.as_deref(), value);
+}
+
+/// Sets a managed gauge value, copying the optional channel name.
+extern "C" fn ffi_csharp_set_gauge(
+    name: *const u8,
+    name_len: u32,
+    channel: *const u8,
+    channel_len: u32,
+    value: f64,
+) {
+    let name_bytes = copy_managed_bytes(name, name_len);
+    let name = String::from_utf8_lossy(&name_bytes);
+    let channel = if channel_len == 0 {
+        None
+    } else {
+        let channel_bytes = copy_managed_bytes(channel, channel_len);
+        Some(String::from_utf8_lossy(&channel_bytes).into_owned())
+    };
+    pill_core::capture::set_gauge_named(&name, channel.as_deref(), value);
 }
 
 /// Ends the dynamic managed Tracy scope that `token` names.

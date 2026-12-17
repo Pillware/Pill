@@ -1,12 +1,18 @@
-//! Live capture: recording a number by name, and the socket a lab watches one on.
+//! Unified capture: recording metrics, frames and spans for the v2 sinks.
 //!
 //! # Responsibilities
 //!
+//! - Define declared metrics and channel names with const builders
+//!   ([`Metric`], [`LabelledMetric`], [`Channel`]) and intern their ids once.
+//! - Keep per-thread recording buffers drained only by the current frame, and
+//!   assemble histogram samples and change-only gauges into [`FrameValues`].
 //! - Record a histogram sample or a gauge value by name from any DLL
 //!   ([`record_histogram`], [`record_histogram_labelled`], [`set_gauge`]).
 //! - Keep every recorded value for a running profiling trace, in every build,
 //!   until the trace drains it once per frame ([`begin_profiling_collection`],
 //!   [`take_profiling_samples`]).
+//! - Build pill-capture version 2 frames from the recorded values, scope
+//!   summary and render graphs ([`finish_frame`]).
 //! - Stream the capture's records - the same JSON lines the export files hold -
 //!   to a connected client over a local TCP socket ([`install_from_environment`],
 //!   [`forward`]).
@@ -48,6 +54,37 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 // Current crate
 use crate::telemetry::telemetry_target;
+
+// =============================================================================
+// Submodules
+// =============================================================================
+
+mod channel;
+mod metric;
+mod recording;
+mod writer;
+
+pub use channel::{Channel, ChannelName, ChannelReport, ChannelSelection, ChannelState};
+pub use metric::{
+    metric_definition, metric_definitions, LabelledMetric, Metric, MetricDefinition, MetricType,
+    Unit,
+};
+pub use recording::{
+    is_capture_recording_active, set_capture_recording_active, take_frame_values, FrameValue,
+    FrameValues,
+};
+pub use writer::{
+    any_sink_active, any_sink_selects_channel, attach_render_graph, channel_report, end_trace,
+    environment_active, explicitly_requests_channel, finish_frame, flush_capture, header_line,
+    install_from_environment as install_capture_from_environment, is_trace_active, now_ns,
+    report_channel_state, send_call_site, send_scope_node, send_span, send_thread,
+    serialize_trace_event, start_trace, take_trace_events, wants_spans, CallSiteData,
+    CapturedFrame, RenderGraphData, ScopeSample, SpanData, ThreadData, TraceEvent,
+    TraceStartConfiguration, TraceStreamOptions, CAPTURE_CHANNELS_VARIABLE,
+    CAPTURE_EXPORT_VARIABLE, TRACE_DEFAULT_MAX_STORED_FRAMES,
+};
+
+use metric::MetricType as InternalMetricType;
 
 // =============================================================================
 // Constants
@@ -93,23 +130,16 @@ static STREAM: OnceLock<Arc<CaptureStream>> = OnceLock::new();
 // Installation
 // =============================================================================
 
-/// Starts the capture stream when the environment names a port.
+/// Starts the environment capture sinks named by the capture variables.
 ///
-/// Returns whether a stream is listening. Calling it again, or after a stream
-/// already started, changes nothing.
+/// Returns whether any export file or socket is active. Calling it again, or
+/// after a sink already started, changes nothing.
 pub fn install_from_environment() -> bool {
-    if let Some(stream) = STREAM.get() {
-        let _ = stream;
-        return true;
-    }
-    let Some(port) = stream_port_from_environment() else {
-        return false;
-    };
-    install(port)
+    writer::install_from_environment()
 }
 
-/// Starts the capture stream on `port` and returns whether it is listening.
-fn install(port: u16) -> bool {
+/// Starts the live capture stream on `port` and returns whether it is listening.
+pub(crate) fn install_stream(port: u16) -> bool {
     let address = SocketAddr::from((bind_address(), port));
     let listener = match TcpListener::bind(address) {
         Ok(listener) => listener,
@@ -142,10 +172,6 @@ fn install(port: u16) -> bool {
     if spawned_writer.is_err() || spawned_listener.is_err() {
         return false;
     }
-    preamble(&format!(
-        "{{\"format\":\"pill-capture\",\"version\":1,\"pid\":{}}}",
-        std::process::id()
-    ));
     let _ = STREAM.set(stream);
     tracing::info!(
         target: telemetry_target::ENGINE,
@@ -155,9 +181,9 @@ fn install(port: u16) -> bool {
     true
 }
 
-/// Whether a capture stream is listening, whether or not a client is connected.
+/// Whether any capture sink is open, whether or not a client is connected.
 pub fn is_active() -> bool {
-    STREAM.get().is_some()
+    writer::any_sink_active() || STREAM.get().is_some()
 }
 
 /// Whether a client is connected to the capture stream.
@@ -206,8 +232,46 @@ pub fn advance_frame() -> u64 {
 /// receives it too, and without that feature nothing else does, so a project
 /// may record unconditionally.
 pub fn record_histogram(name: &'static str, value: f64) {
+    record_compatibility_value(name, None, InternalMetricType::Histogram, None, value);
     keep_profiling_sample(|| name.to_owned(), value);
     record_histogram_impl(name, value);
+}
+
+/// Records one histogram sample for a run-time metric name and optional channel.
+///
+/// The managed metric API reaches this entry point; the capture owns the name
+/// and channel copies, so a managed string never crosses a reload boundary.
+pub fn record_histogram_named(name: &str, channel: Option<&str>, value: f64) {
+    if !recording::is_capture_recording_active() {
+        return;
+    }
+    let metric_id = metric::register_metric(
+        name,
+        None,
+        InternalMetricType::Histogram,
+        Unit::None,
+        channel,
+        "",
+    );
+    writer::note_channel_declared(channel);
+    recording::record_metric_value(metric_id, InternalMetricType::Histogram, None, value, None);
+}
+
+/// Sets a gauge value for a run-time metric name and optional channel.
+pub fn set_gauge_named(name: &str, channel: Option<&str>, value: f64) {
+    if !recording::is_capture_recording_active() {
+        return;
+    }
+    let metric_id = metric::register_metric(
+        name,
+        None,
+        InternalMetricType::Gauge,
+        Unit::None,
+        channel,
+        "",
+    );
+    writer::note_channel_declared(channel);
+    recording::record_metric_value(metric_id, InternalMetricType::Gauge, None, value, None);
 }
 
 /// Records one sample of a histogram that carries one label, by name.
@@ -225,6 +289,13 @@ pub fn record_histogram_labelled(
     label_value: &str,
     value: f64,
 ) {
+    record_compatibility_value(
+        name,
+        Some(label_name),
+        InternalMetricType::Histogram,
+        Some(label_value),
+        value,
+    );
     keep_profiling_sample(|| format!("{name}{{{label_name}={label_value}}}"), value);
     record_histogram_labelled_impl(name, label_name, label_value, value);
 }
@@ -235,8 +306,48 @@ pub fn record_histogram_labelled(
 /// value per frame from is a histogram ([`record_histogram`]). A running
 /// profiling trace collects the value in every build, like a histogram sample.
 pub fn set_gauge(name: &'static str, value: f64) {
+    record_compatibility_value(name, None, InternalMetricType::Gauge, None, value);
     keep_profiling_sample(|| name.to_owned(), value);
     set_gauge_impl(name, value);
+}
+
+fn record_compatibility_value(
+    name: &'static str,
+    label_key: Option<&'static str>,
+    metric_type: InternalMetricType,
+    label_value: Option<&str>,
+    value: f64,
+) {
+    if !recording::is_capture_recording_active() {
+        return;
+    }
+    let metric_id = metric::register_metric(name, label_key, metric_type, Unit::None, None, "");
+    recording::record_metric_value(
+        metric_id,
+        metric_type,
+        label_value.map(str::to_owned),
+        value,
+        None,
+    );
+}
+
+/// Forwards one declared metric's value to the feature-gated Tracy recorder.
+pub(crate) fn forward_metric_update(
+    metric_type: InternalMetricType,
+    name: &'static str,
+    label_key: Option<&'static str>,
+    label_value: Option<&str>,
+    value: f64,
+) {
+    match metric_type {
+        InternalMetricType::Histogram => match (label_key, label_value) {
+            (Some(label_key), Some(label_value)) => {
+                record_histogram_labelled_impl(name, label_key, label_value, value)
+            }
+            _ => record_histogram_impl(name, value),
+        },
+        InternalMetricType::Gauge => set_gauge_impl(name, value),
+    }
 }
 
 #[cfg(feature = "metrics")]
@@ -448,12 +559,6 @@ fn run_writer(stream: Arc<CaptureStream>, receiver: Receiver<String>) {
 // Environment
 // =============================================================================
 
-/// The port the environment names, if any.
-fn stream_port_from_environment() -> Option<u16> {
-    let value = std::env::var(STREAM_PORT_VARIABLE).ok()?;
-    value.trim().parse::<u16>().ok().filter(|port| *port != 0)
-}
-
 /// The address the stream binds to: the loopback unless the environment names
 /// another one.
 fn bind_address() -> IpAddr {
@@ -551,5 +656,402 @@ mod tests {
             "beginning a collection drops what was collected before it"
         );
         end_profiling_collection();
+    }
+
+    /// Serializes the declared-metric and frame-recording tests.
+    fn begin_capture_recording_test() -> MutexGuard<'static, ()> {
+        let guard = collection_test_lock();
+        recording::clear_for_test();
+        set_capture_recording_active(true);
+        guard
+    }
+
+    /// Leaves capture recording off and clears the test's frame state.
+    fn end_capture_recording_test() {
+        set_capture_recording_active(false);
+        recording::clear_for_test();
+    }
+
+    /// A declared metric keeps one id across restatements and carries its
+    /// metadata into the metric table.
+    #[test]
+    fn declared_metrics_intern_ids_and_metadata() {
+        static DECLARED: Metric = Metric::histogram("engine.capture_declared_ms")
+            .unit(Unit::Milliseconds)
+            .channel(Channel::FRAME_TIME)
+            .description("declared metric test");
+        static DECLARED_AGAIN: Metric = Metric::histogram("engine.capture_declared_ms");
+        static LABELLED: LabelledMetric = Metric::histogram("renderer.capture_pass_ms")
+            .unit(Unit::Milliseconds)
+            .channel(Channel::GPU_PASS_TIMES)
+            .label("pass");
+
+        let id = DECLARED.id();
+        assert_eq!(id, DECLARED_AGAIN.id());
+        let definition = DECLARED.definition().expect("the metric is in the table");
+        assert_eq!(definition.name, "engine.capture_declared_ms");
+        assert_eq!(definition.metric_type, MetricType::Histogram);
+        assert_eq!(definition.unit, Unit::Milliseconds);
+        assert_eq!(definition.channel.as_deref(), Some("frame_time"));
+        assert_eq!(definition.description, "declared metric test");
+        assert_eq!(definition.label, None);
+
+        let labelled_id = LABELLED
+            .definition()
+            .expect("the labelled metric exists")
+            .id;
+        let labelled = metric_definition(labelled_id).expect("the labelled metric is in the table");
+        assert_eq!(labelled.name, "renderer.capture_pass_ms");
+        assert_eq!(labelled.label.as_deref(), Some("pass"));
+        assert_eq!(labelled.channel.as_deref(), Some("gpu_pass_times"));
+        assert!(metric_definitions().iter().any(|metric| metric.id == id));
+    }
+
+    /// A project metric cannot take a reserved engine channel name; an engine
+    /// metric can.
+    #[test]
+    fn reserved_channel_names_are_refused_for_project_metrics() {
+        let project_metric =
+            Metric::histogram("open_world.capture_reserved_test").channel(Channel::FRAME_TIME);
+        assert_eq!(
+            project_metric
+                .definition()
+                .expect("the metric exists")
+                .channel,
+            None
+        );
+        let engine_metric =
+            Metric::histogram("engine.capture_channel_test").channel(Channel::FRAME_TIME);
+        assert_eq!(
+            engine_metric
+                .definition()
+                .expect("the metric exists")
+                .channel
+                .as_deref(),
+            Some("frame_time")
+        );
+    }
+
+    /// Values recorded on another thread join the frame; gauges keep the last
+    /// value and are written only when that value changed.
+    #[test]
+    fn recording_merges_threads_and_writes_only_changed_gauges() {
+        static HISTOGRAM: Metric = Metric::histogram("test.capture.thread_ms");
+        static GAUGE: Metric = Metric::gauge("test.capture.thread_gauge");
+        static LABELLED: LabelledMetric =
+            Metric::histogram("test.capture.thread_pass_ms").label("part");
+        let _guard = begin_capture_recording_test();
+
+        HISTOGRAM.record(1.25);
+        HISTOGRAM.record(2.0);
+        GAUGE.set(5.0);
+        GAUGE.set(7.0);
+        std::thread::spawn(move || {
+            LABELLED.record("worker", 4.0);
+        })
+        .join()
+        .expect("the recording thread finishes");
+
+        let frame_values = take_frame_values();
+        assert_eq!(frame_values.frame, frame_index());
+        let histogram_values: Vec<f64> = frame_values
+            .values
+            .iter()
+            .filter(|value| value.metric_id == HISTOGRAM.id())
+            .map(|value| value.value)
+            .collect();
+        assert_eq!(histogram_values, vec![1.25, 2.0]);
+        let labelled_values: Vec<(Option<&str>, f64)> = frame_values
+            .values
+            .iter()
+            .filter(|value| value.metric_id == LABELLED.definition().expect("labelled").id)
+            .map(|value| (value.label.as_deref(), value.value))
+            .collect();
+        assert_eq!(labelled_values, vec![(Some("worker"), 4.0)]);
+        let gauge_values: Vec<f64> = frame_values
+            .values
+            .iter()
+            .filter(|value| value.metric_id == GAUGE.id())
+            .map(|value| value.value)
+            .collect();
+        assert_eq!(
+            gauge_values,
+            vec![7.0],
+            "the last value set in a frame wins"
+        );
+
+        let quiet = take_frame_values();
+        assert!(
+            quiet
+                .values
+                .iter()
+                .all(|value| value.metric_id != GAUGE.id()),
+            "an unchanged gauge is not written again"
+        );
+
+        GAUGE.set(7.0);
+        assert!(take_frame_values()
+            .values
+            .iter()
+            .all(|value| value.metric_id != GAUGE.id()));
+        GAUGE.set(8.0);
+        assert_eq!(
+            take_frame_values()
+                .values
+                .iter()
+                .find(|value| value.metric_id == GAUGE.id())
+                .map(|value| value.value),
+            Some(8.0)
+        );
+        end_capture_recording_test();
+    }
+
+    /// Explicit-frame values wait for a future frame and target an earlier
+    /// frame as a late value once that frame has passed.
+    #[test]
+    fn explicit_frame_values_wait_for_future_frames_and_arrive_late_for_old_ones() {
+        static FUTURE: Metric = Metric::histogram("test.capture.future_ms");
+        static LATE: Metric = Metric::histogram("test.capture.late_ms");
+        let _guard = begin_capture_recording_test();
+        #[cfg(feature = "metrics")]
+        let _recorder_guard = crate::profiling::recorder::test_lock();
+        let saved_frame_index = FRAME_INDEX.load(Ordering::Relaxed);
+
+        let start_frame = frame_index();
+        FUTURE.record_for_frame(start_frame + 2, 9.5);
+        assert!(
+            take_frame_values()
+                .values
+                .iter()
+                .all(|value| value.metric_id != FUTURE.id()),
+            "a future frame does not join the current one"
+        );
+        advance_frame();
+        advance_frame();
+        let future_values = take_frame_values();
+        assert_eq!(future_values.frame, start_frame + 2);
+        assert_eq!(
+            future_values
+                .values
+                .iter()
+                .find(|value| value.metric_id == FUTURE.id())
+                .map(|value| value.value),
+            Some(9.5)
+        );
+
+        let measured_frame = frame_index();
+        advance_frame();
+        LATE.record_for_frame(measured_frame, 3.25);
+        let late_values = take_frame_values();
+        assert_eq!(
+            late_values
+                .late_values
+                .get(&measured_frame)
+                .and_then(|values| values.iter().find(|value| value.metric_id == LATE.id()))
+                .map(|value| value.value),
+            Some(3.25)
+        );
+        FRAME_INDEX.store(saved_frame_index, Ordering::Relaxed);
+        end_capture_recording_test();
+    }
+
+    /// Nothing is recorded while no sink is open.
+    #[test]
+    fn recording_is_inactive_without_a_capture_sink() {
+        static METRIC: Metric = Metric::histogram("test.capture.inactive_ms");
+        let guard = collection_test_lock();
+        set_capture_recording_active(false);
+        METRIC.record(1.0);
+        assert!(take_frame_values()
+            .values
+            .iter()
+            .all(|value| value.metric_id != METRIC.id()));
+        drop(guard);
+    }
+
+    /// Channel names select exact channels or metric-name patterns, and a
+    /// channel report states gathered or missing with its reason.
+    #[test]
+    fn channel_selection_names_patterns_and_state_reports() {
+        assert!(Channel::is_reserved("frame_time"));
+        assert!(!Channel::is_reserved("open_world"));
+        let default_selection = ChannelSelection::all();
+        assert!(!default_selection.is_explicit());
+        assert!(default_selection.selects_channel("anything"));
+
+        let selection = ChannelSelection::from_names(["frame_time", "open_world.*"]);
+        assert!(selection.is_explicit());
+        assert!(selection.selects_channel("frame_time"));
+        assert!(!selection.selects_channel("gpu_pass_times"));
+        assert!(selection.selects_metric("engine.frame_time_ms", Some("frame_time")));
+        assert!(selection.selects_metric("open_world.rail.progress", None));
+        assert!(!selection.selects_metric("other.metric", None));
+
+        let gathered = ChannelState::Gathered;
+        assert_eq!(gathered.as_str(), "gathered");
+        assert_eq!(gathered.reason(), None);
+        let missing = ChannelState::Missing {
+            reason: "no renderer in this build".to_owned(),
+        };
+        assert_eq!(missing.as_str(), "missing");
+        assert_eq!(missing.reason(), Some("no renderer in this build"));
+        #[cfg(not(feature = "metrics"))]
+        assert_eq!(
+            channel_report("spans").state.reason(),
+            Some("this build has no scope recording")
+        );
+    }
+
+    /// The environment export writes a v2 header, channel record, metric table
+    /// and frame record, filtered by the selected channels.
+    #[test]
+    fn environment_capture_writes_a_v2_export_for_the_selected_channels() {
+        static FRAME_METRIC: Metric = Metric::histogram("engine.capture_export_ms")
+            .unit(Unit::Milliseconds)
+            .channel(Channel::FRAME_TIME);
+        let _guard = collection_test_lock();
+        #[cfg(feature = "metrics")]
+        let _recorder_guard = crate::profiling::recorder::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "pill_capture_export_test_{}.jsonl",
+            std::process::id()
+        ));
+        let selection = ChannelSelection::from_names(["frame_time", "open_world.*"]);
+        assert!(writer::install_environment_capture(
+            Some(path.clone()),
+            None,
+            selection
+        ));
+        let saved_frame_index = FRAME_INDEX.load(Ordering::Relaxed);
+        FRAME_METRIC.record(1.25);
+        finish_frame();
+        flush_capture();
+
+        let text = std::fs::read_to_string(&path).expect("the capture export is readable");
+        assert!(
+            text.contains("\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"kind\":\"channel\",\"name\":\"frame_time\",\"state\":\"gathered\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"kind\":\"metric\",\"id\":")
+                && text.contains("\"name\":\"engine.capture_export_ms\"")
+                && text.contains("\"channel\":\"frame_time\""),
+            "{text}"
+        );
+        assert!(text.contains("\"kind\":\"frame\","), "{text}");
+        assert!(
+            text.contains(
+                "[{},1.25]"
+                    .replace("{}", &FRAME_METRIC.id().to_string())
+                    .as_str()
+            ),
+            "{text}"
+        );
+        for line in text.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).expect("JSON line");
+            assert!(record.is_object());
+        }
+        FRAME_INDEX.store(saved_frame_index, Ordering::Relaxed);
+        writer::reset_environment_capture_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A value recorded for an earlier frame is written as a `late_values`
+    /// record that merges into that frame.
+    #[test]
+    fn explicit_frame_values_arrive_as_late_values_in_the_export() {
+        static LATE_GPU: LabelledMetric = Metric::histogram("renderer.capture_late_gpu_ms")
+            .unit(Unit::Milliseconds)
+            .channel(Channel::GPU_PASS_TIMES)
+            .label("pass");
+        let _guard = collection_test_lock();
+        #[cfg(feature = "metrics")]
+        let _recorder_guard = crate::profiling::recorder::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "pill_capture_late_export_test_{}.jsonl",
+            std::process::id()
+        ));
+        assert!(writer::install_environment_capture(
+            Some(path.clone()),
+            None,
+            ChannelSelection::from_names(["gpu_pass_times"])
+        ));
+        let saved_frame_index = FRAME_INDEX.load(Ordering::Relaxed);
+        FRAME_INDEX.store(5, Ordering::Relaxed);
+        LATE_GPU.record_for_frame(3, "opaque", 0.75);
+        finish_frame();
+        flush_capture();
+
+        let text = std::fs::read_to_string(&path).expect("the capture export is readable");
+        let expected = format!(
+            "\"kind\":\"late_values\",\"n\":3,\"values\":[[{},\"opaque\",0.75]]",
+            LATE_GPU.definition().expect("metric definition").id
+        );
+        assert!(text.contains(&expected), "{text}");
+        FRAME_INDEX.store(saved_frame_index, Ordering::Relaxed);
+        writer::reset_environment_capture_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The live socket replays the v2 stream header, channel and metric table
+    /// to a client that connects after the frame was recorded.
+    #[test]
+    fn stream_sink_serves_v2_tables_to_a_late_client() {
+        static STREAM_METRIC: Metric = Metric::gauge("engine.stream_test_gauge")
+            .unit(Unit::Count)
+            .channel(Channel::ENTITY_COUNT);
+        let _guard = collection_test_lock();
+        #[cfg(feature = "metrics")]
+        let _recorder_guard = crate::profiling::recorder::test_lock();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a loopback test port");
+        let port = listener.local_addr().expect("local address").port();
+        drop(listener);
+        assert!(writer::install_environment_capture(
+            None,
+            Some(port),
+            ChannelSelection::from_names(["entity_count"])
+        ));
+        let saved_frame_index = FRAME_INDEX.load(Ordering::Relaxed);
+        STREAM_METRIC.set(42.0);
+        finish_frame();
+        flush_capture();
+
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the stream listens");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .expect("read timeout");
+        let mut reader = std::io::BufReader::new(stream);
+        let deadline = crate::platform::Instant::now() + std::time::Duration::from_secs(2);
+        let mut text = String::new();
+        while crate::platform::Instant::now() < deadline {
+            let mut line = String::new();
+            match std::io::BufRead::read_line(&mut reader, &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    text.push_str(&line);
+                    if text.contains("\"kind\":\"metric\"") {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            text.contains("\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"kind\":\"channel\",\"name\":\"entity_count\",\"state\":\"gathered\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"name\":\"engine.stream_test_gauge\""),
+            "{text}"
+        );
+        FRAME_INDEX.store(saved_frame_index, Ordering::Relaxed);
+        writer::reset_environment_capture_for_test();
     }
 }
