@@ -61,8 +61,6 @@ profiling-tracy = [
 ]
 # Adds the fine-grained per-entity lane.
 profiling-fine = ["profiling", "pill_core/profiling-fine"]
-# Adds Tracy's memory view through a profiled allocator; single-image builds only.
-profiling-memory = ["profiling-tracy"]
 # Adds Tracy's verification instrumentation checks.
 profiling-tracy-verify = [
     "profiling-tracy",

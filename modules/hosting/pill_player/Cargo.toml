@@ -34,3 +34,5 @@ profiling = ["pill_engine/profiling"]
 profiling-tracy = ["profiling", "pill_engine/profiling-tracy", "pill_core/profiling-tracy"]
 # Adds the fine-grained per-entity lane.
 profiling-fine = ["profiling", "pill_engine/profiling-fine"]
+# Adds Tracy's verification instrumentation checks.
+profiling-tracy-verify = ["profiling-tracy", "pill_engine/profiling-tracy-verify"]

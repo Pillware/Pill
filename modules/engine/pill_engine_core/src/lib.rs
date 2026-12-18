@@ -7,8 +7,6 @@
 //!   systems and their scheduler, the assets, the reflection and scene layers,
 //!   the hot-reload and persistence machinery, and the settings.
 //! - Re-exports the public types at the crate root.
-//! - Configures the Tracy profiled allocator when the `profiling-memory`
-//!   feature is active.
 //!
 //! # Design
 //!
@@ -30,30 +28,6 @@
 // `PillLayout` can be used here: the other derives submit into registries,
 // which live in the facade.
 extern crate self as pill_engine;
-
-// =============================================================================
-// Constants
-// =============================================================================
-
-/// Tracy profiled allocator that reports every allocation in Tracy's memory
-/// view.
-///
-/// Only active with the opt-in `profiling-memory` feature. The sampling rate
-/// comes from
-/// [`crate::config::PROFILING_MEMORY_ALLOCATIONS_SAMPLING_FREQUENCY`].
-///
-/// It is declared here and not in the `profiling` module because it is
-/// generic. Every DLL that links it creates its own copy, and that copy calls
-/// Tracy's C entry points directly. Those entry points exist only inside
-/// `pill_core.dll`, which exports Rust symbols alone, so a separate extension
-/// DLL fails to link with "undefined symbol ___tracy_emit_memory_*".
-#[cfg(feature = "profiling-memory")]
-#[global_allocator]
-static PROFILED_ALLOCATOR: tracy_client::ProfiledAllocator<std::alloc::System> =
-    tracy_client::ProfiledAllocator::new(
-        std::alloc::System,
-        crate::config::PROFILING_MEMORY_ALLOCATIONS_SAMPLING_FREQUENCY,
-    );
 
 // =============================================================================
 // Public Modules

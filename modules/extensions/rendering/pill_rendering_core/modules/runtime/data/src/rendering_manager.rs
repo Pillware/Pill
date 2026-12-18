@@ -63,7 +63,6 @@ pub struct AppendPipeline {
 #[derive(Clone, Debug)]
 #[pill_mirror_resource(
     "pill_rendering::RenderingManager",
-    former = "pill_master_renderer::RenderingManager",
     layout_sources = ["rendering_manager.rs"]
 )]
 pub struct RenderingManager {
@@ -324,11 +323,6 @@ mod tests {
         assert_eq!(
             RenderingManager::shared_name(),
             Some("pill_rendering::RenderingManager")
-        );
-        assert_eq!(
-            RenderingManager::former_shared_names(),
-            ["pill_master_renderer::RenderingManager"],
-            "a snapshot taken before the rename still finds the manager"
         );
     }
 

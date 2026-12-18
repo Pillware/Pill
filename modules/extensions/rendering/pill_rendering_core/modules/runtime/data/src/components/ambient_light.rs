@@ -27,11 +27,7 @@ use pill_engine::{component, World};
 /// Ambient light stands in for the light a scene bounces around but the
 /// renderer does not trace. Every ambient light in the world is summed into one
 /// term, so two of them add their values together.
-#[component(
-    shared = "pill_rendering::AmbientLightComponent",
-    former = "pill_master_renderer::AmbientLightComponent",
-    persistable
-)]
+#[component(shared = "pill_rendering::AmbientLightComponent", persistable)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct AmbientLightComponent {

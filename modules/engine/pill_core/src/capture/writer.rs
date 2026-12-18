@@ -6,9 +6,9 @@
 //!   export file, the live socket and an active trace file.
 //! - Keep one process-wide producer that assembles each frame from the
 //!   per-thread recording buffers, the scope summary and pending render graphs.
-//! - Open `PILL_CAPTURE_EXPORT` and `PILL_STREAM_PORT` from the environment,
-//!   parse `PILL_CAPTURE_CHANNELS`, report channel states and warn once for a
-//!   channel whose build feature is missing.
+//! - Open `PILL_PROFILING_OUTPUT_FILE` and `PILL_PROFILING_STREAM_PORT` from
+//!   the environment, parse `PILL_PROFILING_CHANNELS`, report channel states
+//!   and warn once for a channel whose build feature is missing.
 //! - Keep the active trace's selection, route its table/span/frame records to
 //!   the engine trace storage queue, and restore the scope level when a trace
 //!   that switched scope recording on ends.
@@ -37,9 +37,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 // Current crate
-use super::channel::{
-    canonical_channel_name, Channel, ChannelReport, ChannelSelection, ChannelState,
-};
+use super::channel::{Channel, ChannelReport, ChannelSelection, ChannelState};
 use super::metric::{metric_definition, metric_definitions, MetricDefinition, MetricType};
 use super::recording::{self, FrameValue};
 use crate::platform::Instant;
@@ -50,10 +48,10 @@ use crate::telemetry::telemetry_target;
 // =============================================================================
 
 /// The environment variable naming the unified capture export file.
-pub const CAPTURE_EXPORT_VARIABLE: &str = "PILL_CAPTURE_EXPORT";
+pub const PROFILING_OUTPUT_FILE_VARIABLE: &str = "PILL_PROFILING_OUTPUT_FILE";
 
 /// The environment variable naming the comma-separated capture channels.
-pub const CAPTURE_CHANNELS_VARIABLE: &str = "PILL_CAPTURE_CHANNELS";
+pub const PROFILING_CHANNELS_VARIABLE: &str = "PILL_PROFILING_CHANNELS";
 
 /// The default maximum number of frames a trace keeps in the engine storage.
 pub const TRACE_DEFAULT_MAX_STORED_FRAMES: usize = 100_000;
@@ -408,11 +406,7 @@ fn refresh_record_activity() {
 // =============================================================================
 
 /// Returns one channel's current gathered or missing state.
-///
-/// A legacy channel name resolves to the channel it names, and the report
-/// carries that channel's current name.
 pub fn channel_report(channel_name: &str) -> ChannelReport {
-    let channel_name = canonical_channel_name(channel_name);
     let state = if let Some(state) = channel_states().get(channel_name).cloned() {
         state
     } else if channel_name == Channel::SCOPES.as_str() {
@@ -456,10 +450,7 @@ pub(crate) fn note_channel_declared(channel_name: Option<&str>) {
 
 /// Updates a channel's state and emits one channel record to open sinks and
 /// the active trace storage.
-///
-/// A legacy channel name is recorded under the channel's current name.
 pub fn report_channel_state(channel_name: &str, state: ChannelState) {
-    let channel_name = canonical_channel_name(channel_name);
     if channel_states().get(channel_name) == Some(&state) {
         return;
     }
@@ -1021,27 +1012,27 @@ pub fn flush_capture() {
 // Environment Installation
 // =============================================================================
 
-/// Installs the environment capture sinks named by `PILL_CAPTURE_EXPORT`,
-/// `PILL_STREAM_PORT` and `PILL_CAPTURE_CHANNELS`.
+/// Installs the environment capture sinks named by `PILL_PROFILING_OUTPUT_FILE`,
+/// `PILL_PROFILING_STREAM_PORT` and `PILL_PROFILING_CHANNELS`.
 ///
 /// Returns whether any sink is active.
 pub fn install_from_environment() -> bool {
     if environment_active() {
         return true;
     }
-    let export_path = std::env::var(CAPTURE_EXPORT_VARIABLE)
+    let export_path = std::env::var(PROFILING_OUTPUT_FILE_VARIABLE)
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let stream_port = std::env::var(crate::capture::STREAM_PORT_VARIABLE)
+    let stream_port = std::env::var(crate::capture::PROFILING_STREAM_PORT_VARIABLE)
         .ok()
         .and_then(|value| value.trim().parse::<u16>().ok())
         .filter(|port| *port != 0);
     if export_path.is_none() && stream_port.is_none() {
         return false;
     }
-    let selection = std::env::var(CAPTURE_CHANNELS_VARIABLE)
+    let selection = std::env::var(PROFILING_CHANNELS_VARIABLE)
         .ok()
         .map(|value| ChannelSelection::from_names(value.split(',')))
         .filter(|selection| !selection.selectors().is_empty())

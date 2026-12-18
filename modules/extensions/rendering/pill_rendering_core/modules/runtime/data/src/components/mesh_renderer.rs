@@ -56,11 +56,7 @@ impl MeshRendererComponentBuilder {
 
 /// What an entity draws: a mesh paired with the material that shades it.
 /// Draws nothing when it is hidden or either handle no longer resolves.
-#[component(
-    shared = "pill_rendering::MeshRendererComponent",
-    former = "pill_master_renderer::MeshRendererComponent",
-    persistable
-)]
+#[component(shared = "pill_rendering::MeshRendererComponent", persistable)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MeshRendererComponent {

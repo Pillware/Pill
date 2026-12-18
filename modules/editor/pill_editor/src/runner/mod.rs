@@ -3990,17 +3990,6 @@ impl EditorWindow {
             selection != self.theme_watch.selection || user_stamp != self.theme_watch.user_stamp;
         self.theme_watch.selection = selection.clone();
         self.theme_watch.user_stamp = user_stamp;
-        // A name an earlier build understood names no file now. There is
-        // nothing to do about it beyond warning once per value.
-        if let UserThemeSelection::LegacyName(name) = &selection {
-            if self.theme_watch.legacy_logged.as_deref() != Some(name.as_str()) {
-                self.theme_watch.legacy_logged = Some(name.clone());
-                warn!(
-                    target: telemetry_target::EDITOR,
-                    "theme name '{name}' is not a file; no user layer"
-                );
-            }
-        }
         // The font files the applied theme names are watched the same way,
         // with one stamp per family. An edit to a font re-installs it without
         // waiting for a theme change.

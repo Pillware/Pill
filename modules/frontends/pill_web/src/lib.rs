@@ -12,7 +12,7 @@
 //! - Show a processor renderer's frames on the canvas (`canvas_presenter`): the
 //!   software renderer draws into its own pixel buffer, not on a surface.
 //! - Stream the game's capture to PillMark over a WebSocket when the page query
-//!   asks for it (`capture_stream`).
+//!   asks for it (`profiling_stream`).
 //! - Provide the browser editor frontend (`pill_web_editor`) with the start-up
 //!   and canvas helpers it shares with this one.
 //!

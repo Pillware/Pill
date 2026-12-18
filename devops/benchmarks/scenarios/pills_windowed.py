@@ -22,7 +22,7 @@ DESCRIPTION
     engine frame and the engine pass inside it, the draw and the present the
     windowed driver times after the frame, the percentiles and the worst of
     both the period and the engine frame, and the world's counts. The capture
-    names `gpu_pass_times` in `PILL_CAPTURE_CHANNELS` (in
+    names `gpu_pass_times` in `PILL_PROFILING_CHANNELS` (in
     `FRAME_CAPTURE_CHANNELS`), so the renderer records every GPU pass's time as
     a per-frame series beside the frame time: every recorded window is one
     sample of each pass, plus their sum, laid out as the GPU passes breakdown.

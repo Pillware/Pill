@@ -74,9 +74,6 @@ class BenchmarkDefinition:
     add_arguments: Callable[[argparse.ArgumentParser], None] = lambda parser: None
     default_repetitions: int = 5
     example_usage: Sequence[str] = field(default_factory=tuple)
-    # Stored benchmark names this definition absorbed after a rename, so the
-    # viewer merges their runs into this benchmark's history.
-    former_names: Sequence[str] = field(default_factory=tuple)
     # Whether the environment snapshot asks for the .NET SDK version.
     include_dotnet: bool = False
 

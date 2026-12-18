@@ -455,7 +455,7 @@ CAMERA_FLIGHT_SPEED_TOKEN = "camera flight speed"
 CAMERA_FLIGHT_SPEED_SAVED_TOKEN = "camera flight speed saved"
 # The editor's theme: the executable logs each
 # resolution, the shell logs each install, the dump reports what the shell
-# would install, and a refused or legacy layer says so. The refusal token
+# would install, and a refused layer says so. The refusal token
 # stops where a `layer=` value starts inside the message, so the patterns
 # that use it append that value directly; it is message text, not a formatter
 # field, and is not built through `log_layout`.
@@ -465,7 +465,6 @@ EDITOR_THEME_DUMP_TOKEN = "[test] theme"
 # The editor section's tokens `dump theme` reports after the theme line.
 EDITOR_TOKENS_DUMP_TOKEN = "[test] editor tokens"
 EDITOR_THEME_REFUSED_TOKEN = "theme refused layer="
-EDITOR_THEME_LEGACY_TOKEN = "theme name"
 # The fonts a theme file names: an install, a refusal.
 EDITOR_FONTS_INSTALLED_TOKEN = "fonts installed"
 EDITOR_FONT_REFUSED_TOKEN = "font refused"

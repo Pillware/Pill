@@ -112,6 +112,11 @@ profiling-fine = [
     "pill_player/profiling-fine",
     "pill_development_host/profiling-fine",
 ]
+profiling-tracy-verify = [
+    "profiling-tracy",
+    "pill_player/profiling-tracy-verify",
+    "pill_development_host/profiling-tracy-verify",
+]
 # egui's own callstack for the editor UI debugger's pins. `pill.py run --editor
 # --editor-ui-debugger-callstack` turns it on.
 editor_ui_debugger_callstack = [

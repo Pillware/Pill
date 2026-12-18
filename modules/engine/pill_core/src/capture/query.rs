@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Read the `capture_stream` and `capture_channels` parameters from a URL
+//! - Read the `profiling_stream` and `profiling_channels` parameters from a URL
 //!   query string.
 //! - Decode form-style percent escapes into their text values.
 //! - Map the requested channels to a [`ChannelSelection`], keeping the
@@ -32,7 +32,7 @@ impl CaptureQuery {
 
 /// Parses a page query string for browser capture streaming.
 ///
-/// A missing, blank or non-WebSocket `capture_stream` leaves streaming off.
+/// A missing, blank or non-WebSocket `profiling_stream` leaves streaming off.
 pub fn parse_capture_query(query: &str) -> CaptureQuery {
     let query = query.strip_prefix('?').unwrap_or(query);
     let mut stream_parameter = None;
@@ -45,8 +45,10 @@ pub fn parse_capture_query(query: &str) -> CaptureQuery {
         let name = decode_query_component(name);
         let value = decode_query_component(value);
         match name.as_str() {
-            "capture_stream" if stream_parameter.is_none() => stream_parameter = Some(value),
-            "capture_channels" if channels_parameter.is_none() => channels_parameter = Some(value),
+            "profiling_stream" if stream_parameter.is_none() => stream_parameter = Some(value),
+            "profiling_channels" if channels_parameter.is_none() => {
+                channels_parameter = Some(value)
+            }
             _ => {}
         }
     }
@@ -128,7 +130,7 @@ mod tests {
     #[test]
     fn parses_stream_url_and_explicit_channels() {
         let parsed = parse_capture_query(
-            "capture_stream=ws%3A%2F%2F127.0.0.1%3A5180%2Fapi%2Fingest&capture_channels=frame_time%2Cgpu_pass_times",
+            "profiling_stream=ws%3A%2F%2F127.0.0.1%3A5180%2Fapi%2Fingest&profiling_channels=frame_time%2Cgpu_pass_times",
         );
 
         assert_eq!(parsed.stream_url(), Some("ws://127.0.0.1:5180/api/ingest"));
@@ -141,7 +143,7 @@ mod tests {
 
     #[test]
     fn accepts_a_leading_question_mark_and_missing_channels() {
-        let parsed = parse_capture_query("?capture_stream=wss://example.test/ingest");
+        let parsed = parse_capture_query("?profiling_stream=wss://example.test/ingest");
 
         assert_eq!(parsed.stream_url(), Some("wss://example.test/ingest"));
         assert!(!parsed.selection().is_explicit());
@@ -151,9 +153,9 @@ mod tests {
     fn leaves_streaming_off_without_a_websocket_url() {
         for query in [
             "",
-            "capture_channels=frame_time",
-            "capture_stream=",
-            "capture_stream=http%3A%2F%2Flocalhost%3A8080%2Fcapture",
+            "profiling_channels=frame_time",
+            "profiling_stream=",
+            "profiling_stream=http%3A%2F%2Flocalhost%3A8080%2Fcapture",
         ] {
             let parsed = parse_capture_query(query);
             assert_eq!(parsed.stream_url(), None, "query: {query}");
@@ -161,19 +163,30 @@ mod tests {
     }
 
     #[test]
+    fn old_page_parameter_names_leave_streaming_off() {
+        let old_stream = concat!("capture", "_stream");
+        let old_channels = concat!("capture", "_channels");
+        let query = format!("{old_stream}=ws://localhost/ingest&{old_channels}=frame_time");
+        let parsed = parse_capture_query(&query);
+        assert_eq!(parsed.stream_url(), None, "query: {query}");
+        assert!(!parsed.selection().is_explicit());
+    }
+
+    #[test]
     fn blank_channel_list_uses_the_default_selection() {
-        let parsed =
-            parse_capture_query("capture_stream=ws://localhost/ingest&capture_channels=%20%2C%20");
+        let parsed = parse_capture_query(
+            "profiling_stream=ws://localhost/ingest&profiling_channels=%20%2C%20",
+        );
 
         assert!(!parsed.selection().is_explicit());
     }
 
     #[test]
-    fn legacy_spans_channel_selects_the_scopes_channel() {
+    fn spans_channel_name_does_not_select_the_scopes_channel() {
         let parsed =
-            parse_capture_query("capture_stream=ws://localhost/ingest&capture_channels=spans");
+            parse_capture_query("profiling_stream=ws://localhost/ingest&profiling_channels=spans");
 
-        assert_eq!(parsed.selection().selectors(), ["scopes"]);
-        assert!(parsed.selection().selects_channel("scopes"));
+        assert_eq!(parsed.selection().selectors(), ["spans"]);
+        assert!(!parsed.selection().selects_channel("scopes"));
     }
 }

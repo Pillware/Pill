@@ -21,8 +21,8 @@ DESCRIPTION
     does. The build generates the shipping bundle from the project, and the
     committed stub is put back after the run, whatever it did.
 
-    The binary is started with `PILL_CAPTURE_EXPORT` and
-    `PILL_CAPTURE_CHANNELS`, so the engine writes pill-capture version 2 frames
+    The binary is started with `PILL_PROFILING_OUTPUT_FILE` and
+    `PILL_PROFILING_CHANNELS`, so the engine writes pill-capture version 2 frames
     to a file (`pill-mark/core/metrics_export.py`). One sample of each metric is
     one `--window-seconds` window of frames:
 
@@ -46,7 +46,7 @@ DESCRIPTION
     The capture export needs no profiling feature. Only a run that records the
     scope tree (`--no-scopes` is off) builds with `profiling`; the build is
     recorded as the `profiling_feature` parameter so a comparison across builds
-    is flagged. A windowed run names `gpu_pass_times` in `PILL_CAPTURE_CHANNELS`
+    is flagged. A windowed run names `gpu_pass_times` in `PILL_PROFILING_CHANNELS`
     (through `FRAME_CAPTURE_CHANNELS`), so the renderer records each GPU pass's
     time beside the frame time.
 
@@ -98,9 +98,9 @@ from core.cargo_timings import metric_safe  # noqa: E402
 from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
 from core.measurement import MeasurementRecorder  # noqa: E402
 from core.metrics_export import (  # noqa: E402
-    CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
+    PROFILING_CHANNELS_ENVIRONMENT_VARIABLE,
     ENGINE_PASS_METRIC,
-    EXPORT_ENVIRONMENT_VARIABLE,
+    PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE,
     FRAME_CAPTURE_CHANNELS,
     FRAME_TIME_METRIC,
     SCOPE_CAPTURE_CHANNELS,
@@ -538,7 +538,7 @@ def _record_rendering(
     if not reports:
         recorder.note(
             "No GPU pass times arrived in the capture while frames were recorded; a windowed run "
-            "names gpu_pass_times in PILL_CAPTURE_CHANNELS and needs a device with timestamp queries."
+            "names gpu_pass_times in PILL_PROFILING_CHANNELS and needs a device with timestamp queries."
         )
         return
     group = "GPU passes (one sample per window)"
@@ -620,8 +620,8 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
     # `gpu_pass_times` channel, named by the channel list below.
     export_path.unlink(missing_ok=True)
     extra: Dict[str, str] = {
-        EXPORT_ENVIRONMENT_VARIABLE: str(export_path),
-        CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE: (
+        PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(export_path),
+        PROFILING_CHANNELS_ENVIRONMENT_VARIABLE: (
             SCOPE_CAPTURE_CHANNELS if use_scopes else FRAME_CAPTURE_CHANNELS
         ),
     }

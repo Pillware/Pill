@@ -62,8 +62,6 @@ from typing import Any, Dict, List, Optional, Sequence
 from . import statistics
 
 FORMAT_NAME = "pill-mark-measurement"
-# Format names earlier runs were stored with; they still pass validation.
-LEGACY_FORMAT_NAMES = ("pill-lab-measurement",)
 SCHEMA_VERSION = 1
 
 # The units a metric may carry. The viewer formats each one; an unknown unit
@@ -226,7 +224,7 @@ def validate_document(document: Any) -> List[str]:
     problems: List[str] = []
     if not isinstance(document, dict):
         return ["the file is not a JSON object"]
-    if document.get("format") != FORMAT_NAME and document.get("format") not in LEGACY_FORMAT_NAMES:
+    if document.get("format") != FORMAT_NAME:
         problems.append(f"format is {document.get('format')!r}, not {FORMAT_NAME!r}")
     version = document.get("schema_version")
     if not isinstance(version, int) or version > SCHEMA_VERSION:

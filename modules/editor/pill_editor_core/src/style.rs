@@ -1249,10 +1249,6 @@ pub enum UserThemeSelection {
     /// The editor setting is absent or blank: no user layer.
     #[default]
     None,
-    /// A bare theme name such as `dark` or `light`, left over from an editor setting
-    /// that named a theme instead of a file. The executable warns about it and
-    /// adds no layer.
-    LegacyName(String),
     /// A theme file, absolute or relative to the editor's state directory.
     File(std::path::PathBuf),
 }
@@ -1260,10 +1256,9 @@ pub enum UserThemeSelection {
 impl UserThemeSelection {
     /// Reads the value of the `theme` setting.
     ///
-    /// A value ending in `.theme`, `.yaml` or `.yml` names a file. Anything
-    /// else is a bare theme name, which adds no layer. A relative path is
-    /// joined to `state_directory`, the folder that holds the editor settings
-    /// file. A missing or blank value selects [`UserThemeSelection::None`].
+    /// Any non-blank value names a file; a relative path is joined to
+    /// `state_directory`, the folder that holds the editor settings file. A
+    /// missing or blank value selects [`UserThemeSelection::None`].
     pub fn from_setting_text(
         setting_text: Option<&str>,
         state_directory: &std::path::Path,
@@ -1271,18 +1266,12 @@ impl UserThemeSelection {
         let Some(setting_text) = setting_text.map(str::trim).filter(|text| !text.is_empty()) else {
             return Self::None;
         };
-        if setting_text.ends_with(".theme")
-            || setting_text.ends_with(".yaml")
-            || setting_text.ends_with(".yml")
-        {
-            let path = std::path::Path::new(setting_text);
-            return Self::File(if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                state_directory.join(path)
-            });
-        }
-        Self::LegacyName(setting_text.to_string())
+        let path = std::path::Path::new(setting_text);
+        Self::File(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            state_directory.join(path)
+        })
     }
 }
 
@@ -1776,7 +1765,7 @@ mod tests {
     }
 
     /// The editor setting's value: a file path (absolute or relative to the state
-    /// directory), a bare theme name, or nothing.
+    /// directory), or nothing.
     #[test]
     fn the_user_layer_reads_a_setting_value() {
         let state_directory = std::path::Path::new("C:/state");
@@ -1790,7 +1779,7 @@ mod tests {
         );
         assert_eq!(
             UserThemeSelection::from_setting_text(Some("dark"), state_directory),
-            UserThemeSelection::LegacyName("dark".to_string())
+            UserThemeSelection::File(state_directory.join("dark"))
         );
         assert_eq!(
             UserThemeSelection::from_setting_text(Some("theme.yaml"), state_directory),

@@ -77,8 +77,8 @@ from core.locations import SCRATCH_ROOT, repository_relative  # noqa: E402
 from core.log_tokens import LogToken  # noqa: E402
 from core.measurement import MeasurementRecorder  # noqa: E402
 from core.metrics_export import (  # noqa: E402
-    CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
-    EXPORT_ENVIRONMENT_VARIABLE,
+    PROFILING_CHANNELS_ENVIRONMENT_VARIABLE,
+    PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE,
     HOST_METRICS_CAPTURE_CHANNELS,
 )
 from core.processes import BenchmarkFailure, TimedLine, TimedProcess  # noqa: E402
@@ -414,8 +414,8 @@ def run(context: runner.BenchmarkContext) -> None:
             sandbox,
             commands_path,
             extra={
-                EXPORT_ENVIRONMENT_VARIABLE: str(capture_path),
-                CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE: HOST_METRICS_CAPTURE_CHANNELS,
+                PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(capture_path),
+                PROFILING_CHANNELS_ENVIRONMENT_VARIABLE: HOST_METRICS_CAPTURE_CHANNELS,
             },
         )
         captured_launches: List[bool] = []

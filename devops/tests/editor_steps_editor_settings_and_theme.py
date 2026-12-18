@@ -13,7 +13,6 @@ from core.editor_log_tokens import (
     CAMERA_SMOOTHING_TOKEN,
     CAMERA_SPEEDS_TOKEN,
     EDITOR_THEME_APPLIED_TOKEN,
-    EDITOR_THEME_LEGACY_TOKEN,
     EDITOR_THEME_REFUSED_TOKEN,
     EDITOR_THEME_RESOLVED_TOKEN,
     EDITOR_TOKENS_DUMP_TOKEN,
@@ -510,15 +509,15 @@ def run_editor_settings_and_theme_steps(state: StepState) -> None:
         )
     )
 
-    # 3. A name an earlier build understood names no file: it is reported once,
+    # 3. A bare name is an ordinary file path: the missing file is refused,
     # and the code default is what is left.
     begin = session.length()
     session.send("edit editor_setting theme dark")
     session.wait(
-        re.escape(EDITOR_THEME_LEGACY_TOKEN)
-        + r" 'dark' is not a file; no user layer",
+        re.escape(EDITOR_THEME_REFUSED_TOKEN)
+        + r"user: [^\n]*dark` could not be read",
         60,
-        "the legacy theme name reported",
+        "the unreadable theme path refused",
         begin,
     )
     session.wait(
@@ -527,7 +526,7 @@ def run_editor_settings_and_theme_steps(state: StepState) -> None:
         "the code default alone applied",
         begin,
     )
-    default_theme_line = dump_theme(session, "the legacy name dumped")
+    default_theme_line = dump_theme(session, "the unreadable theme path dumped")
     default_accent = re.search(r"accent=(#[0-9a-f]+)", default_theme_line).group(1)
     assert default_accent != "#0aa1ff", default_theme_line
     assert_theme(
@@ -535,7 +534,7 @@ def run_editor_settings_and_theme_steps(state: StepState) -> None:
         "code",
         default_accent,
         "#1a1a1d",
-        "a legacy theme name left the code default",
+        "an unreadable theme path left the code default",
     )
 
     # 4. A file the merge refuses is named with its item, and none of its

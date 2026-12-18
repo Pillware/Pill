@@ -2012,7 +2012,7 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
             directory.join(EDITOR_SETTINGS_FILE),
-            "theme: dark\nhistory_step_cap: 42\n",
+            "theme: mine.theme\nhistory_step_cap: 42\n",
         )
         .unwrap();
         let gizmo_settings = crate::gizmo::GizmoSettings {
@@ -2032,7 +2032,7 @@ mod tests {
         let editor_settings_bytes = std::fs::read(directory.join(EDITOR_SETTINGS_FILE)).unwrap();
         let document: serde_json::Value =
             crate::editor_files::parse_yaml(&editor_settings_bytes).unwrap();
-        assert_eq!(document["theme"], "dark");
+        assert_eq!(document["theme"], "mine.theme");
         assert_eq!(document["history_step_cap"], 42);
         assert_eq!(
             document["gizmo"]["projects"]["italian_brainrot"]["mode"],

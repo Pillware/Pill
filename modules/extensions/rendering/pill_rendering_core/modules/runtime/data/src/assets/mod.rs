@@ -116,43 +116,6 @@ mod tests {
         );
     }
 
-    /// Every rendering asset also declares the name it was stored under before
-    /// the crate was renamed, so a `.meta` file or a standalone document
-    /// written then still loads as the same type.
-    #[test]
-    fn the_asset_types_declare_the_names_they_were_stored_under() {
-        for (declared_former_names, expected_former_name) in [
-            (Mesh::former_shared_names(), "pill_master_renderer::Mesh"),
-            (
-                Texture::former_shared_names(),
-                "pill_master_renderer::Texture",
-            ),
-            (
-                Shader::former_shared_names(),
-                "pill_master_renderer::Shader",
-            ),
-            (
-                Material::former_shared_names(),
-                "pill_master_renderer::Material",
-            ),
-            (
-                RenderPass::former_shared_names(),
-                "pill_master_renderer::RenderPass",
-            ),
-            (
-                RenderingPipeline::former_shared_names(),
-                "pill_master_renderer::RenderingPipeline",
-            ),
-        ] {
-            assert_eq!(declared_former_names, [expected_former_name]);
-        }
-        // A type introduced under its own name has none it was stored under.
-        assert!(
-            PostProcessProfile::former_shared_names().is_empty(),
-            "a new asset type declares no former name"
-        );
-    }
-
     /// An asset type's identity is the hash of its pinned name, not the
     /// `TypeId` that only means something inside one binary. That is what lets
     /// this crate, the renderer and a project store the six types in shared

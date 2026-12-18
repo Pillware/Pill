@@ -1981,7 +1981,7 @@ mod tests {
             error.contains("not a YAML mapping"),
             "unexpected message: {error}"
         );
-        assert!(parse_document("theme: dark\n")
+        assert!(parse_document("theme: mine.theme\n")
             .expect("a mapping is a document")
             .contains_key("theme"));
     }
@@ -2014,7 +2014,7 @@ mod tests {
         let directory = create_scratch_directory("update");
         std::fs::write(
             directory.join(EDITOR_SETTINGS_FILE),
-            "theme: dark\neditor.history_step_cap: 42\n",
+            "theme: mine.theme\neditor.history_step_cap: 42\n",
         )
         .expect("the seeded document");
         update_document(&directory, |document| {

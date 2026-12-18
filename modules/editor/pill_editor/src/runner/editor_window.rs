@@ -467,8 +467,6 @@ pub(super) struct ThemeWatch {
     pub(super) selection: UserThemeSelection,
     /// The user file's metadata when it was last read.
     pub(super) user_stamp: FileStamp,
-    /// The legacy name already reported, so one value logs once.
-    pub(super) legacy_logged: Option<String>,
     /// The file each family's font is read from, as last resolved (body,
     /// display, monospace, semibold).
     pub(super) font_paths: [Option<std::path::PathBuf>; THEME_FONT_FAMILY_COUNT],

@@ -468,12 +468,8 @@ impl AppendPass {
 ///
 /// The shared name is a fixed identity rather than a path: the host and the
 /// renderer module find the same resource by this string across the artifact
-/// boundary. `pill_master_renderer::RenderFrame` is declared as a former name
-/// too: a reload snapshot taken before the rename carries that name.
-#[resource(
-    shared = "pill_rendering::RenderFrame",
-    former = "pill_master_renderer::RenderFrame"
-)]
+/// boundary.
+#[resource(shared = "pill_rendering::RenderFrame")]
 #[derive(Clone, Debug)]
 pub struct RenderFrame {
     /// The rendering chain to run this frame, built from the pipeline the game selected.

@@ -58,5 +58,11 @@ profiling-fine = [
     "pill_player/profiling-fine",
     "pill_development_host?/profiling-fine",
 ]
+# Adds Tracy's verification instrumentation checks.
+profiling-tracy-verify = [
+    "profiling-tracy",
+    "pill_player/profiling-tracy-verify",
+    "pill_development_host?/profiling-tracy-verify",
+]
 # The developer scratch log macros (`log!`, `dev_warn!`, `dev_error!`).
 dev-logs = ["pill_core/dev-logs"]

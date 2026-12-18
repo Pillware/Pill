@@ -1,5 +1,5 @@
 format_version: 1
-asset_type: pill_master_renderer::Shader
+asset_type: pill_rendering::Shader
 guid: 91c2b5a7d4e84f5083a1c6d2b7e94a10
 settings:
   vertex: shaders/gbuffer_custom_vertex_stage.wgsl
