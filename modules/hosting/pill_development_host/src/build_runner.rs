@@ -26,7 +26,7 @@
 // Standard library
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
@@ -55,6 +55,53 @@ use crate::{ExtensionConfig, ProjectModuleBackend, ProjectModuleConfig};
 /// buffer, it still holds that build's own output.
 static BUILD_OUTPUT: std::sync::Mutex<std::collections::VecDeque<String>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Set on process exit: stops running builds and refuses new ones. A unix build's process group
+/// escapes Ctrl+C and host exit, so it would outlive the host and keep the build dir locked.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// Process groups of running builds, killed on exit since the process may end before a watchdog
+/// wakes. Windows needs none: closing the process closes its job object, killing the tree.
+#[cfg(unix)]
+static RUNNING_BUILD_GROUPS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps one build's process group in [`RUNNING_BUILD_GROUPS`] until dropped.
+#[cfg(unix)]
+struct RunningBuildGroup(i32);
+
+#[cfg(unix)]
+impl RunningBuildGroup {
+    fn register(child: &Child) -> Option<Self> {
+        let group_id = i32::try_from(child.id()).ok()?;
+        RUNNING_BUILD_GROUPS.lock().ok()?.push(group_id);
+        Some(Self(group_id))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RunningBuildGroup {
+    fn drop(&mut self) {
+        if let Ok(mut groups) = RUNNING_BUILD_GROUPS.lock() {
+            groups.retain(|group_id| *group_id != self.0);
+        }
+    }
+}
+
+/// Stops every build this process runs, now and from here on; for a frontend whose window
+/// closed or whose app quit.
+pub fn stop_builds_for_exit() {
+    EXITING.store(true, Ordering::Release);
+    #[cfg(unix)]
+    if let Ok(groups) = RUNNING_BUILD_GROUPS.lock() {
+        for group_id in groups.iter() {
+            // SAFETY: a plain syscall. A negative id addresses the process
+            // group of a build this process started and has not reaped.
+            unsafe {
+                kill(-group_id, SIGKILL);
+            }
+        }
+    }
+}
 
 /// How many stderr lines the ring buffer keeps.
 const BUILD_OUTPUT_LINES: usize = 400;
@@ -1087,7 +1134,21 @@ pub(crate) struct BuildProcessTree;
 #[cfg(unix)]
 extern "C" {
     fn kill(process_id: i32, signal: i32) -> i32;
+    fn setpriority(which: i32, who: u32, priority: i32) -> i32;
 }
+
+/// `PRIO_PROCESS`, which has this number on Linux and macOS alike.
+#[cfg(unix)]
+const PRIO_PROCESS: i32 = 0;
+
+/// The nice value a build runs at: below the host, so the compiler takes the
+/// cores the frame does not need instead of the frame's own.
+#[cfg(unix)]
+const BUILD_NICE_VALUE: i32 = 10;
+
+/// `BELOW_NORMAL_PRIORITY_CLASS`, the Windows counterpart of the nice value.
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 /// `SIGKILL`, which has this number on Linux and macOS alike.
 #[cfg(unix)]
@@ -1345,8 +1406,15 @@ pub(crate) fn prepare_process_tree(command: &mut Command) {
     std::os::unix::process::CommandExt::process_group(command, 0);
 }
 
-/// A job object is joined after the spawn, so nothing is set on the command.
-#[cfg(not(unix))]
+/// A job object is joined after the spawn, so only the priority is set on the
+/// command: below the host's, as on Unix.
+#[cfg(windows)]
+pub(crate) fn prepare_process_tree(command: &mut Command) {
+    std::os::windows::process::CommandExt::creation_flags(command, BELOW_NORMAL_PRIORITY_CLASS);
+}
+
+/// Nothing to set where the platform is neither Unix nor Windows.
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn prepare_process_tree(_command: &mut Command) {}
 
 /// Adds a freshly spawned child to its build's process tree.
@@ -1367,8 +1435,18 @@ pub(crate) fn join_process_tree(tree: Option<&BuildProcessTree>, child: &Child) 
     }
 }
 
-/// Nothing to join on platforms without job objects.
-#[cfg(not(windows))]
+/// Lowers a fresh build's priority before cargo starts compilers, so the frame is scheduled first.
+/// Not via `pre_exec`: that forks the whole host instead of `posix_spawn`, stalling its threads.
+#[cfg(unix)]
+pub(crate) fn join_process_tree(_tree: Option<&BuildProcessTree>, child: &Child) {
+    // SAFETY: one system call on the child's process id; it touches no memory.
+    unsafe {
+        setpriority(PRIO_PROCESS, child.id(), BUILD_NICE_VALUE);
+    }
+}
+
+/// Nothing to join where there are neither job objects nor process groups.
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn join_process_tree(_tree: Option<&BuildProcessTree>, _child: &Child) {}
 
 /// Stops a build and its whole process tree.
@@ -1456,6 +1534,9 @@ pub(crate) fn run_build_command(
     let (program, arguments) = build_command
         .split_first()
         .ok_or(BuildError::EmptyCommand)?;
+    if EXITING.load(Ordering::Acquire) {
+        return Err(BuildError::Cancelled);
+    }
 
     // Step 2: Spawn the child process from the workspace root.
     //
@@ -1503,6 +1584,8 @@ pub(crate) fn run_build_command(
         source,
     })?;
     join_process_tree(process_tree.as_ref(), &child);
+    #[cfg(unix)]
+    let running_group = RunningBuildGroup::register(&child);
     // Started before the watchdog loop, because cargo's stderr has to be
     // drained while the build runs; otherwise the pipe fills and the compiler
     // blocks forever.
@@ -1524,12 +1607,12 @@ pub(crate) fn run_build_command(
     let mut build_peak_working_set_bytes: u64 = 0;
     let deadline = Instant::now() + timeout;
     let wait = loop {
-        // A source save during the build moves the generation past the
-        // baseline taken when the reload started, which cancels this attempt.
-        // The caller keeps the old module, and the next frame rebuilds with the
-        // newer sources.
-        if cancel_flag
-            .is_some_and(|(generation, baseline)| generation.load(Ordering::Acquire) != baseline)
+        // A save during the build moves the generation past the reload's baseline and cancels
+        // this attempt; the next frame rebuilds with newer sources. Process exit cancels it too.
+        if EXITING.load(Ordering::Acquire)
+            || cancel_flag.is_some_and(|(generation, baseline)| {
+                generation.load(Ordering::Acquire) != baseline
+            })
         {
             stop_process_tree(process_tree.as_ref(), &mut child);
             break BuildWait::Cancelled;
@@ -1557,6 +1640,9 @@ pub(crate) fn run_build_command(
         crate::startup_progress::tick();
         std::thread::sleep(WATCHDOG_POLL_INTERVAL);
     };
+    // The child is reaped, so its group id may be reused from here on.
+    #[cfg(unix)]
+    drop(running_group);
 
     // Step 4: Join the output readers once, whichever way the build ended.
     //
