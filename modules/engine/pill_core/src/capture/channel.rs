@@ -20,6 +20,10 @@
 // Standard library
 use std::fmt;
 
+/// The name the scope channel answers to beside its current name: a selection
+/// and a capture file written by another build may still use it.
+const SCOPE_CHANNEL_ALIAS_NAME: &str = "spans";
+
 // =============================================================================
 // Built-in Channels
 // =============================================================================
@@ -60,8 +64,8 @@ impl Channel {
     /// Pipeline statistics of each rendered pass (`renderer.pipeline.*`);
     /// naming the channel is what switches the queries on.
     pub const GPU_PIPELINE_STATISTICS: Self = Self::new("gpu_pipeline_statistics");
-    /// The recorded scope spans and scope tree.
-    pub const SPANS: Self = Self::new("spans");
+    /// The recorded scope tree and every scope's span.
+    pub const SCOPES: Self = Self::new("scopes");
 
     /// The built-in channel names, in the order a capture lists them.
     pub const ALL: &'static [Self] = &[
@@ -76,7 +80,7 @@ impl Channel {
         Self::GPU_DRAW_CALLS,
         Self::GPU_RENDER_GRAPH,
         Self::GPU_PIPELINE_STATISTICS,
-        Self::SPANS,
+        Self::SCOPES,
     ];
 
     /// Names a channel.
@@ -90,8 +94,23 @@ impl Channel {
     }
 
     /// Whether `name` is one of the engine's reserved channel names.
+    ///
+    /// The scope channel's alias counts as reserved too, so a project metric
+    /// cannot name a channel a selector would resolve to the scope channel.
     pub fn is_reserved(name: &str) -> bool {
-        Self::ALL.iter().any(|channel| channel.name == name)
+        name == SCOPE_CHANNEL_ALIAS_NAME || Self::ALL.iter().any(|channel| channel.name == name)
+    }
+}
+
+/// Returns the channel name `name` resolves to.
+///
+/// The scope channel's alias resolves to the scope channel; every other name
+/// is returned unchanged.
+pub fn canonical_channel_name(name: &str) -> &str {
+    if name == SCOPE_CHANNEL_ALIAS_NAME {
+        Channel::SCOPES.as_str()
+    } else {
+        name
     }
 }
 
@@ -164,12 +183,16 @@ impl ChannelSelection {
     /// An explicit selection of channel names and/or metric-name patterns.
     ///
     /// Empty or whitespace-only names are ignored. If no name remains, the
-    /// selection is still explicit and selects nothing.
+    /// selection is still explicit and selects nothing. A legacy channel name
+    /// is replaced by the channel name it resolves to.
     pub fn from_names(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let selectors: Vec<String> = names
             .into_iter()
             .map(Into::into)
-            .map(|name| name.trim().to_owned())
+            .map(|name: String| {
+                let trimmed = name.trim();
+                canonical_channel_name(trimmed).to_owned()
+            })
             .filter(|name| !name.is_empty())
             .collect();
         Self {
@@ -193,6 +216,7 @@ impl ChannelSelection {
     /// A default selection takes every channel. Patterns select undeclared
     /// metric names, so only an exact channel name counts here.
     pub fn selects_channel(&self, channel_name: &str) -> bool {
+        let channel_name = canonical_channel_name(channel_name);
         !self.explicit
             || self
                 .selectors

@@ -73,8 +73,8 @@ pub enum ProfilingChannel {
     GpuDrawCalls,
     /// The render graph of a frame the renderer drew.
     GpuRenderGraph,
-    /// Scope spans and the scope tree.
-    Spans,
+    /// The scope tree and every scope's span.
+    Scopes,
 }
 
 impl ProfilingChannel {
@@ -90,7 +90,7 @@ impl ProfilingChannel {
         Self::GpuPassTimes,
         Self::GpuDrawCalls,
         Self::GpuRenderGraph,
-        Self::Spans,
+        Self::Scopes,
     ];
 
     /// The channel name a capture record uses.
@@ -106,7 +106,7 @@ impl ProfilingChannel {
             Self::GpuPassTimes => "gpu_pass_times",
             Self::GpuDrawCalls => "gpu_draw_calls",
             Self::GpuRenderGraph => "gpu_render_graph",
-            Self::Spans => "spans",
+            Self::Scopes => "scopes",
         }
     }
 }
@@ -1286,31 +1286,31 @@ mod tests {
 
     #[cfg(feature = "profiling")]
     #[test]
-    fn requesting_spans_switches_scope_recording_on_and_restores_it() {
+    fn requesting_scopes_switches_scope_recording_on_and_restores_it() {
         let _guard = trace_test_lock();
         let previous_level = pill_core::profiling::recorder::recording_level();
         pill_core::profiling::recorder::set_recording_level(
             pill_core::profiling::recorder::RecordingLevel::Off,
         );
-        let path = temp_trace_path("spans_switch");
+        let path = temp_trace_path("scopes_switch");
         let mut engine = Engine::new();
         start_trace(&mut engine, |builder| {
             builder
-                .trace_name("spans_switch")
+                .trace_name("scopes_switch")
                 .frame_duration(60_000)
-                .gather([ProfilingChannel::Spans])
+                .gather([ProfilingChannel::Scopes])
                 .stream_to_file(&path, 0, 1)
         })
         .expect("start");
         assert_eq!(
             pill_core::profiling::recorder::recording_level(),
             pill_core::profiling::recorder::RecordingLevel::Standard,
-            "requesting spans turns scope recording on"
+            "requesting scopes turns scope recording on"
         );
         record(&mut engine);
         let text = std::fs::read_to_string(&path).expect("readable");
         assert!(
-            text.contains("\"kind\":\"channel\",\"name\":\"spans\",\"state\":\"gathered\""),
+            text.contains("\"kind\":\"channel\",\"name\":\"scopes\",\"state\":\"gathered\""),
             "{text}"
         );
 

@@ -396,12 +396,14 @@ export class CaptureModel {
       frames: this.frames.length,
       frameRecords: this.frameRecordCount,
     };
-    const spansChannel = this.channels.get('spans');
-    if (spansChannel && spansChannel.state === 'missing') {
+    // The scopes channel carries the scope tree and spans; a capture may still
+    // name it `spans`.
+    const scopesChannel = this.channels.get('scopes') ?? this.channels.get('spans');
+    if (scopesChannel && scopesChannel.state === 'missing') {
       return {
         ...base,
         state: 'empty',
-        reason: `missing: ${spansChannel.reason || 'this build has no scope recording'}`,
+        reason: `missing: ${scopesChannel.reason || 'this build has no scope recording'}`,
       };
     }
     const hasSpans =

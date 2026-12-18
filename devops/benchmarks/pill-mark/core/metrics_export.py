@@ -6,7 +6,7 @@ REQUIREMENTS: Python 3.11+ (standard library only).
 DESCRIPTION
     A host started with `PILL_CAPTURE_EXPORT=<file>` writes pill-capture
     version 2 JSON lines (`pill_core/src/capture/writer.rs` owns the format);
-    `PILL_CAPTURE_CHANNELS` selects channels (for example `spans` and the
+    `PILL_CAPTURE_CHANNELS` selects channels (for example `scopes` and the
     built-in metric channels):
 
         {"kind":"header","format":"pill-capture","version":2,"pid":4242,"source":"export"}
@@ -58,12 +58,13 @@ ENGINE_PASS_METRIC = "ecs.frame_time_ms"
 # The host's own timing metrics are on no channel of their own; a metric
 # pattern selects them.
 HOST_METRICS_CAPTURE_CHANNELS = "host.*"
-# The engine's built-in metric channels, plus spans when scopes are wanted.
+# The engine's built-in metric channels, plus the scopes channel when the
+# scope tree and spans are wanted.
 FRAME_CAPTURE_CHANNELS = (
     "fps,frame_time,entity_count,archetype_count,component_count,"
     "system_count,system_durations,gpu_pass_times,gpu_draw_calls,gpu_render_graph"
 )
-SPAN_CAPTURE_CHANNELS = FRAME_CAPTURE_CHANNELS + ",spans"
+SCOPE_CAPTURE_CHANNELS = FRAME_CAPTURE_CHANNELS + ",scopes"
 
 
 def read_whole_capture(path: Path) -> Optional["MetricsWindow"]:
