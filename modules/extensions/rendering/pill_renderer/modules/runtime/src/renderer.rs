@@ -83,6 +83,10 @@ use crate::{
 };
 
 mod capture;
+mod frame_gate;
+
+use frame_gate::FrameGate;
+pub(crate) use frame_gate::FRAMES_IN_FLIGHT;
 
 #[cfg(ray_tracing_enabled)]
 use crate::resources::GBufferParityParams;
@@ -337,6 +341,9 @@ pub(crate) struct SurfaceTarget {
     minimized: bool,
     /// Whether the surface may present this frame.
     ready: bool,
+    /// How long the next frame may wait for this surface's frames in
+    /// flight before it skips drawing.
+    frame_gate: FrameGate,
     /// Whether a frame has been presented to it, for the one-time line.
     ///
     /// The primary surface's first frame is not announced - it is the window
@@ -1503,9 +1510,38 @@ impl Renderer {
         info!(target: telemetry_target::RENDERING, "initializing the renderer");
         // Step 1: Build the shared state and the primary surface's target.
         // SAFETY: forwarded from this function's own contract.
-        let (mut state, primary) = unsafe { SharedGpuState::new(window, width, height) }.await?;
-        // Step 2: Build the cache that keeps the GPU's copy of each asset
-        // current with the asset store.
+        let (state, primary) = unsafe { SharedGpuState::new(window, width, height) }.await?;
+        Self::assemble(state, primary)
+    }
+
+    /// The renderer built on any thread from a surface made on the window's thread. The window's
+    /// thread then configures its primary surface with [`Self::configure_primary_surface`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn build(
+        seed: crate::surface::SurfaceSeed,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        info!(target: telemetry_target::RENDERING, "initializing the renderer");
+        let (state, primary) = SharedGpuState::build(seed, width, height).await?;
+        Self::assemble(state, primary)
+    }
+
+    /// Configures the primary surface of a renderer [`Self::build`] made, on the window's thread.
+    /// Errors when the driver refuses every candidate configuration.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn configure_primary_surface(&mut self) -> Result<()> {
+        let device = &self.state.device;
+        let primary = self
+            .surface_targets
+            .get_mut(&SurfaceId::PRIMARY.0)
+            .expect("a built renderer holds its primary surface");
+        pill_core::platform::futures::block_on(primary.surface.apply_first_configuration(device))
+    }
+
+    /// Step 2 of construction: the cache that keeps the GPU's copy of each
+    /// asset current with the asset store, around the built state.
+    fn assemble(mut state: SharedGpuState, primary: SurfaceTarget) -> Result<Self> {
         let rendering_resources_manager = RenderingResourcesManager::new(&mut state)?;
         Ok(Self {
             state,
@@ -1580,6 +1616,15 @@ impl Renderer {
         _settings: &pill_renderer_api::RayTracingSettings,
         _frame_sequence: u32,
     ) {
+    }
+}
+
+impl Renderer {
+    /// Drops the renderer, GPU waits included, as a job on the engine's pool, which may outlive a
+    /// reload: the host keeps module images mapped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn release_off_thread(self) {
+        pill_core::jobs::spawn_detached("renderer release", move || drop(self));
     }
 }
 
@@ -2107,6 +2152,7 @@ impl PillRenderer for Renderer {
             dropped_passes_log: ChangeLog::new(),
             gbuffer_prepass_log: ChangeLog::new(),
             temporal_ready_this_frame: false,
+            frame_gate: FrameGate::default(),
             last_history_reset_reason: None,
             gbuffer_channels_created_this_frame: false,
             temporal_params: None,
@@ -2214,6 +2260,12 @@ impl PillRenderer for Renderer {
         }
     }
 
+    fn set_surface_frame_period(&mut self, id: SurfaceId, period: std::time::Duration) {
+        if let Some(target) = self.surface_targets.get_mut(&id.0) {
+            target.frame_gate.set_period(period);
+        }
+    }
+
     fn take_snapshot_results(&mut self) -> Vec<pill_renderer_api::editor::SnapshotResult> {
         self.state
             .snapshot
@@ -2257,6 +2309,8 @@ pub struct SharedGpuState {
     pub(crate) provider_host: crate::providers::ProviderHost,
     /// Copies of uploaded textures; they go out ahead of the frame's draws in its submit.
     pub(crate) upload_commands: Vec<wgpu::CommandBuffer>,
+    /// The staging those copies read, dropped once they are submitted, which returns it to the pool.
+    pub(crate) upload_staging: Vec<crate::gpu::staging_pool::StagingLease>,
     /// The colour format every pipeline that renders to a surface declares.
     ///
     /// All surfaces use one format. A surface attached later is refused if it
@@ -2331,9 +2385,11 @@ impl SharedGpuState {
             upload_commands,
             ..
         } = self;
-        if let Err(detail) = try_run_gpu_work_capturing_errors(device, || {
+        let submitted = try_run_gpu_work_capturing_errors(device, || {
             queue.submit(upload_commands.drain(..));
-        }) {
+        });
+        self.upload_staging.clear();
+        if let Err(detail) = submitted {
             pill_core::warn!(
                 target: telemetry_target::RENDERING,
                 detail = detail.as_str(),
@@ -2347,32 +2403,34 @@ impl SharedGpuState {
         self.render_graph_capture_frames_remaining = frames.max(1);
     }
 
-    /// The shared state, beside the primary surface's target.
-    ///
-    /// The surface is one of the surfaces the state draws rather than part of
-    /// its own state, so it comes back as a [`SurfaceTarget`] like every
-    /// surface attached later.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`RendererError`] when the surface or device cannot be
-    /// created, the depth buffer cannot be built, the camera bind group layout
-    /// is refused, or the overlay or the resource storage cannot be created.
-    ///
-    /// # Safety
-    ///
-    /// As [`Surface::create`]: `window` must outlive the state.
+    /// The shared state, and the primary surface as a [`SurfaceTarget`] like any attached later.
+    /// `window` must outlive the state: nothing here keeps it alive.
     async unsafe fn new(
         window: RawWindowData,
         width: u32,
         height: u32,
     ) -> Result<(Self, SurfaceTarget)> {
-        // Step 1: Build the surface and the device, queue, instance and
-        // adapter it needs, and the provider host that decided what the device was
-        // asked for.
         // SAFETY: forwarded from this function's own contract.
+        let seed = unsafe { Surface::seed(window) }?;
+        let (state, mut primary) = Self::build(seed, width, height).await?;
+        primary
+            .surface
+            .apply_first_configuration(&state.device)
+            .await?;
+        Ok((state, primary))
+    }
+
+    /// Everything [`Self::new`] builds, on any thread, from a surface made on
+    /// the window's thread. The primary surface is not configured yet.
+    async fn build(
+        seed: crate::surface::SurfaceSeed,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self, SurfaceTarget)> {
+        // Step 1: Build the device, queue, instance and adapter the surface needs, and the
+        // provider host that decided what the device was asked for.
         let (surface, device, queue, instance, adapter, provider_host) =
-            unsafe { Surface::create(window, width, height) }.await?;
+            Surface::create_from(seed, width, height).await?;
         // Step 2: Record the formats, and build the depth buffer and the
         // camera bind group layout every pass shares.
         // The attachment is created with this format and every pipeline that
@@ -2515,6 +2573,7 @@ impl SharedGpuState {
             dropped_passes_log: ChangeLog::new(),
             gbuffer_prepass_log: ChangeLog::new(),
             temporal_ready_this_frame: false,
+            frame_gate: FrameGate::default(),
             last_history_reset_reason: None,
             gbuffer_channels_created_this_frame: false,
             temporal_params: None,
@@ -2558,6 +2617,7 @@ impl SharedGpuState {
             ray_tracing: create_ray_tracing_scene(&provider_host, &device, &instance),
             provider_host,
             upload_commands: Vec::new(),
+            upload_staging: Vec::new(),
             surface_format,
             device,
             queue,
@@ -2751,7 +2811,8 @@ impl SharedGpuState {
         });
         // Step 3: Resolve the profiler's queries, submit the commands and
         // present the image.
-        self.finish_surface_frame(encoder, draw)?;
+        let submission = self.finish_surface_frame(encoder, draw)?;
+        target.frame_gate.submitted(submission);
         Ok((true, Some((graph_execution.resolution, capture_payload))))
     }
 
@@ -4433,6 +4494,11 @@ impl SharedGpuState {
         // Step 2: Acquire the image and make the view the passes draw into.
         // The surface and the device are borrowed separately, so the surface
         // can reconfigure itself against the device that created it.
+        let gate_zone = pill_core::profile_scope!("renderer: frame gate");
+        if !target.frame_gate.wait(&self.device) {
+            return Ok(None);
+        }
+        drop(gate_zone);
         let acquire_zone = pill_core::profile_scope!("renderer: acquire surface");
         let Some(image) = target.surface.acquire(&self.device)? else {
             return Ok(None);
@@ -4532,18 +4598,13 @@ impl SharedGpuState {
             return;
         };
         let clear = entry.clears();
-        // Whether a GPU timestamp was written before the pass, so the one after
-        // it closes a pair.
-        let timed = match entry {
+        match entry {
             PassPlan::Geometry { .. } => {
                 self.record_geometry_pass(encoder, entry, target, draw, &color_attachments, clear)
             }
             PassPlan::Fullscreen { .. } => {
                 self.record_fullscreen_pass(encoder, entry, target, draw, &color_attachments, clear)
             }
-        };
-        if timed {
-            write_gpu_timestamp(&mut self.gpu_profiler, encoder, entry.label());
         }
     }
 
@@ -4606,8 +4667,6 @@ impl SharedGpuState {
 
     /// Record a geometry pass: the instances it was handed, through the
     /// pipeline it built or through each instance's own material.
-    ///
-    /// Returns whether a GPU timestamp was written before the pass.
     fn record_geometry_pass(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -4616,7 +4675,7 @@ impl SharedGpuState {
         draw: &SurfaceDraw,
         color_attachments: &[Option<wgpu::RenderPassColorAttachment>],
         clear: bool,
-    ) -> bool {
+    ) {
         let PassPlan::Geometry {
             label,
             render_queue,
@@ -4625,24 +4684,27 @@ impl SharedGpuState {
             ..
         } = entry
         else {
-            return false;
+            return;
         };
         let Some(camera) = self
             .renderer_resource_storage
             .cameras
             .get(draw.camera_handle)
         else {
-            return false;
+            return;
         };
-        let timed = write_gpu_timestamp(&mut self.gpu_profiler, encoder, label);
+        let pass_timestamps = reserve_pass_timestamps(&mut self.gpu_profiler, label);
         // A pass that built a pipeline draws through it: the pipeline holds the
         // targets' formats and the pass's depth and culling, none of which an
         // instance may choose.
-        let pass_pipeline =
-            pass_index.and_then(|index| match target.rendering_chain.passes().get(index) {
-                Some(PassSlot::Drawable(pass)) => Some(&pass.pipeline),
-                _ => None,
-            });
+        let pass_pipeline = pass_index.and_then(|index| {
+            target
+                .rendering_chain
+                .passes()
+                .get(index)
+                .and_then(PassSlot::drawable)
+                .map(|pass| &pass.pipeline)
+        });
         self.mesh_drawer.record_draw_commands(
             encoder,
             &self.renderer_resource_storage,
@@ -4658,8 +4720,8 @@ impl SharedGpuState {
             ranges,
             draw.viewport,
             self.gpu_profiler.as_ref(),
+            pass_timestamp_writes(&self.gpu_profiler, pass_timestamps),
         );
-        timed
     }
 
     /// Records this frame's raster G-buffer prepass: the opaque geometry passes
@@ -5022,8 +5084,6 @@ impl SharedGpuState {
 
     /// Record a fullscreen pass: its single triangle over the whole target,
     /// clipped to the frame's rectangle.
-    ///
-    /// Returns whether a GPU timestamp was written before the pass.
     fn record_fullscreen_pass(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -5032,7 +5092,7 @@ impl SharedGpuState {
         draw: &SurfaceDraw,
         color_attachments: &[Option<wgpu::RenderPassColorAttachment>],
         clear: bool,
-    ) -> bool {
+    ) {
         let PassPlan::Fullscreen {
             label,
             pass_index,
@@ -5041,20 +5101,24 @@ impl SharedGpuState {
             ..
         } = entry
         else {
-            return false;
+            return;
         };
-        let Some(PassSlot::Drawable(pass)) = target.rendering_chain.passes().get(*pass_index)
+        let Some(pass) = target
+            .rendering_chain
+            .passes()
+            .get(*pass_index)
+            .and_then(PassSlot::drawable)
         else {
-            return false;
+            return;
         };
         let Some(camera) = self
             .renderer_resource_storage
             .cameras
             .get(draw.camera_handle)
         else {
-            return false;
+            return;
         };
-        let timed = write_gpu_timestamp(&mut self.gpu_profiler, encoder, label);
+        let pass_timestamps = reserve_pass_timestamps(&mut self.gpu_profiler, label);
         // A post-processing step has no depth: it overwrites every pixel it
         // covers, so the depth left behind would describe geometry this
         // triangle does not represent. A sky reads that depth without
@@ -5067,7 +5131,7 @@ impl SharedGpuState {
             label: Some(label),
             color_attachments,
             depth_stencil_attachment,
-            timestamp_writes: None,
+            timestamp_writes: pass_timestamp_writes(&self.gpu_profiler, pass_timestamps),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -5150,7 +5214,6 @@ impl SharedGpuState {
             render_pass.set_bind_group(MATERIAL_TEXTURES_BIND_GROUP_LAYOUT_INDEX, bind_group, &[]);
         }
         render_pass.draw(0..3, 0..1);
-        timed
     }
 
     /// Record the overlay and the UI over the rendering chain's picture.
@@ -5269,14 +5332,16 @@ impl SharedGpuState {
             ..
         } = self;
         let mut submission = None;
-        try_run_gpu_work_capturing_errors(device, || {
+        let submitted = try_run_gpu_work_capturing_errors(device, || {
             provider_host.submit_recorded_commands(queue);
             let frame_commands = upload_commands
                 .drain(..)
                 .chain(std::iter::once(encoder.finish()));
             submission = queue.submit(frame_commands);
-        })
-        .map_err(|detail| RendererError::Other {
+        });
+        // The copies are drained either way, so their staging goes back to the pool either way.
+        self.upload_staging.clear();
+        submitted.map_err(|detail| RendererError::Other {
             detail: format!("frame submission: {detail}"),
         })?;
         drop(queue_submit_zone);
@@ -5337,10 +5402,8 @@ impl SharedGpuState {
     pub(crate) fn mesh_structure_removed(&mut self, _mesh: crate::resources::RendererMeshHandle) {}
 }
 
-/// Creates the raw acceleration structures, when the ray tracing provider runs.
-///
-/// The decision is the one [`Surface::create`] logged: the host asked the gates
-/// once, so the structures and the startup line cannot disagree.
+/// Creates the raw acceleration structures when the ray tracing provider runs. The host asked its
+/// gates once, in [`Surface::create_from`], so this and the startup log cannot disagree.
 #[cfg(ray_tracing_enabled)]
 fn create_ray_tracing_scene(
     provider_host: &crate::providers::ProviderHost,
@@ -5605,6 +5668,7 @@ fn draw_scene_snapshot(
                 &ranges,
                 RenderViewport::full(size, size),
                 None,
+                None,
             );
         }
         pill_renderer_api::editor::SnapshotOutput::InstanceIds => {
@@ -5684,13 +5748,10 @@ fn create_gpu_profiler(
     if !crate::profiler::gpu_profiling_requested() {
         return None;
     }
-    if !device
-        .features()
-        .contains(crate::profiler::GPU_PROFILING_FEATURES)
-    {
+    if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
         pill_core::warn!(
             target: telemetry_target::RENDERING,
-            "engine.gpu_profiling is on, but this device has no timestamp or pipeline statistics queries"
+            "engine.gpu_profiling is on, but this device has no timestamp queries"
         );
         return None;
     }
@@ -5723,17 +5784,23 @@ fn create_gpu_profiler(
     Some(profiler)
 }
 
-/// Writes a GPU timestamp named `label` between passes, when profiling.
-/// Returns whether one was written.
-fn write_gpu_timestamp(
+/// Reserves the GPU timestamp pair of the pass `label`, when profiling.
+fn reserve_pass_timestamps(
     profiler: &mut Option<GpuProfiler>,
-    encoder: &mut wgpu::CommandEncoder,
     label: &str,
-) -> bool {
+) -> Option<crate::profiler::PassTimestamps> {
     profiler
         .as_mut()
-        .and_then(|profiler| profiler.write_timestamp(encoder, label))
-        .is_some()
+        .and_then(|profiler| profiler.reserve_pass_timestamps(label))
+}
+
+/// The `timestamp_writes` of a pass whose pair [`reserve_pass_timestamps`]
+/// reserved.
+fn pass_timestamp_writes(
+    profiler: &Option<GpuProfiler>,
+    timestamps: Option<crate::profiler::PassTimestamps>,
+) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+    profiler.as_ref()?.pass_timestamp_writes(timestamps?)
 }
 
 /// The depth attachment a geometry pass writes, or a sky reads.
