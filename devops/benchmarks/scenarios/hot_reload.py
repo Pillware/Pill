@@ -74,8 +74,8 @@ from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # no
 from core.log_tokens import LogToken  # noqa: E402
 from core.measurement import MeasurementRecorder  # noqa: E402
 from core.metrics_export import (  # noqa: E402
-    CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
-    EXPORT_ENVIRONMENT_VARIABLE,
+    PROFILING_CHANNELS_ENVIRONMENT_VARIABLE,
+    PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE,
     HOST_METRICS_CAPTURE_CHANNELS,
     MetricsExportReader,
     MetricsWindow,
@@ -500,8 +500,8 @@ def run(context: runner.BenchmarkContext) -> None:
         extra={
             "PILL__HOST__FUNCTION_HOT_PATCHING": "0",
             "PILL_CARGO_TIMINGS": "1",
-            EXPORT_ENVIRONMENT_VARIABLE: str(capture_path),
-            CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE: HOST_METRICS_CAPTURE_CHANNELS,
+            PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(capture_path),
+            PROFILING_CHANNELS_ENVIRONMENT_VARIABLE: HOST_METRICS_CAPTURE_CHANNELS,
         },
     )
     for edit_point in edit_points.values():

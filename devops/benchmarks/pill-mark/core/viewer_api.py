@@ -259,47 +259,25 @@ def benchmark_options(definition: Any) -> List[Dict[str, Any]]:
     return options
 
 
-def _benchmark_aliases(benchmark: str) -> List[str]:
-    """The benchmark name plus the former names its definition absorbed."""
-    definitions, _ = registry.discover()
-    definition = definitions.get(benchmark)
-    if definition is None:
-        return [benchmark]
-    return [benchmark, *[name for name in definition.former_names if name != benchmark]]
-
-
 def _load_measurement(benchmark: str, run_identifier: str) -> Dict[str, Any]:
-    """Loads a stored run, falling back to the benchmark's former names."""
-    last_error: Optional[storage.StorageError] = None
-    for alias in _benchmark_aliases(benchmark):
-        try:
-            return storage.load_measurement(alias, run_identifier)
-        except storage.StorageError as error:
-            last_error = error
-    raise last_error or storage.StorageError(f"no stored run {run_identifier!r} for benchmark {benchmark!r}")
+    """Loads a stored run of `benchmark`."""
+    return storage.load_measurement(benchmark, run_identifier)
 
 
 def _build_catalog() -> Dict[str, Any]:
     definitions, script_problems = registry.discover()
     runs, file_problems = storage.list_runs()
-    former_to_current = {
-        former: name for name, definition in definitions.items() for former in definition.former_names
-    }
-    names = list(definitions) + sorted(
-        name for name in runs if name not in definitions and name not in former_to_current
-    )
+    names = list(definitions) + sorted(name for name in runs if name not in definitions)
     benchmarks = []
     # One entry per benchmark that has a script, stored runs, or both.
     for name in names:
         definition = definitions.get(name)
-        aliases = [name] + list(definition.former_names) if definition else [name]
         entries = []
-        for alias in aliases:
-            for entry in runs.get(alias, []):
-                merged = dict(entry)
-                merged["benchmark"] = name
-                merged["storage_benchmark"] = alias
-                entries.append(merged)
+        for entry in runs.get(name, []):
+            merged = dict(entry)
+            merged["benchmark"] = name
+            merged["storage_benchmark"] = name
+            entries.append(merged)
         entries.sort(key=lambda entry: (entry.get("timestamp", ""), entry.get("run_id", "")), reverse=True)
         benchmarks.append(
             {
@@ -309,7 +287,6 @@ def _build_catalog() -> Dict[str, Any]:
                 "has_script": definition is not None,
                 "default_repetitions": definition.default_repetitions if definition else None,
                 "example_usage": list(definition.example_usage) if definition else [],
-                "former_names": list(definition.former_names) if definition else [],
                 "options": benchmark_options(definition) if definition else [],
                 "runs": entries,
             }
@@ -333,10 +310,8 @@ def catalog() -> Dict[str, Any]:
 
 
 def _build_trend(benchmark: str) -> Dict[str, Any]:
-    entries = []
-    for alias in _benchmark_aliases(benchmark):
-        runs, _ = storage.list_runs(alias)
-        entries.extend((alias, entry) for entry in runs.get(alias, []))
+    runs, _ = storage.list_runs(benchmark)
+    entries = [(benchmark, entry) for entry in runs.get(benchmark, [])]
     entries.sort(key=lambda pair: (pair[1].get("timestamp", ""), pair[1].get("run_id", "")), reverse=True)
     entries = list(reversed(entries))
     metrics: Dict[str, Dict[str, Any]] = {}
@@ -387,10 +362,10 @@ def trend(benchmark: str) -> Dict[str, Any]:
 
 def _build_capture_files(benchmark: Optional[str]) -> Dict[str, Any]:
     all_runs, _ = storage.list_runs()
-    aliases = set(_benchmark_aliases(benchmark)) if benchmark else None
+    folders = {benchmark} if benchmark else None
     pairs = []
     for folder, entries in all_runs.items():
-        if aliases is not None and folder not in aliases:
+        if folders is not None and folder not in folders:
             continue
         for entry in entries:
             pairs.append((folder, entry))

@@ -5,7 +5,7 @@
 // run addressable) or loaded whole from `/api/capture` or a dropped file
 // (nothing is trimmed). Both paths ingest the same newline-delimited JSON
 // records: pill-capture version 2 tables, frames, late values, scopes and
-// spans, plus the older v1 histogram lines.
+// spans.
 
 export const MAX_SERIES_SAMPLES = 1000000;
 export const MAX_FRAMES = 50000;
@@ -171,13 +171,11 @@ export class CaptureModel {
     } else if (record.kind === 'end') {
       this.captureEnded = true;
       this.endRecord = record;
-    } else if (record.kind === 'histogram' && Array.isArray(record.values)) {
-      this.onHistogram(record);
     }
     return record;
   }
 
-  /** The name of one scope node, from its v1 name or its call-site table. */
+  /** The name of one scope node, from its node table or its call-site table. */
   nodeNameForId(node) {
     return (
       this.nodes.get(node) ||
@@ -278,27 +276,6 @@ export class CaptureModel {
     }
   }
 
-  /** Appends a v1 per-frame histogram's samples, keyed by the frame they came from. */
-  onHistogram(record) {
-    const existed = this.series.has(record.metric);
-    const series = this.seriesOf(record.metric, true);
-    series.type = 'histogram';
-    const first = typeof record.frame === 'number' ? record.frame : series.nextFrame;
-    record.values.forEach((value, offset) => {
-      if (!Number.isFinite(value)) return;
-      series.frames.push(first + offset);
-      series.values.push(value);
-    });
-    series.nextFrame = first + record.values.length;
-    if (this.mode !== 'whole-file' && series.frames.length > MAX_SERIES_SAMPLES) {
-      const excess = series.frames.length - MAX_SERIES_SAMPLES;
-      series.frames.splice(0, excess);
-      series.values.splice(0, series.values.length - MAX_SERIES_SAMPLES);
-    }
-    if (!existed && !this.yMetric) this.yMetric = record.metric;
-    this.dirty = true;
-  }
-
   /** Closes a frame: keeps it for the timeline and updates the readouts. */
   commitFrame(index, endNanoseconds) {
     const spans = this.pendingSpans;
@@ -396,9 +373,7 @@ export class CaptureModel {
       frames: this.frames.length,
       frameRecords: this.frameRecordCount,
     };
-    // The scopes channel carries the scope tree and spans; a capture may still
-    // name it `spans`.
-    const scopesChannel = this.channels.get('scopes') ?? this.channels.get('spans');
+    const scopesChannel = this.channels.get('scopes');
     if (scopesChannel && scopesChannel.state === 'missing') {
       return {
         ...base,

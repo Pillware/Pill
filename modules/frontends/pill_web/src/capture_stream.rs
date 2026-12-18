@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Read `capture_stream` and `capture_channels` from the page's query string.
+//! - Read `profiling_stream` and `profiling_channels` from the page's query string.
 //! - Install the direct capture sink only when a stream URL is present.
 //! - Send serialized capture lines over the page's WebSocket, keeping the
 //!   format and table lines as a preamble for reconnects.
@@ -45,13 +45,13 @@ const PREAMBLE_PREFIXES: &[&str] = &[
 ];
 
 thread_local! {
-    static CAPTURE_SENDER: RefCell<Option<CaptureSender>> = RefCell::new(None);
+    static CAPTURE_SENDER: RefCell<Option<CaptureSender>> = const { RefCell::new(None) };
 }
 
 /// Installs browser capture streaming when the page query asks for it.
 ///
-/// Without a `capture_stream` parameter this does nothing, so a page that does
-/// not ask for profiling behaves as before.
+/// Without a `profiling_stream` parameter this does nothing, so a page that
+/// does not ask for profiling behaves as before.
 pub fn install_capture_stream() {
     let Some(window) = web_sys::window() else {
         return;
@@ -253,7 +253,7 @@ impl CaptureSender {
     /// Counts one dropped line and reports at a coarse cadence.
     fn note_dropped(&mut self) {
         self.dropped_lines += 1;
-        if self.dropped_lines == 1 || self.dropped_lines % 100 == 0 {
+        if self.dropped_lines == 1 || self.dropped_lines.is_multiple_of(100) {
             warn!(
                 target: telemetry_target::ENGINE,
                 dropped = self.dropped_lines,

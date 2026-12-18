@@ -205,11 +205,9 @@ const HOST_MODULE_FEATURE_SET: &str = if cfg!(feature = "rendering") {
 ///
 /// This is identity-only too: like [`HOST_MODULE_FEATURE_SET`] it is read by
 /// [`host_build_identity`] and never passed to a build. What a build receives
-/// is [`host_engine_features`], and that is why that list has
-/// `profiling-tracy-verify` while this const and the anchored
-/// [`host_posture_features`] list do not. The anchored list may only name
-/// features the anchor package declares, and no frontend declares
-/// `profiling-tracy-verify`.
+/// is [`host_engine_features`] or, for an anchored build,
+/// [`host_posture_features`]. Both frontends declare `profiling-tracy-verify`,
+/// so the anchored list names it too.
 const HOST_PROFILING_FEATURE_SET: &str = if cfg!(all(
     feature = "profiling-tracy-verify",
     feature = "profiling-fine"
@@ -672,15 +670,14 @@ fn is_editor_anchor(package_name: &str) -> bool {
 /// editor, a windowed standalone, or one started by the dioxus CLI. The
 /// anchor's dependency graph then picks the engine features. That is why the
 /// list uses the frontend's feature names (`dev`, `rendering`, `profiling`,
-/// `profiling-tracy`, `profiling-fine`) rather than cargo's
-/// (`pill_engine/development`, ...). Every feature that reaches the engine
-/// dylibs belongs here. A missing one makes the anchored module build resolve
-/// an engine the host does not run, and the module cannot load.
+/// `profiling-tracy`, `profiling-fine`, `profiling-tracy-verify`) rather than
+/// cargo's (`pill_engine/development`, ...). Every feature that reaches the
+/// engine dylibs belongs here. A missing one makes the anchored module build
+/// resolve an engine the host does not run, and the module cannot load.
 ///
 /// The explicit-feature path uses [`host_engine_features`] instead, and the two
 /// lists are not meant to be equal: this one may name only features the anchor
-/// declares, and no frontend declares `profiling-tracy-verify`, so it has
-/// none. The caller passes only such names.
+/// declares. The caller passes only such names.
 fn host_posture_features() -> Vec<&'static str> {
     let mut frontend_feature_names = vec!["dev", "development"];
     if cfg!(feature = "rendering") {
@@ -694,6 +691,9 @@ fn host_posture_features() -> Vec<&'static str> {
     }
     if cfg!(feature = "profiling-fine") {
         frontend_feature_names.push("profiling-fine");
+    }
+    if cfg!(feature = "profiling-tracy-verify") {
+        frontend_feature_names.push("profiling-tracy-verify");
     }
     frontend_feature_names
 }

@@ -4,7 +4,7 @@
 // The relay sends newline-delimited JSON, one record per line - the same lines
 // the capture exports and traces hold. A pill-capture version 2 capture carries
 // the metric table (`metric`), frame values and scope summaries, late values,
-// and the span tables and spans; older v1 histogram lines are still drawn.
+// and the span tables and spans.
 //
 //   {"kind":"metric", ...}         one metric table entry, by id
 //   {"kind":"call_site", ...}      once per scope name, naming the call site
@@ -12,8 +12,6 @@
 //   {"kind":"span", ...}           one per scope invocation, begin and end in ns
 //   {"kind":"frame", ...}          one measured frame: index, values and scopes
 //   {"kind":"late_values", ...}    values for a frame that was already written
-//   {"metric":"...","kind":"histogram","frame":N,"values":[...]}
-//                                  a v1 histogram line, one value per frame
 //
 // Because every value names the frame it belongs to, two series join on the
 // frame number instead of on the order their values arrived in. The frame
@@ -198,7 +196,7 @@ function nodeName(span) {
   return model.nodeName(span);
 }
 
-/** The name of one scope node, from its v1 name or its call-site table. */
+/** The name of one scope node, from its node table or its call-site table. */
 function nodeNameForId(node) {
   return model.nodeNameForId(node);
 }

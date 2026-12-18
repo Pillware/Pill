@@ -5814,8 +5814,8 @@ fn force_depth_prepass_enabled() -> bool {
 ///
 /// `PILL_RENDER_GRAPH_CAPTURE` names the output path, or `1` for
 /// `render_graph_capture.json` in the process working directory.
-/// `PILL_RENDER_GRAPH_CAPTURE_FRAMES` extends the capture to N consecutive
-/// drawn frames; it defaults to one.
+/// `PILL_RENDER_GRAPH_CAPTURE_FRAMES` waits for the Nth drawn frame and writes
+/// that frame's document; it defaults to one.
 fn render_graph_capture_request_from_environment() -> (u32, Option<String>) {
     let Some(value) = std::env::var_os("PILL_RENDER_GRAPH_CAPTURE") else {
         return (0, None);

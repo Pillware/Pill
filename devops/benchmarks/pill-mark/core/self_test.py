@@ -1110,7 +1110,7 @@ def check_capture_ingest() -> None:
 
 
 def check_viewer_api() -> None:
-    """The viewer API: options, captures, history, caching and former names."""
+    """The viewer API: options, captures, history and caching."""
     import http.client
     import json
     import sys
@@ -1136,15 +1136,15 @@ def check_viewer_api() -> None:
         try:
             recorder = measurement.MeasurementRecorder()
             recorder.add_sample("frame_time", 1.0, label="frame time", unit="ms")
-            old_run = "camera_flythrough_2026-01-01_00-00-00"
+            run_id = "flythrough_2026-01-01_00-00-00"
             document = {
                 "format": measurement.FORMAT_NAME,
                 "schema_version": measurement.SCHEMA_VERSION,
-                "benchmark": "camera_flythrough",
-                "run_id": old_run,
+                "benchmark": "flythrough",
+                "run_id": run_id,
                 "timestamp": "2026-01-01T00:00:00+00:00",
-                "title": "Camera flythrough",
-                "label": "old",
+                "title": "Flythrough",
+                "label": "baseline",
                 "metrics": recorder.metrics_document(),
                 "attachments": {"capture": {"files": ["ride_1.metrics.jsonl"]}},
             }
@@ -1155,13 +1155,12 @@ def check_viewer_api() -> None:
 
             payload = viewer_api.catalog()
             flythrough = next(item for item in payload["benchmarks"] if item["name"] == "flythrough")
-            assert all(item["name"] != "camera_flythrough" for item in payload["benchmarks"]), payload["benchmarks"]
-            assert [run["run_id"] for run in flythrough["runs"]] == [old_run], flythrough["runs"]
-            assert flythrough["runs"][0]["storage_benchmark"] == "camera_flythrough"
+            assert [run["run_id"] for run in flythrough["runs"]] == [run_id], flythrough["runs"]
+            assert flythrough["runs"][0]["storage_benchmark"] == "flythrough"
             options = {option["name"]: option for option in flythrough["options"]}
             assert "--ride-seconds" in options and options["--ride-seconds"]["kind"] == "number", options
-            assert viewer_api._load_measurement("flythrough", old_run)["run_id"] == old_run
-            assert viewer_api.trend("flythrough")["run_ids"] == [old_run]
+            assert viewer_api._load_measurement("flythrough", run_id)["run_id"] == run_id
+            assert viewer_api.trend("flythrough")["run_ids"] == [run_id]
 
             captures = viewer_api.capture_files("flythrough")
             assert captures["captures"], captures
@@ -1408,7 +1407,7 @@ def check_capture_import() -> None:
 
 
 def check_live_page_model() -> None:
-    """The live page's JS capture model: whole files, gauges, channels and v1 lines."""
+    """The live page's JS capture model: whole files, gauges, channels and frames."""
     import shutil
     import subprocess
     from pathlib import Path

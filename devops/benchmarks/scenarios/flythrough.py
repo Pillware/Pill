@@ -11,12 +11,12 @@ DESCRIPTION
     Launches the development host on the `open_world` benchmark project, whose
     camera rides a spline from one end to the other at a rate the benchmark
     sets, and records the ride as a **capture**: the engine's pill-capture
-    version 2 file, with the scopes channel included when `--spans` is on.
+    version 2 file, with the scopes channel included when `--scopes` is on.
 
     A capture is frames, not a format of its own. The project contributes one
     metric - `open_world.rail.progress`, the camera's place on the rail, one
     sample per frame - and the engine contributes the frame time, the per-system
-    times, gauges and, with `--spans`, one span per scope. The frame time and the
+    times, gauges and, with `--scopes`, one span per scope. The frame time and the
     rail progress are two per-frame series in the same file, so "frame 812 of
     the ride" is one frame in both.
 
@@ -31,16 +31,16 @@ DESCRIPTION
       slow frames     frames at least twice the ride's median
 
     The capture files stay beside the measurement, and `attachments.capture`
-    names them. `--spans` is off by default: the scopes channel is about 16 KB
+    names them. `--scopes` is off by default: the scopes channel is about 16 KB
     per frame, so a 30 s ride at 60 fps is a 30 MB file, while the frame metrics
     of the same ride are well under a megabyte.
 
     The host is built with the renderer unless `--headless` is passed, and is
     started with an uncapped present mode (`PILL__ENGINE__PRESENT_MODE=immediate`)
     so a frame is the work and not the display's refresh. A windowed run also
-    names `gpu_pass_times` in `PILL_CAPTURE_CHANNELS`, so the renderer records
+    names `gpu_pass_times` in `PILL_PROFILING_CHANNELS`, so the renderer records
     every pass's GPU time as a per-frame series beside the frame time. The capture
-    export needs no profiling feature; only `--spans` builds with `profiling`,
+    export needs no profiling feature; only `--scopes` builds with `profiling`,
     and every run records that build as the `profiling_feature` parameter so a
     comparison across builds is flagged. Hot reload watchers are off, so nothing
     polls the disk while frames are measured. The live stream is off: a
@@ -56,13 +56,13 @@ DESCRIPTION
 USAGE
     python devops/benchmarks/scenarios/flythrough.py [shared options]
         [--project DIR] [--ride-seconds S] [--profile dev|development-optimized]
-        [--headless] [--spans] [--skip-build] [--isolated-host] [--no-warmup]
+        [--headless] [--scopes] [--skip-build] [--isolated-host] [--no-warmup]
 
 EXAMPLE USAGE
     python devops/benchmarks/scenarios/flythrough.py
     python devops/benchmarks/scenarios/flythrough.py --isolated-host
     python devops/benchmarks/scenarios/flythrough.py --ride-seconds 12 --repetitions 6
-    python devops/benchmarks/scenarios/flythrough.py --spans --repetitions 2
+    python devops/benchmarks/scenarios/flythrough.py --scopes --repetitions 2
     python devops/benchmarks/pill-mark.py run flythrough --compare-to previous
 
 --- SCRIPT ---
@@ -90,8 +90,8 @@ from core.host_runs import (  # noqa: E402
 )
 from core.locations import MODULES_ROOT, repository_relative  # noqa: E402
 from core.metrics_export import (  # noqa: E402
-    CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
-    EXPORT_ENVIRONMENT_VARIABLE,
+    PROFILING_CHANNELS_ENVIRONMENT_VARIABLE,
+    PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE,
     FRAME_CAPTURE_CHANNELS,
     FRAME_TIME_METRIC,
     SCOPE_CAPTURE_CHANNELS,
@@ -134,7 +134,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--headless", action="store_true", help="run without the renderer and measure the update only")
     parser.add_argument(
-        "--spans",
+        "--scopes",
         action="store_true",
         help="also record every scope as a span (about 16 KB per frame)",
     )
@@ -245,21 +245,21 @@ def run(context: runner.BenchmarkContext) -> None:
         raise BenchmarkFailure("--ride-seconds must be greater than zero")
     windowed = not arguments.headless
     host_features: List[str] = ["rendering"] if windowed else []
-    if arguments.spans:
+    if arguments.scopes:
         host_features.append("profiling")
     features = ("--features", ",".join(host_features)) if host_features else ()
     recorder.parameter("project", repository_relative(project))
     recorder.parameter("ride_seconds", ride_seconds)
     recorder.parameter("windowed", windowed)
-    recorder.parameter("spans", arguments.spans)
+    recorder.parameter("scopes", arguments.scopes)
     recorder.parameter("profile", arguments.profile)
     recorder.parameter("isolated_host", arguments.isolated_host)
-    recorder.parameter("profiling_feature", "on" if arguments.spans else "off")
+    recorder.parameter("profiling_feature", "on" if arguments.scopes else "off")
     recorder.parameter("warmup", not arguments.no_warmup)
     recorder.note(
         "The capture is the engine's pill-capture version 2 file: one frame time and one rail progress "
-        "sample per frame, with the scopes channel in the same file when --spans is on. Capture export "
-        "needs no profiling feature; --spans builds the host with the profiling feature."
+        "sample per frame, with the scopes channel in the same file when --scopes is on. Capture export "
+        "needs no profiling feature; --scopes builds the host with the profiling feature."
     )
 
     with isolated_host(project) if arguments.isolated_host else exclusive_host() as host_workspace:
@@ -280,15 +280,15 @@ def run(context: runner.BenchmarkContext) -> None:
         for launch_index, is_warmup, repetition in runner.warmup_launches(context, not arguments.no_warmup):
             metrics_path = output_directory / f"ride_{launch_index + 1}.metrics.jsonl"
             extra = {
-                EXPORT_ENVIRONMENT_VARIABLE: str(metrics_path),
+                PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(metrics_path),
                 "OPEN_WORLD_RIDE_SECONDS": f"{ride_seconds:.3}",
             }
-            if arguments.spans:
-                extra[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = SCOPE_CAPTURE_CHANNELS
+            if arguments.scopes:
+                extra[PROFILING_CHANNELS_ENVIRONMENT_VARIABLE] = SCOPE_CAPTURE_CHANNELS
             elif windowed:
                 # Each pass's GPU time as a per-frame series beside the frame
                 # time: the capture names the channel the renderer records on.
-                extra[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = FRAME_CAPTURE_CHANNELS
+                extra[PROFILING_CHANNELS_ENVIRONMENT_VARIABLE] = FRAME_CAPTURE_CHANNELS
             if windowed:
                 # Uncapped, so a frame is the work rather than the display's refresh.
                 extra["PILL__ENGINE__PRESENT_MODE"] = "immediate"
@@ -317,10 +317,10 @@ def run(context: runner.BenchmarkContext) -> None:
         "capture",
         {
             "files": capture_files,
-            "spans": arguments.spans,
-            "capture_channels": (
+            "scopes": arguments.scopes,
+            "profiling_channels": (
                 SCOPE_CAPTURE_CHANNELS
-                if arguments.spans
+                if arguments.scopes
                 else FRAME_CAPTURE_CHANNELS
                 if windowed
                 else None
@@ -328,7 +328,7 @@ def run(context: runner.BenchmarkContext) -> None:
             "frame_time_metric": FRAME_TIME_METRIC,
             "progress_metric": PROGRESS_METRIC,
             "reads": (
-                "One capture per recorded ride in this run's folder; with --spans the scopes channel is in the "
+                "One capture per recorded ride in this run's folder; with --scopes the scopes channel is in the "
                 "same pill-capture version 2 file. The frame time, the rail progress and - in a windowed run - "
                 "every GPU pass's time are per-frame series naming the frame they belong to."
             ),
@@ -340,7 +340,8 @@ DEFINITION = runner.BenchmarkDefinition(
     name="flythrough",
     title="Flythrough",
     description=(
-        "A camera ride over the open world project, recorded as a capture of metrics and, optionally, spans."
+        "A camera ride over the open world project, recorded as a capture of metrics "
+        "and, optionally, the `scopes` channel."
     ),
     run=run,
     add_arguments=add_arguments,
@@ -349,9 +350,8 @@ DEFINITION = runner.BenchmarkDefinition(
         "python devops/benchmarks/scenarios/flythrough.py",
         "python devops/benchmarks/scenarios/flythrough.py --isolated-host",
         "python devops/benchmarks/scenarios/flythrough.py --ride-seconds 12 --repetitions 6",
-        "python devops/benchmarks/scenarios/flythrough.py --spans --repetitions 2",
+        "python devops/benchmarks/scenarios/flythrough.py --scopes --repetitions 2",
     ),
-    former_names=("camera_flythrough",),
 )
 
 

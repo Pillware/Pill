@@ -12,9 +12,8 @@
 //!
 //! A scope closes on an arbitrary thread, so this module allocates and formats
 //! nothing on that path: it stores the small [`SpanData`] record in the capture
-//! queue. The old `PILL_SPAN_EXPORT` file format is gone; a capture's
-//! `PILL_CAPTURE_EXPORT`, live socket and trace all receive the same v2 span
-//! records beside their frame records.
+//! queue. A capture's `PILL_PROFILING_OUTPUT_FILE`, live socket and trace all
+//! receive the same v2 span records beside their frame records.
 
 // Standard library
 use std::collections::HashSet;

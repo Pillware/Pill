@@ -24,7 +24,6 @@ trait_type_map = { git = "https://github.com/MattSzymonski/Trait-Type-Map", rev 
 profiling = ["pill_engine_core/profiling"]
 profiling-tracy = ["profiling", "pill_engine_core/profiling-tracy"]
 profiling-fine = ["profiling", "pill_engine_core/profiling-fine"]
-profiling-memory = ["profiling-tracy", "pill_engine_core/profiling-memory"]
 profiling-tracy-verify = ["profiling-tracy", "pill_engine_core/profiling-tracy-verify"]
 development = ["pill_engine_core/development"]
 

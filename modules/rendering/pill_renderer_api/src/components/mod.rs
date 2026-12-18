@@ -61,7 +61,7 @@ mod tests {
     use pill_engine::{Component, ComponentId};
 
     /// Registering the contract's components records their field layouts, and
-    /// the camera reports the shared names it is pinned to, current and former.
+    /// the camera reports the shared name it is pinned to.
     #[test]
     fn the_contract_components_register_with_their_layouts() {
         let mut world = World::new();
@@ -87,10 +87,6 @@ mod tests {
         assert_eq!(
             CameraComponent::shared_name(),
             Some("pill_rendering::CameraComponent")
-        );
-        assert_eq!(
-            CameraComponent::former_shared_names(),
-            ["pill_master_renderer::CameraComponent"]
         );
     }
 }

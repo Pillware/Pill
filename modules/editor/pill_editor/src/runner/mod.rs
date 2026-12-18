@@ -3196,17 +3196,6 @@ impl EditorWindow {
             selection != self.theme_watch.selection || user_stamp != self.theme_watch.user_stamp;
         self.theme_watch.selection = selection.clone();
         self.theme_watch.user_stamp = user_stamp;
-        // A name an earlier build understood names no file now. There is
-        // nothing to do about it beyond warning once per value.
-        if let UserThemeSelection::Legacy(name) = &selection {
-            if self.theme_watch.legacy_logged.as_deref() != Some(name.as_str()) {
-                self.theme_watch.legacy_logged = Some(name.clone());
-                warn!(
-                    target: telemetry_target::EDITOR,
-                    "theme name '{name}' is not a file; no user layer"
-                );
-            }
-        }
         // Step 2: the project layer's settings file. The project root is the
         // parent of the asset directory the host resolved.
         let project_directory = self

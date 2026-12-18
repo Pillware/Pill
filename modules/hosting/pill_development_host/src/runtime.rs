@@ -1588,12 +1588,6 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // any scope can enter.
     match &host_config.scope_profiling {
         Some(scope_profiling) => {
-            if scope_profiling.legacy_environment {
-                pill_core::warn!(
-                    target: telemetry_target::ENGINE,
-                    "the project set `engine.scope_profiling:` through the older PILL__ENGINE__SCOPE_PROFILING variable; use PILL__ENGINE__SCOPE_PROFILING__LEVEL"
-                );
-            }
             pill_core::profiling::apply_scope_profiling_configuration(
                 scope_profiling.configuration.clone(),
             );

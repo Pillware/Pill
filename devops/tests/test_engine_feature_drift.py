@@ -133,6 +133,22 @@ FRONTENDS = {
         None,
         ALL_DYLIBS,
     ),
+    "windowed profiling-tracy-verify": (
+        [
+            "--package",
+            "pill_standalone",
+            "--features",
+            "pill_standalone/rendering,pill_standalone/profiling-tracy-verify",
+        ],
+        [
+            "pill_engine/development",
+            "pill_engine/profiling",
+            "pill_engine/profiling-tracy",
+            "pill_engine/profiling-tracy-verify",
+        ],
+        None,
+        ALL_DYLIBS,
+    ),
     "editor": (
         ["--package", "pill_editor"],
         [],
@@ -161,10 +177,20 @@ FRONTENDS = {
         ("pill_editor", ("profiling", "profiling-fine")),
         ALL_DYLIBS,
     ),
-    # The development host built with Tracy verification on: the explicit
-    # feature path forwards `pill_engine/profiling-tracy-verify`, which no
-    # frontend declares, so this posture measures it against the engine
-    # libraries the host itself loads.
+    "editor profiling-tracy-verify": (
+        [
+            "--package",
+            "pill_editor",
+            "--features",
+            "pill_editor/profiling-tracy-verify",
+        ],
+        [],
+        ("pill_editor", ("profiling", "profiling-tracy", "profiling-tracy-verify")),
+        ALL_DYLIBS,
+    ),
+    # The development host built with Tracy verification on: this measures the
+    # explicit feature path forwarding `pill_engine/profiling-tracy-verify`
+    # against the engine libraries the host itself loads.
     "development host profiling-tracy-verify": (
         [
             "--package",

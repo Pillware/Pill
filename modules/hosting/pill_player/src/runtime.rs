@@ -1250,6 +1250,26 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let mut runtime = Runtime::new();
+        // Earlier runtime tests share the process-wide capture buffers and can
+        // leave their last frame's player metrics pending. Starting a trace
+        // resets the capture session, so this test measures only its own
+        // frames.
+        runtime
+            .engine_mut()
+            .world_mut()
+            .get_resource_mut::<pill_engine::ProfilingManager>()
+            .expect("the engine inserts the profiling manager")
+            .start_trace()
+            .trace_name("capture session reset")
+            .frame_duration(1)
+            .start()
+            .expect("a trace without a file cannot fail to start");
+        runtime
+            .engine_mut()
+            .world_mut()
+            .get_resource_mut::<pill_engine::ProfilingManager>()
+            .expect("the engine inserts the profiling manager")
+            .end_trace();
         // Each run finishes one captured frame; the player records its own
         // metrics after the engine's pass, so they arrive in the next frame's
         // capture record.

@@ -160,10 +160,6 @@ mod tests {
             Some("pill_rendering::RenderFrame")
         );
         assert_eq!(
-            RenderFrame::former_shared_names(),
-            ["pill_master_renderer::RenderFrame"]
-        );
-        assert_eq!(
             SurfaceCameras::shared_name(),
             Some("pill_renderer_api::SurfaceCameras")
         );

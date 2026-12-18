@@ -40,8 +40,8 @@ DESCRIPTION
     because the logged reactions are the default project's. `--save-capture`
     keeps the last canvas capture as a PNG, for a look at what was drawn.
     `--capture` is the focused capture check: it starts `pill-mark serve` on a
-    free loopback port and opens the page with `capture_stream` and
-    `capture_channels=frame_time`, then checks the ingest file, its
+    free loopback port and opens the page with `profiling_stream` and
+    `profiling_channels=frame_time`, then checks the ingest file, its
     `/api/captures` listing and its `/api/live` file relay, without the
     renderer and input assertions of the normal smoke form.
 
@@ -696,8 +696,8 @@ def run_smoke_test(
         url = f"http://127.0.0.1:{server.server_address[1]}/"
         if capture:
             url += (
-                f"?capture_stream=ws://127.0.0.1:{capture_port}/api/ingest"
-                "&capture_channels=frame_time"
+                f"?profiling_stream=ws://127.0.0.1:{capture_port}/api/ingest"
+                "&profiling_channels=frame_time"
             )
         console_lines, problems, variations = observe_page(
             browser, url, seconds * timeout_scale, checks_input, captures, editor

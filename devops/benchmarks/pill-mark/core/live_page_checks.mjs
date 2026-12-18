@@ -170,43 +170,8 @@ function checkNoSpansReason() {
   check(timeline.state === 'empty' && timeline.reason === 'no spans recorded', JSON.stringify(timeline));
 }
 
-function checkLegacySpansChannelName() {
-  const model = createCaptureModel();
-  model.beginWholeFile();
-  feedLines(model, [
-    JSON.stringify({
-      kind: 'channel',
-      name: 'spans',
-      state: 'missing',
-      reason: 'this build has no scope recording',
-    }),
-    JSON.stringify({ kind: 'metric', id: 1, name: 'engine.frame_time_ms', type: 'histogram' }),
-    JSON.stringify({ kind: 'frame', n: 0, t_ns: 0, values: [[1, 4]] }),
-  ]);
-  model.finishCapture();
-  const timeline = model.timelineStatus();
-  check(
-    timeline.state === 'empty' && timeline.reason === 'missing: this build has no scope recording',
-    JSON.stringify(timeline),
-  );
-}
-
-function checkVersionOneLines() {
-  const model = createCaptureModel();
-  model.beginWholeFile();
-  feedLines(model, [
-    JSON.stringify({ kind: 'histogram', metric: 'frame_ms', frame: 0, values: [1.5, 2.5, 3.5] }),
-  ]);
-  const series = model.seriesOf('frame_ms');
-  check(series && series.frames.length === 3, JSON.stringify(series));
-  check(series.frames[0] === 0 && series.frames[2] === 2, JSON.stringify(series.frames));
-  check(series.values[2] === 3.5, JSON.stringify(series.values));
-}
-
 checkSampleCapture();
 checkWholeFileLimit();
 checkSyntheticCapture();
 checkNoSpansReason();
-checkLegacySpansChannelName();
-checkVersionOneLines();
 console.log('live page checks passed');

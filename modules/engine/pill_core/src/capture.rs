@@ -33,9 +33,10 @@
 //! to a profiling trace in every posture.
 //!
 //! The stream is opt-in. [`install_from_environment`] reads
-//! [`STREAM_PORT_VARIABLE`] and [`STREAM_BIND_VARIABLE`]; with a port set the
-//! process listens, and one client is served at a time - a newer connection
-//! replaces an older one, so a page reload never needs the game restarted.
+//! [`PROFILING_STREAM_PORT_VARIABLE`]; with a port set the process listens on
+//! the loopback address, and one client is served at a time - a newer
+//! connection replaces an older one, so a page reload never needs the game
+//! restarted.
 //! Every line the export files receive is written to the socket too, after the
 //! table lines a client needs in order to read a span.
 //!
@@ -46,7 +47,7 @@
 
 // Standard library
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -83,7 +84,7 @@ pub use writer::{
     serialize_trace_event, set_frame_window_enabled, start_trace, take_frame_window_frames,
     take_trace_events, wants_scopes, CallSiteData, CapturedFrame, RenderGraphData, ScopeSample,
     SpanData, ThreadData, TraceEvent, TraceStartConfiguration, TraceStreamOptions,
-    CAPTURE_CHANNELS_VARIABLE, CAPTURE_EXPORT_VARIABLE, TRACE_DEFAULT_MAX_STORED_FRAMES,
+    PROFILING_CHANNELS_VARIABLE, PROFILING_OUTPUT_FILE_VARIABLE, TRACE_DEFAULT_MAX_STORED_FRAMES,
 };
 
 use metric::MetricType as InternalMetricType;
@@ -94,11 +95,7 @@ use metric::MetricType as InternalMetricType;
 
 /// The variable naming the TCP port the capture stream listens on. Unset,
 /// empty or `0` leaves the stream off.
-pub const STREAM_PORT_VARIABLE: &str = "PILL_STREAM_PORT";
-
-/// The variable naming the address the stream binds to. Defaults to the
-/// loopback, so a capture is not exposed to the network unless asked for.
-pub const STREAM_BIND_VARIABLE: &str = "PILL_STREAM_BIND";
+pub const PROFILING_STREAM_PORT_VARIABLE: &str = "PILL_PROFILING_STREAM_PORT";
 
 /// How many lines may wait for the writer thread before new ones are dropped.
 const QUEUE_LINES: usize = 8192;
@@ -142,7 +139,7 @@ pub fn install_from_environment() -> bool {
 
 /// Starts the live capture stream on `port` and returns whether it is listening.
 pub(crate) fn install_stream(port: u16) -> bool {
-    let address = SocketAddr::from((bind_address(), port));
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = match TcpListener::bind(address) {
         Ok(listener) => listener,
         Err(error) => {
@@ -537,19 +534,6 @@ fn run_writer(stream: Arc<CaptureStream>, receiver: Receiver<String>) {
 }
 
 // =============================================================================
-// Environment
-// =============================================================================
-
-/// The address the stream binds to: the loopback unless the environment names
-/// another one.
-fn bind_address() -> IpAddr {
-    std::env::var(STREAM_BIND_VARIABLE)
-        .ok()
-        .and_then(|value| value.trim().parse::<IpAddr>().ok())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
-}
-
-// =============================================================================
 // Tests
 // =============================================================================
 
@@ -893,7 +877,7 @@ mod tests {
     fn channel_selection_names_patterns_and_state_reports() {
         assert!(Channel::is_reserved("frame_time"));
         assert!(Channel::is_reserved("gpu_pipeline_statistics"));
-        assert!(Channel::is_reserved("spans"));
+        assert!(!Channel::is_reserved("spans"));
         assert!(!Channel::is_reserved("open_world"));
         let default_selection = ChannelSelection::all();
         assert!(!default_selection.is_explicit());
@@ -907,12 +891,12 @@ mod tests {
         assert!(selection.selects_metric("open_world.rail.progress", None));
         assert!(!selection.selects_metric("other.metric", None));
 
-        let alias_selection = ChannelSelection::from_names(["spans"]);
-        assert_eq!(alias_selection.selectors(), ["scopes"]);
-        assert!(alias_selection.selects_channel(Channel::SCOPES.as_str()));
-        assert!(alias_selection.selects_channel("spans"));
-        assert_eq!(channel_report("spans"), channel_report("scopes"));
-        assert_eq!(channel_report("spans").name.as_str(), "scopes");
+        let spans_selection = ChannelSelection::from_names(["spans"]);
+        assert_eq!(spans_selection.selectors(), ["spans"]);
+        assert!(!spans_selection.selects_channel(Channel::SCOPES.as_str()));
+        assert!(spans_selection.selects_channel("spans"));
+        assert_ne!(channel_report("spans"), channel_report("scopes"));
+        assert_eq!(channel_report("spans").name.as_str(), "spans");
 
         let gathered = ChannelState::Gathered;
         assert_eq!(gathered.as_str(), "gathered");
@@ -987,15 +971,15 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A selection that names the legacy `spans` alias writes the `scopes`
-    /// channel record and no `spans` channel record.
+    /// A selection that names `spans` writes that channel's missing report and
+    /// no `scopes` channel record.
     #[test]
-    fn legacy_spans_selection_writes_the_scopes_channel_record() {
+    fn spans_selection_does_not_select_the_scopes_channel() {
         let _guard = collection_test_lock();
         #[cfg(feature = "profiling")]
         let _recorder_guard = crate::profiling::recorder::test_lock();
         let path = std::env::temp_dir().join(format!(
-            "pill_capture_alias_export_test_{}.jsonl",
+            "pill_capture_spans_export_test_{}.jsonl",
             std::process::id()
         ));
         assert!(writer::install_environment_capture(
@@ -1009,11 +993,11 @@ mod tests {
 
         let text = std::fs::read_to_string(&path).expect("the capture export is readable");
         assert!(
-            text.contains("\"kind\":\"channel\",\"name\":\"scopes\",\"state\":\""),
+            text.contains("\"kind\":\"channel\",\"name\":\"spans\",\"state\":\"missing\""),
             "{text}"
         );
         assert!(
-            !text.contains("\"kind\":\"channel\",\"name\":\"spans\""),
+            !text.contains("\"kind\":\"channel\",\"name\":\"scopes\""),
             "{text}"
         );
         FRAME_INDEX.store(saved_frame_index, Ordering::Relaxed);
@@ -1127,9 +1111,9 @@ mod tests {
         static DIRECT_ENTITY: Metric = Metric::gauge("engine.capture_direct_entities")
             .unit(Unit::Count)
             .channel(Channel::ENTITY_COUNT);
+        let _recording_guard = begin_capture_recording_test();
         #[cfg(feature = "profiling")]
         let _recorder_guard = crate::profiling::recorder::test_lock();
-        let _recording_guard = begin_capture_recording_test();
         writer::reset_direct_sink_for_test();
         DIRECT_SINK_LINES
             .lock()

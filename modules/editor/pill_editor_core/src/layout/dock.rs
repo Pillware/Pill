@@ -197,10 +197,8 @@ impl EditorTab {
 }
 
 impl<'de> Deserialize<'de> for EditorTab {
-    /// Reads a tab from the saved layout: either the form this build writes
-    /// (`{Scene: 2}`, `Game`) or a bare name an older document holds
-    /// (`Scene`, `SecondScene`). A bare name reads as a tab without an
-    /// index, so an older document keeps its layout.
+    /// Reads a tab from the saved layout: either a unit tab's name (`Game`)
+    /// or a tab with an index (`{Scene: 2}`).
     ///
     /// The value is read through the shared value tree, not through this
     /// format's own type, so the same rule serves the YAML file and the tests
@@ -213,10 +211,6 @@ impl<'de> Deserialize<'de> for EditorTab {
         let serialized_tab = serde_json::Value::deserialize(deserializer)?;
         if let Some(name) = serialized_tab.as_str() {
             return match name {
-                // The two scene viewports an older document names without an
-                // index.
-                "Scene" => Ok(EditorTab::Scene(0)),
-                "SecondScene" => Ok(EditorTab::Scene(1)),
                 "Game" => Ok(EditorTab::Game),
                 "Entities" => Ok(EditorTab::Entities),
                 "Systems" => Ok(EditorTab::Systems),
@@ -778,21 +772,17 @@ mod tests {
     }
 
     #[test]
-    fn an_older_document_reads_its_unit_named_tabs() {
-        // The unit-name form a stored document may hold: a bare variant
-        // name, read as a tab rather than dropped, so the layout survives.
-        let tab: EditorTab = serde_json::from_str("\"Scene\"").expect("the legacy scene tab");
-        assert_eq!(tab, EditorTab::Scene(0));
-        let tab: EditorTab =
-            serde_json::from_str("\"SecondScene\"").expect("the legacy second tab");
-        assert_eq!(tab, EditorTab::Scene(1));
-        let tab: EditorTab = serde_json::from_str("\"Systems\"").expect("a legacy unit tab");
+    fn a_document_reads_current_tab_forms_and_refuses_bare_scene_names() {
+        let tab: EditorTab = serde_json::from_str("\"Systems\"").expect("a unit tab");
         assert_eq!(tab, EditorTab::Systems);
         let tab: EditorTab = serde_json::from_str("{\"Scene\":3}").expect("an indexed scene tab");
         assert_eq!(tab, EditorTab::Scene(3));
         let tab: EditorTab = serde_json::from_str("{\"Module\":2}").expect("an indexed panel tab");
         assert_eq!(tab, EditorTab::Module(2));
-        // An unknown name is a refusal, not a silently dropped tab.
+        // A bare scene name is not a tab form, and an unknown name is a
+        // refusal rather than a silently dropped tab.
+        assert!(serde_json::from_str::<EditorTab>("\"Scene\"").is_err());
+        assert!(serde_json::from_str::<EditorTab>("\"SecondScene\"").is_err());
         assert!(serde_json::from_str::<EditorTab>("\"Nonsense\"").is_err());
         assert!(serde_json::from_str::<EditorTab>("{\"Game\":1}").is_err());
     }

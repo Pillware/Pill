@@ -34,7 +34,7 @@ DESCRIPTION
     shared build directory and host lock.
 
     The live relay is a server-sent-events stream: the engine's capture stream
-    (`PILL_STREAM_PORT`) is newline-delimited JSON, and the page receives it in
+    (`PILL_PROFILING_STREAM_PORT`) is newline-delimited JSON, and the page receives it in
     batches of lines as the app records them. A file source tails a capture the
     same way, so a benchmark run can be watched while it runs.
 
@@ -97,7 +97,7 @@ LIVE_BATCH_LINES = 500
 LIVE_SOCKET_TIMEOUT_SECONDS = 1.0
 LIVE_FILE_POLL_SECONDS = 0.05
 # The port the engine's capture stream listens on unless the page asks for
-# another one; see `PILL_STREAM_PORT` in the engine.
+# another one; see `PILL_PROFILING_STREAM_PORT` in the engine.
 DEFAULT_STREAM_PORT = 9090
 
 
@@ -318,7 +318,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "the port is not a number")
             return
-        self._relay_stream(query.get("host", "127.0.0.1"), port)
+        self._relay_stream(port)
 
     def _wanted(self, line: str) -> bool:
         """Whether a record goes to this client; only spans can be filtered out."""
@@ -383,14 +383,14 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
                 return
             time.sleep(LIVE_FILE_POLL_SECONDS)
 
-    def _relay_stream(self, host: str, port: int) -> None:
-        """Connects to the engine's capture stream and forwards its lines."""
+    def _relay_stream(self, port: int) -> None:
+        """Connects to the engine's loopback capture stream and forwards its lines."""
         try:
-            connection = socket.create_connection((host, port), timeout=2.0)
+            connection = socket.create_connection(("127.0.0.1", port), timeout=2.0)
         except OSError as error:
             self._send_error_json(
                 HTTPStatus.BAD_GATEWAY,
-                f"no capture stream at {host}:{port} ({error}); start the app with PILL_STREAM_PORT={port}",
+                f"no capture stream at 127.0.0.1:{port} ({error}); start the app with PILL_PROFILING_STREAM_PORT={port}",
             )
             return
         connection.settimeout(LIVE_SOCKET_TIMEOUT_SECONDS)
@@ -582,7 +582,7 @@ def serve(port: int, open_browser: bool) -> int:
         return 1
     address = f"http://127.0.0.1:{port}/"
     print(f"  PillMark viewer: {address}")
-    print(f"  Live capture:    {address}live  (start the app with PILL_STREAM_PORT={DEFAULT_STREAM_PORT})")
+    print(f"  Live capture:    {address}live  (start the app with PILL_PROFILING_STREAM_PORT={DEFAULT_STREAM_PORT})")
     print(f"  Measurements:    {repository_relative(measurements_root())}")
     print("  Ctrl+C stops the server.")
     if open_browser:

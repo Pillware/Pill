@@ -107,8 +107,8 @@ from core.locations import (  # noqa: E402
     repository_relative,
 )
 from core.metrics_export import (  # noqa: E402
-    CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
-    EXPORT_ENVIRONMENT_VARIABLE,
+    PROFILING_CHANNELS_ENVIRONMENT_VARIABLE,
+    PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE,
     FRAME_CAPTURE_CHANNELS,
     MetricsExportReader,
 )
@@ -429,8 +429,8 @@ def _run_shipping(
     artifacts_directory.mkdir(parents=True, exist_ok=True)
     environment = shipping_environment(
         {
-            EXPORT_ENVIRONMENT_VARIABLE: str(export_path),
-            CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE: FRAME_CAPTURE_CHANNELS,
+            PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(export_path),
+            PROFILING_CHANNELS_ENVIRONMENT_VARIABLE: FRAME_CAPTURE_CHANNELS,
         }
     )
 

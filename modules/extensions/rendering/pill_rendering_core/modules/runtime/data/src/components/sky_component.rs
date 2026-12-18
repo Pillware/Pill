@@ -37,13 +37,7 @@ use crate::Material;
 /// A scene with no sky has no entity carrying this component, and then the
 /// rendering chain draws no sky at all: the surfaces keep whatever their passes produced.
 /// A scene that carries more than one draws the sky on the lowest entity id.
-#[component(
-    shared = "pill_rendering::SkyComponent",
-    former = "pill_master_renderer::SkyComponent",
-    former = "pill_rendering::SkyboxComponent",
-    former = "pill_master_renderer::SkyboxComponent",
-    persistable
-)]
+#[component(shared = "pill_rendering::SkyComponent", persistable)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct SkyComponent {

@@ -366,7 +366,7 @@ PREFERENCES_SAVED_TOKEN = "preferences saved"
 PREFERENCE_EDIT_QUEUED_TOKEN = "preference edit queued"
 # The editor's theme layers: the executable logs each
 # resolution, the shell logs each install, the dump reports what the shell
-# would install, and a refused or legacy layer says so. The refusal token
+# would install, and a refused layer says so. The refusal token
 # stops where a `layer=` value starts inside the message, so the patterns
 # that use it append that value directly; it is message text, not a formatter
 # field, and is not built through `log_layout`.
@@ -374,7 +374,6 @@ EDITOR_THEME_RESOLVED_TOKEN = "theme resolved"
 EDITOR_THEME_APPLIED_TOKEN = "theme applied"
 EDITOR_THEME_DUMP_TOKEN = "[test] theme"
 EDITOR_THEME_REFUSED_TOKEN = "theme refused layer="
-EDITOR_THEME_LEGACY_TOKEN = "theme name"
 # The fonts a theme layer names: an install, a refusal.
 EDITOR_FONTS_INSTALLED_TOKEN = "fonts installed"
 EDITOR_FONT_REFUSED_TOKEN = "font refused"

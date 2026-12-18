@@ -12,7 +12,6 @@ from core.projects import THEMED_PROJECT_FONT
 from core import log_layout
 from core.editor_log_tokens import (
     EDITOR_THEME_APPLIED_TOKEN,
-    EDITOR_THEME_LEGACY_TOKEN,
     EDITOR_THEME_REFUSED_TOKEN,
     EDITOR_THEME_RESOLVED_TOKEN,
     EGUI_ROWS_TOKEN,
@@ -386,16 +385,16 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         "a refused project layer left the user's layer in force",
     )
 
-    # 6. A name an earlier build understood names no file: it is reported
-    # once, and the project layer still applies.
+    # 6. A bare name is an ordinary file path: the missing file is refused,
+    # and the project layer still applies.
     write_editor_theme(state.project_settings_path, None)
     begin = session.length()
     session.send("edit preference theme dark")
     session.wait(
-        re.escape(EDITOR_THEME_LEGACY_TOKEN)
-        + r" 'dark' is not a file; no user layer",
+        re.escape(EDITOR_THEME_REFUSED_TOKEN)
+        + r"user: [^\n]*dark` could not be read",
         60,
-        "the legacy theme name reported",
+        "the unreadable theme path refused",
         begin,
     )
     session.wait(
@@ -405,11 +404,11 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         begin,
     )
     assert_theme(
-        dump_theme(session, "the legacy name dumped"),
+        dump_theme(session, "the unreadable theme path dumped"),
         "code,project",
         "#0aa1ff",
         "#1a1a1d",
-        "a legacy theme name left the project layer alone",
+        "an unreadable theme path left the project layer alone",
     )
 
     # 7. A user file the merge refuses is named with its item, and the

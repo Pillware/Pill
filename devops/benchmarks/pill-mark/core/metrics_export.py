@@ -4,9 +4,9 @@ Reading the engine's capture export: every frame's numbers, not a log line's.
 REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
-    A host started with `PILL_CAPTURE_EXPORT=<file>` writes pill-capture
+    A host started with `PILL_PROFILING_OUTPUT_FILE=<file>` writes pill-capture
     version 2 JSON lines (`pill_core/src/capture/writer.rs` owns the format);
-    `PILL_CAPTURE_CHANNELS` selects channels (for example `scopes` and the
+    `PILL_PROFILING_CHANNELS` selects channels (for example `scopes` and the
     built-in metric channels):
 
         {"kind":"header","format":"pill-capture","version":2,"pid":4242,"source":"export"}
@@ -49,8 +49,8 @@ from typing import Any, Dict, List, Optional, Tuple
 # Current package
 from .processes import BenchmarkFailure
 
-EXPORT_ENVIRONMENT_VARIABLE = "PILL_CAPTURE_EXPORT"
-CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE = "PILL_CAPTURE_CHANNELS"
+PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE = "PILL_PROFILING_OUTPUT_FILE"
+PROFILING_CHANNELS_ENVIRONMENT_VARIABLE = "PILL_PROFILING_CHANNELS"
 EXPORT_FORMAT_NAME = "pill-capture"
 SUPPORTED_EXPORT_VERSION = 2
 FRAME_TIME_METRIC = "engine.frame_time_ms"
@@ -301,7 +301,7 @@ class MetricsExportReader:
         """Blocks until the process created the file with its header line.
 
         Raises `BenchmarkFailure` when it does not, which means
-        `PILL_CAPTURE_EXPORT` did not reach the process.
+        `PILL_PROFILING_OUTPUT_FILE` did not reach the process.
         """
         deadline = time.monotonic() + timeout_seconds
         # A short poll: the file appears once, when the capture installs.
@@ -312,7 +312,7 @@ class MetricsExportReader:
             time.sleep(0.2)
         raise BenchmarkFailure(
             f"no capture export appeared at {self.path} within {timeout_seconds:.0f} s; "
-            "did PILL_CAPTURE_EXPORT reach the host?"
+            "did PILL_PROFILING_OUTPUT_FILE reach the host?"
         )
 
     def _node_record(self, node_id: int) -> Dict[str, Any]:

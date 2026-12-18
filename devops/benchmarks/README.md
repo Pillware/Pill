@@ -109,17 +109,17 @@ listing reads the store from disk.
 
 | Name | What it measures | Default |
 | --- | --- | --- |
-| `host_startup` | `pill_standalone` from spawn to `Entering project loop`, phase by phase: first output, engine start, the startup cargo batch, module loads. Each module's span splits into build step + staging + DLL load, registration, and watchers + patch arming. The phases, module spans and host analytics come from the launch's capture export (`host.startup.phase_ms`, `host.module.*_ms`, `host.memory.rss_mb`) with the run's `timing_source` parameter recording `capture`, falling back to the log timeline (`log`) when no capture arrived. `--windowed` times the first frame too. | 5 launches + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
+| `host_startup` | `pill_standalone` from spawn to `Entering project loop`, phase by phase: first output, engine start, the startup cargo batch, module loads. Each module's span splits into build step + staging + DLL load, registration, and watchers + patch arming. The phases, module spans and host analytics come from the launch's capture export (`host.startup.phase_ms`, `host.module.*_ms`, `host.memory.rss_mb`); a launch without a capture fails. `--windowed` times the first frame too. | 5 launches + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
 | `editor_startup` | `pill_editor` from spawn to its first presented frame: the same phases plus splash, renderer module, GPU and surface, splash hidden, and window created. It then quits through the scripted channel and times quit to exit. Runs in a sandboxed `LOCALAPPDATA` under `local/pill-mark/`. | 5 launches + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
 | `editor_scene_startup` | The cached counterpart of `editor_startup`, aimed at one surface: it launches the existing `pill_editor` (nothing is built; `--build` rebuilds first) and records `spawn to scene viewport first frame`, from the spawn to the frame the renderer presents on the first scene view's surface (found through `[editor] scene surface attached surface=<id>` and that surface's `first frame presented` line). The startup is 15 consecutive phases: the executable's start, the editor's window and posture, the engine's start, the splash appearing, the one cargo batch, the modules, the renderer module, the GPU adapter, the surface, the splash hiding, the game surface, the scene surface, the window, the shell's first UI session, and the scene's first frame. Beside them it records the per-module spans, those spans summed by phase (build/stage/load, registration, watchers), the host's analytics, and the shutdown split into the quit being noticed, the modules unloading and the exit. A warm-up launch makes the host's startup cargo batch a no-op, so the measured launches are a returning user's start. Runs in a sandboxed `LOCALAPPDATA` under `local/pill-mark/`. | 5 launches + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
 | `hot_reload` | Real reversible edits on the minimal scene project, timed from the file write: a project reload (the cube's spin rate), a module reload (`pill_spline`, which the project loads and depends on), and the module's cascade into the project. Each records the watcher's latency, the host's build/stage/load/init/migrate, what is left over (`rest`), and the crates cargo rebuilt. Every edited file is restored. | 5 edits per case + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
 | `development_incremental_build` | A no-op `cargo build`, then the same build after touching `pill_engine_core/src/lib.rs` (`--touch name=path` for others, `--check` for `cargo check`). Every rebuilt unit's compile time comes from cargo's `--timings` report. | 3 rounds |
 | `development_clean_build_and_launch` | From no build at all to a running editor: `pill_editor` built cold, then its first launch on a cold module build tree, to the first frame. Records the whole wait, the editor's build and every build the host starts during the launch (the startup batch compiling every module and the project, then the renderer module), each with its wall time, its summed unit time split into modules, engine crates and external crates, one metric per module and engine unit, the slowest external crates and the critical path (attached). Also the launch's phases, each module's span, the shader cook and the host's analytics. `--frontend standalone` (`--windowed`) measures the development host instead. | 3 repetitions, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
 | `shipping_release_build` | `pill.py build` for a project, `cold` (empty shipping cache) and `warm` (again, nothing changed): bundle generation, the `dotnet` build of a C# project, the cargo release build, copying the artifacts, the license notices and the report, from the script's own lines. The cargo build is broken down like `development_clean_build_and_launch`'s (the asset pack is `pill_shipping_bundle (build script run)`, the fat-LTO link `pill_standalone (bin)`), and the shipped executable's size is recorded. `--state`, `--windowed`, `--profile`, `--csharp-aot`. | 3 repetitions of cold + warm, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
-| `pills_iteration` | `devops/benchmarks/projects/ecs_performance/ecs_performance_rust`, 100,000 entities, in the **shipping** posture: the project is linked into `pill_standalone` by `pill.py build` and built in a release profile, so no development host and no reload machinery is in the run. Every frame's time comes from the engine's capture export (see below), and each `--window-seconds` window records the loop's period (start to start, draw and present included - the rate the demo runs at), the engine frame up to the end of the systems, the engine pass inside it, and the percentiles and worst of both, plus the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced, so the period and the engine frame are the same number. `--windowed` adds the renderer, uncapped, and the draw and present the frame ends before. Capture export needs no profiling feature; a scope-tree run builds with `profiling` and records the frame's scope tree (see "The scope tree" above), `--no-scopes` leaves the recorder off for an overhead A/B, and every run records the build as its `profiling_feature` parameter. `--windowed` GPU pass times come from `renderer.gpu_pass_ms` in the capture, which names `gpu_pass_times` in `PILL_CAPTURE_CHANNELS` (`FRAME_CAPTURE_CHANNELS`). | 10 windows of 3 s after 2 warm-up windows |
-| `pills_windowed` | The same pills demo in its window and the same shipping posture, built `rendering` (and `profiling` for a scope-tree run) with the project's renderer linked in, present mode uncapped. It records the same per-frame metrics - the loop's period is the rate the window shows, and the draw and present is the rest of it the engine frame leaves out - plus each GPU pass's time from the renderer's profiler on the capture's `gpu_pass_times` channel (named in `PILL_CAPTURE_CHANNELS`, one sample per window) as a "GPU passes" breakdown, and the surface size. Its history is kept apart from the headless runs, so a comparison never sets a drawn frame against an undrawn one. It opens a window on the desktop while it runs. | 10 windows of 3 s after 2 warm-up windows |
-| `traced_lighting` | `examples/rendering/traced_lighting_rust` in its window and the `pills_windowed` shipping posture, built `rendering` (no profiling feature; the run records `profiling_feature=off`) with present mode uncapped and its capture naming `gpu_pass_times` in `PILL_CAPTURE_CHANNELS`: the same frame-period and engine-frame metrics per `--window-seconds` window. Per repetition it then reads the window back with `PrintWindow` (`pill-mark/core/window_capture.py`, Windows-only, no third-party imaging) for `--captures` frames and records, per named region of the fixed shot - penumbra, crease, open floor, metal row, static floor - the noise (standard deviation of `luma - 5x5 box mean`, in percent of full luma scale), the flicker (per-pixel standard deviation across the burst) and the mean luma, plus one PNG of the first capture beside the run's JSON. A blank or unchanging capture is refused. `--capture-only` skips the build and the timing windows and captures the development host (`pill.py run`), which is the inner loop of a renderer change. | 5 windows of 3 s after 2 warm-up windows, 8 captures per window |
-| `flythrough` | The `open_world` project, whose camera rides a spline across the world at a fixed rate, recorded as a **capture**. The capture is the engine's pill-capture version 2 file - the frame time and the project's `open_world.rail.progress`, one sample per frame, so a reader pairs "this frame" with "this piece of world" - with the scopes channel in the same file when `--spans` is on (`attachments.capture` names the capture files). Each launch is one ride, recorded after a warm-up ride. The ride's frames give the mean, p50, p95, p99 and worst frame, the frame count, the ride time, the frame rate and the frames at least twice the median. Capture export needs no profiling feature; `--spans` builds the host with `profiling` and records `profiling_feature=on`. Uncapped present mode, hot reload watchers off; `--ride-seconds` sets the pass length, `--headless` drops the renderer, `--isolated-host` builds and launches a private copy of the engine workspace and host (first run cold) without taking the host lock. | 5 rides + 1 warm-up, 30 s each, `devops/benchmarks/projects/open_world/open_world_rust` |
+| `pills_iteration` | `devops/benchmarks/projects/ecs_performance/ecs_performance_rust`, 100,000 entities, in the **shipping** posture: the project is linked into `pill_standalone` by `pill.py build` and built in a release profile, so no development host and no reload machinery is in the run. Every frame's time comes from the engine's capture export (see below), and each `--window-seconds` window records the loop's period (start to start, draw and present included - the rate the demo runs at), the engine frame up to the end of the systems, the engine pass inside it, and the percentiles and worst of both, plus the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced, so the period and the engine frame are the same number. `--windowed` adds the renderer, uncapped, and the draw and present the frame ends before. Capture export needs no profiling feature; a scope-tree run builds with `profiling` and records the frame's scope tree (see "The scope tree" above), `--no-scopes` leaves the recorder off for an overhead A/B, and every run records the build as its `profiling_feature` parameter. `--windowed` GPU pass times come from `renderer.gpu_pass_ms` in the capture, which names `gpu_pass_times` in `PILL_PROFILING_CHANNELS` (`FRAME_CAPTURE_CHANNELS`). | 10 windows of 3 s after 2 warm-up windows |
+| `pills_windowed` | The same pills demo in its window and the same shipping posture, built `rendering` (and `profiling` for a scope-tree run) with the project's renderer linked in, present mode uncapped. It records the same per-frame metrics - the loop's period is the rate the window shows, and the draw and present is the rest of it the engine frame leaves out - plus each GPU pass's time from the renderer's profiler on the capture's `gpu_pass_times` channel (named in `PILL_PROFILING_CHANNELS`, one sample per window) as a "GPU passes" breakdown, and the surface size. Its history is kept apart from the headless runs, so a comparison never sets a drawn frame against an undrawn one. It opens a window on the desktop while it runs. | 10 windows of 3 s after 2 warm-up windows |
+| `traced_lighting` | `examples/rendering/traced_lighting_rust` in its window and the `pills_windowed` shipping posture, built `rendering` (no profiling feature; the run records `profiling_feature=off`) with present mode uncapped and its capture naming `gpu_pass_times` in `PILL_PROFILING_CHANNELS`: the same frame-period and engine-frame metrics per `--window-seconds` window. Per repetition it then reads the window back with `PrintWindow` (`pill-mark/core/window_capture.py`, Windows-only, no third-party imaging) for `--captures` frames and records, per named region of the fixed shot - penumbra, crease, open floor, metal row, static floor - the noise (standard deviation of `luma - 5x5 box mean`, in percent of full luma scale), the flicker (per-pixel standard deviation across the burst) and the mean luma, plus one PNG of the first capture beside the run's JSON. A blank or unchanging capture is refused. `--capture-only` skips the build and the timing windows and captures the development host (`pill.py run`), which is the inner loop of a renderer change. | 5 windows of 3 s after 2 warm-up windows, 8 captures per window |
+| `flythrough` | The `open_world` project, whose camera rides a spline across the world at a fixed rate, recorded as a **capture**. The capture is the engine's pill-capture version 2 file - the frame time and the project's `open_world.rail.progress`, one sample per frame, so a reader pairs "this frame" with "this piece of world" - with the scopes channel in the same file when `--scopes` is on (`attachments.capture` names the capture files). Each launch is one ride, recorded after a warm-up ride. The ride's frames give the mean, p50, p95, p99 and worst frame, the frame count, the ride time, the frame rate and the frames at least twice the median. Capture export needs no profiling feature; `--scopes` builds the host with `profiling` and records `profiling_feature=on`. Uncapped present mode, hot reload watchers off; `--ride-seconds` sets the pass length, `--headless` drops the renderer, `--isolated-host` builds and launches a private copy of the engine workspace and host (first run cold) without taking the host lock. | 5 rides + 1 warm-up, 30 s each, `devops/benchmarks/projects/open_world/open_world_rust` |
 
 ### The benchmark projects
 
@@ -150,8 +150,8 @@ scope timeline. The engine listens on a local socket and streams the same JSON
 lines the export files hold:
 
 ```powershell
-$env:PILL_STREAM_PORT = "9090"                       # off when unset or 0
-$env:PILL_CAPTURE_CHANNELS = "frame_time,entity_count,system_durations,scopes"
+$env:PILL_PROFILING_STREAM_PORT = "9090"                       # off when unset or 0
+$env:PILL_PROFILING_CHANNELS = "frame_time,entity_count,system_durations,scopes"
 python devops/benchmarks/pill-mark.py serve           # prints the live URL
 ```
 
@@ -165,10 +165,10 @@ server first, then open the game page with the stream URL and channels in its
 query string:
 
 ```text
-http://127.0.0.1:8080/?capture_stream=ws://127.0.0.1:5180/api/ingest&capture_channels=frame_time,gpu_pass_times
+http://127.0.0.1:8080/?profiling_stream=ws://127.0.0.1:5180/api/ingest&profiling_channels=frame_time,gpu_pass_times
 ```
 
-Without the `capture_stream` parameter no capture sink is installed and the
+Without the `profiling_stream` parameter no capture sink is installed and the
 page sends nothing. The page connects to the server's `/api/ingest` endpoint;
 the server accepts loopback origins only, writes each received line to a new
 file under `local/pill-mark/ingest/` (`web_capture_<timestamp>.jsonl`) and
@@ -224,15 +224,11 @@ first when the budget is full; whole-file captures are not trimmed.
 
 Every record names its frame, so the views agree on what "frame 812" is:
 
-- a v2 frame record (`{"kind":"frame","n":812,"t_ns":…,"values":…,"scopes":…}`)
+- a frame record (`{"kind":"frame","n":812,"t_ns":…,"values":…,"scopes":…}`)
   closes each measured frame and carries its metric ids and scope summary; a
-  `late_values` record names the earlier frame it merges into;
-- an older v1 frame marker (`{"kind":"frame","n":812,"t_ns":…}`) and a v1
-  histogram line (`{"kind":"histogram","frame":812,"values":[…]}`) are still
-  read, so a v1 capture keeps drawing;
-- a v1 `frames` line per flush says which frames ended in it.
+  `late_values` record names the earlier frame it merges into.
 
-Naming `gpu_pass_times` in `PILL_CAPTURE_CHANNELS` adds one series per pass,
+Naming `gpu_pass_times` in `PILL_PROFILING_CHANNELS` adds one series per pass,
 `renderer.gpu_pass_ms{pass=…}`, and the frame's total as `renderer.gpu_ms`,
 every frame the timing is read back. A connected Tracy profiler also turns GPU
 timing on. The `flythrough` and pills benchmarks name the channel for windowed
@@ -248,10 +244,11 @@ runs.
   mid-run, so its values and spans resolve.
 - **Volume.** The scopes channel is about 16 KB per frame (~1 MB/s at 60 fps);
   the metric channels alone are a few hundred bytes per frame. Leave `scopes` out
-  of `PILL_CAPTURE_CHANNELS` when the graph is what matters, or shorten the ride.
+  of `PILL_PROFILING_CHANNELS` when the graph is what matters, or shorten the ride.
 - **The stream is a view, not the record.** A benchmark still writes the
-  export files; the socket is for watching. `PILL_STREAM_BIND` names another
-  address than the loopback if a viewer runs on another machine.
+  export files; the socket is for watching. It listens on the loopback address
+  only; a viewer on another machine reaches it through an SSH tunnel (for
+  example `ssh -L 9090:127.0.0.1:9090 <machine>`).
 
 Shared flags on every benchmark: `--repetitions N`, `--label TEXT`,
 `--note TEXT`, `--compare-to SELECTOR`, `--no-save`, `--json`, `--verbose`
@@ -349,8 +346,8 @@ another: the period is the whole loop and only it gives the rate the demo runs
 at, the frontend's frame is the engine's work for one frame, and the engine
 pass is the systems inside that.
 
-Start a host with `PILL_CAPTURE_EXPORT=<file>` and, when only some channels are
-wanted, `PILL_CAPTURE_CHANNELS=<comma-separated names>`. The capture appends
+Start a host with `PILL_PROFILING_OUTPUT_FILE=<file>` and, when only some channels are
+wanted, `PILL_PROFILING_CHANNELS=<comma-separated names>`. The capture appends
 pill-capture version 2 JSON lines to that file:
 
 ```
@@ -370,8 +367,6 @@ explicitly switches its source on for the capture's duration (`scopes` turns
 scope recording on, `gpu_pass_times` turns GPU profiling on) while no list
 takes what is already switched on. A channel with no source in the build is
 written once as `missing` with its reason, and the run carries on. A
-configuration that names `spans` still selects the `scopes` channel.
-
 `pill-mark/core/metrics_export.py` reads the file incrementally. Each
 `read_new()` returns exactly what arrived since the previous call: call it once
 to discard a warm-up, then once per window. Metric ids and scope nodes are
@@ -404,7 +399,7 @@ engine:
 
 A frame's `scopes` rows carry one inclusive, self and calls value per node.
 The call-site, thread and scope-node tables are written once, and each `span`
-is one scope invocation. Naming `scopes` in `PILL_CAPTURE_CHANNELS` or a trace
+is one scope invocation. Naming `scopes` in `PILL_PROFILING_CHANNELS` or a trace
 turns scope recording on for that capture's duration and restores the previous
 level when it ends. `detailed` records the per-entity scopes too.
 
@@ -421,7 +416,7 @@ compiles the scope recorder behind the `scopes` channel and the scope tree,
 `profiling-tracy` adds the Tracy backend and the Tracy plots, and
 `profiling-fine` adds the per-entity lane. The capture's metrics work in every
 build; without `profiling` the `scopes` channel is reported missing.
-`pills_iteration`, `pills_windowed` and `flythrough --spans` build with
+`pills_iteration`, `pills_windowed` and `flythrough --scopes` build with
 `profiling` and record `profiling_feature=on`; capture-export-only runs record
 `profiling_feature=off`. A comparison across the two reports the parameter
 difference beside its parameter list.
@@ -572,9 +567,10 @@ regression. The comparison also lists the parameters and environment fields
 that differ between the two runs (another profile, power plan or toolchain),
 because those explain more regressions than code does. A startup run records a
 `timing_source` parameter (`capture` when the host's own metrics were read from
-the capture, `log` when the log timeline was parsed); a comparison across the
-switch keeps the metric ids and prints a warning beside the verdict, as it does
-for a `scope_profiling` level change.
+the capture, `log` when the log timeline was parsed); `editor_startup`,
+`editor_scene_startup`, `development_clean_build_and_launch` and `hot_reload`
+carry it. A comparison across the switch keeps the metric ids and prints a
+warning beside the verdict, as it does for a `scope_profiling` level change.
 
 `pill-mark.py self-test` checks the statistics, the verdicts and the log parsers
 against known answers in about a second. Run it after changing

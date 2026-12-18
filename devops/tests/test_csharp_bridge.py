@@ -1296,8 +1296,8 @@ def launch_host(capture_export=None):
     environment = os.environ.copy()
     environment["PROJECT_PATH"] = MANAGED_PROJECT_PATH
     if capture_export is not None:
-        environment["PILL_CAPTURE_EXPORT"] = str(capture_export)
-        environment["PILL_CAPTURE_CHANNELS"] = "csharp.probe"
+        environment["PILL_PROFILING_OUTPUT_FILE"] = str(capture_export)
+        environment["PILL_PROFILING_CHANNELS"] = "csharp.probe"
     return launch_process([str(HOST_EXE)], MODULES_ROOT, environment)
 
 

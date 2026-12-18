@@ -105,6 +105,11 @@ profiling-fine = [
     "pill_player/profiling-fine",
     "pill_development_host/profiling-fine",
 ]
+profiling-tracy-verify = [
+    "profiling-tracy",
+    "pill_player/profiling-tracy-verify",
+    "pill_development_host/profiling-tracy-verify",
+]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Shows/hides docked child views without taking focus, and sets the Dock icon.
