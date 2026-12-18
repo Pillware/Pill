@@ -259,13 +259,6 @@ pub(crate) const ENGINE_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::n
         ),
         SettingSpec::new(
             "",
-            "gpu_profiling",
-            SettingDefault::Bool(false),
-            "Whether the renderer times each pass on the graphics device and reports the \
-             timings. Needs a device with timestamp queries.",
-        ),
-        SettingSpec::new(
-            "",
             "parallel_slice_size",
             SettingDefault::Integer(0),
             "How many entities one slice of a parallel query holds. 0 sizes each slice from \

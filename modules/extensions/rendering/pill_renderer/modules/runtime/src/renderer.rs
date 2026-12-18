@@ -99,9 +99,9 @@ use crate::resources::GBufferParityParams;
 /// range.
 pub(crate) const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// Frames between two sampled log reports: one from the GPU profiler and one
-/// from the UI pass. Tracy records every frame, but these two logs report a
-/// sample so they stay readable.
+/// Frames between two sampled UI log reports. The UI pass reports a sample so
+/// the log stays readable; GPU timings are recorded every frame on the capture
+/// channel and the Tracy timeline instead.
 const GPU_REPORT_FRAME_INTERVAL: u32 = 120;
 
 /// What a frame leaves outside a viewport that does not cover the whole target.
@@ -2290,14 +2290,12 @@ pub struct SharedGpuState {
     pub(crate) depth_format: wgpu::TextureFormat,
     /// Records the geometry passes and holds the instance buffer they read.
     mesh_drawer: MeshDrawer,
-    /// GPU timestamps and pipeline statistics, when `engine.gpu_profiling`
-    /// asked for them and the device has the features.
+    /// GPU timestamps and pipeline statistics, while a connected Tracy profiler
+    /// or a capture channel asks for them and the device has the features.
     gpu_profiler: Option<GpuProfiler>,
     /// Whether starting the GPU profiler already failed for this request, so
     /// its warning is reported once rather than every frame.
     gpu_profiler_creation_failed: bool,
-    /// Frames rendered since the GPU profiler last logged its numbers.
-    frames_since_gpu_report: u32,
     /// How many more drawn frames request a full render graph capture. Zero on
     /// an ordinary frame, so the capture path allocates nothing.
     render_graph_capture_frames_remaining: u32,
@@ -2360,8 +2358,8 @@ impl RenderGraphChanges {
 }
 
 impl SharedGpuState {
-    /// Starts or stops the GPU profiler as the project setting or an explicit
-    /// `gpu_pass_times` capture requests it, and reports why it is missing.
+    /// Starts or stops the GPU profiler as a connected Tracy profiler or an
+    /// explicit GPU capture channel requests it, and reports why it is missing.
     fn sync_gpu_profiler_with_capture(&mut self) {
         let wanted = crate::profiler::gpu_profiling_requested();
         if wanted && self.gpu_profiler.is_none() && !self.gpu_profiler_creation_failed {
@@ -2378,7 +2376,9 @@ impl SharedGpuState {
                 pill_core::capture::report_channel_state(
                     "gpu_pass_times",
                     pill_core::capture::ChannelState::Missing {
-                        reason: "GPU profiling is off for this renderer".to_owned(),
+                        reason: "GPU timing runs only while a capture names \
+                                 gpu_pass_times or a Tracy profiler is connected"
+                            .to_owned(),
                     },
                 );
             }
@@ -2607,7 +2607,6 @@ impl SharedGpuState {
             mesh_drawer,
             gpu_profiler,
             gpu_profiler_creation_failed: false,
-            frames_since_gpu_report: 0,
             render_graph_capture_frames_remaining,
             render_graph_capture_output_path,
             camera_bind_group_layout,
@@ -2689,9 +2688,9 @@ impl SharedGpuState {
         if frame.ui.is_empty() {
             return;
         }
-        // What the UI painter drew, logged every sampled frame like the GPU
-        // profiler's report so the log stays readable. It counts the game's
-        // lists only; the debug labels are not part of the count.
+        // What the UI painter drew, logged every sampled frame so the log
+        // stays readable. It counts the game's lists only; the debug labels
+        // are not part of the count.
         let draw_count = draw_lists.len() - 1;
         let vertex_count: usize = draw_lists[1..]
             .iter()
@@ -5299,7 +5298,6 @@ impl SharedGpuState {
         if let Some(profiler) = &mut self.gpu_profiler {
             profiler.resolve_timestamp_queries(&self.device, &mut encoder);
             profiler.resolve_pipeline_statistics_queries(&self.device, &mut encoder);
-            profiler.resolve_occlusion_queries(&self.device, &mut encoder);
         }
         // Step 2: Submit the frame's commands. This is the last step of the
         // frame that can fail while creating GPU objects. wgpu validates a
@@ -5325,19 +5323,12 @@ impl SharedGpuState {
         })?;
         drop(queue_submit_scope);
         // Step 3: Hand the image to the surface, then close the profiler's
-        // frame and log its numbers when this is a report frame.
+        // frame.
         let present_scope = pill_core::profile_scope!("renderer: present");
         self.queue.present(draw.image);
         drop(present_scope);
         if let Some(profiler) = &mut self.gpu_profiler {
             profiler.end_frame();
-            self.frames_since_gpu_report += 1;
-            if self.frames_since_gpu_report >= GPU_REPORT_FRAME_INTERVAL {
-                self.frames_since_gpu_report = 0;
-                profiler.log_latest_measurements(
-                    u64::from(draw.viewport.width) * u64::from(draw.viewport.height),
-                );
-            }
         }
         Ok(())
     }
@@ -5718,8 +5709,9 @@ fn draw_scene_snapshot(
     Ok(())
 }
 
-/// The GPU profiler `engine.gpu_profiling` asks for, or `None` when it was not
-/// asked for or the device lacks the features.
+/// The GPU profiler GPU timing asks for (a connected Tracy profiler or a
+/// capture channel), or `None` when nobody asks or the device lacks the
+/// features.
 fn create_gpu_profiler(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -5748,7 +5740,7 @@ fn create_gpu_profiler(
         }
         pill_core::warn!(
             target: telemetry_target::RENDERING,
-            "engine.gpu_profiling is on, but this device has no timestamp or pipeline statistics queries"
+            "GPU timing was requested, but this device has no timestamp or pipeline statistics queries"
         );
         return None;
     }
@@ -5764,7 +5756,7 @@ fn create_gpu_profiler(
     }
     pill_core::info!(
         target: telemetry_target::RENDERING,
-        "GPU profiling on: pass timings as a metric series every frame, logged every {GPU_REPORT_FRAME_INTERVAL} frames"
+        "GPU profiling on: pass timings as a metric series every frame"
     );
     let mut profiler = GpuProfiler::new(
         device,
@@ -5777,8 +5769,6 @@ fn create_gpu_profiler(
             | wgpu::PipelineStatisticsTypes::CLIPPER_INVOCATIONS
             | wgpu::PipelineStatisticsTypes::CLIPPER_PRIMITIVES_OUT
             | wgpu::PipelineStatisticsTypes::FRAGMENT_SHADER_INVOCATIONS,
-        // One occlusion query per geometry pass: its visible coverage.
-        8,
     );
     // The pass timings also go to Tracy, on a GPU track of their own.
     let gpu_api = match backend {

@@ -1,4 +1,4 @@
-//! GPU-side profiling: timestamps, occlusion queries and pipeline statistics.
+//! GPU-side profiling: timestamps and pipeline statistics.
 //!
 //! # Responsibilities
 //!
@@ -14,8 +14,7 @@
 //! no queries, rather than overwrite results nobody has read yet.
 //!
 //! Every capability is optional. A device without the timestamp or pipeline
-//! statistics features gets `None` where a query set would be, and occlusion
-//! queries need no feature at all.
+//! statistics features gets `None` where a query set would be.
 
 // Standard library
 use std::cell::{Cell, RefCell};
@@ -23,9 +22,8 @@ use std::cell::{Cell, RefCell};
 // External crates
 use pill_core::capture::{Channel, LabelledMetric, Metric, Unit};
 use pill_core::profiling::{GpuApi, GpuStatistics, GpuTimeline, GpuTimelineSpan};
-use pill_core::telemetry::log_block;
 use pill_core::telemetry::telemetry_target;
-use pill_core::{info, warn};
+use pill_core::warn;
 use wgpu::{
     Buffer, BufferDescriptor, BufferUsages, CommandEncoder, Device, Features,
     PipelineStatisticsTypes, PollType, QuerySet, QuerySetDescriptor, QueryType, Queue,
@@ -34,16 +32,11 @@ use wgpu::{
 // Current crate
 use crate::gpu::readback::{MapState, ReadbackOutcome};
 
-// The three query kinds, and what each number answers:
+// The two query kinds, and what each number answers:
 //
 // - Timestamps time a section of GPU work, such as a shadow pass or the main
 //   pass. The ticks convert to milliseconds with `timestamp_ticks_to_ms`. A
 //   section that takes too long is a GPU-side bottleneck.
-// - Occlusion queries count the samples that passed the depth and stencil
-//   tests while one query is open. The count over a pass is therefore its
-//   visible coverage, not its drawn area, because fragments that fail the
-//   depth test are never counted. A pass whose count is a steady 0 is fully
-//   hidden by what was drawn before it.
 // - Pipeline statistics count what the stages did: vertex shader invocations
 //   (already reduced by the vertex cache), primitives out of the clipper, and
 //   fragments that ran the fragment shader (per sample with MSAA).
@@ -110,9 +103,9 @@ const FRAMES_IN_FLIGHT: usize = 8;
 
 /// GPU profiling through wgpu query sets.
 ///
-/// Holds one query set per category (timestamps, occlusion and pipeline
-/// statistics), plus a ring of resolve buffers per category. That lets a
-/// readback map one slot while a later frame still records into another.
+/// Holds one query set per category (timestamps and pipeline statistics), plus
+/// a ring of resolve buffers per category. That lets a readback map one slot
+/// while a later frame still records into another.
 pub struct GpuProfiler {
     timestamp_query_set: Option<QuerySet>,
     // One name per timestamp recorded this frame, in query index order.
@@ -122,24 +115,20 @@ pub struct GpuProfiler {
     // One pass name per pipeline statistics query recorded this frame, in
     // query index order.
     pipeline_statistics_query_names: RefCell<Vec<String>>,
-    occlusion_query_set: Option<QuerySet>,
 
-    // The per-frame caps from `Profiler::new`; the statistics and occlusion
-    // caps are raised to at least 1.
+    // The per-frame caps from `Profiler::new`; the statistics cap is raised to
+    // at least 1.
     max_timestamp_queries: u32,
     max_pipeline_statistics_queries: u32,
-    max_occlusion_queries: u32,
 
     // How many queries of each kind this frame recorded, reset at the start
     // of every frame.
     timestamp_query_count: Cell<u32>,
     pipeline_statistics_query_count: Cell<u32>,
-    occlusion_query_count: Cell<u32>,
 
     // One resolve slot per in-flight frame, used for readback.
     timestamp_resolve_slots: Vec<Option<ResolveSlot>>,
     pipeline_statistics_resolve_slots: Vec<Option<ResolveSlot>>,
-    occlusion_resolve_slots: Vec<Option<ResolveSlot>>,
 
     // Bytes per query result entry.
     timestamp_query_result_bytes: u64,
@@ -164,11 +153,9 @@ pub struct GpuProfiler {
     // Whether this frame records no queries, because its ring slot still
     // waits for an earlier frame's results.
     skipping_frame: bool,
-    // The most recent results read back, for `log_latest`.
+    // The most recent results read back, for the render graph capture.
     latest_section_timings: Vec<(String, f32)>,
     latest_statistics: Vec<GpuStatistics>,
-    // One sample count per occlusion query read back, in pass order.
-    latest_occlusion_samples: Vec<u64>,
     // The render frame sequence being recorded this frame.
     current_frame_sequence: u64,
     // The render frame sequence the latest read-back timings belong to.
@@ -187,15 +174,13 @@ impl GpuProfiler {
     /// the feature is not enough, because the device has to request it (see
     /// [`GPU_PROFILING_FEATURES`]). On a device without the timestamp or
     /// pipeline statistics features, the matching readers always answer
-    /// `None`. Occlusion queries need no feature in wgpu, so only the cap
-    /// decides whether that set exists.
+    /// `None`.
     pub fn new(
         device: &Device,
         queue: &Queue,
         max_timestamp_queries: u32, // Number of timestamp writes planned to record per frame (start/end of sections)
         max_pipeline_statistics_queries: u32, // Number of pipeline statistics queries per frame
         pipeline_statistics_types: PipelineStatisticsTypes, // Type of pipeline statistics to collect
-        max_occlusion_queries: u32, // Number of occlusion queries per frame (one per geometry pass)
     ) -> Self {
         // Step 1: Check which profiling features the device was created with.
         // `write_timestamp` on an encoder is what this profiler calls, so the
@@ -231,19 +216,6 @@ impl GpuProfiler {
             None
         };
 
-        // Occlusion queries are core in wgpu, so they need no feature. One
-        // query per geometry pass counts the samples that survived its depth
-        // and stencil tests, and only the cap can leave the set out.
-        let occlusion_query_set = if max_occlusion_queries > 0 {
-            Some(device.create_query_set(&QuerySetDescriptor {
-                label: Some("gpu_profiler.occlusion_query_set"),
-                ty: QueryType::Occlusion,
-                count: max_occlusion_queries,
-            }))
-        } else {
-            None
-        };
-
         // Step 3: Size one result entry for each category.
         let timestamp_query_result_bytes = std::mem::size_of::<u64>() as u64;
         let pipeline_statistics_field_count = pipeline_statistics_types.bits().count_ones() as u64;
@@ -256,7 +228,6 @@ impl GpuProfiler {
         // Step 4: Start every ring slot empty and read the timestamp period.
         let timestamp_resolve_slots = (0..FRAMES_IN_FLIGHT).map(|_| None).collect();
         let pipeline_statistics_resolve_slots = (0..FRAMES_IN_FLIGHT).map(|_| None).collect();
-        let occlusion_resolve_slots = (0..FRAMES_IN_FLIGHT).map(|_| None).collect();
 
         let timestamp_period_nanoseconds = if has_timestamp_queries {
             queue.get_timestamp_period()
@@ -270,19 +241,15 @@ impl GpuProfiler {
             pipeline_statistics_query_set,
             pipeline_statistics_types,
             pipeline_statistics_query_names: RefCell::new(Vec::new()),
-            occlusion_query_set,
 
             max_timestamp_queries,
             max_pipeline_statistics_queries: max_pipeline_statistics_queries.max(1),
-            max_occlusion_queries: max_occlusion_queries.max(1),
 
             timestamp_query_count: Cell::new(0),
             pipeline_statistics_query_count: Cell::new(0),
-            occlusion_query_count: Cell::new(0),
 
             timestamp_resolve_slots,
             pipeline_statistics_resolve_slots,
-            occlusion_resolve_slots,
 
             timestamp_query_result_bytes,
             pipeline_statistics_query_result_bytes,
@@ -299,7 +266,6 @@ impl GpuProfiler {
             skipping_frame: false,
             latest_section_timings: Vec::new(),
             latest_statistics: Vec::new(),
-            latest_occlusion_samples: Vec::new(),
             current_frame_sequence: 0,
             latest_timing_frame_sequence: None,
         }
@@ -388,7 +354,6 @@ impl GpuProfiler {
         self.skipping_frame = self.frame_records[self.frame_slot_index].is_waiting_for_readback();
         self.timestamp_query_count.set(0);
         self.pipeline_statistics_query_count.set(0);
-        self.occlusion_query_count.set(0);
         self.timestamp_query_names.clear();
         self.pipeline_statistics_query_names.borrow_mut().clear();
     }
@@ -405,14 +370,10 @@ impl GpuProfiler {
             let frame_slot_index = self.frame_slot_index;
             let timestamp_query_count = self.timestamp_query_count.get();
             let pipeline_statistics_query_count = self.pipeline_statistics_query_count.get();
-            let occlusion_query_count = self.occlusion_query_count.get();
             let timestamp_buffer = self.timestamp_resolve_slots[frame_slot_index]
                 .as_ref()
                 .map(|resolve_slot| &resolve_slot.readback_buffer);
             let statistics_buffer = self.pipeline_statistics_resolve_slots[frame_slot_index]
-                .as_ref()
-                .map(|resolve_slot| &resolve_slot.readback_buffer);
-            let occlusion_buffer = self.occlusion_resolve_slots[frame_slot_index]
                 .as_ref()
                 .map(|resolve_slot| &resolve_slot.readback_buffer);
             let record = &mut self.frame_records[frame_slot_index];
@@ -422,15 +383,11 @@ impl GpuProfiler {
             record.pipeline_statistics_query_names =
                 self.pipeline_statistics_query_names.borrow().clone();
             record.pipeline_statistics_query_count = pipeline_statistics_query_count;
-            record.occlusion_query_count = occlusion_query_count;
             record.timestamp_map = timestamp_buffer
                 .filter(|_| timestamp_query_count > 0)
                 .map(MapState::start_buffer_mapping);
             record.statistics_map = statistics_buffer
                 .filter(|_| pipeline_statistics_query_count > 0)
-                .map(MapState::start_buffer_mapping);
-            record.occlusion_map = occlusion_buffer
-                .filter(|_| occlusion_query_count > 0)
                 .map(MapState::start_buffer_mapping);
         }
         // Step 2: Move the ring on, so the next frame uses another slot.
@@ -439,7 +396,7 @@ impl GpuProfiler {
 
     /// Collects every ring slot whose readbacks are done. It uploads the
     /// slot's timestamps to their scopes, plots its statistics, and keeps
-    /// the timings, statistics and occlusion counts for [`Self::log_latest_measurements`].
+    /// the latest timings and statistics for the render graph capture.
     fn collect_finished_frames(&mut self) {
         for frame_slot_index in 0..FRAMES_IN_FLIGHT {
             if !self.frame_records[frame_slot_index].has_finished_readbacks() {
@@ -572,24 +529,6 @@ impl GpuProfiler {
                 }
             }
 
-            // Step 4: Keep the occlusion sample counts.
-            if let (Some(map_state), Some(resolve_slot)) = (
-                &record.occlusion_map,
-                &self.occlusion_resolve_slots[frame_slot_index],
-            ) {
-                let samples = match map_state.poll(&resolve_slot.readback_buffer, |bytes| {
-                    read_first_u64_values(bytes, record.occlusion_query_count as usize)
-                }) {
-                    ReadbackOutcome::Done(samples) => samples,
-                    ReadbackOutcome::Pending | ReadbackOutcome::Failed => Vec::new(),
-                };
-                if samples.is_empty() && record.occlusion_query_count > 0 {
-                    warn_unreadable_readback("occlusion samples");
-                }
-                if !samples.is_empty() {
-                    self.latest_occlusion_samples = samples;
-                }
-            }
             // The record drops at the end of this loop body, which hands the
             // spans it still holds to Tracy.
         }
@@ -620,76 +559,6 @@ impl GpuProfiler {
                 Some(frame) => GPU_TOTAL.record_for_frame(frame, total_milliseconds),
                 None => GPU_TOTAL.record(total_milliseconds),
             }
-        }
-    }
-
-    /// Logs the latest timings, occlusion samples and pipeline statistics that
-    /// were read back, without waiting for the GPU.
-    ///
-    /// `viewport_pixels` is the drawable area of the frame in pixels. The
-    /// occlusion block reports its total visible samples as a share of it.
-    /// Pass `0` to report raw counts without a percentage.
-    pub fn log_latest_measurements(&self, viewport_pixels: u64) {
-        // Step 1: Log how long each timed section took.
-        if !self.latest_section_timings.is_empty() {
-            let timestamp_lines = self
-                .latest_section_timings
-                .iter()
-                .map(|(label, milliseconds)| format!("{label:<24}: {milliseconds:6.3} ms"));
-            info!(target: telemetry_target::RENDERING, "{}", log_block("GPU timestamps", timestamp_lines));
-        }
-        // Step 2: Log the occlusion samples of each pass, and their total as a
-        // share of the viewport.
-        if !self.latest_occlusion_samples.is_empty() {
-            let total_visible_samples: u64 = self.latest_occlusion_samples.iter().sum();
-            let coverage_text = if viewport_pixels > 0 {
-                format!(
-                    "{:.1}% of {viewport_pixels} px",
-                    total_visible_samples as f64 * 100.0 / viewport_pixels as f64
-                )
-            } else {
-                "viewport unknown".to_string()
-            };
-            let mut occlusion_lines: Vec<String> = self
-                .latest_occlusion_samples
-                .iter()
-                .enumerate()
-                .map(|(pass_index, samples)| {
-                    format!("{:<24}: {samples} samples", format!("pass {pass_index}"))
-                })
-                .collect();
-            occlusion_lines.push(format!(
-                "{:<24}: {total_visible_samples} samples ({coverage_text})",
-                "visible"
-            ));
-            info!(target: telemetry_target::RENDERING, "{}", log_block("GPU occlusion", occlusion_lines));
-        }
-        // Step 3: Log what the pipeline stages did in each query.
-        if !self.latest_statistics.is_empty() {
-            let statistics_lines = self.latest_statistics.iter().enumerate().flat_map(
-                |(query_index, query_statistics)| {
-                    [
-                        format!("query {query_index}:"),
-                        format!(
-                            "  {:>24}: {}",
-                            "VS invocations", query_statistics.vertex_invocations
-                        ),
-                        format!(
-                            "  {:>24}: {}",
-                            "Clipper invocations", query_statistics.clipper_invocations
-                        ),
-                        format!(
-                            "  {:>24}: {}",
-                            "Clipper primitives out", query_statistics.clipper_primitives_out
-                        ),
-                        format!(
-                            "  {:>24}: {}",
-                            "FS invocations", query_statistics.fragment_invocations
-                        ),
-                    ]
-                },
-            );
-            info!(target: telemetry_target::RENDERING, "{}", log_block("GPU pipeline statistics", statistics_lines));
         }
     }
 
@@ -915,87 +784,6 @@ impl GpuProfiler {
             );
         }
     }
-
-    // --- Occlusion ---
-
-    /// Exposes the occlusion query set for a geometry pass's
-    /// `RenderPassDescriptor.occlusion_query_set`.
-    ///
-    /// `None` when the cap was zero. A pass begins its queries through
-    /// [`Self::begin_occlusion_query`], which also refuses during a skipped
-    /// frame.
-    pub fn occlusion_query_set(&self) -> Option<&QuerySet> {
-        self.occlusion_query_set.as_ref()
-    }
-
-    /// Begins the next occlusion query in `render_pass` and returns its index.
-    ///
-    /// One query per geometry pass counts the samples that passed the depth
-    /// and stencil tests while it was open, so the pass's visible coverage is
-    /// read back as one number.
-    pub fn begin_occlusion_query(&self, render_pass: &mut wgpu::RenderPass<'_>) -> Option<u32> {
-        if self.skipping_frame || self.occlusion_query_set.is_none() {
-            return None;
-        }
-        if self.occlusion_query_count.get() >= self.max_occlusion_queries {
-            warn!(target: telemetry_target::RENDERING, "GPU profiler: occlusion queries are full for this frame");
-            return None;
-        }
-        let query_index = self.occlusion_query_count.get();
-        self.occlusion_query_count.set(query_index + 1);
-        render_pass.begin_occlusion_query(query_index);
-        Some(query_index)
-    }
-
-    /// Ends the occlusion query most recently begun in `render_pass`.
-    ///
-    /// Pairs with [`Self::begin_occlusion_query`]. The sample counts can be
-    /// read once the frame's queries are resolved.
-    pub fn end_occlusion_query(&self, render_pass: &mut wgpu::RenderPass<'_>) {
-        render_pass.end_occlusion_query();
-    }
-
-    /// Resolves this frame's occlusion queries into the current ring slot.
-    ///
-    /// Does nothing when no query set exists or no query was begun this frame,
-    /// like [`Self::resolve_pipeline_statistics_queries`].
-    pub fn resolve_occlusion_queries(&mut self, device: &Device, encoder: &mut CommandEncoder) {
-        if let Some(query_set) = &self.occlusion_query_set {
-            let recorded_query_count = self.occlusion_query_count.get();
-            if recorded_query_count == 0 {
-                return;
-            }
-            // One u64 per occlusion query.
-            let byte_count = std::mem::size_of::<u64>() as u64 * recorded_query_count as u64;
-
-            let frame_slot_index = self.frame_slot_index;
-            let buffer_slot = &mut self.occlusion_resolve_slots[frame_slot_index];
-            let resolve_slot = ensure_buffer_slot(
-                device,
-                buffer_slot,
-                byte_count,
-                "gpu_profiler.occlusion_queries.resolve",
-            );
-
-            encoder.resolve_query_set(
-                query_set,
-                0..recorded_query_count,
-                &resolve_slot.resolve_buffer,
-                0,
-            );
-
-            // Resolved results cannot be mapped, so they are copied into the
-            // readback buffer.
-
-            encoder.copy_buffer_to_buffer(
-                &resolve_slot.resolve_buffer,
-                0,
-                &resolve_slot.readback_buffer,
-                0,
-                byte_count,
-            );
-        }
-    }
 }
 
 // =============================================================================
@@ -1017,11 +805,9 @@ struct FrameRecord {
     timestamp_query_count: u32,
     pipeline_statistics_query_names: Vec<String>,
     pipeline_statistics_query_count: u32,
-    occlusion_query_count: u32,
-    /// The timestamp, statistics and occlusion readbacks in flight.
+    /// The timestamp and statistics readbacks in flight.
     timestamp_map: Option<MapState>,
     statistics_map: Option<MapState>,
-    occlusion_map: Option<MapState>,
 }
 
 impl FrameRecord {
@@ -1032,14 +818,11 @@ impl FrameRecord {
         self.is_waiting_for_readback()
             && is_map_finished(&self.timestamp_map)
             && is_map_finished(&self.statistics_map)
-            && is_map_finished(&self.occlusion_map)
     }
 
     /// Whether this slot still waits for a readback.
     fn is_waiting_for_readback(&self) -> bool {
-        self.timestamp_map.is_some()
-            || self.statistics_map.is_some()
-            || self.occlusion_map.is_some()
+        self.timestamp_map.is_some() || self.statistics_map.is_some()
     }
 }
 
@@ -1059,12 +842,25 @@ struct ResolveSlot {
 // Free Functions
 // =============================================================================
 
-/// Whether the project's `engine.gpu_profiling` asks for GPU profiling. Off
-/// by default: the queries cost GPU time on every frame that records them.
+/// Whether GPU timing is asked for: a connected Tracy profiler, or a capture
+/// sink that explicitly named `gpu_pass_times` or `gpu_pipeline_statistics`.
+/// Nothing is recorded otherwise, because the queries cost GPU time.
 pub(crate) fn gpu_profiling_requested() -> bool {
-    pill_core::profiling::gpu_profiling_requested()
-        || pill_core::capture::explicitly_requests_channel(Channel::GPU_PASS_TIMES.as_str())
-        || pipeline_statistics_requested()
+    gpu_timing_wanted(
+        pill_core::profiling::profiler_connected(),
+        pill_core::capture::explicitly_requests_channel(Channel::GPU_PASS_TIMES.as_str()),
+        pipeline_statistics_requested(),
+    )
+}
+
+/// The rule behind [`gpu_profiling_requested`], taking its three inputs so a
+/// test can cover every combination.
+fn gpu_timing_wanted(
+    profiler_connected: bool,
+    pass_times_requested: bool,
+    pipeline_statistics_requested: bool,
+) -> bool {
+    profiler_connected || pass_times_requested || pipeline_statistics_requested
 }
 
 /// Whether a capture sink explicitly named the pipeline statistics channel,
@@ -1226,6 +1022,27 @@ mod tests {
             PipelineStatisticsTypes::empty(),
             true
         ));
+    }
+
+    #[test]
+    fn gpu_timing_runs_only_when_a_user_asks_for_it() {
+        assert!(
+            !gpu_timing_wanted(false, false, false),
+            "nobody asked, so no GPU queries are recorded"
+        );
+        assert!(gpu_timing_wanted(true, false, false), "Tracy connected");
+        assert!(
+            gpu_timing_wanted(false, true, false),
+            "a capture named gpu_pass_times"
+        );
+        assert!(
+            gpu_timing_wanted(false, false, true),
+            "a capture named gpu_pipeline_statistics"
+        );
+        assert!(gpu_timing_wanted(true, true, false));
+        assert!(gpu_timing_wanted(true, false, true));
+        assert!(gpu_timing_wanted(false, true, true));
+        assert!(gpu_timing_wanted(true, true, true));
     }
 
     #[test]

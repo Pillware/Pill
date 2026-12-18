@@ -842,7 +842,7 @@ function updateText() {
   }
   const gpuTotal = seriesOf(GPU_TOTAL_METRIC);
   if (!passes.length && !gpuTotal) {
-    elements.gpu.append(listItem('no GPU timings', 'engine.gpu_profiling'));
+    elements.gpu.append(listItem('no GPU timings', 'gpu_pass_times'));
   } else {
     passes.sort((left, right) => right.milliseconds - left.milliseconds);
     for (const pass of passes) elements.gpu.append(listItem(pass.name, `${pass.milliseconds.toFixed(3)} ms`));

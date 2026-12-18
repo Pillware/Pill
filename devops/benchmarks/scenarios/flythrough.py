@@ -38,8 +38,8 @@ DESCRIPTION
     The host is built with the renderer unless `--headless` is passed, and is
     started with an uncapped present mode (`PILL__ENGINE__PRESENT_MODE=immediate`)
     so a frame is the work and not the display's refresh. A windowed run also
-    turns GPU profiling on (`PILL__ENGINE__GPU_PROFILING=1`), which records every
-    pass's GPU time as a per-frame series beside the frame time. The capture
+    names `gpu_pass_times` in `PILL_CAPTURE_CHANNELS`, so the renderer records
+    every pass's GPU time as a per-frame series beside the frame time. The capture
     export needs no profiling feature; only `--spans` builds with `profiling`,
     and every run records that build as the `profiling_feature` parameter so a
     comparison across builds is flagged. Hot reload watchers are off, so nothing
@@ -92,6 +92,7 @@ from core.locations import MODULES_ROOT, repository_relative  # noqa: E402
 from core.metrics_export import (  # noqa: E402
     CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
     EXPORT_ENVIRONMENT_VARIABLE,
+    FRAME_CAPTURE_CHANNELS,
     FRAME_TIME_METRIC,
     SCOPE_CAPTURE_CHANNELS,
     MetricsExportReader,
@@ -284,12 +285,13 @@ def run(context: runner.BenchmarkContext) -> None:
             }
             if arguments.spans:
                 extra[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = SCOPE_CAPTURE_CHANNELS
+            elif windowed:
+                # Each pass's GPU time as a per-frame series beside the frame
+                # time: the capture names the channel the renderer records on.
+                extra[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = FRAME_CAPTURE_CHANNELS
             if windowed:
                 # Uncapped, so a frame is the work rather than the display's refresh.
                 extra["PILL__ENGINE__PRESENT_MODE"] = "immediate"
-                # Each pass's GPU time as a per-frame series beside the frame
-                # time, which is what the renderer needs to record it.
-                extra["PILL__ENGINE__GPU_PROFILING"] = "1"
             environment = host_environment(host_project, quiet=True, extra=extra)
             with TimedProcess([str(binary)], modules_root, environment, echo=context.verbose) as process:
                 process.wait_for(
@@ -316,7 +318,13 @@ def run(context: runner.BenchmarkContext) -> None:
         {
             "files": capture_files,
             "spans": arguments.spans,
-            "capture_channels": SCOPE_CAPTURE_CHANNELS if arguments.spans else None,
+            "capture_channels": (
+                SCOPE_CAPTURE_CHANNELS
+                if arguments.spans
+                else FRAME_CAPTURE_CHANNELS
+                if windowed
+                else None
+            ),
             "frame_time_metric": FRAME_TIME_METRIC,
             "progress_metric": PROGRESS_METRIC,
             "reads": (

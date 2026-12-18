@@ -154,13 +154,12 @@ impl Surface {
             )]);
         let mut wanted_features = wgpu::Features::DEPTH_CLIP_CONTROL
             | provider_host.device_requirements().device_features;
-        // Added only when GPU profiling was asked for: the query features
-        // change nothing until a query is recorded, and the renderer asks the
-        // device only for what it uses. Occlusion queries need no feature,
-        // because wgpu has them built in.
-        if crate::profiler::gpu_profiling_requested() {
-            wanted_features |= crate::profiler::GPU_PROFILING_FEATURES;
-        }
+        // Always requested when the adapter offers the query features: they
+        // change nothing until a query is recorded, and GPU timing may start
+        // later, when a Tracy profiler connects or a capture names a GPU
+        // channel. The request is masked with the adapter's features below.
+        // Occlusion queries need no feature, because wgpu has them built in.
+        wanted_features |= crate::profiler::GPU_PROFILING_FEATURES;
         // Step 3: Decide whether this run traces rays. The answer is logged
         // either way, so a run that expected the path and did not get it can
         // read the reason in the log.

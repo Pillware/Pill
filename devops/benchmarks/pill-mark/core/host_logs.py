@@ -18,8 +18,6 @@ DESCRIPTION
       crates rebuilt by cargo: pill_spline 370ms | host_module_pill_spline 340ms
       Total cascaded reload duration: 3.52s (3516ms)
       attaching the engine renderer to the window surface | width=1280 height=720
-      GPU timestamps                (engine.gpu_profiling, every 120 frames)
-      │ shadow                  :  0.412 ms
 
     plus the startup analytics table under
     `BUILD / LINK / HOT-RELOAD ANALYTICS`, whose rows give every module's
@@ -50,10 +48,6 @@ CRATES_REBUILT_PATTERN = re.compile(r"crates rebuilt by cargo:\s*(.*)$")
 TOTAL_RELOAD_PATTERN = re.compile(r"Total (cascaded )?reload duration:.*?\((\d+)ms\)")
 ANALYTICS_SUMMARY_PATTERN = re.compile(r"elapsed:\s*([0-9.]+)s\s+builds:\s*(\d+)\s+reloads:\s*(\d+)")
 HOST_MEMORY_PATTERN = re.compile(r"host RSS\s*([0-9.]+)MB")
-# The renderer's GPU profile block (`engine.gpu_profiling`): a heading, then one
-# `label : 1.234 ms` line per timed pass, each line led by the block's bar.
-GPU_TIMESTAMPS_HEADING_TOKEN = "GPU timestamps"
-GPU_PASS_LINE_PATTERN = re.compile(r"^[│|]\s*(.+?)\s*:\s*([0-9.]+)\s*ms$")
 # The renderer attaching to a window: the surface size frames are drawn at.
 SURFACE_ATTACHED_PATTERN = re.compile(r"attaching the engine renderer to the window surface\s*\|\s*width=(\d+)\s+height=(\d+)")
 # A duration as the analytics print it: `1.88s`, `2.4ms`, `370ms`, `1m 12s`.
@@ -72,14 +66,6 @@ def parse_duration_milliseconds(text: str) -> Optional[float]:
     value = float(match.group(2))
     milliseconds = value if match.group(3) == "ms" else value * 1000.0
     return minutes * 60_000.0 + milliseconds
-
-
-def parse_heartbeat(text: str) -> Optional[Tuple[float, int]]:
-    """`(fps, entity_count)` from one Heartbeat line, or None."""
-    match = HEARTBEAT_PATTERN.search(text)
-    if not match:
-        return None
-    return float(match.group(1)), int(match.group(2))
 
 
 def parse_hot_reload_finished(text: str) -> Optional[Dict[str, Any]]:
@@ -118,31 +104,6 @@ def parse_total_reload_milliseconds(text: str) -> Optional[float]:
     """The whole transaction's duration from a `Total ... reload duration` line."""
     match = TOTAL_RELOAD_PATTERN.search(text)
     return float(match.group(2)) if match else None
-
-
-def parse_gpu_timestamp_blocks(lines: Iterable[str]) -> List[Dict[str, float]]:
-    """Every `GPU timestamps` block among `lines`: one `{pass: milliseconds}` per report.
-
-    The renderer prints the block every 120 frames when `engine.gpu_profiling`
-    is set, one `label : 1.234 ms` line per timed pass under the heading.
-    """
-    reports: List[Dict[str, float]] = []
-    current: Optional[Dict[str, float]] = None
-    for raw_text in lines:
-        text = raw_text.strip()
-        if GPU_TIMESTAMPS_HEADING_TOKEN in text:
-            current = {}
-            reports.append(current)
-            continue
-        if current is None:
-            continue
-        # The block's lines follow the heading; anything else ends it.
-        match = GPU_PASS_LINE_PATTERN.match(text)
-        if not match:
-            current = None
-            continue
-        current[match.group(1).strip()] = float(match.group(2))
-    return [report for report in reports if report]
 
 
 def parse_surface_size(text: str) -> Optional[Tuple[int, int]]:

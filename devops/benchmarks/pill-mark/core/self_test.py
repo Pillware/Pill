@@ -140,11 +140,6 @@ def check_verdicts() -> None:
 
 def check_parsers() -> None:
     """The host lines the parsers were written against."""
-    assert host_logs.parse_heartbeat("[23:53:40:290] INFO  engine::engine  Heartbeat | fps=17.4 entity_count=200001") == (
-        17.4,
-        200001,
-    )
-    assert host_logs.parse_heartbeat("Heartbeat | fps=60 entity_count=3") == (60.0, 3)
     reload = host_logs.parse_hot_reload_finished(
         "Hot reload finished | duration=(build=1040ms, stage=1.0ms, load=1.3ms, init=0.2ms, migrate=0.1ms)"
         " | size=4.0MB | module=pill_spline | kind=extension | number=1"
@@ -173,16 +168,6 @@ def check_parsers() -> None:
         "│ total                      1.88s  9.7ms  1390.5ms  953.8ms  8.4MB",
         "[23:53:37:119] INFO  engine::engine  Entering project loop.",
     ]
-    gpu_lines = [
-        "[01:40:00:000] INFO  engine::rendering  GPU timestamps",
-        "│ shadow                  :  0.412 ms",
-        "│ geometry                : 12.050 ms",
-        "[01:40:00:001] INFO  engine::rendering  something else : 3.0 ms",
-        "[01:40:04:000] INFO  engine::rendering  GPU timestamps",
-        "│ shadow                  :  0.398 ms",
-    ]
-    reports = host_logs.parse_gpu_timestamp_blocks(gpu_lines)
-    assert reports == [{"shadow": 0.412, "geometry": 12.05}, {"shadow": 0.398}], reports
     assert host_logs.parse_surface_size(
         "INFO  engine::rendering  attaching the engine renderer to the window surface | width=1280 height=720"
     ) == (1280, 720)
