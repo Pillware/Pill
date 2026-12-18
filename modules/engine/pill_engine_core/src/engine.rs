@@ -1937,6 +1937,10 @@ impl Engine {
                 input.begin_frame();
             }
 
+            // Move a slice of each finished load into the world, within the
+            // load budget, so this frame's systems see it.
+            self.world.apply_loads();
+
             // Debug-only: clear the resource write-lock tracker so that the
             // isolation check only guards within a single frame.
             #[cfg(debug_assertions)]
