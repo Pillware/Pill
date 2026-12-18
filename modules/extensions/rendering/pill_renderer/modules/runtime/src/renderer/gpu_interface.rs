@@ -641,7 +641,7 @@ impl Gpu for Renderer {
             color_attachments: &color_attachments,
             depth_stencil_attachment,
             timestamp_writes: pass_timestamp_writes(&state.gpu_profiler, timestamps),
-            occlusion_query_set: profiler.and_then(|profiler| profiler.occlusion_query_set()),
+            occlusion_query_set: None,
             multiview_mask: None,
         });
         if let Some(viewport) = descriptor.viewport {
@@ -667,9 +667,6 @@ impl Gpu for Renderer {
                 profiler.begin_pipeline_statistics_query(&mut pass, pass_label)
             })
             .is_some();
-        let counts_samples = profiler
-            .and_then(|profiler| profiler.begin_occlusion_query(&mut pass))
-            .is_some();
         let recorded = Recording::running_pass(passes);
         recorded.note_attachments(descriptor);
         Ok(Box::new(WgpuRenderPass {
@@ -679,7 +676,6 @@ impl Gpu for Renderer {
             recorded,
             profiler,
             counts_statistics,
-            counts_samples,
             bound: Bound::default(),
             drawable: false,
         }))
@@ -869,7 +865,6 @@ struct WgpuRenderPass<'a> {
     recorded: &'a mut RecordedPass,
     profiler: Option<&'a GpuProfiler>,
     counts_statistics: bool,
-    counts_samples: bool,
     bound: Bound,
     drawable: bool,
 }
@@ -957,9 +952,6 @@ impl Drop for WgpuRenderPass<'_> {
         };
         if self.counts_statistics {
             profiler.end_pipeline_statistics_query(&mut self.pass);
-        }
-        if self.counts_samples {
-            profiler.end_occlusion_query(&mut self.pass);
         }
     }
 }

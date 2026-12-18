@@ -38,8 +38,8 @@ DESCRIPTION
     The host is built with the renderer unless `--headless` is passed, and is
     started with an uncapped present mode (`PILL__ENGINE__PRESENT_MODE=immediate`)
     so a frame is the work and not the display's refresh. A windowed run also
-    turns GPU profiling on (`PILL__ENGINE__GPU_PROFILING=1`), which records every
-    pass's GPU time as a per-frame series beside the frame time. The capture
+    names `gpu_pass_times` in `PILL_CAPTURE_CHANNELS`, so the renderer records
+    every pass's GPU time as a per-frame series beside the frame time. The capture
     export needs no profiling feature; only `--spans` builds with `profiling`,
     and every run records that build as the `profiling_feature` parameter so a
     comparison across builds is flagged. Hot reload watchers are off, so nothing
@@ -113,6 +113,7 @@ from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # no
 from core.metrics_export import (  # noqa: E402
     CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
     EXPORT_ENVIRONMENT_VARIABLE,
+    FRAME_CAPTURE_CHANNELS,
     FRAME_TIME_METRIC,
     SCOPE_CAPTURE_CHANNELS,
     MetricsExportReader,
@@ -137,7 +138,7 @@ STARTUP_TIMEOUT_SECONDS = 900.0
 RIDE_TIMEOUT_MARGIN_SECONDS = 120.0
 # An engine frame this long is slow.
 SLOW_FRAME_MS = 1.0
-# The renderer's per-frame GPU series (`engine.gpu_profiling`): one per pass,
+# The renderer's per-frame GPU series (`gpu_pass_times`): one per pass,
 # labelled `{pass=...}`, and the frame's total.
 GPU_PASS_METRIC_PREFIX = "renderer.gpu_pass_ms{pass="
 GPU_TOTAL_METRIC = "renderer.gpu_ms"
@@ -528,6 +529,8 @@ def _measure_reloads(
         BUDGET_ENVIRONMENT_VARIABLE: f"{budget_ms:g}",
         EXPORT_ENVIRONMENT_VARIABLE: str(metrics_path),
     }
+    if windowed:
+        extra[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = FRAME_CAPTURE_CHANNELS
     edit_events: List[Tuple[float, str]] = []
     environment = _launch_environment(host_project, binary, quiet=False, extra=extra)
     group = f"Hot reload ({edit_label} edited, save to swap)"
@@ -691,6 +694,10 @@ def run(context: runner.BenchmarkContext) -> None:
                 extra["PILL_BISTRO_MAX_TEXTURE"] = str(arguments.max_texture)
             if arguments.spans:
                 extra[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = SCOPE_CAPTURE_CHANNELS
+            elif windowed:
+                # Each pass's GPU time as a per-frame series beside the frame
+                # time: the capture names the channel the renderer records on.
+                extra[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = FRAME_CAPTURE_CHANNELS
             if shipping:
                 environment = shipping_environment(extra)
             else:
@@ -758,7 +765,13 @@ def run(context: runner.BenchmarkContext) -> None:
         {
             "files": capture_files,
             "spans": arguments.spans,
-            "capture_channels": SCOPE_CAPTURE_CHANNELS if arguments.spans else None,
+            "capture_channels": (
+                SCOPE_CAPTURE_CHANNELS
+                if arguments.spans
+                else FRAME_CAPTURE_CHANNELS
+                if windowed
+                else None
+            ),
             "frame_time_metric": FRAME_TIME_METRIC,
             "progress_metric": PROGRESS_METRIC,
             "reads": (

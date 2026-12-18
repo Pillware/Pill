@@ -40,7 +40,7 @@ DESCRIPTION
     The editor is started with `PILL_CAPTURE_EXPORT`, so every frame's numbers
     reach a file beside the measurement; the capture export needs no cargo
     feature. Its present mode is uncapped (`--present-mode`), GPU timing is
-    on (`PILL__ENGINE__GPU_PROFILING=1`), the hot reload watchers are off, and
+    on (`gpu_pass_times` in `PILL_CAPTURE_CHANNELS`), the hot reload watchers are off, and
     the `editor.continuous_redraw` setting is on so the editor draws every
     frame instead of only when something changes. Every launch reads and
     writes a sandboxed LOCALAPPDATA under `local/pill-mark/`, never your own
@@ -97,7 +97,9 @@ from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # no
 from core.log_tokens import LogToken  # noqa: E402
 from core.measurement import MeasurementRecorder  # noqa: E402
 from core.metrics_export import (  # noqa: E402
+    CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
     EXPORT_ENVIRONMENT_VARIABLE,
+    FRAME_CAPTURE_CHANNELS,
     FRAME_TIME_METRIC,
     MetricsExportReader,
     MetricsWindow,
@@ -124,9 +126,8 @@ EDITOR_STATE_DIRECTORY_NAME = "RustHybridEcs"
 EDITOR_SETTINGS_FILE_NAME = "editor_settings.yaml"
 RENDER_GRAPH_FILE_NAME = "render_graph.json"
 
-# The engine settings the launch overrides through the environment.
+# The engine setting the launch overrides through the environment.
 PRESENT_MODE_VARIABLE = "PILL__ENGINE__PRESENT_MODE"
-GPU_PROFILING_VARIABLE = "PILL__ENGINE__GPU_PROFILING"
 
 # The histograms one window reads from the metrics export.
 LOOP_PERIOD_METRIC = "engine.loop_period_ms"
@@ -475,8 +476,11 @@ def run(context: runner.BenchmarkContext) -> None:
     launch_settings: Dict[str, str] = dict(QUIET_HOST_SWITCHES)
     launch_settings[EXPORT_ENVIRONMENT_VARIABLE] = str(metrics_path)
     launch_settings[PRESENT_MODE_VARIABLE] = arguments.present_mode
-    if not arguments.no_gpu_timing:
-        launch_settings[GPU_PROFILING_VARIABLE] = "1"
+    # Naming `gpu_pass_times` is what makes the renderer time its passes.
+    channel_names = [
+        name for name in FRAME_CAPTURE_CHANNELS.split(",") if name != "gpu_pass_times" or not arguments.no_gpu_timing
+    ]
+    launch_settings[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = ",".join(channel_names)
 
     # The editor's own safety net must outlast every round, however slow the adapter.
     round_count = context.repetitions + (0 if arguments.no_warmup else 1)

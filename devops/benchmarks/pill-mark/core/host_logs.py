@@ -10,7 +10,6 @@ DESCRIPTION
     message | field=value ...`, with a `│ ` gutter on a block's later lines),
     on lines already stripped of colour:
 
-      Heartbeat | fps=18.6 entity_count=200001
       module build started | step=1 steps=2 module="pill_rendering"
       module DLL loaded successfully | module="ecs_performance_rust" abi_version=1
       watching for source changes | module="ecs_performance_rust" ...
@@ -24,8 +23,6 @@ DESCRIPTION
       │     crates rebuilt by cargo: pill_spline 370ms | host_module_pill_spline 340ms
       │ total duration=6.10s          (a cascade, one group per reloaded artifact)
       attaching the engine renderer to the window surface | width=1280 height=720
-      GPU timestamps                (engine.gpu_profiling, every 120 frames)
-      │ shadow                  :  0.412 ms
 
     plus the startup analytics table under
     `BUILD / LINK / HOT-RELOAD ANALYTICS`, whose rows give every module's
@@ -48,7 +45,6 @@ FIRST_FRAME_TOKEN = "First frame presented"
 UPLOADS_DRAINED_TOKEN = "Uploads drained"
 RENDERER_READY_TOKEN = "renderer ready"
 LOAD_READY_PATTERN = re.compile(r"Load `([^`]+)` ready")
-
 HEARTBEAT_PATTERN = re.compile(r"Heartbeat\s*\|\s*fps=([0-9.]+)\s+entity_count=(\d+)")
 MODULE_BUILD_STARTED_PATTERN = re.compile(r'module build started\s*\|\s*step=(\d+)\s+steps=(\d+)\s+module="([^"]+)"')
 MODULE_DLL_LOADED_PATTERN = re.compile(r'module DLL loaded successfully\s*\|\s*module="([^"]+)"')
@@ -68,10 +64,6 @@ RELOAD_TOTAL_PATTERN = re.compile(r"^[│|]\s*total duration=([0-9.]+)s\s*$")
 CRATES_REBUILT_PATTERN = re.compile(r"crates rebuilt by cargo:\s*(.*)$")
 ANALYTICS_SUMMARY_PATTERN = re.compile(r"elapsed:\s*([0-9.]+)s\s+builds:\s*(\d+)\s+reloads:\s*(\d+)")
 HOST_MEMORY_PATTERN = re.compile(r"host RSS\s*([0-9.]+)MB")
-# The renderer's GPU profile block (`engine.gpu_profiling`): a heading, then one
-# `label : 1.234 ms` line per timed pass, each line led by the block's bar.
-GPU_TIMESTAMPS_HEADING_TOKEN = "GPU timestamps"
-GPU_PASS_LINE_PATTERN = re.compile(r"^[│|]\s*(.+?)\s*:\s*([0-9.]+)\s*ms$")
 # The renderer attaching to a window: the surface size frames are drawn at.
 SURFACE_ATTACHED_PATTERN = re.compile(r"attaching the engine renderer to the window surface\s*\|\s*width=(\d+)\s+height=(\d+)")
 # A duration as the analytics print it: `1.88s`, `2.4ms`, `370ms`, `1m 12s`.
@@ -90,14 +82,6 @@ def parse_duration_milliseconds(text: str) -> Optional[float]:
     value = float(match.group(2))
     milliseconds = value if match.group(3) == "ms" else value * 1000.0
     return minutes * 60_000.0 + milliseconds
-
-
-def parse_heartbeat(text: str) -> Optional[Tuple[float, int]]:
-    """`(fps, entity_count)` from one Heartbeat line, or None."""
-    match = HEARTBEAT_PATTERN.search(text)
-    if not match:
-        return None
-    return float(match.group(1)), int(match.group(2))
 
 
 def parse_hot_reload_blocks(lines: Iterable[str]) -> List[Dict[str, Any]]:
@@ -162,29 +146,6 @@ def parse_crates_rebuilt(text: str) -> List[Tuple[str, float]]:
     return crates
 
 
-def parse_gpu_timestamp_blocks(lines: Iterable[str]) -> List[Dict[str, float]]:
-    """Every `GPU timestamps` block among `lines`: one `{pass: milliseconds}` per report.
-
-    The renderer prints the block every 120 frames when `engine.gpu_profiling`
-    is set, one `label : 1.234 ms` line per timed pass under the heading.
-    """
-    reports: List[Dict[str, float]] = []
-    current: Optional[Dict[str, float]] = None
-    for raw_text in lines:
-        text = raw_text.strip()
-        if GPU_TIMESTAMPS_HEADING_TOKEN in text:
-            current = {}
-            reports.append(current)
-            continue
-        if current is None:
-            continue
-        # The block's lines follow the heading; anything else ends it.
-        match = GPU_PASS_LINE_PATTERN.match(text)
-        if not match:
-            current = None
-            continue
-        current[match.group(1).strip()] = float(match.group(2))
-    return [report for report in reports if report]
 
 
 def parse_surface_size(text: str) -> Optional[Tuple[int, int]]:

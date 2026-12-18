@@ -546,7 +546,6 @@ impl Renderer {
             recording.earlier,
             recording.encoder,
             opened.image,
-            opened.viewport,
         )?;
         if let Some(target) = self.surface_targets.get_mut(&id) {
             target.frame_gate.submitted(submission);
