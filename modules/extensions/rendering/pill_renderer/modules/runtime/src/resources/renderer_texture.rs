@@ -108,6 +108,7 @@ impl RendererTexture {
         width: u32,
         height: u32,
         texture_type: TextureType,
+        staging: Option<&wgpu::Buffer>,
     ) -> Result<Self> {
         // Step 1: Check that the bytes match the declared size and type.
         // `write_texture` fails validation when they do not, with a report
@@ -178,6 +179,7 @@ impl RendererTexture {
             (width, height),
             layer_count,
             bytes_per_texel,
+            staging,
         );
 
         // Step 4: Create the view. A cubemap's six layers are one cube to a

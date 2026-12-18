@@ -266,6 +266,7 @@ impl RendererResourceStorage {
                         texture.width,
                         texture.height,
                         texture.texture_type,
+                        None,
                     );
                 }
                 Err(error) => pill_core::warn!(
@@ -283,6 +284,7 @@ impl RendererResourceStorage {
             1,
             1,
             texture_type,
+            None,
         )
     }
 }

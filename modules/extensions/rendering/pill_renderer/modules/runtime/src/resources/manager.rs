@@ -54,8 +54,7 @@ use crate::{
     rendering_chain::RenderingChainContext,
     resources::{
         uploads::{
-            MeshJob, TextureJob, TextureObjects, UploadJob, Uploaded, UploadedMesh,
-            UploadedTexture, Uploads,
+            MeshJob, TextureObjects, Uploaded, UploadedMesh, UploadedTexture, Uploads,
         },
         RendererMaterial, RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
         RendererShaderHandle, RendererTexture, RendererTextureHandle, UniformGroupReads, Vertex,
@@ -165,6 +164,7 @@ pub(crate) struct RenderingResourcesManager {
     /// Store revision the mesh and texture columns were last compared against; between
     /// revisions only finished uploads come in, so the comparison is skipped.
     scanned_revision: Option<u64>,
+    textures_refused: bool,
     /// Shader objects by asset key.
     shaders: GpuObjectColumn<RendererShaderHandle>,
     /// Material objects by asset key.
@@ -288,6 +288,7 @@ impl RenderingResourcesManager {
         Ok(Self {
             synced_revision: None,
             scanned_revision: None,
+            textures_refused: false,
             shaders: GpuObjectColumn::new(),
             materials: GpuObjectColumn::new(),
             textures: GpuObjectColumn::new(),
@@ -343,7 +344,8 @@ impl RenderingResourcesManager {
             }
         }
         let meshes_deferred = self.sync_meshes(assets, state, uploaded_meshes, scan);
-        let textures_deferred = self.sync_textures(assets, state, uploaded_textures, scan);
+        let scan_textures = scan || self.textures_refused;
+        let textures_deferred = self.sync_textures(assets, state, uploaded_textures, scan_textures);
         // Step 3: Materials built against a just-changed object keep their content version, so
         // their record is dropped first; then materials whose own content changed are rebuilt.
         if !self.changed_asset_keys.is_empty() {
@@ -577,7 +579,7 @@ impl RenderingResourcesManager {
     }
 
     /// Takes in finished texture uploads and, when `scan`, sends every changed texture. Returns
-    /// whether one is still on its way; an old object stays bound until its replacement lands.
+    /// whether one is on its way or unsent; an old object stays bound until its replacement lands.
     fn sync_textures(
         &mut self,
         assets: &AssetManager,
@@ -599,6 +601,7 @@ impl RenderingResourcesManager {
                 texture: texture_object,
                 texel_buffer,
                 commands,
+                staging,
             } = match uploaded.objects {
                 Ok(objects) => objects,
                 Err(error) => {
@@ -612,6 +615,7 @@ impl RenderingResourcesManager {
             };
             self.changed_asset_keys.insert(uploaded.key);
             state.upload_commands.push(commands);
+            state.upload_staging.push(staging);
             let storage = &mut state.renderer_resource_storage;
             if let Some(old_handle) = self.textures.remove(uploaded.key) {
                 storage.textures.remove(old_handle);
@@ -632,6 +636,8 @@ impl RenderingResourcesManager {
 
         // Step 2: Send every changed texture not already in flight or failed at this version.
         // Caches key by asset key, so reading the whole store is the only liveness check.
+        // A texture refused for lack of staging keeps the revision unsynced, so it is sent later.
+        let mut refused = false;
         self.live_asset_keys.clear();
         for (handle, texture) in assets.iter_handles::<Texture>() {
             let key = asset_key(handle);
@@ -642,16 +648,11 @@ impl RenderingResourcesManager {
             {
                 continue;
             }
-            if !self.upload_jobs.has_texture_room() {
-                self.scanned_revision = None;
+            if !self.upload_jobs.try_send_texture(key, content_version, texture) {
+                refused = true;
                 continue;
             }
             self.texture_jobs.sent(key, content_version);
-            self.upload_jobs.send(UploadJob::Texture(TextureJob {
-                key,
-                version: content_version,
-                texture: texture.clone(),
-            }));
         }
 
         // Step 3: A key the store no longer holds belongs to a removed asset,
@@ -672,7 +673,8 @@ impl RenderingResourcesManager {
                 .remove(&removed_key);
         }
         self.texture_jobs.retain_failures(&self.live_asset_keys);
-        self.texture_jobs.waiting()
+        self.textures_refused = refused;
+        self.texture_jobs.waiting() || refused
     }
 
     /// Takes in finished compiles and, when `scan`, sends changed shaders and drops removed ones.
@@ -887,12 +889,12 @@ impl RenderingResourcesManager {
                 }
             }
             self.mesh_jobs.sent(key, content_version);
-            self.upload_jobs.send(UploadJob::Mesh(MeshJob {
+            self.upload_jobs.send_mesh(MeshJob {
                 key,
                 version: content_version,
                 mesh: mesh.clone(),
                 traces_rays: state.traces_rays(),
-            }));
+            });
         }
 
         // Step 3: A key the store no longer holds belongs to a removed asset,

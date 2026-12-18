@@ -1,5 +1,5 @@
 //! Builds texture and mesh objects as jobs on the engine's pool; the frame submits their copies.
-//! # Responsibilities: one job per asset, a cap on uploads in flight, a per-frame byte budget
+//! # Responsibilities: one job per asset, staging lent from a fixed pool, a per-frame byte budget
 
 // Standard library
 use std::collections::VecDeque;
@@ -14,31 +14,28 @@ use pill_core::telemetry::telemetry_target;
 use crate::{
     assets::{Mesh, Texture, TextureType},
     error::try_run_gpu_work_capturing_errors,
-    gpu::texture_uploader::TextureUploader,
+    gpu::{
+        staging_pool::{StagingLease, StagingPool},
+        texture_uploader::TextureUploader,
+    },
     resources::{texel_buffer::TexelBuffer, RendererMesh, RendererTexture},
 };
-
-/// How many texture uploads may be queued, running or waiting to be taken, per pool thread;
-/// bounds the decoded texels and staging buffers alive at once.
-const IN_FLIGHT_PER_THREAD: usize = 2;
-
-/// The fewest texture uploads in flight, so a target that runs jobs inline still queues a few.
-const MIN_IN_FLIGHT: usize = 8;
 
 /// How many uploaded bytes one frame takes in and submits; the first upload always goes.
 const SUBMIT_BYTES_PER_FRAME: u64 = 64 * 1024 * 1024;
 
 /// One asset to create on the GPU, at the version it was read at.
-pub(crate) enum UploadJob {
+enum UploadJob {
     Texture(TextureJob),
     Mesh(MeshJob),
 }
 
 /// A texture asset to upload. Its texels are shared, not copied.
-pub(crate) struct TextureJob {
-    pub(crate) key: u64,
-    pub(crate) version: u64,
-    pub(crate) texture: Texture,
+struct TextureJob {
+    key: u64,
+    version: u64,
+    texture: Texture,
+    staging: StagingLease,
 }
 
 /// A mesh asset to upload. Its vertices and indices are shared, not copied.
@@ -70,6 +67,8 @@ pub(crate) struct TextureObjects {
     pub(crate) texel_buffer: Option<TexelBuffer>,
     /// Has to be submitted before any submit that samples `texture`.
     pub(crate) commands: wgpu::CommandBuffer,
+    /// The staging `commands` copies from; dropped after their submit, it returns to the pool.
+    pub(crate) staging: StagingLease,
 }
 
 /// The object built for one [`MeshJob`]. Its buffer writes go out with the queue's next submit.
@@ -97,8 +96,7 @@ pub(crate) struct Uploads {
     gpu_work: Arc<Mutex<()>>,
     jobs: JobSet<Uploaded>,
     landed: VecDeque<Uploaded>,
-    textures_in_flight: usize,
-    texture_limit: usize,
+    staging: StagingPool,
 }
 
 impl Uploads {
@@ -109,21 +107,36 @@ impl Uploads {
             gpu_work: Arc::new(Mutex::new(())),
             jobs: JobSet::default(),
             landed: VecDeque::new(),
-            textures_in_flight: 0,
-            texture_limit: (IN_FLIGHT_PER_THREAD * jobs::thread_count()).max(MIN_IN_FLIGHT),
+            staging: StagingPool::default(),
         }
     }
 
-    /// Whether another texture job may be sent now. Mesh jobs carry no decoded texels; no cap.
-    pub(crate) fn has_texture_room(&self) -> bool {
-        self.textures_in_flight < self.texture_limit
+    /// Starts uploading `texture` on the engine's pool with staging lent from the pool; `false`
+    /// sends nothing while no staging fits ([`StagingPool::acquire`]), so the texture waits.
+    pub(crate) fn try_send_texture(&mut self, key: u64, version: u64, texture: &Texture) -> bool {
+        let staging_bytes = TextureUploader::staging_bytes(
+            (texture.width, texture.height),
+            texture.texture_type.layer_count(),
+            texture.texture_type.bytes_per_texel() as u32,
+        );
+        let Some(staging) = self.staging.acquire(staging_bytes) else {
+            return false;
+        };
+        self.spawn(UploadJob::Texture(TextureJob {
+            key,
+            version,
+            texture: texture.clone(),
+            staging,
+        }));
+        true
     }
 
-    /// Starts `job` on the engine's pool.
-    pub(crate) fn send(&mut self, job: UploadJob) {
-        if matches!(job, UploadJob::Texture(_)) {
-            self.textures_in_flight += 1;
-        }
+    /// Starts `job` on the engine's pool. Mesh jobs carry no decoded texels; no cap.
+    pub(crate) fn send_mesh(&mut self, job: MeshJob) {
+        self.spawn(UploadJob::Mesh(job));
+    }
+
+    fn spawn(&mut self, job: UploadJob) {
         let (device, uploader) = (self.device.clone(), Arc::clone(&self.uploader));
         let gpu_work = Arc::clone(&self.gpu_work);
         self.jobs.spawn("renderer upload", move || {
@@ -133,6 +146,7 @@ impl Uploads {
 
     /// The finished jobs, up to the frame's byte budget; the rest wait for the next frame.
     pub(crate) fn take_uploaded(&mut self) -> Vec<Uploaded> {
+        self.staging.poll_remaps(&self.device);
         for finished in self.jobs.take_finished() {
             match finished {
                 Ok(uploaded) => self.landed.push_back(uploaded),
@@ -151,9 +165,6 @@ impl Uploads {
                 break;
             }
             bytes += uploaded.bytes();
-            if matches!(uploaded, Uploaded::Texture(_)) {
-                self.textures_in_flight = self.textures_in_flight.saturating_sub(1);
-            }
             taken.extend(self.landed.pop_front());
         }
         taken
@@ -261,6 +272,7 @@ fn upload_texture(
         key,
         version,
         mut texture,
+        mut staging,
     } = job;
     let objects = decode_texels(&mut texture).and_then(|()| {
         let _gpu_work = gpu_work
@@ -278,6 +290,7 @@ fn upload_texture(
             texture.width,
             texture.height,
             texture.texture_type,
+            Some(staging.buffer(device)),
         )
         .map_err(|error| error.to_string())?;
         // A refused copy or mip draw shows when the encoder is finished, and fails this texture.
@@ -290,6 +303,7 @@ fn upload_texture(
             texture: texture_object,
             texel_buffer,
             commands,
+            staging,
         })
     });
     let bytes = texture.rgba.len() as u64;
@@ -326,39 +340,7 @@ fn mesh_bytes(mesh: &Mesh) -> u64 {
 mod tests {
     use super::*;
 
-    /// A device with no surface, or `None` when the platform offers no
-    /// adapter.
-    fn windowless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            flags: wgpu::InstanceFlags::from_build_config(),
-            backend_options: wgpu::BackendOptions::default(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        pill_core::platform::futures::block_on(async {
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::default(),
-                    compatible_surface: None,
-                    force_fallback_adapter: false,
-                    apply_limit_buckets: false,
-                })
-                .await
-                .ok()?;
-            adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    label: Some("uploads test device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
-                    memory_hints: wgpu::MemoryHints::default(),
-                    trace: wgpu::Trace::default(),
-                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                    default_queue: wgpu::QueueDescriptor::default(),
-                })
-                .await
-                .ok()
-        })
-    }
+    use crate::gpu::windowless_device;
 
     #[derive(Debug)]
     struct PanickingSource;
@@ -367,14 +349,6 @@ mod tests {
         fn decode(&self) -> Result<Vec<u8>, String> {
             panic!("bad image");
         }
-    }
-
-    fn texture_job(key: u64, texture: Texture) -> UploadJob {
-        UploadJob::Texture(TextureJob {
-            key,
-            version: 1,
-            texture,
-        })
     }
 
     fn panicking_texture() -> Texture {
@@ -416,10 +390,11 @@ mod tests {
             return;
         };
         let mut uploads = Uploads::new(&device);
-        uploads.send(texture_job(1, panicking_texture()));
-        uploads.send(texture_job(
+        assert!(uploads.try_send_texture(1, 1, &panicking_texture()));
+        assert!(uploads.try_send_texture(
             2,
-            Texture::from_rgba("white", TextureType::Color, vec![255; 4], 1, 1).unwrap(),
+            1,
+            &Texture::from_rgba("white", TextureType::Color, vec![255; 4], 1, 1).unwrap(),
         ));
 
         let results = take_all(&mut uploads, 2);
@@ -443,7 +418,7 @@ mod tests {
         let texture =
             Texture::from_rgba("large", TextureType::Color, vec![200; 64 * 64 * 4], 64, 64)
                 .unwrap();
-        uploads.send(texture_job(1, texture));
+        assert!(uploads.try_send_texture(1, 1, &texture));
 
         let uploaded = take_all(&mut uploads, 1).remove(0);
         let objects = uploaded.objects.expect("the texture uploads");
@@ -468,7 +443,7 @@ mod tests {
             let texture =
                 Texture::from_rgba("big", TextureType::Color, texels, side as u32, side as u32)
                     .unwrap();
-            uploads.send(texture_job(key, texture));
+            assert!(uploads.try_send_texture(key, 1, &texture));
         }
         let started = std::time::Instant::now();
         while !uploads.jobs.is_empty() {

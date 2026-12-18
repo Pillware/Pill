@@ -86,6 +86,7 @@ mod capture;
 mod frame_gate;
 
 use frame_gate::FrameGate;
+pub(crate) use frame_gate::FRAMES_IN_FLIGHT;
 
 #[cfg(ray_tracing_enabled)]
 use crate::resources::GBufferParityParams;
@@ -2308,6 +2309,8 @@ pub struct SharedGpuState {
     pub(crate) provider_host: crate::providers::ProviderHost,
     /// Copies of uploaded textures; they go out ahead of the frame's draws in its submit.
     pub(crate) upload_commands: Vec<wgpu::CommandBuffer>,
+    /// The staging those copies read, dropped once they are submitted, which returns it to the pool.
+    pub(crate) upload_staging: Vec<crate::gpu::staging_pool::StagingLease>,
     /// The colour format every pipeline that renders to a surface declares.
     ///
     /// All surfaces use one format. A surface attached later is refused if it
@@ -2382,9 +2385,11 @@ impl SharedGpuState {
             upload_commands,
             ..
         } = self;
-        if let Err(detail) = try_run_gpu_work_capturing_errors(device, || {
+        let submitted = try_run_gpu_work_capturing_errors(device, || {
             queue.submit(upload_commands.drain(..));
-        }) {
+        });
+        self.upload_staging.clear();
+        if let Err(detail) = submitted {
             pill_core::warn!(
                 target: telemetry_target::RENDERING,
                 detail = detail.as_str(),
@@ -2612,6 +2617,7 @@ impl SharedGpuState {
             ray_tracing: create_ray_tracing_scene(&provider_host, &device, &instance),
             provider_host,
             upload_commands: Vec::new(),
+            upload_staging: Vec::new(),
             surface_format,
             device,
             queue,
@@ -5326,14 +5332,16 @@ impl SharedGpuState {
             ..
         } = self;
         let mut submission = None;
-        try_run_gpu_work_capturing_errors(device, || {
+        let submitted = try_run_gpu_work_capturing_errors(device, || {
             provider_host.submit_recorded_commands(queue);
             let frame_commands = upload_commands
                 .drain(..)
                 .chain(std::iter::once(encoder.finish()));
             submission = queue.submit(frame_commands);
-        })
-        .map_err(|detail| RendererError::Other {
+        });
+        // The copies are drained either way, so their staging goes back to the pool either way.
+        self.upload_staging.clear();
+        submitted.map_err(|detail| RendererError::Other {
             detail: format!("frame submission: {detail}"),
         })?;
         drop(queue_submit_zone);

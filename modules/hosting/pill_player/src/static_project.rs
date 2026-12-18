@@ -74,8 +74,9 @@ pub struct StaticModule {
 /// function: a C# assembly, through `pill_csharp_bridge`.
 ///
 /// This crate calls it once, after every extension has registered, and keeps
-/// what it returns until the engine is gone.
-pub trait ProjectBackend {
+/// what it returns until the engine is gone. The windowed frontend runs that
+/// setup on a thread of its own, so a backend crosses threads.
+pub trait ProjectBackend: Send + Sync {
     /// Registers the project's systems and data with `engine`.
     ///
     /// `exposed_component_names` are the components the extensions registered,
