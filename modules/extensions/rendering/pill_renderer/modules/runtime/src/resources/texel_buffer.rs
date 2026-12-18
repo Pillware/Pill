@@ -120,11 +120,13 @@ mod tests {
                     * height as usize
                     * layer_count
                     * texture_type.bytes_per_texel()
-            ],
+            ]
+            .into(),
             width,
             height,
             texture_type,
             placement: pill_rendering::assets::TexturePlacement::Auto,
+            source: None,
         }
     }
 
@@ -156,7 +158,7 @@ mod tests {
         );
 
         let five_faces = Texture {
-            rgba: vec![0; 64 * 64 * 5 * 8],
+            rgba: vec![0; 64 * 64 * 5 * 8].into(),
             ..texture(TextureType::Cubemap, 64, 64)
         };
         assert_eq!(whole_image_byte_count(&five_faces), None);
@@ -167,7 +169,7 @@ mod tests {
     #[test]
     fn only_a_whole_image_uploads() {
         let truncated_texture = Texture {
-            rgba: vec![0; 4 * 2 * 8 - 1],
+            rgba: vec![0; 4 * 2 * 8 - 1].into(),
             ..texture(TextureType::Equirect, 4, 2)
         };
         assert_eq!(whole_image_byte_count(&truncated_texture), None);
