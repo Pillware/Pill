@@ -11,7 +11,7 @@ DESCRIPTION
     Launches the development host on the `open_world` benchmark project, whose
     camera rides a spline from one end to the other at a rate the benchmark
     sets, and records the ride as a **capture**: the engine's pill-capture
-    version 2 file, with the spans channel included when `--spans` is on.
+    version 2 file, with the scopes channel included when `--spans` is on.
 
     A capture is frames, not a format of its own. The project contributes one
     metric - `open_world.rail.progress`, the camera's place on the rail, one
@@ -31,7 +31,7 @@ DESCRIPTION
       slow frames     frames at least twice the ride's median
 
     The capture files stay beside the measurement, and `attachments.capture`
-    names them. `--spans` is off by default: the spans channel is about 16 KB
+    names them. `--spans` is off by default: the scopes channel is about 16 KB
     per frame, so a 30 s ride at 60 fps is a 30 MB file, while the frame metrics
     of the same ride are well under a megabyte.
 
@@ -93,7 +93,7 @@ from core.metrics_export import (  # noqa: E402
     CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE,
     EXPORT_ENVIRONMENT_VARIABLE,
     FRAME_TIME_METRIC,
-    SPAN_CAPTURE_CHANNELS,
+    SCOPE_CAPTURE_CHANNELS,
     MetricsExportReader,
 )
 from core.processes import BenchmarkFailure, TimedProcess  # noqa: E402
@@ -257,7 +257,7 @@ def run(context: runner.BenchmarkContext) -> None:
     recorder.parameter("warmup", not arguments.no_warmup)
     recorder.note(
         "The capture is the engine's pill-capture version 2 file: one frame time and one rail progress "
-        "sample per frame, with the spans channel in the same file when --spans is on. Capture export "
+        "sample per frame, with the scopes channel in the same file when --spans is on. Capture export "
         "needs no profiling feature; --spans builds the host with the profiling feature."
     )
 
@@ -283,7 +283,7 @@ def run(context: runner.BenchmarkContext) -> None:
                 "OPEN_WORLD_RIDE_SECONDS": f"{ride_seconds:.3}",
             }
             if arguments.spans:
-                extra[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = SPAN_CAPTURE_CHANNELS
+                extra[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = SCOPE_CAPTURE_CHANNELS
             if windowed:
                 # Uncapped, so a frame is the work rather than the display's refresh.
                 extra["PILL__ENGINE__PRESENT_MODE"] = "immediate"
@@ -316,11 +316,11 @@ def run(context: runner.BenchmarkContext) -> None:
         {
             "files": capture_files,
             "spans": arguments.spans,
-            "capture_channels": SPAN_CAPTURE_CHANNELS if arguments.spans else None,
+            "capture_channels": SCOPE_CAPTURE_CHANNELS if arguments.spans else None,
             "frame_time_metric": FRAME_TIME_METRIC,
             "progress_metric": PROGRESS_METRIC,
             "reads": (
-                "One capture per recorded ride in this run's folder; with --spans the spans channel is in the "
+                "One capture per recorded ride in this run's folder; with --spans the scopes channel is in the "
                 "same pill-capture version 2 file. The frame time, the rail progress and - in a windowed run - "
                 "every GPU pass's time are per-frame series naming the frame they belong to."
             ),

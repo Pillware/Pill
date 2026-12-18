@@ -40,7 +40,7 @@ fn the_sample_capture_matches_the_writer_serialization() {
             state: ChannelState::Gathered,
         }),
         TraceEvent::Channel(ChannelReport {
-            name: "spans".into(),
+            name: "scopes".into(),
             state: ChannelState::Gathered,
         }),
         TraceEvent::Metric(MetricDefinition {

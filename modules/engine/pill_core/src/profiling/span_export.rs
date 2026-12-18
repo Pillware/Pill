@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Tell the recorder whether any open capture sink wants the spans channel.
+//! - Tell the recorder whether any open capture sink wants the scopes channel.
 //! - Send each call-site and thread table entry once as structured data.
 //! - Send each scope's fixed-size span record to the capture writer, which
 //!   formats its JSON line on the writer thread.
@@ -28,9 +28,9 @@ static CALL_SITE_TABLES: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 static THREAD_TABLES: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 static SCOPE_NODES: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 
-/// Whether any open capture sink wants span records.
+/// Whether any open capture sink wants scope span records.
 pub fn is_installed() -> bool {
-    crate::capture::wants_spans()
+    crate::capture::wants_scopes()
 }
 
 /// Nanoseconds since the capture clock started.

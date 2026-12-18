@@ -73,7 +73,7 @@ function checkSyntheticCapture() {
     JSON.stringify({ kind: 'channel', name: 'frame_time', state: 'gathered' }),
     JSON.stringify({
       kind: 'channel',
-      name: 'spans',
+      name: 'scopes',
       state: 'missing',
       reason: 'this build has no scope recording',
     }),
@@ -146,9 +146,9 @@ function checkSyntheticCapture() {
     `timeline reason: ${timeline.reason}`,
   );
   const channels = model.channelRows();
-  const spansChannel = channels.find((channel) => channel.name === 'spans');
+  const scopesChannel = channels.find((channel) => channel.name === 'scopes');
   check(
-    spansChannel?.state === 'missing' && spansChannel.reason === 'this build has no scope recording',
+    scopesChannel?.state === 'missing' && scopesChannel.reason === 'this build has no scope recording',
     JSON.stringify(channels),
   );
   model.yMetric = 'engine.frame_time_ms';
@@ -160,7 +160,7 @@ function checkNoSpansReason() {
   const model = createCaptureModel();
   model.beginWholeFile();
   feedLines(model, [
-    JSON.stringify({ kind: 'channel', name: 'spans', state: 'gathered' }),
+    JSON.stringify({ kind: 'channel', name: 'scopes', state: 'gathered' }),
     JSON.stringify({ kind: 'metric', id: 1, name: 'engine.frame_time_ms', type: 'histogram' }),
     JSON.stringify({ kind: 'frame', n: 0, t_ns: 0, values: [[1, 4]] }),
     JSON.stringify({ kind: 'frame', n: 1, t_ns: 1000000, values: [[1, 5]] }),
@@ -168,6 +168,27 @@ function checkNoSpansReason() {
   model.finishCapture();
   const timeline = model.timelineStatus();
   check(timeline.state === 'empty' && timeline.reason === 'no spans recorded', JSON.stringify(timeline));
+}
+
+function checkLegacySpansChannelName() {
+  const model = createCaptureModel();
+  model.beginWholeFile();
+  feedLines(model, [
+    JSON.stringify({
+      kind: 'channel',
+      name: 'spans',
+      state: 'missing',
+      reason: 'this build has no scope recording',
+    }),
+    JSON.stringify({ kind: 'metric', id: 1, name: 'engine.frame_time_ms', type: 'histogram' }),
+    JSON.stringify({ kind: 'frame', n: 0, t_ns: 0, values: [[1, 4]] }),
+  ]);
+  model.finishCapture();
+  const timeline = model.timelineStatus();
+  check(
+    timeline.state === 'empty' && timeline.reason === 'missing: this build has no scope recording',
+    JSON.stringify(timeline),
+  );
 }
 
 function checkVersionOneLines() {
@@ -186,5 +207,6 @@ checkSampleCapture();
 checkWholeFileLimit();
 checkSyntheticCapture();
 checkNoSpansReason();
+checkLegacySpansChannelName();
 checkVersionOneLines();
 console.log('live page checks passed');

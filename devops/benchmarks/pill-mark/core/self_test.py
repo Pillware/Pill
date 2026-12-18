@@ -1337,7 +1337,7 @@ def check_capture_import() -> None:
             lines = [
                 json.dumps({"kind": "header", "format": "pill-capture", "version": 2, "source": "trace", "trace": "synthetic_trace"}),
                 json.dumps({"kind": "channel", "name": "frame_time", "state": "gathered"}),
-                json.dumps({"kind": "channel", "name": "spans", "state": "gathered"}),
+                json.dumps({"kind": "channel", "name": "scopes", "state": "gathered"}),
                 json.dumps({"kind": "metric", "id": 1, "name": "engine.frame_time_ms", "type": "histogram", "unit": "ms", "description": "Frame time", "channel": "frame_time"}),
                 json.dumps({"kind": "metric", "id": 2, "name": "ecs.entities", "type": "gauge", "unit": "count", "description": "Entities", "channel": "entity_count"}),
                 json.dumps({"kind": "call_site", "id": 2, "name": "frame", "function": "run", "file": "src/lib.rs", "line": 20, "lane": "coarse"}),

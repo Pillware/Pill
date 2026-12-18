@@ -104,7 +104,7 @@ from core.metrics_export import (  # noqa: E402
     EXPORT_ENVIRONMENT_VARIABLE,
     FRAME_CAPTURE_CHANNELS,
     FRAME_TIME_METRIC,
-    SPAN_CAPTURE_CHANNELS,
+    SCOPE_CAPTURE_CHANNELS,
     MetricsExportReader,
     MetricsWindow,
 )
@@ -697,7 +697,7 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
         export_path.unlink(missing_ok=True)
         extra[EXPORT_ENVIRONMENT_VARIABLE] = str(export_path)
         extra[CAPTURE_CHANNELS_ENVIRONMENT_VARIABLE] = (
-            SPAN_CAPTURE_CHANNELS if use_scopes else FRAME_CAPTURE_CHANNELS
+            SCOPE_CAPTURE_CHANNELS if use_scopes else FRAME_CAPTURE_CHANNELS
         )
     environment = shipping_environment(extra)
 

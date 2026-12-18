@@ -81,7 +81,7 @@ pub use writer::{
     install_from_environment as install_capture_from_environment, is_trace_active, now_ns,
     report_channel_state, send_call_site, send_scope_node, send_span, send_thread,
     serialize_trace_event, set_frame_window_enabled, start_trace, take_frame_window_frames,
-    take_trace_events, wants_spans, CallSiteData, CapturedFrame, RenderGraphData, ScopeSample,
+    take_trace_events, wants_scopes, CallSiteData, CapturedFrame, RenderGraphData, ScopeSample,
     SpanData, ThreadData, TraceEvent, TraceStartConfiguration, TraceStreamOptions,
     CAPTURE_CHANNELS_VARIABLE, CAPTURE_EXPORT_VARIABLE, TRACE_DEFAULT_MAX_STORED_FRAMES,
 };
@@ -893,6 +893,7 @@ mod tests {
     fn channel_selection_names_patterns_and_state_reports() {
         assert!(Channel::is_reserved("frame_time"));
         assert!(Channel::is_reserved("gpu_pipeline_statistics"));
+        assert!(Channel::is_reserved("spans"));
         assert!(!Channel::is_reserved("open_world"));
         let default_selection = ChannelSelection::all();
         assert!(!default_selection.is_explicit());
@@ -906,6 +907,13 @@ mod tests {
         assert!(selection.selects_metric("open_world.rail.progress", None));
         assert!(!selection.selects_metric("other.metric", None));
 
+        let alias_selection = ChannelSelection::from_names(["spans"]);
+        assert_eq!(alias_selection.selectors(), ["scopes"]);
+        assert!(alias_selection.selects_channel(Channel::SCOPES.as_str()));
+        assert!(alias_selection.selects_channel("spans"));
+        assert_eq!(channel_report("spans"), channel_report("scopes"));
+        assert_eq!(channel_report("spans").name.as_str(), "scopes");
+
         let gathered = ChannelState::Gathered;
         assert_eq!(gathered.as_str(), "gathered");
         assert_eq!(gathered.reason(), None);
@@ -916,7 +924,7 @@ mod tests {
         assert_eq!(missing.reason(), Some("no renderer in this build"));
         #[cfg(not(feature = "profiling"))]
         assert_eq!(
-            channel_report("spans").state.reason(),
+            channel_report(Channel::SCOPES.as_str()).state.reason(),
             Some("this build has no scope recording")
         );
     }

@@ -11,7 +11,7 @@
 //!   channel whose build feature is missing.
 //! - Keep the active trace's selection, route its table/span/frame records to
 //!   the engine trace storage queue, and restore the scope level when a trace
-//!   that switched spans on ends.
+//!   that switched scope recording on ends.
 //! - Format span, metric, table and frame lines on the writer thread, never on
 //!   a scope-closing or frame thread.
 //!
@@ -37,7 +37,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 // Current crate
-use super::channel::{Channel, ChannelReport, ChannelSelection, ChannelState};
+use super::channel::{
+    canonical_channel_name, Channel, ChannelReport, ChannelSelection, ChannelState,
+};
 use super::metric::{metric_definition, metric_definitions, MetricDefinition, MetricType};
 use super::recording::{self, FrameValue};
 use crate::platform::Instant;
@@ -216,7 +218,7 @@ struct ActiveTraceState {
 static ENV_ACTIVE: OnceLock<Mutex<bool>> = OnceLock::new();
 static ENV_SELECTION: OnceLock<Mutex<Option<ChannelSelection>>> = OnceLock::new();
 #[cfg(feature = "profiling")]
-static ENV_SPANS_PREVIOUS_LEVEL: OnceLock<Mutex<Option<crate::profiling::level::ScopeLevel>>> =
+static ENV_SCOPES_PREVIOUS_LEVEL: OnceLock<Mutex<Option<crate::profiling::level::ScopeLevel>>> =
     OnceLock::new();
 static ACTIVE_TRACE: OnceLock<Mutex<Option<ActiveTraceState>>> = OnceLock::new();
 static TRACE_EVENTS: OnceLock<Mutex<VecDeque<TraceEvent>>> = OnceLock::new();
@@ -229,7 +231,7 @@ static FRAME_WINDOW: OnceLock<Mutex<Vec<CapturedFrame>>> = OnceLock::new();
 static DIRECT_SINK: OnceLock<Mutex<Option<DirectSink>>> = OnceLock::new();
 static DIRECT_SINK_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "profiling")]
-static DIRECT_SPANS_PREVIOUS_LEVEL: OnceLock<Mutex<Option<crate::profiling::level::ScopeLevel>>> =
+static DIRECT_SCOPES_PREVIOUS_LEVEL: OnceLock<Mutex<Option<crate::profiling::level::ScopeLevel>>> =
     OnceLock::new();
 
 /// An in-process sink that receives the serialized capture lines directly.
@@ -392,9 +394,9 @@ pub fn explicitly_requests_channel(channel_name: &str) -> bool {
     })
 }
 
-/// Whether any open sink wants the spans channel.
-pub fn wants_spans() -> bool {
-    any_sink_selects_channel("spans")
+/// Whether any open sink wants the scopes channel.
+pub fn wants_scopes() -> bool {
+    any_sink_selects_channel(Channel::SCOPES.as_str())
 }
 
 fn refresh_record_activity() {
@@ -406,10 +408,14 @@ fn refresh_record_activity() {
 // =============================================================================
 
 /// Returns one channel's current gathered or missing state.
+///
+/// A legacy channel name resolves to the channel it names, and the report
+/// carries that channel's current name.
 pub fn channel_report(channel_name: &str) -> ChannelReport {
+    let channel_name = canonical_channel_name(channel_name);
     let state = if let Some(state) = channel_states().get(channel_name).cloned() {
         state
-    } else if channel_name == Channel::SPANS.as_str() {
+    } else if channel_name == Channel::SCOPES.as_str() {
         if cfg!(feature = "profiling") {
             ChannelState::Gathered
         } else {
@@ -450,7 +456,10 @@ pub(crate) fn note_channel_declared(channel_name: Option<&str>) {
 
 /// Updates a channel's state and emits one channel record to open sinks and
 /// the active trace storage.
+///
+/// A legacy channel name is recorded under the channel's current name.
 pub fn report_channel_state(channel_name: &str, state: ChannelState) {
+    let channel_name = canonical_channel_name(channel_name);
     if channel_states().get(channel_name) == Some(&state) {
         return;
     }
@@ -500,12 +509,12 @@ fn reports_summary(reports: &[ChannelReport]) -> String {
 
 fn warn_missing_build_feature_channels(selection: &ChannelSelection) {
     if selection.is_explicit()
-        && selection.selects_channel(Channel::SPANS.as_str())
+        && selection.selects_channel(Channel::SCOPES.as_str())
         && !cfg!(feature = "profiling")
     {
         crate::warn!(
             target: telemetry_target::ENGINE,
-            channel = Channel::SPANS.as_str(),
+            channel = Channel::SCOPES.as_str(),
             feature = "profiling",
             "capture channel unavailable in this build; run continues without it"
         );
@@ -530,8 +539,8 @@ pub fn install_direct_sink(selection: ChannelSelection, callback: fn(&str)) -> b
     let reports = reports_for_selection(&selection);
     warn_missing_build_feature_channels(&selection);
     #[cfg(feature = "profiling")]
-    if selection.is_explicit() && selection.selects_channel(Channel::SPANS.as_str()) {
-        let mut previous = DIRECT_SPANS_PREVIOUS_LEVEL
+    if selection.is_explicit() && selection.selects_channel(Channel::SCOPES.as_str()) {
+        let mut previous = DIRECT_SCOPES_PREVIOUS_LEVEL
             .get_or_init(|| Mutex::new(None))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -601,7 +610,7 @@ fn emit_direct_channel_state(report: &ChannelReport) {
 
 fn emit_direct_call_site(data: &CallSiteData) {
     direct_sink_emit(|sink| {
-        if !sink.selection.selects_channel(Channel::SPANS.as_str())
+        if !sink.selection.selects_channel(Channel::SCOPES.as_str())
             || !sink.tables.call_site_ids.insert(data.id)
         {
             return None;
@@ -612,7 +621,7 @@ fn emit_direct_call_site(data: &CallSiteData) {
 
 fn emit_direct_thread(data: &ThreadData) {
     direct_sink_emit(|sink| {
-        if !sink.selection.selects_channel(Channel::SPANS.as_str())
+        if !sink.selection.selects_channel(Channel::SCOPES.as_str())
             || !sink.tables.thread_ids.insert(data.id)
         {
             return None;
@@ -623,7 +632,7 @@ fn emit_direct_thread(data: &ThreadData) {
 
 fn emit_direct_scope_node(node: u32, parent: u32, call_site: u32) {
     direct_sink_emit(|sink| {
-        if !sink.selection.selects_channel(Channel::SPANS.as_str())
+        if !sink.selection.selects_channel(Channel::SCOPES.as_str())
             || !sink.tables.scope_node_ids.insert(node)
         {
             return None;
@@ -635,7 +644,7 @@ fn emit_direct_scope_node(node: u32, parent: u32, call_site: u32) {
 fn emit_direct_span(span: &SpanData) {
     direct_sink_emit(|sink| {
         sink.selection
-            .selects_channel(Channel::SPANS.as_str())
+            .selects_channel(Channel::SCOPES.as_str())
             .then(|| span_line(span))
     });
 }
@@ -647,7 +656,7 @@ pub(crate) fn reset_direct_sink_for_test() {
     DIRECT_SINK_ACTIVE.store(false, Ordering::Relaxed);
     #[cfg(feature = "profiling")]
     {
-        let mut previous = DIRECT_SPANS_PREVIOUS_LEVEL
+        let mut previous = DIRECT_SCOPES_PREVIOUS_LEVEL
             .get_or_init(|| Mutex::new(None))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -667,7 +676,7 @@ pub fn send_call_site(data: CallSiteData) {
     if !any_sink_active() {
         return;
     }
-    if wants_spans_trace() {
+    if wants_scopes_trace() {
         trace_events_queue().push_back(TraceEvent::CallSite(data.clone()));
     }
     emit_direct_call_site(&data);
@@ -679,7 +688,7 @@ pub fn send_thread(data: ThreadData) {
     if !any_sink_active() {
         return;
     }
-    if wants_spans_trace() {
+    if wants_scopes_trace() {
         trace_events_queue().push_back(TraceEvent::Thread(data.clone()));
     }
     emit_direct_thread(&data);
@@ -691,7 +700,7 @@ pub fn send_scope_node(node: u32, parent: u32, call_site: u32) {
     if !any_sink_active() {
         return;
     }
-    if wants_spans_trace() {
+    if wants_scopes_trace() {
         trace_events_queue().push_back(TraceEvent::ScopeNode {
             node,
             parent,
@@ -708,26 +717,26 @@ pub fn send_scope_node(node: u32, parent: u32, call_site: u32) {
 
 /// Sends one span record.
 pub fn send_span(span: SpanData) {
-    if !any_sink_active() || !wants_spans() {
+    if !any_sink_active() || !wants_scopes() {
         return;
     }
-    if wants_spans_trace() {
+    if wants_scopes_trace() {
         trace_events_queue().push_back(TraceEvent::Span(span));
     }
     emit_direct_span(&span);
     if (environment_active() || is_trace_active()) && !send_command(WriterCommand::Span(span)) {
         let total = SPAN_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
-        if wants_spans_trace() {
+        if wants_scopes_trace() {
             trace_events_queue().push_back(TraceEvent::Dropped { total });
         }
         send_command(WriterCommand::Dropped(total));
     }
 }
 
-fn wants_spans_trace() -> bool {
+fn wants_scopes_trace() -> bool {
     active_trace_slot()
         .as_ref()
-        .is_some_and(|trace| trace.selection.selects_channel(Channel::SPANS.as_str()))
+        .is_some_and(|trace| trace.selection.selects_channel(Channel::SCOPES.as_str()))
 }
 
 /// Stores a render graph document for the current frame.
@@ -836,7 +845,7 @@ fn filter_frame_for_selection(
         values.retain(|value| value_selected(selection, value));
         !values.is_empty()
     });
-    if !selection.selects_channel(Channel::SPANS.as_str()) {
+    if !selection.selects_channel(Channel::SCOPES.as_str()) {
         frame.scopes.clear();
     }
     if !selection.selects_channel(Channel::GPU_RENDER_GRAPH.as_str()) {
@@ -913,13 +922,13 @@ pub fn start_trace(
         end_trace(0, 0.0);
     }
 
-    // Step 3: Switch spans on for an explicit spans request and remember the
-    // previous scope level for the trace's end.
+    // Step 3: Switch scope recording on for an explicit scopes request and
+    // remember the previous scope level for the trace's end.
     #[cfg(feature = "profiling")]
     let previous_scope_level = if configuration.selection.is_explicit()
         && configuration
             .selection
-            .selects_channel(Channel::SPANS.as_str())
+            .selects_channel(Channel::SCOPES.as_str())
     {
         let previous = crate::profiling::recorder::recording_level();
         if previous != crate::profiling::recorder::RecordingLevel::Standard
@@ -1101,11 +1110,12 @@ pub(crate) fn install_environment_capture(
     }
     warn_missing_build_feature_channels(&selection);
 
-    // Step 4: Switch spans on for an explicit spans request from the environment.
-    if selection.is_explicit() && selection.selects_channel(Channel::SPANS.as_str()) {
+    // Step 4: Switch scope recording on for an explicit scopes request from the
+    // environment.
+    if selection.is_explicit() && selection.selects_channel(Channel::SCOPES.as_str()) {
         #[cfg(feature = "profiling")]
         {
-            let mut previous = ENV_SPANS_PREVIOUS_LEVEL
+            let mut previous = ENV_SCOPES_PREVIOUS_LEVEL
                 .get_or_init(|| Mutex::new(None))
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1434,7 +1444,7 @@ impl WriterState {
 
     fn write_span_table(&mut self, kind: TableKind, id: u32, line: &str) {
         if let Some(export) = self.export.as_mut() {
-            if export.selection.selects_channel(Channel::SPANS.as_str()) {
+            if export.selection.selects_channel(Channel::SCOPES.as_str()) {
                 let seen = match kind {
                     TableKind::CallSite => &mut export.tables.call_site_ids,
                     TableKind::Thread => &mut export.tables.thread_ids,
@@ -1449,7 +1459,7 @@ impl WriterState {
             && self
                 .env_selection
                 .as_ref()
-                .is_some_and(|selection| selection.selects_channel(Channel::SPANS.as_str()))
+                .is_some_and(|selection| selection.selects_channel(Channel::SCOPES.as_str()))
         {
             let seen = match kind {
                 TableKind::CallSite => &mut self.stream_tables.call_site_ids,
@@ -1462,7 +1472,7 @@ impl WriterState {
             }
         }
         if let Some(trace) = self.trace.as_mut() {
-            if trace.selection.selects_channel(Channel::SPANS.as_str()) {
+            if trace.selection.selects_channel(Channel::SCOPES.as_str()) {
                 let seen = match kind {
                     TableKind::CallSite => &mut trace.tables.call_site_ids,
                     TableKind::Thread => &mut trace.tables.thread_ids,
@@ -1477,7 +1487,7 @@ impl WriterState {
 
     fn write_span(&mut self, line: &str) {
         if let Some(export) = self.export.as_mut() {
-            if export.selection.selects_channel(Channel::SPANS.as_str()) {
+            if export.selection.selects_channel(Channel::SCOPES.as_str()) {
                 write_file_line(export, line);
             }
         }
@@ -1485,12 +1495,12 @@ impl WriterState {
             && self
                 .env_selection
                 .as_ref()
-                .is_some_and(|selection| selection.selects_channel(Channel::SPANS.as_str()))
+                .is_some_and(|selection| selection.selects_channel(Channel::SCOPES.as_str()))
         {
             crate::capture::forward(line);
         }
         if let Some(trace) = self.trace.as_mut() {
-            if trace.selection.selects_channel(Channel::SPANS.as_str()) {
+            if trace.selection.selects_channel(Channel::SCOPES.as_str()) {
                 write_trace_line(trace, line);
             }
         }
@@ -1583,7 +1593,7 @@ fn lines_for_frame(
 
     // Step 2: the frame record itself.
     let values = values_json(&frame.values, Some(selection));
-    let scopes = if selection.selects_channel(Channel::SPANS.as_str()) {
+    let scopes = if selection.selects_channel(Channel::SCOPES.as_str()) {
         scopes_json(&frame.scopes)
     } else {
         String::new()

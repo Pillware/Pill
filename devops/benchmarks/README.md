@@ -119,7 +119,7 @@ listing reads the store from disk.
 | `pills_iteration` | `devops/benchmarks/projects/ecs_performance/ecs_performance_rust`, 100,000 entities, in the **shipping** posture: the project is linked into `pill_standalone` by `pill.py build` and built in a release profile, so no development host and no reload machinery is in the run. Every frame's time comes from the engine's capture export (see below), and each `--window-seconds` window records the loop's period (start to start, draw and present included - the rate the demo runs at), the engine frame up to the end of the systems, the engine pass inside it, and the percentiles and worst of both, plus the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced, so the period and the engine frame are the same number. `--windowed` adds the renderer, uncapped, and the draw and present the frame ends before. Capture export needs no profiling feature; a scope-tree run builds with `profiling` and records the frame's scope tree (see "The scope tree" above), `--no-scopes` leaves the recorder off for an overhead A/B, and every run records the build as its `profiling_feature` parameter. `--windowed` GPU pass times come from `renderer.gpu_pass_ms` in the capture; `--no-metrics` falls back to the Heartbeat line's window averages. | 10 windows of 3 s after 2 warm-up windows |
 | `pills_windowed` | The same pills demo in its window and the same shipping posture, built `rendering` (and `profiling` for a scope-tree run) with the project's renderer linked in, present mode uncapped. It records the same per-frame metrics - the loop's period is the rate the window shows, and the draw and present is the rest of it the engine frame leaves out - plus each GPU pass's time from the renderer's profiler (`engine.gpu_profiling`, baked in by the build, one report every 120 frames) as a "GPU passes" breakdown, and the surface size. Its history is kept apart from the headless runs, so a comparison never sets a drawn frame against an undrawn one. It opens a window on the desktop while it runs. | 10 windows of 3 s after 2 warm-up windows |
 | `traced_lighting` | `examples/rendering/traced_lighting_rust` in its window and the `pills_windowed` shipping posture, built `rendering` (no profiling feature; the run records `profiling_feature=off`) with present mode uncapped and GPU profiling baked in: the same frame-period and engine-frame metrics per `--window-seconds` window. Per repetition it then reads the window back with `PrintWindow` (`pill-mark/core/window_capture.py`, Windows-only, no third-party imaging) for `--captures` frames and records, per named region of the fixed shot - penumbra, crease, open floor, metal row, static floor - the noise (standard deviation of `luma - 5x5 box mean`, in percent of full luma scale), the flicker (per-pixel standard deviation across the burst) and the mean luma, plus one PNG of the first capture beside the run's JSON. A blank or unchanging capture is refused. `--capture-only` skips the build and the timing windows and captures the development host (`pill.py run`), which is the inner loop of a renderer change. | 5 windows of 3 s after 2 warm-up windows, 8 captures per window |
-| `flythrough` | The `open_world` project, whose camera rides a spline across the world at a fixed rate, recorded as a **capture**. The capture is the engine's pill-capture version 2 file - the frame time and the project's `open_world.rail.progress`, one sample per frame, so a reader pairs "this frame" with "this piece of world" - with the spans channel of every scope in the same file when `--spans` is on (`attachments.capture` names the capture files). Each launch is one ride, recorded after a warm-up ride. The ride's frames give the mean, p50, p95, p99 and worst frame, the frame count, the ride time, the frame rate and the frames at least twice the median. Capture export needs no profiling feature; `--spans` builds the host with `profiling` and records `profiling_feature=on`. Uncapped present mode, hot reload watchers off; `--ride-seconds` sets the pass length, `--headless` drops the renderer, `--isolated-host` builds and launches a private copy of the engine workspace and host (first run cold) without taking the host lock. | 5 rides + 1 warm-up, 30 s each, `devops/benchmarks/projects/open_world/open_world_rust` |
+| `flythrough` | The `open_world` project, whose camera rides a spline across the world at a fixed rate, recorded as a **capture**. The capture is the engine's pill-capture version 2 file - the frame time and the project's `open_world.rail.progress`, one sample per frame, so a reader pairs "this frame" with "this piece of world" - with the scopes channel in the same file when `--spans` is on (`attachments.capture` names the capture files). Each launch is one ride, recorded after a warm-up ride. The ride's frames give the mean, p50, p95, p99 and worst frame, the frame count, the ride time, the frame rate and the frames at least twice the median. Capture export needs no profiling feature; `--spans` builds the host with `profiling` and records `profiling_feature=on`. Uncapped present mode, hot reload watchers off; `--ride-seconds` sets the pass length, `--headless` drops the renderer, `--isolated-host` builds and launches a private copy of the engine workspace and host (first run cold) without taking the host lock. | 5 rides + 1 warm-up, 30 s each, `devops/benchmarks/projects/open_world/open_world_rust` |
 
 ### The benchmark projects
 
@@ -151,12 +151,12 @@ lines the export files hold:
 
 ```powershell
 $env:PILL_STREAM_PORT = "9090"                       # off when unset or 0
-$env:PILL_CAPTURE_CHANNELS = "frame_time,entity_count,system_durations,spans"
+$env:PILL_CAPTURE_CHANNELS = "frame_time,entity_count,system_durations,scopes"
 python devops/benchmarks/pill-mark.py serve           # prints the live URL
 ```
 
 The socket streams the same pill-capture version 2 lines the export files
-hold. Naming a channel there turns its source on, so `spans` switches scope
+hold. Naming a channel there turns its source on, so `scopes` switches scope
 recording on for the connection; with no list it takes what is already on.
 
 A browser build cannot open that native socket, so its page streams the same
@@ -211,7 +211,7 @@ The page draws three things:
   time under the frame boundaries that hold them; the wheel zooms, a drag pans,
   a double click follows the newest frame again, and hovering a span names it
   and its time. When there are no spans, the timeline panel says why: the
-  `spans` channel's missing reason first, otherwise `no spans recorded` while
+  `scopes` channel's missing reason first, otherwise `no spans recorded` while
   the charts still draw.
 - **The readouts**: the last frame's scopes by self time, the last GPU timing of
   every pass, the channel states (gathered or missing, with the reason the
@@ -247,8 +247,8 @@ benchmark turns GPU profiling on for windowed runs.
 - **Late joiners get the tables.** The header, channel and metric tables and the
   call-site, thread and scope-node tables are replayed to a client that connects
   mid-run, so its values and spans resolve.
-- **Volume.** The spans channel is about 16 KB per frame (~1 MB/s at 60 fps);
-  the metric channels alone are a few hundred bytes per frame. Leave `spans` out
+- **Volume.** The scopes channel is about 16 KB per frame (~1 MB/s at 60 fps);
+  the metric channels alone are a few hundred bytes per frame. Leave `scopes` out
   of `PILL_CAPTURE_CHANNELS` when the graph is what matters, or shorten the ride.
 - **The stream is a view, not the record.** A benchmark still writes the
   export files; the socket is for watching. `PILL_STREAM_BIND` names another
@@ -366,11 +366,12 @@ pill-capture version 2 JSON lines to that file:
 A channel is a name: the built-in channels are `fps`, `frame_time`,
 `entity_count`, `archetype_count`, `component_count`, `system_count`,
 `system_durations`, `gpu_pass_times`, `gpu_draw_calls`, `gpu_render_graph` and
-`spans`, and a project metric may declare its own channel. Naming a channel
-explicitly switches its source on for the capture's duration (`spans` turns
+`scopes`, and a project metric may declare its own channel. Naming a channel
+explicitly switches its source on for the capture's duration (`scopes` turns
 scope recording on, `gpu_pass_times` turns GPU profiling on) while no list
 takes what is already switched on. A channel with no source in the build is
-written once as `missing` with its reason, and the run carries on.
+written once as `missing` with its reason, and the run carries on. A
+configuration that names `spans` still selects the `scopes` channel.
 
 `pill-mark/core/metrics_export.py` reads the file incrementally. Each
 `read_new()` returns exactly what arrived since the previous call: call it once
@@ -404,7 +405,7 @@ engine:
 
 A frame's `scopes` rows carry one inclusive, self and calls value per node.
 The call-site, thread and scope-node tables are written once, and each `span`
-is one scope invocation. Naming `spans` in `PILL_CAPTURE_CHANNELS` or a trace
+is one scope invocation. Naming `scopes` in `PILL_CAPTURE_CHANNELS` or a trace
 turns scope recording on for that capture's duration and restores the previous
 level when it ends. `detailed` records the per-entity scopes too.
 
@@ -417,10 +418,10 @@ comparison across levels prints a warning beside the parameter report: its
 verdicts cross a measurement level, not only the code.
 
 The profiling cargo features are one umbrella with levels: `profiling`
-compiles the scope recorder behind the `spans` channel and the scope tree,
+compiles the scope recorder behind the `scopes` channel and the scope tree,
 `profiling-tracy` adds the Tracy backend and the Tracy plots, and
 `profiling-fine` adds the per-entity lane. The capture's metrics work in every
-build; without `profiling` the `spans` channel is reported missing.
+build; without `profiling` the `scopes` channel is reported missing.
 `pills_iteration`, `pills_windowed` and `flythrough --spans` build with
 `profiling` and record `profiling_feature=on`; capture-export-only runs record
 `profiling_feature=off`. A comparison across the two reports the parameter

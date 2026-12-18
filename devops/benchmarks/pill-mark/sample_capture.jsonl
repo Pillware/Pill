@@ -1,7 +1,7 @@
 {"kind":"header","format":"pill-capture","version":2,"pid":4242,"source":"export"}
 {"kind":"channel","name":"frame_time","state":"gathered"}
 {"kind":"channel","name":"gpu_pass_times","state":"gathered"}
-{"kind":"channel","name":"spans","state":"gathered"}
+{"kind":"channel","name":"scopes","state":"gathered"}
 {"kind":"metric","id":6,"name":"engine.frame_time_ms","type":"histogram","unit":"ms","description":"Frontend frame time","channel":"frame_time"}
 {"kind":"metric","id":1,"name":"ecs.entities","type":"gauge","unit":"count","description":"Entities in the world","channel":"entity_count"}
 {"kind":"metric","id":5,"name":"renderer.gpu_pass_ms","type":"histogram","unit":"ms","description":"GPU time per pass","label":"pass","channel":"gpu_pass_times"}

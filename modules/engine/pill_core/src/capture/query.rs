@@ -167,4 +167,13 @@ mod tests {
 
         assert!(!parsed.selection().is_explicit());
     }
+
+    #[test]
+    fn legacy_spans_channel_selects_the_scopes_channel() {
+        let parsed =
+            parse_capture_query("capture_stream=ws://localhost/ingest&capture_channels=spans");
+
+        assert_eq!(parsed.selection().selectors(), ["scopes"]);
+        assert!(parsed.selection().selects_channel("scopes"));
+    }
 }
