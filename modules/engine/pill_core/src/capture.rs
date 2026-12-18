@@ -987,6 +987,40 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A selection that names the legacy `spans` alias writes the `scopes`
+    /// channel record and no `spans` channel record.
+    #[test]
+    fn legacy_spans_selection_writes_the_scopes_channel_record() {
+        let _guard = collection_test_lock();
+        #[cfg(feature = "profiling")]
+        let _recorder_guard = crate::profiling::recorder::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "pill_capture_alias_export_test_{}.jsonl",
+            std::process::id()
+        ));
+        assert!(writer::install_environment_capture(
+            Some(path.clone()),
+            None,
+            ChannelSelection::from_names(["spans"])
+        ));
+        let saved_frame_index = FRAME_INDEX.load(Ordering::Relaxed);
+        finish_frame();
+        flush_capture();
+
+        let text = std::fs::read_to_string(&path).expect("the capture export is readable");
+        assert!(
+            text.contains("\"kind\":\"channel\",\"name\":\"scopes\",\"state\":\""),
+            "{text}"
+        );
+        assert!(
+            !text.contains("\"kind\":\"channel\",\"name\":\"spans\""),
+            "{text}"
+        );
+        FRAME_INDEX.store(saved_frame_index, Ordering::Relaxed);
+        writer::reset_environment_capture_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// A value recorded for an earlier frame is written as a `late_values`
     /// record that merges into that frame.
     #[test]

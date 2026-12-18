@@ -1161,6 +1161,16 @@ pub(crate) fn reset_environment_capture_for_test() {
     });
     *env_active_flag() = false;
     *env_selection_slot() = None;
+    #[cfg(feature = "profiling")]
+    {
+        let mut previous = ENV_SCOPES_PREVIOUS_LEVEL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(level) = previous.take() {
+            crate::profiling::recorder::set_recording_level(level);
+        }
+    }
     recording::set_capture_recording_active(is_trace_active());
 }
 
