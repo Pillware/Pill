@@ -1,7 +1,8 @@
 //! Bounds a frame's GPU wait: Metal's acquire has no timeout, so the gate waits before it instead.
-//! # Responsibilities: wait for the previous frame until the deadline, skip the draw when late
+//! # Responsibilities: wait for the oldest frame in flight until the deadline, skip the draw when late
 
 // Standard library
+use std::collections::VecDeque;
 use std::time::Duration;
 
 // External crates
@@ -15,11 +16,18 @@ const DEFAULT_FRAME_PERIOD: Duration = Duration::from_nanos(16_666_667);
 /// How often the skipped draws are reported, at most.
 const SKIP_REPORT_INTERVAL: Duration = Duration::from_secs(3);
 
+/// The time from one submitted surface frame to the next: what the display shows.
+const FRAME_INTERVAL_METRIC: &str = "renderer.frame_interval_ms";
+
+/// Frames a surface may have on the GPU while the CPU records the next one.
+pub(crate) const FRAMES_IN_FLIGHT: usize = 2;
+
 /// One surface's frames in flight and the deadline its next frame has.
 pub(crate) struct FrameGate {
     period: Duration,
-    previous_submission: Option<wgpu::SubmissionIndex>,
+    in_flight: VecDeque<wgpu::SubmissionIndex>,
     previous_frame_end: Option<Instant>,
+    previous_submitted_at: Option<Instant>,
     record_time: Duration,
     gate_passed_at: Option<Instant>,
     skipped_draws: u32,
@@ -30,8 +38,9 @@ impl Default for FrameGate {
     fn default() -> Self {
         Self {
             period: DEFAULT_FRAME_PERIOD,
-            previous_submission: None,
+            in_flight: VecDeque::with_capacity(FRAMES_IN_FLIGHT),
             previous_frame_end: None,
+            previous_submitted_at: None,
             record_time: Duration::ZERO,
             gate_passed_at: None,
             skipped_draws: 0,
@@ -48,24 +57,25 @@ impl FrameGate {
         }
     }
 
-    /// Waits for the previous frame until its end plus one period, less the last record time.
-    /// Returns `false` when that frame is still on the GPU then; the caller skips this draw.
+    /// Once [`FRAMES_IN_FLIGHT`] are on the GPU, waits for the oldest until last end + period -
+    /// last record time; `false` when it is still running then, and the caller skips the draw.
     pub(crate) fn wait(&mut self, device: &wgpu::Device) -> bool {
         let now = Instant::now();
-        if let Some(previous) = self.previous_submission.clone() {
+        if self.in_flight.len() >= FRAMES_IN_FLIGHT {
+            let oldest = self.in_flight[0].clone();
             let deadline = self.previous_frame_end.unwrap_or(now) + self.period;
             let remaining = deadline
                 .saturating_duration_since(now)
                 .saturating_sub(self.record_time);
             let waited = device.poll(wgpu::PollType::Wait {
-                submission_index: Some(previous),
+                submission_index: Some(oldest),
                 timeout: Some(remaining),
             });
             if let Err(wgpu::PollError::Timeout) = waited {
                 self.skip();
                 return false;
             }
-            self.previous_submission = None;
+            self.in_flight.pop_front();
         }
         self.gate_passed_at = Some(Instant::now());
         true
@@ -77,8 +87,12 @@ impl FrameGate {
         if let Some(gate_passed_at) = self.gate_passed_at.take() {
             self.record_time = now.saturating_duration_since(gate_passed_at);
         }
+        if let Some(previous) = self.previous_submitted_at.replace(now) {
+            let interval = now.saturating_duration_since(previous);
+            pill_engine::record_histogram(FRAME_INTERVAL_METRIC, interval.as_secs_f64() * 1000.0);
+        }
         self.previous_frame_end = Some(now);
-        self.previous_submission = submission;
+        self.in_flight.extend(submission);
         self.report_skips(now);
     }
 
@@ -107,5 +121,57 @@ impl FrameGate {
         );
         self.skipped_draws = 0;
         self.skips_reported_at = Some(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::gpu::windowless_device;
+
+    fn submit_empty(queue: &wgpu::Queue) -> Option<wgpu::SubmissionIndex> {
+        queue.submit(std::iter::empty())
+    }
+
+    #[test]
+    fn wait_one_frame_in_flight_passes_without_polling() {
+        let Some((device, queue)) = windowless_device() else {
+            return;
+        };
+        let mut gate = FrameGate::default();
+        gate.set_period(Duration::from_nanos(1));
+        assert!(gate.wait(&device));
+        gate.submitted(submit_empty(&queue));
+        assert!(gate.wait(&device));
+        assert_eq!(gate.in_flight.len(), 1);
+    }
+
+    #[test]
+    fn wait_frames_in_flight_full_oldest_done_passes_and_frees_one() {
+        let Some((device, queue)) = windowless_device() else {
+            return;
+        };
+        let mut gate = FrameGate::default();
+        for _ in 0..FRAMES_IN_FLIGHT {
+            assert!(gate.wait(&device));
+            gate.submitted(submit_empty(&queue));
+        }
+        assert_eq!(gate.in_flight.len(), FRAMES_IN_FLIGHT);
+        assert!(gate.wait(&device));
+        assert_eq!(gate.in_flight.len(), FRAMES_IN_FLIGHT - 1);
+    }
+
+    #[test]
+    fn submitted_none_nothing_to_wait_on() {
+        let Some((device, _queue)) = windowless_device() else {
+            return;
+        };
+        let mut gate = FrameGate::default();
+        for _ in 0..=FRAMES_IN_FLIGHT {
+            assert!(gate.wait(&device));
+            gate.submitted(None);
+        }
+        assert!(gate.in_flight.is_empty());
     }
 }

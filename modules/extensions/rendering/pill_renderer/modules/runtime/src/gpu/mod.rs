@@ -39,6 +39,9 @@ pub(crate) mod sampler;
 /// GPU.
 pub(crate) mod texture_uploader;
 
+/// A fixed set of reused upload buffers, lent per upload and mapped again after the GPU read them.
+pub(crate) mod staging_pool;
+
 /// A GPU buffer rewritten every surface, shared by the overlay and the UI
 /// painter.
 pub(crate) mod stream_buffer;
@@ -48,3 +51,27 @@ pub(crate) mod texture;
 
 /// Uniform buffers created with the renderer's shared usage flags.
 pub(crate) mod uniform_buffer;
+
+/// A device with no surface for tests, or `None` when the platform offers no adapter.
+#[cfg(test)]
+pub(crate) fn windowless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        flags: wgpu::InstanceFlags::from_build_config(),
+        backend_options: wgpu::BackendOptions::default(),
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    pill_core::platform::futures::block_on(async {
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions::default())
+            .await
+            .ok()?;
+        adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("test device"),
+                ..wgpu::DeviceDescriptor::default()
+            })
+            .await
+            .ok()
+    })
+}
