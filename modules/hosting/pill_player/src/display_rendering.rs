@@ -148,7 +148,7 @@ impl DisplayRuntime {
         // display output from the world, and keep them for the whole draw. The
         // borrow keeps the world unchanged until the block ends, after which
         // the engine can be borrowed mutably below.
-        let (wait_duration, draw_duration, present_duration, drawn_instance_count) = {
+        let (wait_duration, draw_duration, present_duration) = {
             let world = self.runtime.engine().world();
             let (Some(frame), Some(assets), Some(display_output_slot)) = (
                 world.get_resource::<RenderFrame>(),
@@ -171,6 +171,7 @@ impl DisplayRuntime {
             // Step 3: draw the frame. A frame the renderer skipped is not
             // presented.
             let draw_started = Instant::now();
+            self.renderer.sync_scene(world, assets);
             let outcome = self.renderer.render(frame, assets)?;
             let draw_duration = draw_started.elapsed();
             if !matches!(outcome, FrameOutcome::Presented) {
@@ -195,12 +196,7 @@ impl DisplayRuntime {
                 None => unsafe { display_output_slot.begin_present(display_frame) },
             }
             let present_duration = present_started.elapsed();
-            (
-                wait_duration,
-                draw_duration,
-                present_duration,
-                frame.instances.len(),
-            )
+            (wait_duration, draw_duration, present_duration)
         };
 
         // Step 5: add this frontend's own steps to the frame breakdown. The
@@ -224,7 +220,7 @@ impl DisplayRuntime {
             self.has_presented_scene = true;
             info!(
                 target: telemetry_target::RENDERING,
-                instances = drawn_instance_count,
+                instances = render_metrics.instances,
                 draw_micros = draw_duration.as_micros() as u64,
                 present_micros = present_duration.as_micros() as u64,
                 "[display] first frame presented"

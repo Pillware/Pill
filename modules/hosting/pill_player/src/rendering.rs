@@ -599,6 +599,7 @@ impl AttachedRenderer {
         ) else {
             return Ok(());
         };
+        self.renderer.sync_scene(world, assets);
         let outcome = self.renderer.render(frame, assets)?;
         let metrics = self.renderer.metrics();
         // Step 1b: Report what a drawn frame drew to the shared metrics
@@ -622,7 +623,7 @@ impl AttachedRenderer {
                 target: telemetry_target::RENDERING,
                 passes_with_draws = metrics.passes_with_draws,
                 passes = metrics.passes,
-                instances = frame.instances.len(),
+                instances = metrics.instances,
                 "frame draws"
             );
         }
@@ -648,7 +649,7 @@ impl AttachedRenderer {
                 frame
                     .surface_views
                     .contains_key(&pill_renderer_api::SurfaceId::PRIMARY),
-                frame.instances.len()
+                first_frame_metrics.instances
             );
         }
         Ok(())
@@ -1037,6 +1038,8 @@ mod tests {
         fn set_surface_ready(&mut self, id: SurfaceId, ready: bool) {
             self.record(format!("ready {} {ready}", id.0));
         }
+
+        fn sync_scene(&mut self, _: &pill_engine::World, _: &pill_engine::AssetManager) {}
 
         fn render(
             &mut self,

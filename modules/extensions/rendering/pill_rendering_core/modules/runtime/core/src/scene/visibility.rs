@@ -1,20 +1,40 @@
-//! Which slots one view can see, listed bin by bin.
+//! Which slots one view can see, as runs a draw call can cover.
 //!
 //! # Responsibilities
 //!
 //! - Turn a view-projection matrix into frustum planes ([`ViewFrustum`]).
-//! - List the slots whose world box meets them ([`collect_visible`]).
+//! - List the runs of slots whose world boxes meet them
+//!   ([`find_visible_runs`]).
 //!
 //! # Design
 //!
 //! The test reads only the slots' world boxes. It never gives out or takes
 //! away slots: an off-screen drawable keeps its slot and its matrix updates.
 
+// Standard library
+use std::ops::Range;
+
 // External crates
 use glam::{Mat4, Vec3, Vec4};
+use pill_core::rayon::prelude::*;
 
 // Current crate
-use super::{Aabb, BinId, Part, SceneData};
+use super::Aabb;
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// Unseen slots that a run draws through, as one more draw call costs more than
+/// this many instances outside the view.
+const RUN_GAP: u32 = 16;
+
+/// The most runs one slot range is split into; a range that needs more is
+/// returned whole.
+const MAXIMUM_RUNS: usize = 64;
+
+/// How many slots one parallel task tests.
+const SLOTS_PER_TASK: usize = 4096;
 
 // =============================================================================
 // Types
@@ -50,53 +70,64 @@ impl ViewFrustum {
     }
 }
 
-/// One bin's run of visible slots inside a [`VisibleList`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BinSection {
-    /// The bin the slots belong to.
-    pub bin: BinId,
-    /// Where the bin's slots start in [`VisibleList::slots`].
-    pub start: u32,
-    /// How many slots follow.
-    pub count: u32,
-}
-
-/// The slots one view draws, grouped by bin in draw order.
-#[derive(Clone, Debug, Default)]
-pub struct VisibleList {
-    /// Slot numbers, each bin's together.
-    pub slots: Vec<u32>,
-    /// One section per bin with a visible slot.
-    pub sections: Vec<BinSection>,
-}
-
 // =============================================================================
 // Free Functions
 // =============================================================================
 
-/// Refills `list` with every slot whose box meets the frustum. A bin's static
-/// and dynamic slots share one section.
-pub fn collect_visible(scene: &SceneData, frustum: &ViewFrustum, list: &mut VisibleList) {
-    let _zone = pill_core::profile_scope!("scene: visibility");
-    list.slots.clear();
-    list.sections.clear();
-    let bounds = scene.bounds();
-    for (bin_id, bin) in scene.bins() {
-        let start = list.slots.len() as u32;
-        for part in [Part::Static, Part::Dynamic] {
-            list.slots.extend(
-                scene
-                    .range_slots(bin, part)
-                    .filter(|slot| frustum.intersects(&bounds[*slot as usize])),
-            );
+/// Lists in `runs`, in slot order, the parts of `slots` whose boxes meet the
+/// frustum. Short gaps are kept in a run, and a range too scattered stays whole.
+pub fn find_visible_runs(
+    bounds: &[Aabb],
+    frustum: &ViewFrustum,
+    slots: Range<u32>,
+    runs: &mut Vec<Range<u32>>,
+) {
+    runs.clear();
+    if slots.len() <= SLOTS_PER_TASK {
+        scan_slots(bounds, frustum, slots.clone(), runs);
+    } else {
+        let tasks: Vec<Vec<Range<u32>>> = (0..slots.len().div_ceil(SLOTS_PER_TASK))
+            .into_par_iter()
+            .map(|task| {
+                let start = slots.start + (task * SLOTS_PER_TASK) as u32;
+                let end = slots.end.min(start + SLOTS_PER_TASK as u32);
+                let mut task_runs = Vec::new();
+                scan_slots(bounds, frustum, start..end, &mut task_runs);
+                task_runs
+            })
+            .collect();
+        for run in tasks.into_iter().flatten() {
+            add_run(run, runs);
         }
-        let count = list.slots.len() as u32 - start;
-        if count > 0 {
-            list.sections.push(BinSection {
-                bin: bin_id,
-                start,
-                count,
-            });
+    }
+    if runs.len() > MAXIMUM_RUNS {
+        runs.clear();
+        runs.push(slots);
+    }
+}
+
+/// Adds the visible slots of one stretch, stopping once it needs too many runs.
+fn scan_slots(
+    bounds: &[Aabb],
+    frustum: &ViewFrustum,
+    slots: Range<u32>,
+    runs: &mut Vec<Range<u32>>,
+) {
+    for slot in slots {
+        if !frustum.intersects(&bounds[slot as usize]) {
+            continue;
         }
+        add_run(slot..slot + 1, runs);
+        if runs.len() > MAXIMUM_RUNS {
+            return;
+        }
+    }
+}
+
+/// Adds a run, joined to the one before it when only a short gap parts them.
+fn add_run(run: Range<u32>, runs: &mut Vec<Range<u32>>) {
+    match runs.last_mut() {
+        Some(last) if run.start - last.end <= RUN_GAP => last.end = run.end,
+        _ => runs.push(run),
     }
 }

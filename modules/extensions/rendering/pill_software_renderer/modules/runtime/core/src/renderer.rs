@@ -47,7 +47,7 @@ use std::sync::OnceLock;
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_core::{info, warn};
-use pill_engine::AssetManager;
+use pill_engine::{AssetManager, World};
 use pill_renderer_api::{
     FrameOutcome, PassKind, PassTarget, PillRenderer, RawWindowData, RawWindowKind,
     RenderCapabilities, RenderFrame, RenderMetrics, RenderViewport, RendererError, ResolvedPass,
@@ -56,6 +56,8 @@ use pill_renderer_api::{
 use pill_rendering::assets::{Shader, Texture};
 use pill_rendering_core::camera::CameraParameters;
 use pill_rendering_core::frame::consumed_component_names;
+use pill_rendering_core::scene::check::SceneCheck;
+use pill_rendering_core::scene::SceneData;
 use pill_shader_generated::GeneratedShader;
 use pill_shader_runtime::{Texture2d, Vec3, Vec4};
 use pill_software_renderer_config::{DoubleBuffering, SkySupport, SoftwareRendererConfig};
@@ -186,6 +188,8 @@ pub struct SoftwareRenderer {
     /// The second framebuffer, which exists when the display can be fed from one
     /// buffer while the next frame is drawn into the other.
     second_framebuffer: Option<Framebuffer>,
+    scene: SceneData,
+    scene_check: Option<SceneCheck>,
     /// The triangle rasterizer and its depth buffer.
     rasterizer: SceneRasterizer,
     /// The offscreen colour targets the rendering chain renders into, by name.
@@ -288,6 +292,8 @@ impl SoftwareRenderer {
             display,
             framebuffer,
             second_framebuffer: None,
+            scene: SceneData::new(),
+            scene_check: SceneCheck::from_environment(),
             rasterizer,
             targets: TargetStore::new(),
             textures: TextureCache::new(),
@@ -584,7 +590,7 @@ impl SoftwareRenderer {
 
     /// Draws one pass into the target it names.
     ///
-    /// A geometry pass draws the frame's instances. A fullscreen or sky pass
+    /// A geometry pass draws the scene's instances. A fullscreen or sky pass
     /// runs its shader once for every pixel of its target. An offscreen pass
     /// draws over the whole of its own picture, whose size its `target_scale`
     /// sets. A surface pass draws inside the frame's viewport. Returns whether
@@ -625,7 +631,7 @@ impl SoftwareRenderer {
                 frame.sequence as f32,
                 0.0,
             ],
-            instances: &frame.instances,
+            scene: &self.scene,
             assets,
             cull: settings.cull,
             depth_write: settings.depth_write,
@@ -904,6 +910,13 @@ impl PillRenderer for SoftwareRenderer {
         }
     }
 
+    fn sync_scene(&mut self, world: &World, assets: &AssetManager) {
+        self.scene.sync(world, assets);
+        if let Some(check) = &mut self.scene_check {
+            check.run(&self.scene, world, assets);
+        }
+    }
+
     fn render(
         &mut self,
         frame: &RenderFrame,
@@ -1007,9 +1020,8 @@ impl PillRenderer for SoftwareRenderer {
             submit_micros: 0,
             passes_with_draws: passes_with_draws + u32::from(drew_ui || drew_debug),
             passes: rendering_chain_length(frame),
-            instance_bytes: (frame.instances.len()
-                * std::mem::size_of::<pill_renderer_api::RenderInstance>())
-                as u64,
+            instances: self.scene.drawn_count() as u32,
+            instance_bytes: 0,
             sections: [
                 Some((CLEAR_SECTION, clear_micros)),
                 Some((SCENE_SECTION, scene_micros)),
@@ -1084,11 +1096,10 @@ mod tests {
     use super::*;
 
     use pill_engine::common_components::TransformComponent;
-    use pill_engine::{Entity, Handle};
-    use pill_renderer_api::{AssetKey, CameraComponent, RenderInstance, SurfaceView};
-    use pill_rendering::assets::{
-        asset_key, Material, Mesh, MeshVertex, Shader, Texture, TextureType,
-    };
+    use pill_engine::Handle;
+    use pill_renderer_api::{CameraComponent, SurfaceView};
+    use pill_rendering::assets::{Material, Mesh, MeshVertex, Shader, Texture, TextureType};
+    use pill_rendering::components::MeshRendererComponent;
     use pill_software_renderer_config::ShadingMethod;
     use pill_software_renderer_config::SoftwareRendererConfig;
 
@@ -1159,11 +1170,65 @@ mod tests {
         lights
     }
 
+    /// One drawable of a test scene.
+    struct TestInstance {
+        mesh: Handle<Mesh>,
+        material: Handle<Material>,
+        transform: TransformComponent,
+    }
+
+    /// A frame, and the drawables its world holds.
+    struct TestFrame {
+        frame: RenderFrame,
+        instances: Vec<TestInstance>,
+    }
+
+    impl std::ops::Deref for TestFrame {
+        type Target = RenderFrame;
+
+        fn deref(&self) -> &RenderFrame {
+            &self.frame
+        }
+    }
+
+    impl std::ops::DerefMut for TestFrame {
+        fn deref_mut(&mut self) -> &mut RenderFrame {
+            &mut self.frame
+        }
+    }
+
+    impl SoftwareRenderer {
+        /// Puts the frame's drawables in a new world, syncs the scene with it and
+        /// draws the frame.
+        fn draw(
+            &mut self,
+            test_frame: &TestFrame,
+            assets: &AssetManager,
+        ) -> Result<FrameOutcome, RendererError> {
+            let mut world = World::new();
+            pill_rendering::components::register_components(&mut world);
+            for instance in &test_frame.instances {
+                world
+                    .create_entity()
+                    .with(instance.transform)
+                    .with(MeshRendererComponent {
+                        mesh: instance.mesh,
+                        material: instance.material,
+                        ..Default::default()
+                    })
+                    .build()
+                    .expect("a drawable");
+            }
+            self.scene = SceneData::new();
+            self.sync_scene(&world, assets);
+            self.render(&test_frame.frame, assets)
+        }
+    }
+
     /// A frame with the camera bound to its primary surface, the test lights
     /// and these instances.
-    fn frame_with(instances: Vec<RenderInstance>) -> RenderFrame {
+    fn frame_with(instances: Vec<TestInstance>) -> TestFrame {
         let mut frame = RenderFrame {
-            instances,
             lights: test_lights(),
             ..RenderFrame::default()
         };
@@ -1174,7 +1239,7 @@ mod tests {
                 transform: camera_transform(),
             },
         );
-        frame
+        TestFrame { frame, instances }
     }
 
     /// A pass that writes the offscreen target `name`, drawn at `scale`.
@@ -1378,7 +1443,7 @@ mod tests {
         material: Handle<Material>,
     ) -> Vec<u16> {
         renderer
-            .render(
+            .draw(
                 &frame_with(vec![instance(
                     mesh,
                     material,
@@ -1407,21 +1472,21 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0],
         )]);
 
-        renderer.render(&frame, &assets).expect("a frame");
+        renderer.draw(&frame, &assets).expect("a frame");
         let unfogged = renderer.framebuffer().pixels().to_vec();
 
         frame.fog = pill_renderer_api::FogView {
             color: [1.0, 0.0, 0.0],
             density: 1.0,
         };
-        renderer.render(&frame, &assets).expect("a frame");
+        renderer.draw(&frame, &assets).expect("a frame");
         let fogged = renderer.framebuffer().pixels().to_vec();
         assert_ne!(fogged, unfogged, "a thick red fog drew the same picture");
 
         // The same frame with no fog draws exactly the picture it drew before,
         // which is the promise a scene without fog relies on.
         frame.fog = pill_renderer_api::FogView::default();
-        renderer.render(&frame, &assets).expect("a frame");
+        renderer.draw(&frame, &assets).expect("a frame");
         assert_eq!(renderer.framebuffer().pixels().to_vec(), unfogged);
     }
 
@@ -1472,7 +1537,10 @@ mod tests {
         // and down. That makes the flat shading method, which shades the face, and the
         // Gouraud shading method, which shades the corners, light it differently.
         let mut bent = view_filling_quad();
-        for (index, vertex) in std::sync::Arc::make_mut(&mut bent.vertices).iter_mut().enumerate() {
+        for (index, vertex) in std::sync::Arc::make_mut(&mut bent.vertices)
+            .iter_mut()
+            .enumerate()
+        {
             vertex.normal = if index < 2 {
                 [0.0, 1.0, 0.0]
             } else {
@@ -1522,7 +1590,7 @@ mod tests {
             shaders: Vec::new(),
         });
         renderer
-            .render(
+            .draw(
                 &frame_with(vec![instance(
                     mesh,
                     material,
@@ -1755,7 +1823,7 @@ mod tests {
         ];
 
         renderer
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
 
         let albedo = renderer.targets.target("albedo").expect("the first target");
@@ -1803,7 +1871,7 @@ mod tests {
         let mut frame = frame_with(vec![instance]);
         frame.passes = vec![pass_writing_offscreen("bloom", 1), pass_writing_surface()];
         presented
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
 
         let target = presented.targets.target("bloom").expect("the target");
@@ -1831,7 +1899,7 @@ mod tests {
         frame.passes = vec![pass];
 
         renderer
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
 
         assert_eq!(
@@ -1861,7 +1929,7 @@ mod tests {
 
         for _ in 0..2 {
             renderer
-                .render(&frame, &assets)
+                .draw(&frame, &assets)
                 .expect("a frame from a camera");
         }
 
@@ -1894,7 +1962,7 @@ mod tests {
 
         for _ in 0..2 {
             renderer
-                .render(&frame, &assets)
+                .draw(&frame, &assets)
                 .expect("a frame from a camera");
         }
 
@@ -1952,7 +2020,7 @@ mod tests {
         frame.passes = vec![pass];
 
         renderer
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
 
         let target = renderer.targets.target("screen").expect("the target");
@@ -1996,7 +2064,7 @@ mod tests {
         frame.passes = vec![pass_writing_offscreen("albedo", 1), copy];
 
         renderer
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
 
         let albedo = renderer.targets.target("albedo").expect("the target");
@@ -2029,7 +2097,7 @@ mod tests {
         frame.passes = vec![half];
 
         renderer
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
 
         let target = renderer.targets.target("half").expect("the target");
@@ -2045,7 +2113,7 @@ mod tests {
         let mut frame = frame_with(Vec::new());
         frame.passes = vec![scaled];
         renderer
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
 
         assert!(
@@ -2076,7 +2144,7 @@ mod tests {
         frame.passes = vec![pass_writing_offscreen("sky", 1), sky];
 
         renderer
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
 
         let target = renderer.targets.target("sky").expect("the target");
@@ -2107,7 +2175,7 @@ mod tests {
         let mut device = SoftwareRenderer::default();
         device.apply_config(&narrow_config());
         assert_eq!(
-            device.render(&frame, &assets).expect("the frame is drawn"),
+            device.draw(&frame, &assets).expect("the frame is drawn"),
             FrameOutcome::Presented
         );
         assert!(
@@ -2118,7 +2186,7 @@ mod tests {
         let mut desktop = SoftwareRenderer::default();
         desktop.apply_config(&desktop_reference());
         assert_eq!(
-            desktop.render(&frame, &assets).expect("the frame is drawn"),
+            desktop.draw(&frame, &assets).expect("the frame is drawn"),
             FrameOutcome::Presented
         );
         let bloom = desktop.targets.target("bloom").expect("the named target");
@@ -2204,17 +2272,15 @@ mod tests {
         material: pill_engine::Handle<Material>,
         translation: [f32; 3],
         rotation: [f32; 4],
-    ) -> RenderInstance {
-        RenderInstance {
-            entity: Entity::from_raw(1, 1),
+    ) -> TestInstance {
+        TestInstance {
+            mesh,
+            material,
             transform: TransformComponent {
                 translation,
                 rotation,
                 scale: [1.0; 3],
             },
-            mesh: AssetKey(asset_key(mesh)),
-            material: AssetKey(asset_key(material)),
-            rendering_order: u8::MAX,
         }
     }
 
@@ -2248,7 +2314,7 @@ mod tests {
         let mut renderer = SoftwareRenderer::default();
 
         let outcome = renderer
-            .render(
+            .draw(
                 &frame_with(vec![instance(
                     mesh,
                     material,
@@ -2291,7 +2357,7 @@ mod tests {
         frame.background = [0.0, 1.0, 0.0, 1.0];
 
         renderer
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
 
         assert_eq!(
@@ -2316,7 +2382,7 @@ mod tests {
         renderer.set_shading_method(ShadingMethod::PerPixel);
 
         let outcome = renderer
-            .render(
+            .draw(
                 &frame_with(vec![instance(
                     mesh,
                     material,
@@ -2377,7 +2443,7 @@ mod tests {
             let mut renderer = SoftwareRenderer::default();
             renderer.set_shading_method(ShadingMethod::PerPixel);
             let outcome = renderer
-                .render(
+                .draw(
                     &frame_with(vec![instance(
                         mesh,
                         material,
@@ -2446,7 +2512,7 @@ mod tests {
         renderer.set_shading_method(ShadingMethod::PerPixel);
         let drawn = |renderer: &mut SoftwareRenderer, assets: &AssetManager| {
             let outcome = renderer
-                .render(&frame, assets)
+                .draw(&frame, assets)
                 .expect("a frame from a camera");
             assert_eq!(outcome, FrameOutcome::Presented);
             channels(renderer, 120, 130)
@@ -2518,7 +2584,7 @@ mod tests {
         renderer.set_shading_method(ShadingMethod::PerPixel);
         renderer.set_project_shaders(&SHADERS);
         let outcome = renderer
-            .render(
+            .draw(
                 &frame_with(vec![instance(
                     mesh,
                     material,
@@ -2571,7 +2637,7 @@ mod tests {
         let mut renderer = SoftwareRenderer::default();
         renderer.set_shading_method(ShadingMethod::PerPixel);
         let outcome = renderer
-            .render(
+            .draw(
                 &frame_with(vec![instance(
                     mesh,
                     material,
@@ -2602,7 +2668,7 @@ mod tests {
         let material = material_with_shader(&mut assets, "shaders/pbr_pipeline/pbr_fragment.hlsl");
 
         let outcome = renderer
-            .render(
+            .draw(
                 &frame_with(vec![instance(
                     mesh,
                     material,
@@ -2677,7 +2743,7 @@ mod tests {
         let mut renderer = SoftwareRenderer::default();
 
         renderer
-            .render(
+            .draw(
                 &frame_with(vec![instance(mesh, closed, [0.0; 3], [0.0, 0.0, 0.0, 1.0])]),
                 &assets,
             )
@@ -2685,7 +2751,7 @@ mod tests {
         assert_eq!(renderer.framebuffer().pixel(120, 130), Some(background()));
 
         renderer
-            .render(
+            .draw(
                 &frame_with(vec![instance(mesh, open, [0.0; 3], [0.0, 0.0, 0.0, 1.0])]),
                 &assets,
             )
@@ -2732,7 +2798,7 @@ mod tests {
         let mut renderer = SoftwareRenderer::default();
 
         renderer
-            .render(
+            .draw(
                 &frame_with(vec![instance(
                     mesh,
                     material,
@@ -2790,7 +2856,7 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0],
         )]);
 
-        let outcome = renderer.render(&frame, &assets).expect("a skipped frame");
+        let outcome = renderer.draw(&frame, &assets).expect("a skipped frame");
         assert_eq!(outcome, FrameOutcome::Skipped);
         // Nothing is drawn into a minimized surface, so the display keeps what
         // it had: the black it started with.
@@ -2818,7 +2884,7 @@ mod tests {
         let mut renderer = SoftwareRenderer::default();
 
         renderer
-            .render(
+            .draw(
                 &frame_with(vec![instance(
                     mesh,
                     material,
@@ -2873,7 +2939,7 @@ mod tests {
         ];
 
         renderer
-            .render(&frame_with(instances), &assets)
+            .draw(&frame_with(instances), &assets)
             .expect("a frame from a camera");
 
         assert_eq!(
@@ -2902,7 +2968,7 @@ mod tests {
         ];
 
         renderer
-            .render(&frame_with(instances), &assets)
+            .draw(&frame_with(instances), &assets)
             .expect("a frame from a camera");
 
         let (facing_red, _, _) = channels(&renderer, 50, 120);
@@ -2932,18 +2998,23 @@ mod tests {
             let far_material = assets
                 .add_named("green", painted("green", [0.0, 1.0, 0.0]))
                 .expect("a free name");
+            let first_material = if far_first {
+                far_material
+            } else {
+                near_material
+            };
+            assets
+                .get_mut(first_material)
+                .expect("a live material")
+                .rendering_order = 9;
             let identity = [0.0, 0.0, 0.0, 1.0];
             let near = instance(mesh, near_material, [0.0, 0.0, 0.0], identity);
             let far = instance(mesh, far_material, [0.0, 0.0, -1.0], identity);
-            let instances = if far_first {
-                vec![far, near]
-            } else {
-                vec![near, far]
-            };
+            let instances = vec![near, far];
             let mut renderer = SoftwareRenderer::default();
 
             renderer
-                .render(&frame_with(instances), &assets)
+                .draw(&frame_with(instances), &assets)
                 .expect("a frame from a camera");
 
             let (red, green, _) = channels(&renderer, 120, 130);
@@ -2980,7 +3051,7 @@ mod tests {
         )]);
 
         renderer
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
         assert_eq!(renderer.textures.len(), 1);
 
@@ -3055,7 +3126,7 @@ mod tests {
     fn frame_with_everything(
         mesh: pill_engine::Handle<Mesh>,
         material: pill_engine::Handle<Material>,
-    ) -> RenderFrame {
+    ) -> TestFrame {
         let mut frame = frame_with(vec![instance(
             mesh,
             material,
@@ -3097,7 +3168,7 @@ mod tests {
         let mut renderer = SoftwareRenderer::default();
 
         let outcome = renderer
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
 
         assert_eq!(outcome, FrameOutcome::Presented);
@@ -3128,7 +3199,7 @@ mod tests {
         let mut renderer = SoftwareRenderer::default();
 
         renderer
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
         let first: Vec<u16> = (0..240 * 240)
             .map(|index| {
@@ -3145,7 +3216,7 @@ mod tests {
         );
 
         renderer
-            .render(&frame, &assets)
+            .draw(&frame, &assets)
             .expect("a frame from a camera");
 
         let second: Vec<u16> = (0..240 * 240)
@@ -3203,11 +3274,9 @@ mod tests {
             let mut native = SoftwareRenderer::default();
             let mut high_byte_first = SoftwareRenderer::default();
             high_byte_first.set_frame_byte_order(pill_renderer_api::PixelByteOrder::HighByteFirst);
-            native
-                .render(frame, &assets)
-                .expect("a frame from a camera");
+            native.draw(frame, &assets).expect("a frame from a camera");
             high_byte_first
-                .render(frame, &assets)
+                .draw(frame, &assets)
                 .expect("a frame from a camera");
 
             let native_frame = native.display_frame().expect("a display frame");

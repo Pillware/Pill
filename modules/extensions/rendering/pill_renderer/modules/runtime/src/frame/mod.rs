@@ -14,7 +14,7 @@
 //! # Design
 //!
 //! Nothing here decides what the frame contains. `pill_rendering_core` resolves
-//! the rendering chain, picks the camera, builds the instances and keeps the clocks,
+//! the rendering chain, picks the camera and keeps the clocks,
 //! and every renderer shares it. This module is the half that knows about
 //! *this* world: which resources exist, and how a query hands its rows over.
 //!
@@ -45,7 +45,7 @@ use pill_rendering_shaders::pipelines::sky;
 use crate::{
     components::{
         AmbientLightComponent, CameraComponent, DirectionalLightComponent, FogColor, FogComponent,
-        MeshRendererComponent, PostProcessingComponent, SkyComponent, TransformComponent,
+        PostProcessingComponent, SkyComponent, TransformComponent,
     },
     resources::RenderingManager,
 };
@@ -515,7 +515,6 @@ pub fn rendering_system(
         ),
     ): RenderingSystemExtraResources<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
-    mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
     mut lights: SceneEnvironment<'_>,
 ) -> Result<(), SystemError> {
     // Step 1: Return early when the world has no frame resource or no asset
@@ -726,9 +725,6 @@ pub fn rendering_system(
         cameras
             .iter_mut()
             .map(|(entity, transform, camera)| (entity, *camera, *transform)),
-        drawables
-            .iter_mut()
-            .map(|(entity, transform, mesh_renderer)| (entity, *transform, *mesh_renderer)),
     );
     // What the game wants of each role this update. A world that never inserts
     // a switch says nothing, and the default is what it drew before: both roles
