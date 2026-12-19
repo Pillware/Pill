@@ -42,7 +42,8 @@ use pill_core::telemetry::telemetry_target;
 use pill_engine::common_components::TransformComponent;
 use pill_engine::AssetManager;
 use pill_renderer_api::{
-    CameraComponent, PassSurfaces, RawWindowData, ResolvedPass, Role, SurfaceId, SurfaceOptions,
+    CameraComponent, PassSurfaces, RawWindowData, RenderGraphChange, ResolvedPass, Role, SurfaceId,
+    SurfaceOptions,
 };
 // The sky's uniform block, which the lit shaders read beside the camera.
 use pill_rendering_shaders::layouts::SkyBlock;
@@ -712,12 +713,17 @@ enum RenderGraphAction {
     OverlayAndUi,
 }
 
-/// What one surface's render returns: whether it presented, and its resolution
-/// with an optional capture payload.
-type SurfaceRenderOutcome = (
-    bool,
-    Option<(RenderGraphResolution, Option<SurfaceCapture>)>,
-);
+/// What one surface's render returned: its resolution, the capture payload for
+/// the frame's shared capture request, and a stable detail record.
+struct SurfaceGraphRenderResult {
+    resolution: RenderGraphResolution,
+    report_capture: Option<SurfaceCapture>,
+    detail_change: Option<RenderGraphChange>,
+}
+
+/// What one surface's render returns: whether it presented, and its graph
+/// result when it resolved one.
+type SurfaceRenderOutcome = (bool, Option<SurfaceGraphRenderResult>);
 
 /// A resolved graph and the action every declared node maps to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1647,7 +1653,7 @@ impl PillRenderer for Renderer {
         }
     }
 
-    fn take_render_graph_changes(&mut self) -> Vec<(u32, String)> {
+    fn take_render_graph_changes(&mut self) -> Vec<RenderGraphChange> {
         self.state.render_graph_changes.take()
     }
 
@@ -1669,6 +1675,10 @@ impl PillRenderer for Renderer {
         );
         pill_core::capture::report_channel_state(
             "gpu_render_graph",
+            pill_core::capture::ChannelState::Gathered,
+        );
+        pill_core::capture::report_channel_state(
+            "gpu_render_graph_detail",
             pill_core::capture::ChannelState::Gathered,
         );
         let capture_this_frame = self.state.render_graph_capture_frames_remaining > 0;
@@ -1938,10 +1948,14 @@ impl PillRenderer for Renderer {
             );
             match surface_render {
                 Ok((presented, graph)) => {
-                    if let Some((resolution, capture)) = graph {
-                        self.render_graph_report.insert_surface(id, resolution);
-                        if let Some(capture) = capture {
+                    if let Some(result) = graph {
+                        self.render_graph_report
+                            .insert_surface(id, result.resolution);
+                        if let Some(capture) = result.report_capture {
                             self.render_graph_report.insert_capture(id, capture);
+                        }
+                        if let Some(change) = result.detail_change {
+                            self.state.render_graph_changes.push(change);
                         }
                     }
                     if presented {
@@ -2159,6 +2173,7 @@ impl PillRenderer for Renderer {
             return;
         };
         self.render_graph_report.remove_surface(id.0);
+        self.state.render_graph_schedule.remove_surface(id.0);
         // Wait for the GPU before the swapchain goes: a frame still in flight
         // may be presenting into it.
         if let Err(error) = self.state.device.poll(wgpu::PollType::Wait {
@@ -2330,24 +2345,124 @@ pub struct SharedGpuState {
     frames_since_ui_report: u32,
     /// Surface graphs rebuilt in the last drawn frame, waiting for a capture.
     render_graph_changes: RenderGraphChanges,
+    /// Per-surface graph versions and how long each has stayed stable.
+    render_graph_schedule: RenderGraphCaptureSchedule,
+}
+
+/// Drawn frames a surface's graph must stay unchanged before its full detail
+/// capture is recorded.
+const RENDER_GRAPH_DETAIL_STABLE_DRAWN_FRAMES: u32 = 30;
+
+/// What one drawn frame's graph observation asks the renderer to record.
+#[derive(Debug, Default, PartialEq)]
+struct RenderGraphObservation {
+    /// The summary document when this frame changed the graph's content.
+    structure_document: Option<String>,
+    /// The version's change frame when a detail capture is due.
+    detail_change_frame: Option<u64>,
+}
+
+/// Tracks each surface's latest graph document and how long it has stayed
+/// unchanged.
+#[derive(Default)]
+struct RenderGraphCaptureSchedule {
+    surfaces: BTreeMap<u32, SurfaceGraphCaptureState>,
+}
+
+/// One surface's current graph version.
+struct SurfaceGraphCaptureState {
+    /// The serialized summary document last observed for this surface.
+    document: String,
+    /// The capture frame index at which the document last changed.
+    change_frame: u64,
+    /// Consecutive drawn frames that carried this document.
+    stable_drawn_frames: u32,
+    /// Whether this version's detail capture was already requested.
+    detail_captured: bool,
+}
+
+impl RenderGraphCaptureSchedule {
+    /// Forgets a detached surface's version.
+    fn remove_surface(&mut self, surface_id: u32) {
+        self.surfaces.remove(&surface_id);
+    }
+
+    /// Observes one drawn surface's graph and returns what to record.
+    fn observe(
+        &mut self,
+        surface_id: u32,
+        cache_hit: bool,
+        current_frame: u64,
+        resolution: &RenderGraphResolution,
+        capture_structure: bool,
+        capture_detail: bool,
+    ) -> RenderGraphObservation {
+        let existed = self.surfaces.contains_key(&surface_id);
+        let mut changed = false;
+        if !existed {
+            self.surfaces.insert(
+                surface_id,
+                SurfaceGraphCaptureState {
+                    document: resolution.to_json(surface_id),
+                    change_frame: current_frame,
+                    stable_drawn_frames: 1,
+                    detail_captured: false,
+                },
+            );
+            changed = true;
+        } else {
+            let state = self
+                .surfaces
+                .get_mut(&surface_id)
+                .expect("the surface state exists");
+            if cache_hit {
+                state.stable_drawn_frames = state.stable_drawn_frames.saturating_add(1);
+            } else {
+                let document = resolution.to_json(surface_id);
+                if state.document == document {
+                    state.stable_drawn_frames = state.stable_drawn_frames.saturating_add(1);
+                } else {
+                    state.document = document;
+                    state.change_frame = current_frame;
+                    state.stable_drawn_frames = 1;
+                    state.detail_captured = false;
+                    changed = true;
+                }
+            }
+        }
+        let state = self
+            .surfaces
+            .get_mut(&surface_id)
+            .expect("the surface state exists");
+        let mut observation = RenderGraphObservation::default();
+        if changed && capture_structure {
+            observation.structure_document = Some(state.document.clone());
+        }
+        if capture_detail
+            && !state.detail_captured
+            && state.stable_drawn_frames >= RENDER_GRAPH_DETAIL_STABLE_DRAWN_FRAMES
+        {
+            state.detail_captured = true;
+            observation.detail_change_frame = Some(state.change_frame);
+        }
+        observation
+    }
 }
 
 /// Surface graph documents a capture has not taken yet.
 #[derive(Default)]
 struct RenderGraphChanges {
-    entries: Vec<(u32, String)>,
+    entries: Vec<RenderGraphChange>,
 }
 
 impl RenderGraphChanges {
-    /// Records a surface's graph document when the render graph rebuilt it.
-    fn record(&mut self, surface: u32, cache_hit: bool, resolution: &RenderGraphResolution) {
-        if !cache_hit {
-            self.entries.push((surface, resolution.to_json(surface)));
-        }
+    /// Queues one graph record.
+    fn push(&mut self, change: RenderGraphChange) {
+        self.entries.push(change);
     }
 
     /// Takes the documents recorded since the last take.
-    fn take(&mut self) -> Vec<(u32, String)> {
+    fn take(&mut self) -> Vec<RenderGraphChange> {
         std::mem::take(&mut self.entries)
     }
 
@@ -2618,6 +2733,7 @@ impl SharedGpuState {
             ui_renderer,
             frames_since_ui_report: 0,
             render_graph_changes: RenderGraphChanges::default(),
+            render_graph_schedule: RenderGraphCaptureSchedule::default(),
             #[cfg(ray_tracing_enabled)]
             temporal_pipelines: None,
         };
@@ -2747,11 +2863,26 @@ impl SharedGpuState {
         // Step 2: Resolve this surface's render graph from its inputs (or reuse
         // the cached one), then run the nodes it selected in graph order.
         let graph_execution = self.ensure_surface_render_graph(target, &plans, &draw);
-        self.render_graph_changes.record(
+        let capture_structure = pill_core::capture::any_sink_selects_channel("gpu_render_graph");
+        let capture_detail =
+            pill_core::capture::any_sink_selects_channel("gpu_render_graph_detail");
+        let observation = self.render_graph_schedule.observe(
             target.id.0,
             graph_execution.cache_hit,
+            pill_core::capture::frame_index(),
             &graph_execution.resolution,
+            capture_structure,
+            capture_detail,
         );
+        if let Some(graph_json) = observation.structure_document {
+            self.render_graph_changes.push(RenderGraphChange {
+                frame: None,
+                surface: target.id.0,
+                graph_json,
+            });
+        }
+        let detail_change_frame = observation.detail_change_frame;
+        let wants_capture = capture || detail_change_frame.is_some();
         self.report_graph_change(target, &graph_execution.resolution);
         self.report_dropped_graph_passes(target, &graph_execution.resolution);
         target.temporal_ready_this_frame = false;
@@ -2776,7 +2907,7 @@ impl SharedGpuState {
         let mut capture_costs: BTreeMap<String, f64> = BTreeMap::new();
         for node in ran_nodes {
             if let Some(action) = graph_execution.actions.get(&node.name) {
-                let record_started = capture.then(Instant::now);
+                let record_started = wants_capture.then(Instant::now);
                 self.execute_render_graph_action(&mut encoder, target, &draw, &plans, *action);
                 if let Some(record_started) = record_started {
                     capture_costs.insert(
@@ -2786,7 +2917,7 @@ impl SharedGpuState {
                 }
             }
         }
-        let capture_payload = capture.then(|| {
+        let capture_payload = wants_capture.then(|| {
             capture::build_surface_capture(
                 self,
                 shader_handles,
@@ -2797,10 +2928,37 @@ impl SharedGpuState {
                 &capture_costs,
             )
         });
+        let detail_change = detail_change_frame.map(|change_frame| {
+            let capture = capture_payload
+                .as_ref()
+                .expect("a due detail capture builds its payload")
+                .clone();
+            let mut report = RenderGraphReport::new();
+            report.insert_surface(target.id.0, graph_execution.resolution.clone());
+            report.insert_capture(target.id.0, capture);
+            report.set_timings_frame_sequence(
+                self.gpu_profiler
+                    .as_ref()
+                    .and_then(|profiler| profiler.latest_timing_frame_sequence()),
+            );
+            RenderGraphChange {
+                frame: Some(change_frame),
+                surface: target.id.0,
+                graph_json: report.to_json(),
+            }
+        });
+        let report_capture = if capture { capture_payload } else { None };
         // Step 3: Resolve the profiler's queries, submit the commands and
         // present the image.
         self.finish_surface_frame(encoder, draw)?;
-        Ok((true, Some((graph_execution.resolution, capture_payload))))
+        Ok((
+            true,
+            Some(SurfaceGraphRenderResult {
+                resolution: graph_execution.resolution,
+                report_capture,
+                detail_change,
+            }),
+        ))
     }
 
     /// Logs one line per graph change: the nodes that ran, the nodes that were
@@ -6380,14 +6538,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn render_graph_changes_record_only_rebuilt_surfaces() {
-        let chain_inputs = vec![PassGraphInput {
+    fn resolved_surface_graph(extra_pass: bool) -> RenderGraphResolution {
+        let mut chain_inputs = vec![PassGraphInput {
             label: "opaque".to_string(),
             outputs: vec!["surface".to_string()],
             reads: vec![GRAPH_DEPTH.to_string()],
             clear: true,
         }];
+        if extra_pass {
+            chain_inputs.push(PassGraphInput {
+                label: "transparent".to_string(),
+                outputs: vec!["surface".to_string()],
+                reads: vec![GRAPH_DEPTH.to_string()],
+                clear: false,
+            });
+        }
         let (graph, _) = declare_surface_render_graph(
             wgpu::TextureFormat::Bgra8Unorm,
             (16, 16),
@@ -6398,39 +6563,126 @@ mod tests {
             None,
             false,
         );
-        let resolution = graph
+        graph
             .resolve(&[
                 GRAPH_NODE_OVERLAY,
                 GRAPH_NODE_FRAME_ACCELERATION,
                 GRAPH_NODE_FRAME_PROVIDER_GATE,
             ])
-            .expect("the surface graph resolves");
+            .expect("the surface graph resolves")
+    }
 
-        let mut changes = RenderGraphChanges::default();
-        changes.record(3, true, &resolution);
-        assert!(changes.take().is_empty(), "a cached graph emits nothing");
+    #[test]
+    fn render_graph_structure_records_deduplicate_unchanged_content() {
+        let resolution = resolved_surface_graph(false);
+        let mut schedule = RenderGraphCaptureSchedule::default();
 
-        changes.record(3, false, &resolution);
-        let entries = changes.take();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, 3);
+        let first = schedule.observe(3, false, 0, &resolution, true, false);
+        let structure = first
+            .structure_document
+            .expect("the first graph emits a structure record");
+        assert!(structure.contains("\"schema_version\":1"), "{structure}");
+        assert!(structure.contains("\"surface_id\":3"), "{structure}");
+        assert!(structure.contains("\"captured\":false"), "{structure}");
+        assert_eq!(first.detail_change_frame, None);
+
+        let repeated_miss = schedule.observe(3, false, 1, &resolution, true, false);
+        assert_eq!(repeated_miss, RenderGraphObservation::default());
+        let cache_hit = schedule.observe(3, true, 2, &resolution, true, false);
+        assert_eq!(cache_hit, RenderGraphObservation::default());
+    }
+
+    #[test]
+    fn detail_capture_waits_for_thirty_stable_frames_and_uses_the_change_frame() {
+        let resolution = resolved_surface_graph(false);
+        let mut schedule = RenderGraphCaptureSchedule::default();
+
+        let first = schedule.observe(7, false, 10, &resolution, false, true);
+        assert_eq!(first.detail_change_frame, None);
+        let capture_frame = 10 + u64::from(RENDER_GRAPH_DETAIL_STABLE_DRAWN_FRAMES - 1);
+        for frame in 11..capture_frame {
+            assert_eq!(
+                schedule.observe(7, true, frame, &resolution, false, true),
+                RenderGraphObservation::default(),
+                "frame {frame} was captured too early"
+            );
+        }
+        let due = schedule.observe(7, true, capture_frame, &resolution, false, true);
+        assert_eq!(due.detail_change_frame, Some(10));
+        let later = schedule.observe(7, true, capture_frame + 1, &resolution, false, true);
+        assert_eq!(later.detail_change_frame, None);
+    }
+
+    #[test]
+    fn a_graph_that_keeps_changing_gets_no_detail_capture() {
+        let first = resolved_surface_graph(false);
+        let second = resolved_surface_graph(true);
+        let mut schedule = RenderGraphCaptureSchedule::default();
+
+        schedule.observe(1, false, 0, &first, true, true);
+        for frame in 1..=40 {
+            let resolution = if frame % 10 == 0 { &second } else { &first };
+            let observation = schedule.observe(1, false, frame, resolution, true, true);
+            assert_eq!(
+                observation.detail_change_frame, None,
+                "a changed graph captured at frame {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_version_records_structure_first_and_detail_at_its_change_frame() {
+        let first = resolved_surface_graph(false);
+        let second = resolved_surface_graph(true);
+        let mut schedule = RenderGraphCaptureSchedule::default();
+
+        let initial = schedule.observe(2, false, 3, &first, true, true);
+        assert!(initial.structure_document.is_some());
+        assert_eq!(initial.detail_change_frame, None);
+
+        let changed = schedule.observe(2, false, 50, &second, true, true);
+        assert!(changed.structure_document.is_some());
+        assert_eq!(changed.detail_change_frame, None);
+        let capture_frame = 50 + u64::from(RENDER_GRAPH_DETAIL_STABLE_DRAWN_FRAMES - 1);
+        for frame in 51..capture_frame {
+            assert_eq!(
+                schedule
+                    .observe(2, true, frame, &second, true, true)
+                    .detail_change_frame,
+                None
+            );
+        }
+        let due = schedule.observe(2, true, capture_frame, &second, true, true);
+        assert_eq!(due.detail_change_frame, Some(50));
+        assert_eq!(due.structure_document, None);
+    }
+
+    #[test]
+    fn detail_documents_are_captured_with_the_profiler_timings() {
+        let resolution = resolved_surface_graph(false);
+        let frame_context = crate::render_graph::FrameContext {
+            frame_sequence: 42,
+            ..Default::default()
+        };
+        let mut report = RenderGraphReport::new();
+        report.insert_surface(9, resolution.clone());
+        report.insert_capture(9, SurfaceCapture::new(frame_context));
+        report.set_timings_frame_sequence(Some(77));
+        let detail = report.to_json();
+        assert!(detail.contains("\"captured\":true"), "{detail}");
         assert!(
-            entries[0].1.contains("\"schema_version\":1"),
-            "{}",
-            entries[0].1
+            detail.contains("\"timings\":{\"frame_sequence\":77}"),
+            "{detail}"
         );
-        assert!(
-            entries[0].1.contains("\"surface_id\":3"),
-            "{}",
-            entries[0].1
-        );
-        assert!(changes.take().is_empty(), "taking empties the log");
+        assert!(detail.contains("\"frame_sequence\":42"), "{detail}");
+        let structure = resolution.to_json(9);
+        assert!(structure.contains("\"captured\":false"), "{structure}");
+    }
 
-        changes.record(3, false, &resolution);
-        changes.clear();
+    #[test]
+    fn the_detail_wait_outlives_the_gpu_timing_delay() {
         assert!(
-            changes.take().is_empty(),
-            "a later frame drops an untaken change"
+            RENDER_GRAPH_DETAIL_STABLE_DRAWN_FRAMES as usize > crate::profiler::FRAMES_IN_FLIGHT
         );
     }
 }

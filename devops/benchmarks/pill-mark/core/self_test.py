@@ -298,8 +298,18 @@ def check_metrics_export_reader() -> None:
     import tempfile
     from pathlib import Path
 
-    from .metrics_export import MetricsExportReader
+    from .metrics_export import (
+        FRAME_CAPTURE_CHANNELS,
+        RENDER_GRAPH_DETAIL_CHANNEL,
+        MetricsExportReader,
+        add_render_graph_detail_channel,
+    )
     from .processes import BenchmarkFailure
+
+    with_graph = add_render_graph_detail_channel(FRAME_CAPTURE_CHANNELS)
+    assert with_graph.count(RENDER_GRAPH_DETAIL_CHANNEL) == 1, with_graph
+    assert add_render_graph_detail_channel(with_graph) == with_graph, with_graph
+    assert "gpu_render_graph" in with_graph.split(","), with_graph
 
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "capture.jsonl"
@@ -746,6 +756,12 @@ def check_viewer_server() -> None:
         assert status == 200 and b"PillMark" in body, (status, body[:80])
         status, _, body = request("GET", "/api/catalog")
         assert status == 200 and "benchmarks" in json.loads(body), (status, body[:80])
+        status, _, body = request("GET", "/render-graph")
+        assert status == 200 and b"render-graph-popout.js" in body, (status, body[:80])
+        status, _, body = request("GET", "/api/viewer-version")
+        versions = json.loads(body)["files"]
+        for name in ("render-graph.js", "render-graph.html", "render-graph-popout.js"):
+            assert name in versions, (name, versions)
 
         # Security: text/plain POST and a foreign Origin or Host are refused.
         status, _, _ = request("POST", "/api/jobs", b'{"benchmark":"x"}', {"Content-Type": "text/plain"})
@@ -1169,6 +1185,24 @@ def check_viewer_api() -> None:
             run_files = [entry for entry in captures["files"] if entry["source"] == "run"]
             assert any(entry["path"].endswith("ride_1.metrics.jsonl") for entry in run_files), run_files
 
+            # An old picture-only run stores a string under attachments.capture;
+            # the listing tolerates it and does not present it as a capture file.
+            legacy_document = dict(document)
+            legacy_document["run_id"] = "legacy_2026-01-01_00-00-01"
+            legacy_document["attachments"] = {"capture": "capture.png"}
+            legacy_path = storage.write_measurement(legacy_document)
+            legacy_folder = legacy_path.parent / legacy_path.stem
+            legacy_folder.mkdir(parents=True, exist_ok=True)
+            (legacy_folder / "capture.png").write_text("image", encoding="utf-8")
+            viewer_api._CAPTURE_CACHE.clear()
+            legacy_captures = viewer_api.capture_files("flythrough")
+            assert all(
+                capture["run_id"] != legacy_document["run_id"]
+                for capture in legacy_captures["captures"]
+            ), legacy_captures
+            viewer_api._CAPTURE_CACHE.clear()
+            viewer_api.catalog()
+
             # Project .jsonl traces join the flat list; target/build trees are skipped.
             project_root = root / "projects"
             project_capture = project_root / "open_world" / "open_world_trace.jsonl"
@@ -1335,6 +1369,28 @@ def check_capture_import() -> None:
                     values.append([2, 5 if frame == 0 else 8])
                 scopes = [[1, 1.2, 0.8, 1], [2, 0.4, 0.4, 1]] if frame == 9 else []
                 lines.append(json.dumps({"kind": "frame", "n": frame, "t_ns": frame * 1000000, "values": values, "scopes": scopes}))
+            graph_surface = {
+                "surface_id": 0,
+                "budget_bytes_per_pixel": 4,
+                "bytes_per_pixel": 1.5,
+                "within_budget": True,
+                "captured": True,
+                "frame_context": {"frame_sequence": 5, "surface_id": 0},
+                "nodes": [
+                    {"name": "frame", "state": "ran", "execution_order": 0, "reason": None},
+                    {"name": "overlay", "state": "dropped", "execution_order": None, "reason": "not needed"},
+                ],
+                "resources": [],
+                "edges": [],
+                "once_per_frame": [],
+                "passes": [],
+            }
+            graph_document = {
+                "schema_version": 1,
+                "timings": {"frame_sequence": None},
+                "surfaces": [graph_surface],
+            }
+            lines.append(json.dumps({"kind": "render_graph", "n": 5, "surface": 0, "graph": graph_document}))
             lines.append(json.dumps({"kind": "end", "frames": 10}))
             capture.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

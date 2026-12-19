@@ -11,6 +11,7 @@ export const MAX_SERIES_SAMPLES = 1000000;
 export const MAX_FRAMES = 50000;
 export const MAX_KEPT_SPANS = 600000;
 export const MAX_SPANS_PER_FRAME = 4000;
+export const MAXIMUM_RENDER_GRAPHS = 1000;
 export const WHOLE_FILE_MAXIMUM_BYTES = 64 * 1024 * 1024;
 export const WHOLE_FILE_BUDGET_LABEL = '64 MiB';
 
@@ -52,6 +53,59 @@ function frameOffsetAfter(frames, target) {
   return low;
 }
 
+function formatGraphNumber(value) {
+  if (!Number.isFinite(value)) return '0';
+  return String(Math.round(value * 1000) / 1000);
+}
+
+/** The surface object a render graph document carries for `surface`. */
+function graphSurfaceDocument(document, surface) {
+  if (!document || typeof document !== 'object' || !Array.isArray(document.surfaces)) return null;
+  return (
+    document.surfaces.find(
+      (entry) => entry && typeof entry === 'object' && entry.surface_id === surface,
+    ) || null
+  );
+}
+
+/** The counts and bytes-per-pixel one graph document reports. */
+function renderGraphStats(surfaceDocument) {
+  const nodes = Array.isArray(surfaceDocument?.nodes) ? surfaceDocument.nodes : [];
+  const bytesPerPixel = Number(surfaceDocument?.bytes_per_pixel);
+  return {
+    nodeCount: nodes.length,
+    droppedCount: nodes.filter((node) => node && node.state === 'dropped').length,
+    bytesPerPixel: Number.isFinite(bytesPerPixel) ? bytesPerPixel : 0,
+  };
+}
+
+/** One-line summary of a graph version against the previous version. */
+function renderGraphChangeSummary(version, previous) {
+  const stats = version.stats;
+  if (!previous) {
+    return `first graph: ${stats.nodeCount} nodes, ${stats.droppedCount} dropped, ${formatGraphNumber(
+      stats.bytesPerPixel,
+    )} bytes per pixel`;
+  }
+  const nodeDelta = stats.nodeCount - previous.stats.nodeCount;
+  const droppedDelta = stats.droppedCount - previous.stats.droppedCount;
+  const nodeText =
+    nodeDelta === 0
+      ? `${stats.nodeCount} nodes`
+      : `${nodeDelta > 0 ? '+' : ''}${nodeDelta} node${Math.abs(nodeDelta) === 1 ? '' : 's'}`;
+  const droppedText =
+    droppedDelta === 0
+      ? `${stats.droppedCount} dropped`
+      : `${droppedDelta > 0 ? '+' : ''}${droppedDelta} dropped`;
+  const bytesText =
+    stats.bytesPerPixel === previous.stats.bytesPerPixel
+      ? `${formatGraphNumber(stats.bytesPerPixel)} bytes per pixel`
+      : `bytes per pixel ${formatGraphNumber(previous.stats.bytesPerPixel)} -> ${formatGraphNumber(
+          stats.bytesPerPixel,
+        )}`;
+  return `${nodeText}, ${droppedText}, ${bytesText}`;
+}
+
 export class CaptureModel {
   constructor() {
     this.reset('stream');
@@ -83,6 +137,11 @@ export class CaptureModel {
     this.frameRecordCount = 0;
     this.spanRecordCount = 0;
     this.renderGraphCount = 0;
+    this.renderGraphKeptCount = 0;
+    this.renderGraphDroppedCount = 0;
+    this.renderGraphCapReached = false;
+    this.renderGraphs = new Map();
+    this.renderGraphsBySurface = new Map();
     this.captureEnded = false;
     this.endRecord = null;
     this.yMetric = null;
@@ -167,7 +226,7 @@ export class CaptureModel {
     } else if (record.kind === 'dropped' && typeof record.total === 'number') {
       this.droppedSpans = record.total;
     } else if (record.kind === 'render_graph') {
-      this.renderGraphCount += 1;
+      this.onRenderGraph(record);
     } else if (record.kind === 'end') {
       this.captureEnded = true;
       this.endRecord = record;
@@ -276,6 +335,136 @@ export class CaptureModel {
     }
   }
 
+  /** Stores one render graph record, merging a detail document over structure. */
+  onRenderGraph(record) {
+    this.renderGraphCount += 1;
+    if (!record || typeof record !== 'object') return;
+    const frame = Number(record.n);
+    const surface = Number(record.surface);
+    if (!Number.isInteger(frame) || frame < 0) return;
+    if (!Number.isInteger(surface) || surface < 0) return;
+    const graph = record.graph;
+    if (!graph || typeof graph !== 'object' || Array.isArray(graph)) return;
+    const surfaceDocument = graphSurfaceDocument(graph, surface);
+    if (!surfaceDocument) return;
+    const key = `${surface}:${frame}`;
+    const captured = Boolean(surfaceDocument.captured);
+    const existing = this.renderGraphs.get(key);
+    if (existing) {
+      if (!existing.captured && captured) {
+        existing.document = graph;
+        existing.surfaceDocument = surfaceDocument;
+        existing.captured = true;
+        existing.stats = renderGraphStats(surfaceDocument);
+        this.recomputeRenderGraphSummaries(surface);
+        this.dirty = true;
+      }
+      return;
+    }
+    if (this.renderGraphKeptCount >= MAXIMUM_RENDER_GRAPHS) {
+      this.renderGraphCapReached = true;
+      this.renderGraphDroppedCount += 1;
+      return;
+    }
+    const version = {
+      surface,
+      frame,
+      document: graph,
+      surfaceDocument,
+      captured,
+      stats: renderGraphStats(surfaceDocument),
+      summary: '',
+    };
+    this.renderGraphs.set(key, version);
+    this.renderGraphKeptCount = this.renderGraphs.size;
+    let versions = this.renderGraphsBySurface.get(surface);
+    if (!versions) {
+      versions = [];
+      this.renderGraphsBySurface.set(surface, versions);
+    }
+    let offset = versions.length;
+    for (let index = 0; index < versions.length; index += 1) {
+      if (versions[index].frame > frame) {
+        offset = index;
+        break;
+      }
+    }
+    const previous = offset > 0 ? versions[offset - 1] : null;
+    versions.splice(offset, 0, version);
+    version.summary = renderGraphChangeSummary(version, previous);
+    if (offset + 1 < versions.length) {
+      versions[offset + 1].summary = renderGraphChangeSummary(versions[offset + 1], version);
+    }
+    this.dirty = true;
+  }
+
+  /** Recomputes one surface's version summaries in frame order. */
+  recomputeRenderGraphSummaries(surface) {
+    const versions = this.renderGraphsBySurface.get(surface) || [];
+    let previous = null;
+    for (const version of versions) {
+      version.summary = renderGraphChangeSummary(version, previous);
+      previous = version;
+    }
+  }
+
+  /** All stored render graph versions, ordered by frame and surface. */
+  renderGraphVersions() {
+    const versions = [];
+    for (const surfaceVersions of this.renderGraphsBySurface.values()) {
+      versions.push(...surfaceVersions);
+    }
+    return versions.sort(
+      (left, right) => left.frame - right.frame || left.surface - right.surface,
+    );
+  }
+
+  /** Surface ids that have stored render graph versions. */
+  renderGraphSurfaceIds() {
+    return [...this.renderGraphsBySurface.keys()].sort((left, right) => left - right);
+  }
+
+  /** One surface's graph versions in frame order. */
+  renderGraphVersionsForSurface(surface) {
+    return [...(this.renderGraphsBySurface.get(surface) || [])];
+  }
+
+  /** The stored graph version for one surface and change frame. */
+  renderGraphAt(surface, frame) {
+    return this.renderGraphs.get(`${surface}:${frame}`) || null;
+  }
+
+  /** Every surface's stored graph versions at one change frame. */
+  renderGraphsAtFrame(frame) {
+    return this.renderGraphVersions().filter((version) => version.frame === frame);
+  }
+
+  /** The latest graph version overall, or for one surface. */
+  latestRenderGraph(surface = null) {
+    if (surface !== null) {
+      const versions = this.renderGraphsBySurface.get(surface);
+      return versions && versions.length ? versions[versions.length - 1] : null;
+    }
+    const versions = this.renderGraphVersions();
+    return versions.length ? versions[versions.length - 1] : null;
+  }
+
+  /** Whether the capture kept any render graph version. */
+  hasRenderGraphs() {
+    return this.renderGraphKeptCount > 0;
+  }
+
+  /** Counts the page reports for the stored graph versions and the cap. */
+  renderGraphCapInfo() {
+    return {
+      maximum: MAXIMUM_RENDER_GRAPHS,
+      received: this.renderGraphCount,
+      kept: this.renderGraphKeptCount,
+      dropped: this.renderGraphDroppedCount,
+      capped: this.renderGraphCapReached,
+    };
+  }
+
   /** Closes a frame: keeps it for the timeline and updates the readouts. */
   commitFrame(index, endNanoseconds) {
     const spans = this.pendingSpans;
@@ -353,6 +542,12 @@ export class CaptureModel {
       const seriesLast = series.frames[series.frames.length - 1];
       if (first === null || seriesFirst < first) first = seriesFirst;
       if (last === null || seriesLast > last) last = seriesLast;
+    }
+    if (first === null) {
+      for (const version of this.renderGraphs.values()) {
+        if (first === null || version.frame < first) first = version.frame;
+        if (last === null || version.frame > last) last = version.frame;
+      }
     }
     return { first, last };
   }

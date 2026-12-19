@@ -1899,3 +1899,309 @@ code,
         flex: 1 1 auto;
     }
 }
+
+/* ---------------------------------------------------------------
+   Render graph markers, panel and pop-out view
+   --------------------------------------------------------------- */
+
+.render-graph-markers {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin: 4px 0 8px;
+    padding: 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+}
+
+.render-graph-marker-row {
+    display: grid;
+    grid-template-columns: 82px minmax(0, 1fr);
+    align-items: center;
+    gap: 8px;
+}
+
+.render-graph-marker-label {
+    color: var(--text-muted);
+    font-family: var(--font-code);
+    font-size: 11px;
+}
+
+.render-graph-marker-track {
+    position: relative;
+    height: 22px;
+    border-bottom: 1px solid var(--border);
+}
+
+.render-graph-marker {
+    position: absolute;
+    top: 2px;
+    transform: translateX(-50%);
+    padding: 2px 6px;
+    border: 1px solid var(--brand-500);
+    border-radius: 4px;
+    background: var(--surface-elevated);
+    color: var(--text-primary);
+    font-family: var(--font-code);
+    font-size: 11px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.render-graph-marker:hover,
+.render-graph-marker.active {
+    background: var(--brand-500);
+    color: #fff;
+}
+
+.render-graph-panel {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-elevated);
+    padding: 14px;
+    min-width: 0;
+}
+
+.render-graph-panel-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    margin-bottom: 10px;
+}
+
+.render-graph-panel-head h2 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+}
+
+.render-graph-panel-head select,
+.render-graph-panel-head button {
+    background: var(--surface);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.render-graph-panel-head .render-graph-spacer {
+    flex: 1 1 auto;
+}
+
+.render-graph-view {
+    min-width: 0;
+    overflow-x: auto;
+}
+
+.render-graph-header h2 {
+    margin: 0 0 4px;
+    font-size: 16px;
+    color: var(--text-primary);
+}
+
+.render-graph-summary,
+.render-graph-timing,
+.render-graph-stats,
+.render-graph-note,
+.render-graph-snapshot,
+.render-graph-empty {
+    margin: 4px 0;
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+.render-graph-snapshot {
+    padding: 6px 8px;
+    border: 1px solid var(--warning-border);
+    border-radius: 5px;
+    background: var(--warning-bg);
+    color: var(--warning-text);
+}
+
+.render-graph-section {
+    margin-top: 14px;
+}
+
+.render-graph-section h3 {
+    margin: 0 0 8px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+}
+
+.render-graph-kv-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 4px 14px;
+}
+
+.render-graph-kv-row {
+    display: flex;
+    gap: 8px;
+    min-width: 0;
+    font-size: 12px;
+}
+
+.render-graph-kv-key {
+    flex: 0 0 118px;
+    color: var(--text-muted);
+}
+
+.render-graph-kv-value {
+    min-width: 0;
+    color: var(--text-primary);
+    font-family: var(--font-code);
+    overflow-wrap: anywhere;
+}
+
+.render-graph-svg {
+    display: block;
+    max-width: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+}
+
+.render-graph-edge {
+    stroke: var(--text-muted);
+    stroke-width: 1.2;
+    opacity: 0.65;
+}
+
+.render-graph-edge-label {
+    fill: var(--text-muted);
+    font-family: var(--font-code);
+    font-size: 8px;
+}
+
+.render-graph-node rect {
+    fill: var(--surface-elevated);
+    stroke: var(--border-hover);
+    stroke-width: 1;
+}
+
+.render-graph-node.dropped rect {
+    stroke: var(--warning-border);
+    stroke-dasharray: 4 3;
+}
+
+.render-graph-node-name {
+    fill: var(--text-primary);
+    font-family: var(--font-code);
+    font-size: 10px;
+}
+
+.render-graph-node-state {
+    fill: var(--text-muted);
+    font-family: var(--font-code);
+    font-size: 9px;
+}
+
+.render-graph-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+}
+
+.render-graph-table th,
+.render-graph-table td {
+    padding: 5px 7px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+    vertical-align: top;
+    overflow-wrap: anywhere;
+}
+
+.render-graph-table th {
+    color: var(--text-muted);
+    font-weight: 600;
+}
+
+.render-graph-table td {
+    color: var(--text-secondary);
+    font-family: var(--font-code);
+}
+
+.render-graph-passes {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+    gap: 10px;
+}
+
+.render-graph-pass-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    padding: 10px;
+}
+
+.render-graph-pass-card h4 {
+    margin: 0 0 4px;
+    font-size: 13px;
+    color: var(--text-primary);
+}
+
+.render-graph-pass-kind {
+    margin: 0 0 8px;
+    color: var(--text-muted);
+    font-family: var(--font-code);
+    font-size: 11px;
+}
+
+.render-graph-pass-card .render-graph-kv-grid {
+    grid-template-columns: 1fr;
+}
+
+.render-graph-popout-page {
+    margin: 0;
+    padding: 16px;
+    background: var(--surface);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+}
+
+.live-small-button {
+    background: var(--surface);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.live-small-button:hover {
+    border-color: var(--border-hover);
+    background: var(--glass-hover);
+}
+
+.capture-link {
+    margin: 10px 0 0;
+    font-size: 13px;
+}
+
+.capture-link a {
+    color: var(--brand-400);
+    text-decoration: none;
+}
+
+.capture-link a:hover {
+    text-decoration: underline;
+}
+
+.render-graph-popout-page main {
+    max-width: 1400px;
+    margin: 0 auto;
+}

@@ -652,10 +652,14 @@ impl AttachedRenderer {
         // Step 1: Draw the frame the `rendering` system left in the world.
         self.render(world)?;
         // Step 1b: Hand every graph that changed to the capture. The renderer
-        // keeps graph changes only when a sink asks for the graph channel.
-        if pill_core::capture::any_sink_selects_channel("gpu_render_graph") {
-            for (surface, graph_json) in self.renderer.take_render_graph_changes() {
-                pill_core::capture::attach_render_graph(surface, graph_json);
+        // keeps graph changes only when a sink asks for a graph channel.
+        if pill_core::capture::any_sink_selects_render_graph() {
+            for change in self.renderer.take_render_graph_changes() {
+                pill_core::capture::attach_render_graph_at(
+                    change.frame,
+                    change.surface,
+                    change.graph_json,
+                );
             }
         }
         // Step 2: Show the pixels a processor renderer drew, when it drew them

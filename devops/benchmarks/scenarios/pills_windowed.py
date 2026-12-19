@@ -27,7 +27,9 @@ DESCRIPTION
     a per-frame series beside the frame time: every recorded window is one
     sample of each pass, plus their sum, laid out as the GPU passes breakdown.
     The surface size the frames were drawn at is stored with the run, because
-    another size is another workload.
+    another size is another workload. `--render-graph` adds the render graph
+    detail channel and keeps the capture in the run folder so the stored run
+    opens on the live page with its graph versions.
 
     Its runs are stored apart from the headless `pills_iteration`, so a
     comparison never sets a drawn frame against an undrawn one. Every option
@@ -35,12 +37,13 @@ DESCRIPTION
 
 USAGE
     python devops/benchmarks/scenarios/pills_windowed.py [shared options]
-        [--project DIR] [--profile release|release-fast]
+        [--project DIR] [--render-graph] [--profile release|release-fast]
         [--window-seconds S] [--warmup-windows N] [--skip-build]
 
 EXAMPLE USAGE
     python devops/benchmarks/scenarios/pills_windowed.py
     python devops/benchmarks/scenarios/pills_windowed.py --profile release-fast --repetitions 15
+    python devops/benchmarks/scenarios/pills_windowed.py --render-graph
     python devops/benchmarks/pill-mark.py run pills_windowed --compare-to previous
 
 --- SCRIPT ---
@@ -75,6 +78,7 @@ DEFINITION = runner.BenchmarkDefinition(
     example_usage=(
         "python devops/benchmarks/scenarios/pills_windowed.py",
         "python devops/benchmarks/scenarios/pills_windowed.py --profile development-optimized --repetitions 15",
+        "python devops/benchmarks/scenarios/pills_windowed.py --render-graph",
     ),
 )
 

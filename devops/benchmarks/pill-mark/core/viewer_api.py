@@ -390,9 +390,12 @@ def _build_capture_files(benchmark: Optional[str]) -> Dict[str, Any]:
         except (storage.StorageError, OSError, ValueError) as error:
             problems.append({"file": repository_relative(storage.measurement_path(folder, entry["run_id"])), "reason": str(error)})
             continue
-        capture = (document.get("attachments") or {}).get("capture") or {}
+        attachments = document.get("attachments")
+        capture = attachments.get("capture") if isinstance(attachments, dict) else None
+        if not isinstance(capture, dict):
+            continue
         names = capture.get("files") or []
-        if not names:
+        if not isinstance(names, (list, tuple)) or not names:
             continue
         run_folder = storage.measurement_path(folder, entry["run_id"]).parent / entry["run_id"]
         files = []

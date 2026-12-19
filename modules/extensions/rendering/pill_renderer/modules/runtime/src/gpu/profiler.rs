@@ -95,7 +95,7 @@ static PIPELINE_FRAGMENT_INVOCATIONS: LabelledMetric =
 /// slot is still waiting records no queries, so a ring that is too shallow
 /// loses those measurements whenever the GPU runs a few frames late. One slot
 /// holds only resolved values, so the ring stays small.
-const FRAMES_IN_FLIGHT: usize = 8;
+pub(crate) const FRAMES_IN_FLIGHT: usize = 8;
 
 // =============================================================================
 // GpuProfiler

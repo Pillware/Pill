@@ -33,7 +33,9 @@ DESCRIPTION
     The capture files stay beside the measurement, and `attachments.capture`
     names them. `--scopes` is off by default: the scopes channel is about 16 KB
     per frame, so a 30 s ride at 60 fps is a 30 MB file, while the frame metrics
-    of the same ride are well under a megabyte.
+    of the same ride are well under a megabyte. `--render-graph` adds the
+    render graph detail channel to the windowed capture, so each stable graph
+    version carries a full per-pass record beside the structure records.
 
     The host is built with the renderer unless `--headless` is passed, and is
     started with an uncapped present mode (`PILL__ENGINE__PRESENT_MODE=immediate`)
@@ -56,13 +58,15 @@ DESCRIPTION
 USAGE
     python devops/benchmarks/scenarios/flythrough.py [shared options]
         [--project DIR] [--ride-seconds S] [--profile dev|development-optimized]
-        [--headless] [--scopes] [--skip-build] [--isolated-host] [--no-warmup]
+        [--headless] [--scopes] [--render-graph] [--skip-build] [--isolated-host]
+        [--no-warmup]
 
 EXAMPLE USAGE
     python devops/benchmarks/scenarios/flythrough.py
     python devops/benchmarks/scenarios/flythrough.py --isolated-host
     python devops/benchmarks/scenarios/flythrough.py --ride-seconds 12 --repetitions 6
     python devops/benchmarks/scenarios/flythrough.py --scopes --repetitions 2
+    python devops/benchmarks/scenarios/flythrough.py --render-graph --repetitions 2
     python devops/benchmarks/pill-mark.py run flythrough --compare-to previous
 
 --- SCRIPT ---
@@ -96,6 +100,7 @@ from core.metrics_export import (  # noqa: E402
     FRAME_TIME_METRIC,
     SCOPE_CAPTURE_CHANNELS,
     MetricsExportReader,
+    add_render_graph_detail_channel,
 )
 from core.processes import BenchmarkFailure, TimedProcess  # noqa: E402
 from core.statistics import median, percentile_of_sorted  # noqa: E402
@@ -137,6 +142,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--scopes",
         action="store_true",
         help="also record every scope as a span (about 16 KB per frame)",
+    )
+    parser.add_argument(
+        "--render-graph",
+        action="store_true",
+        help="also capture full per-pass render graph detail records (windowed runs only)",
     )
     parser.add_argument("--skip-build", action="store_true", help="launch the existing binary without building it")
     parser.add_argument(
@@ -244,14 +254,22 @@ def run(context: runner.BenchmarkContext) -> None:
     if ride_seconds <= 0.0:
         raise BenchmarkFailure("--ride-seconds must be greater than zero")
     windowed = not arguments.headless
+    if arguments.render_graph and arguments.headless:
+        raise BenchmarkFailure("--render-graph needs a windowed run; remove --headless")
     host_features: List[str] = ["rendering"] if windowed else []
     if arguments.scopes:
         host_features.append("profiling")
     features = ("--features", ",".join(host_features)) if host_features else ()
+    selected_channels = (
+        SCOPE_CAPTURE_CHANNELS if arguments.scopes else FRAME_CAPTURE_CHANNELS if windowed else None
+    )
+    if arguments.render_graph and selected_channels is not None:
+        selected_channels = add_render_graph_detail_channel(selected_channels)
     recorder.parameter("project", repository_relative(project))
     recorder.parameter("ride_seconds", ride_seconds)
     recorder.parameter("windowed", windowed)
     recorder.parameter("scopes", arguments.scopes)
+    recorder.parameter("render_graph", arguments.render_graph)
     recorder.parameter("profile", arguments.profile)
     recorder.parameter("isolated_host", arguments.isolated_host)
     recorder.parameter("profiling_feature", "on" if arguments.scopes else "off")
@@ -283,12 +301,8 @@ def run(context: runner.BenchmarkContext) -> None:
                 PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(metrics_path),
                 "OPEN_WORLD_RIDE_SECONDS": f"{ride_seconds:.3}",
             }
-            if arguments.scopes:
-                extra[PROFILING_CHANNELS_ENVIRONMENT_VARIABLE] = SCOPE_CAPTURE_CHANNELS
-            elif windowed:
-                # Each pass's GPU time as a per-frame series beside the frame
-                # time: the capture names the channel the renderer records on.
-                extra[PROFILING_CHANNELS_ENVIRONMENT_VARIABLE] = FRAME_CAPTURE_CHANNELS
+            if selected_channels is not None:
+                extra[PROFILING_CHANNELS_ENVIRONMENT_VARIABLE] = selected_channels
             if windowed:
                 # Uncapped, so a frame is the work rather than the display's refresh.
                 extra["PILL__ENGINE__PRESENT_MODE"] = "immediate"
@@ -318,13 +332,7 @@ def run(context: runner.BenchmarkContext) -> None:
         {
             "files": capture_files,
             "scopes": arguments.scopes,
-            "profiling_channels": (
-                SCOPE_CAPTURE_CHANNELS
-                if arguments.scopes
-                else FRAME_CAPTURE_CHANNELS
-                if windowed
-                else None
-            ),
+            "profiling_channels": selected_channels,
             "frame_time_metric": FRAME_TIME_METRIC,
             "progress_metric": PROGRESS_METRIC,
             "reads": (

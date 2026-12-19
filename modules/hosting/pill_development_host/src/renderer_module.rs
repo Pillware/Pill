@@ -383,6 +383,10 @@ impl PillRenderer for ModuleRenderer {
         self.module_backend().render_graph_capture_json()
     }
 
+    fn take_render_graph_changes(&mut self) -> Vec<pill_renderer_api::RenderGraphChange> {
+        self.module_backend_mut().take_render_graph_changes()
+    }
+
     fn render(
         &mut self,
         frame: &RenderFrame,
@@ -522,4 +526,73 @@ pub(crate) unsafe fn attach_module_renderer(
         module_backend,
         detach_export,
     }))
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use pill_renderer_api::RenderGraphChange;
+
+    use super::*;
+
+    /// A backend that returns one pending render graph change.
+    struct ChangeRenderer;
+
+    impl PillRenderer for ChangeRenderer {
+        fn render(
+            &mut self,
+            _frame: &RenderFrame,
+            _assets: &AssetManager,
+        ) -> Result<FrameOutcome, RendererError> {
+            Ok(FrameOutcome::Skipped)
+        }
+
+        fn invalidate_assets(&mut self) {}
+
+        fn resize_surface(&mut self, _id: pill_renderer_api::SurfaceId, _width: u32, _height: u32) {
+        }
+
+        fn set_surface_viewport(
+            &mut self,
+            _id: pill_renderer_api::SurfaceId,
+            _viewport: Option<RenderViewport>,
+        ) {
+        }
+
+        fn take_render_graph_changes(&mut self) -> Vec<RenderGraphChange> {
+            vec![RenderGraphChange {
+                frame: Some(7),
+                surface: 2,
+                graph_json: "{\"schema_version\":1}".to_owned(),
+            }]
+        }
+    }
+
+    /// Frees a test backend the way a module's detach export does.
+    unsafe extern "C" fn detach_test_backend(pointer: *mut c_void) {
+        // SAFETY: the pointer came from `Box::into_raw` on the same
+        // `Box<dyn PillRenderer>` type and is passed here once.
+        drop(unsafe { Box::from_raw(pointer.cast::<Box<dyn PillRenderer>>()) });
+    }
+
+    /// `ModuleRenderer` forwards graph changes from the module's backend.
+    #[test]
+    fn forwards_render_graph_changes() {
+        let backend: Box<Box<dyn PillRenderer>> = Box::new(Box::new(ChangeRenderer));
+        let module_backend =
+            NonNull::new(Box::into_raw(backend)).expect("the backend pointer is non-null");
+        let mut renderer = ModuleRenderer {
+            module_backend,
+            detach_export: detach_test_backend,
+        };
+
+        let changes = renderer.take_render_graph_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].frame, Some(7));
+        assert_eq!(changes[0].surface, 2);
+        assert_eq!(changes[0].graph_json, "{\"schema_version\":1}");
+    }
 }

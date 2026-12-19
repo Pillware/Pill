@@ -76,15 +76,16 @@ pub use recording::{
     FrameValues,
 };
 pub use writer::{
-    any_sink_active, any_sink_selects_channel, attach_render_graph, channel_report, end_trace,
-    environment_active, explicitly_requests_channel, finish_frame, flush_capture,
-    frame_window_enabled, header_line, install_direct_sink,
-    install_from_environment as install_capture_from_environment, is_trace_active, now_ns,
-    report_channel_state, send_call_site, send_scope_node, send_span, send_thread,
-    serialize_trace_event, set_frame_window_enabled, start_trace, take_frame_window_frames,
-    take_trace_events, wants_scopes, CallSiteData, CapturedFrame, RenderGraphData, ScopeSample,
-    SpanData, ThreadData, TraceEvent, TraceStartConfiguration, TraceStreamOptions,
-    PROFILING_CHANNELS_VARIABLE, PROFILING_OUTPUT_FILE_VARIABLE, TRACE_DEFAULT_MAX_STORED_FRAMES,
+    any_sink_active, any_sink_selects_channel, any_sink_selects_render_graph, attach_render_graph,
+    attach_render_graph_at, channel_report, end_trace, environment_active,
+    explicitly_requests_channel, finish_frame, flush_capture, frame_window_enabled, header_line,
+    install_direct_sink, install_from_environment as install_capture_from_environment,
+    is_trace_active, now_ns, report_channel_state, send_call_site, send_scope_node, send_span,
+    send_thread, serialize_trace_event, set_frame_window_enabled, start_trace,
+    take_frame_window_frames, take_trace_events, wants_scopes, CallSiteData, CapturedFrame,
+    RenderGraphData, ScopeSample, SpanData, ThreadData, TraceEvent, TraceStartConfiguration,
+    TraceStreamOptions, PROFILING_CHANNELS_VARIABLE, PROFILING_OUTPUT_FILE_VARIABLE,
+    TRACE_DEFAULT_MAX_STORED_FRAMES,
 };
 
 use metric::MetricType as InternalMetricType;
@@ -876,6 +877,8 @@ mod tests {
     #[test]
     fn channel_selection_names_patterns_and_state_reports() {
         assert!(Channel::is_reserved("frame_time"));
+        assert!(Channel::is_reserved("gpu_render_graph"));
+        assert!(Channel::is_reserved("gpu_render_graph_detail"));
         assert!(Channel::is_reserved("gpu_pipeline_statistics"));
         assert!(!Channel::is_reserved("spans"));
         assert!(!Channel::is_reserved("open_world"));
@@ -897,6 +900,11 @@ mod tests {
         assert!(spans_selection.selects_channel("spans"));
         assert_ne!(channel_report("spans"), channel_report("scopes"));
         assert_eq!(channel_report("spans").name.as_str(), "spans");
+
+        assert!(ChannelSelection::from_names(["gpu_render_graph"]).selects_render_graph());
+        assert!(ChannelSelection::from_names(["gpu_render_graph_detail"]).selects_render_graph());
+        assert!(!ChannelSelection::from_names(["frame_time"]).selects_render_graph());
+        assert!(ChannelSelection::all().selects_render_graph());
 
         let gathered = ChannelState::Gathered;
         assert_eq!(gathered.as_str(), "gathered");
@@ -1000,6 +1008,78 @@ mod tests {
             !text.contains("\"kind\":\"channel\",\"name\":\"scopes\""),
             "{text}"
         );
+        FRAME_INDEX.store(saved_frame_index, Ordering::Relaxed);
+        writer::reset_environment_capture_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Either render graph channel keeps `render_graph` records, and an
+    /// explicit frame writes that frame number.
+    #[test]
+    fn render_graph_records_accept_either_channel_and_an_explicit_frame() {
+        let _guard = collection_test_lock();
+        #[cfg(feature = "profiling")]
+        let _recorder_guard = crate::profiling::recorder::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "pill_capture_graph_export_test_{}.jsonl",
+            std::process::id()
+        ));
+        assert!(writer::install_environment_capture(
+            Some(path.clone()),
+            None,
+            ChannelSelection::from_names(["gpu_render_graph_detail"])
+        ));
+        let saved_frame_index = FRAME_INDEX.load(Ordering::Relaxed);
+        FRAME_INDEX.store(10, Ordering::Relaxed);
+        attach_render_graph(1, "{\"schema_version\":1,\"surfaces\":[]}".to_owned());
+        attach_render_graph_at(
+            Some(4),
+            2,
+            "{\"schema_version\":1,\"surfaces\":[]}".to_owned(),
+        );
+        finish_frame();
+        flush_capture();
+
+        let text = std::fs::read_to_string(&path).expect("the capture export is readable");
+        assert!(
+            text.contains(
+                "\"kind\":\"render_graph\",\"n\":10,\"surface\":1,\"graph\":{\"schema_version\":1,\"surfaces\":[]}"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "\"kind\":\"render_graph\",\"n\":4,\"surface\":2,\"graph\":{\"schema_version\":1,\"surfaces\":[]}"
+            ),
+            "{text}"
+        );
+        FRAME_INDEX.store(saved_frame_index, Ordering::Relaxed);
+        writer::reset_environment_capture_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A selection with neither render graph channel drops graph attachments.
+    #[test]
+    fn render_graph_records_are_dropped_without_a_graph_channel() {
+        let _guard = collection_test_lock();
+        #[cfg(feature = "profiling")]
+        let _recorder_guard = crate::profiling::recorder::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "pill_capture_graph_filtered_test_{}.jsonl",
+            std::process::id()
+        ));
+        assert!(writer::install_environment_capture(
+            Some(path.clone()),
+            None,
+            ChannelSelection::from_names(["frame_time"])
+        ));
+        let saved_frame_index = FRAME_INDEX.load(Ordering::Relaxed);
+        attach_render_graph(1, "{\"schema_version\":1,\"surfaces\":[]}".to_owned());
+        finish_frame();
+        flush_capture();
+
+        let text = std::fs::read_to_string(&path).expect("the capture export is readable");
+        assert!(!text.contains("\"kind\":\"render_graph\""), "{text}");
         FRAME_INDEX.store(saved_frame_index, Ordering::Relaxed);
         writer::reset_environment_capture_for_test();
         let _ = std::fs::remove_file(&path);

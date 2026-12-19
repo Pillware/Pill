@@ -160,6 +160,7 @@ fn the_sample_capture_matches_the_writer_serialization() {
                 }],
             )]),
             render_graphs: vec![RenderGraphData {
+                frame: None,
                 surface: 0,
                 graph_json: "{\"schema_version\":1}".to_owned(),
             }],

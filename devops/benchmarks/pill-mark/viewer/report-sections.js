@@ -230,6 +230,8 @@ export function renderMain() {
   main.appendChild(h('p', { class: 'subtitle', text: state.measurement?.label ? `${state.measurement.label} · ${benchmark.description}` : benchmark.description }));
   if (benchmark.runs.length) main.appendChild(renderPickers(benchmark));
   if (state.measurement) main.appendChild(renderEnvironments());
+  const captureLink = renderCaptureLink(benchmark);
+  if (captureLink) main.appendChild(captureLink);
   main.appendChild(renderRunPanel(benchmark));
 
   if (!benchmark.runs.length || !state.measurement) {
@@ -322,6 +324,33 @@ export function renderPickers(benchmark) {
         }),
       ),
     ),
+  );
+}
+
+/** The capture files a measurement lists, empty when it has no capture attachment. */
+export function captureFilesOf(document) {
+  const capture = document?.attachments?.capture;
+  if (!capture || typeof capture !== 'object' || Array.isArray(capture)) return [];
+  return Array.isArray(capture.files)
+    ? capture.files.filter((file) => typeof file === 'string' && file)
+    : [];
+}
+
+/** The live-page link that opens a stored run's capture, when the run has one. */
+export function captureLiveHref(document, benchmarkName) {
+  if (!captureFilesOf(document).length || !benchmarkName || !document?.run_id) return null;
+  const query = new URLSearchParams({ benchmark: benchmarkName, run: document.run_id });
+  return `/live?${query.toString()}`;
+}
+
+/** The stored-run capture link, or null when the run has no capture files. */
+function renderCaptureLink(benchmark) {
+  const href = captureLiveHref(state.measurement, benchmark.name);
+  if (!href) return null;
+  return h(
+    'p',
+    { class: 'capture-link' },
+    h('a', { href }, 'Open this run’s capture in the live view →'),
   );
 }
 
