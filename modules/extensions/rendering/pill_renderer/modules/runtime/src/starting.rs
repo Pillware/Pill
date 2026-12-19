@@ -8,8 +8,8 @@ use pill_core::telemetry::telemetry_target;
 use pill_engine::AssetManager;
 use pill_renderer_api::{
     editor::{PreviewImage, SnapshotAnswer, SnapshotOutput, SnapshotRequest, SnapshotResult},
-    DisplayFrame, PixelByteOrder, PresentPreference, RawWindowData, RenderFrame, SurfaceId,
-    SurfaceOptions,
+    DisplayFrame, PixelByteOrder, PresentPreference, RawWindowData, RenderFrame, RenderGraphChange,
+    SurfaceId, SurfaceOptions,
 };
 
 // Internal crates
@@ -227,6 +227,13 @@ impl PillRenderer for StartingRenderer {
 
     fn render_graph_capture_json(&self) -> Option<String> {
         self.ready()?.render_graph_capture_json()
+    }
+
+    fn take_render_graph_changes(&mut self) -> Vec<RenderGraphChange> {
+        match &mut self.stage {
+            Stage::Ready(renderer) => renderer.take_render_graph_changes(),
+            Stage::Building { .. } | Stage::Failed(_) => Vec::new(),
+        }
     }
 
     fn resize_surface(&mut self, id: SurfaceId, width: u32, height: u32) {

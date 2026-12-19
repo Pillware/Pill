@@ -6,10 +6,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  MAXIMUM_RENDER_GRAPHS,
   WHOLE_FILE_BUDGET_LABEL,
   createCaptureModel,
   wholeFileBudgetRefusal,
 } from '../viewer/capture_model.mjs';
+import {
+  buildRenderGraphViewModel,
+  emptyRenderGraphViewModel,
+  livePopoutUrl,
+  loadedFilePopoutUrl,
+} from '../viewer/render-graph.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const samplePath = path.join(here, '..', 'sample_capture.jsonl');
@@ -156,6 +163,281 @@ function checkSyntheticCapture() {
   check(chartPointsStill.points.length === 40001, `brushed histogram points: ${chartPointsStill.points.length}`);
 }
 
+function graphDocument(surface, options = {}) {
+  const nodeCount = options.nodeCount ?? 3;
+  const droppedCount = options.droppedCount ?? 1;
+  const bytesPerPixel = options.bytesPerPixel ?? 1.5;
+  const captured = Boolean(options.captured);
+  const nodes = Array.from({ length: nodeCount }, (_, index) => ({
+    name: `node_${index}`,
+    kind: 'pass',
+    order: index,
+    once_per_frame: false,
+    reads: [],
+    writes: [],
+    state: index < droppedCount ? 'dropped' : 'ran',
+    execution_order: index < droppedCount ? null : index - droppedCount,
+    reason: index < droppedCount ? 'not needed' : null,
+  }));
+  return {
+    schema_version: 1,
+    timings: { frame_sequence: options.timingsFrameSequence ?? null },
+    surfaces: [
+      {
+        surface_id: surface,
+        budget_bytes_per_pixel: 4,
+        bytes_per_pixel: bytesPerPixel,
+        within_budget: true,
+        captured,
+        frame_context: captured
+          ? {
+              frame_sequence: options.captureFrameSequence ?? 0,
+              surface_id: surface,
+              size: [64, 64],
+            }
+          : null,
+        nodes,
+        resources: [],
+        edges: [],
+        once_per_frame: [],
+        passes: captured ? [{ node: 'node_1', execution_order: 0 }] : [],
+      },
+    ],
+  };
+}
+
+function checkRenderGraphCapture() {
+  const model = createCaptureModel();
+  model.beginWholeFile();
+  const structure = graphDocument(0, { nodeCount: 3, droppedCount: 1, bytesPerPixel: 1.5 });
+  const detail = graphDocument(0, {
+    nodeCount: 3,
+    droppedCount: 1,
+    bytesPerPixel: 1.5,
+    captured: true,
+    timingsFrameSequence: 12,
+    captureFrameSequence: 12,
+  });
+  const later = graphDocument(0, { nodeCount: 4, droppedCount: 2, bytesPerPixel: 1.8 });
+  const otherSurface = graphDocument(1, { nodeCount: 2, droppedCount: 0, bytesPerPixel: 0.5 });
+  feedLines(model, [
+    JSON.stringify({ kind: 'header', format: 'pill-capture', version: 2, source: 'trace' }),
+    JSON.stringify({ kind: 'render_graph', n: 10, surface: 0, graph: structure }),
+    JSON.stringify({ kind: 'render_graph', n: 10, surface: 0, graph: detail }),
+    JSON.stringify({ kind: 'render_graph', n: 10, surface: 0, graph: structure }),
+    JSON.stringify({ kind: 'render_graph', n: 20, surface: 0, graph: later }),
+    JSON.stringify({ kind: 'render_graph', n: 10, surface: 1, graph: otherSurface }),
+  ]);
+  model.finishCapture();
+
+  check(model.hasRenderGraphs(), 'render graph versions were not kept');
+  check(model.renderGraphCount === 5, `received graph records: ${model.renderGraphCount}`);
+  check(model.renderGraphKeptCount === 3, `kept graph versions: ${model.renderGraphKeptCount}`);
+  check(JSON.stringify(model.renderGraphSurfaceIds()) === '[0,1]', JSON.stringify(model.renderGraphSurfaceIds()));
+
+  const first = model.renderGraphAt(0, 10);
+  check(first && first.captured, 'detail document did not replace structure');
+  check(first.document.timings.frame_sequence === 12, JSON.stringify(first.document.timings));
+  check(first.summary === 'first graph: 3 nodes, 1 dropped, 1.5 bytes per pixel', first.summary);
+  const changed = model.renderGraphAt(0, 20);
+  check(
+    changed.summary.includes('+1 node') &&
+      changed.summary.includes('+1 dropped') &&
+      changed.summary.includes('bytes per pixel 1.5 -> 1.8'),
+    changed.summary,
+  );
+  check(model.renderGraphAt(0, 10) === first, 'lookup by frame returned a different version');
+  check(model.renderGraphsAtFrame(10).length === 2, JSON.stringify(model.renderGraphsAtFrame(10)));
+  check(model.latestRenderGraph(0).frame === 20, JSON.stringify(model.latestRenderGraph(0)));
+  check(model.latestRenderGraph().frame === 20, JSON.stringify(model.latestRenderGraph()));
+  check(
+    JSON.stringify(model.renderGraphVersionsForSurface(0).map((entry) => entry.frame)) === '[10,20]',
+    JSON.stringify(model.renderGraphVersionsForSurface(0).map((entry) => entry.frame)),
+  );
+  check(model.frameRange().first === 10 && model.frameRange().last === 20, JSON.stringify(model.frameRange()));
+  check(
+    model.renderGraphVersions().map((entry) => `${entry.surface}:${entry.frame}`).join(',') ===
+      '0:10,1:10,0:20',
+    JSON.stringify(model.renderGraphVersions().map((entry) => `${entry.surface}:${entry.frame}`)),
+  );
+
+  const capped = createCaptureModel();
+  capped.beginWholeFile();
+  for (let frame = 0; frame < MAXIMUM_RENDER_GRAPHS + 5; frame += 1) {
+    capped.handleRecordLine(
+      JSON.stringify({
+        kind: 'render_graph',
+        n: frame,
+        surface: 0,
+        graph: graphDocument(0, { nodeCount: 1, droppedCount: 0, bytesPerPixel: 1 }),
+      }),
+    );
+  }
+  const cap = capped.renderGraphCapInfo();
+  check(cap.capped && cap.kept === MAXIMUM_RENDER_GRAPHS && cap.dropped === 5, JSON.stringify(cap));
+  check(capped.renderGraphAt(0, 0) !== null, 'the first graph was not kept');
+  check(capped.renderGraphAt(0, MAXIMUM_RENDER_GRAPHS) === null, 'a graph over the cap was kept');
+  capped.handleRecordLine(
+    JSON.stringify({
+      kind: 'render_graph',
+      n: 0,
+      surface: 0,
+      graph: graphDocument(0, {
+        nodeCount: 1,
+        droppedCount: 0,
+        bytesPerPixel: 1,
+        captured: true,
+      }),
+    }),
+  );
+  check(capped.renderGraphAt(0, 0).captured, 'a detail upgrade over the cap was refused');
+  check(capped.renderGraphKeptCount === MAXIMUM_RENDER_GRAPHS, `cap grew to ${capped.renderGraphKeptCount}`);
+}
+
+function capturedGraphDocument(surface) {
+  return {
+    schema_version: 1,
+    timings: { frame_sequence: 12 },
+    surfaces: [
+      {
+        surface_id: surface,
+        budget_bytes_per_pixel: 4,
+        bytes_per_pixel: 1.5,
+        within_budget: true,
+        captured: true,
+        frame_context: {
+          frame_sequence: 12,
+          surface_id: surface,
+          surface_kind: 'game',
+          size: [64, 64],
+          camera: { position: [0, 0, 5], near: 0.1, far: 1000, projection: 'perspective' },
+          role_toggles: { shadow: true, reflection: false, indirect: false },
+          provider_gate: { runs: true, answer: 'on', reason: null },
+          ray_tracing: { on: true, reason: null },
+          gbuffer_debug_view: null,
+          resolution: { cache_hit: false, rebuilt: true, changed_fields: ['initial'] },
+          timings_frame_sequence: null,
+        },
+        nodes: [
+          {
+            name: 'opaque',
+            kind: 'rendering_chain_pass',
+            order: 0,
+            once_per_frame: false,
+            reads: [],
+            writes: ['surface'],
+            state: 'ran',
+            execution_order: 0,
+            reason: null,
+          },
+          {
+            name: 'overlay',
+            kind: 'overlay_and_ui',
+            order: 1,
+            once_per_frame: false,
+            reads: ['surface'],
+            writes: [],
+            state: 'ran',
+            execution_order: 1,
+            reason: null,
+          },
+          {
+            name: 'spatial',
+            kind: 'spatial_filter',
+            order: 2,
+            once_per_frame: false,
+            reads: ['gbuffer'],
+            writes: [],
+            state: 'dropped',
+            execution_order: null,
+            reason: 'no traced reflection',
+          },
+        ],
+        resources: [
+          {
+            name: 'surface',
+            kind: 'texture',
+            format: 'bgra8unorm',
+            width: 64,
+            height: 64,
+            bytes: 16384,
+            bytes_per_pixel: 4,
+            external: true,
+            previous_frame: false,
+            producer: 'opaque',
+            writers: ['opaque'],
+            readers: ['overlay'],
+            first_use: 0,
+            last_use: 1,
+            alias: null,
+            allocation: { bytes: 16384 },
+            this_frame: { bytes: 16384 },
+            history: null,
+          },
+        ],
+        edges: [{ from: 'opaque', to: 'overlay', resource: 'surface', kind: 'read' }],
+        once_per_frame: [],
+        passes: [
+          {
+            node: 'opaque',
+            kind: 'rendering_chain_pass',
+            execution_order: 0,
+            chain_pass: { index: 0, label: 'Opaque', pass_kind: 'geometry' },
+            shader: {},
+            pipeline: {},
+            attachments: [],
+            bindings: [],
+            work: {},
+            cost: { cpu_record_ms: 0.2, gpu_ms: null, pipeline_statistics: null, gpu_frame_sequence: null },
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function checkRenderGraphView() {
+  const structure = graphDocument(0, { nodeCount: 3, droppedCount: 1, bytesPerPixel: 1.5 });
+  structure.surfaces[0].edges = [{ from: 'node_1', to: 'node_2', resource: 'surface', kind: 'read' }];
+  const structureView = buildRenderGraphViewModel(structure, 0, 10, 'first graph: 3 nodes');
+  check(structureView.hasGraph && !structureView.captured, 'structure view was not recognised');
+  check(structureView.structureOnlyNote?.includes('Per-pass detail was not captured'), structureView.structureOnlyNote);
+  check(structureView.passes.length === 0, JSON.stringify(structureView.passes));
+  check(structureView.frameContext === null, JSON.stringify(structureView.frameContext));
+  check(structureView.layout.nodes.length === 3, JSON.stringify(structureView.layout.nodes));
+  check(
+    structureView.layout.edges.length === 1 && structureView.layout.edges[0].label === 'surface',
+    JSON.stringify(structureView.layout.edges),
+  );
+  check(structureView.timingNote.includes('change frame 10'), structureView.timingNote);
+  check(structureView.gpuCostNote === null, structureView.gpuCostNote);
+
+  const capturedView = buildRenderGraphViewModel(capturedGraphDocument(0), 0, 10, 'first graph: 3 nodes');
+  check(capturedView.hasGraph && capturedView.captured, 'captured view was not recognised');
+  check(capturedView.structureOnlyNote === null, capturedView.structureOnlyNote);
+  check(capturedView.passes.length === 1 && capturedView.passes[0].node === 'opaque', JSON.stringify(capturedView.passes));
+  check(capturedView.frameContext?.frameSequence === 12, JSON.stringify(capturedView.frameContext));
+  check(capturedView.timingNote.includes('timings.frame_sequence 12'), capturedView.timingNote);
+  check(capturedView.gpuCostNote?.includes('gpu_pass_times'), capturedView.gpuCostNote);
+  check(capturedView.layout.edges[0].label === 'surface', JSON.stringify(capturedView.layout.edges));
+  check(
+    capturedView.resources.length === 1 && capturedView.resources[0].bytes === 16384,
+    JSON.stringify(capturedView.resources),
+  );
+  const dropped = capturedView.nodes.find((node) => node.name === 'spatial');
+  check(dropped?.state === 'dropped' && dropped.reason === 'no traced reflection', JSON.stringify(dropped));
+
+  const empty = emptyRenderGraphViewModel();
+  check(!empty.hasGraph && empty.message.includes('renderer'), empty.message);
+  check(
+    loadedFilePopoutUrl('a b.jsonl', 2, 9).includes('file=a+b.jsonl') &&
+      loadedFilePopoutUrl('a b.jsonl', 2, 9).includes('n=9') &&
+      loadedFilePopoutUrl('a b.jsonl', 2, 9).includes('surface=2'),
+    loadedFilePopoutUrl('a b.jsonl', 2, 9),
+  );
+  check(livePopoutUrl() === 'render-graph.html?live=1', livePopoutUrl());
+}
+
 function checkNoSpansReason() {
   const model = createCaptureModel();
   model.beginWholeFile();
@@ -173,5 +455,7 @@ function checkNoSpansReason() {
 checkSampleCapture();
 checkWholeFileLimit();
 checkSyntheticCapture();
+checkRenderGraphCapture();
+checkRenderGraphView();
 checkNoSpansReason();
 console.log('live page checks passed');

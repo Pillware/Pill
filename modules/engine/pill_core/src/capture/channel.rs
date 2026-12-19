@@ -57,6 +57,9 @@ impl Channel {
     pub const GPU_DRAW_CALLS: Self = Self::new("gpu_draw_calls");
     /// The render graph document of a surface.
     pub const GPU_RENDER_GRAPH: Self = Self::new("gpu_render_graph");
+    /// Full per-pass render graph documents, captured once a graph version is
+    /// stable.
+    pub const GPU_RENDER_GRAPH_DETAIL: Self = Self::new("gpu_render_graph_detail");
     /// Pipeline statistics of each rendered pass (`renderer.pipeline.*`);
     /// naming the channel is what switches the queries on.
     pub const GPU_PIPELINE_STATISTICS: Self = Self::new("gpu_pipeline_statistics");
@@ -75,6 +78,7 @@ impl Channel {
         Self::GPU_PASS_TIMES,
         Self::GPU_DRAW_CALLS,
         Self::GPU_RENDER_GRAPH,
+        Self::GPU_RENDER_GRAPH_DETAIL,
         Self::GPU_PIPELINE_STATISTICS,
         Self::SCOPES,
     ];
@@ -198,6 +202,12 @@ impl ChannelSelection {
                 .selectors
                 .iter()
                 .any(|selector| selector == channel_name)
+    }
+
+    /// Whether the selection includes either render graph channel.
+    pub fn selects_render_graph(&self) -> bool {
+        self.selects_channel(Channel::GPU_RENDER_GRAPH.as_str())
+            || self.selects_channel(Channel::GPU_RENDER_GRAPH_DETAIL.as_str())
     }
 
     /// Whether a metric is selected by its channel or by a name pattern.

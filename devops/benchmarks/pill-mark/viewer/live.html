@@ -349,8 +349,27 @@
             <span class="live-note">wheel zooms · drag pans · double-click follows</span>
             <span id="timeline-summary" class="live-note"></span>
             <span id="timeline-message" class="live-note"></span>
+            <button id="render-graph-toggle" type="button" class="live-small-button">render graph</button>
           </div>
+          <div id="render-graph-markers" class="render-graph-markers" hidden></div>
           <canvas id="timeline"></canvas>
+        </section>
+        <section class="render-graph-panel" id="render-graph-panel" hidden>
+          <div class="render-graph-panel-head">
+            <h2>Render graph</h2>
+            <label class="live-field" for="render-graph-surface">
+              <span>surface</span>
+              <select id="render-graph-surface"></select>
+            </label>
+            <label class="live-field" for="render-graph-version">
+              <span>version</span>
+              <select id="render-graph-version"></select>
+            </label>
+            <span class="render-graph-spacer"></span>
+            <button id="render-graph-popout" type="button">Pop out</button>
+            <button id="render-graph-close" type="button">Close</button>
+          </div>
+          <div id="render-graph-view" class="render-graph-view"></div>
         </section>
       </div>
       <aside class="live-side">

@@ -17,6 +17,7 @@ DESCRIPTION
                                               time: the page polls it and
                                               reloads itself when one changes
       GET  /live                              the live capture page
+      GET  /render-graph                      one render graph in its own page
       GET  /api/capture?file=                 a whole capture file as NDJSON
                                               under the 64 MiB budget
       GET  /api/live?source=stream&port=      relay a running app's capture
@@ -89,6 +90,9 @@ STATIC_FILES = (
     "live.html",
     "live.js",
     "capture_model.mjs",
+    "render-graph.js",
+    "render-graph.html",
+    "render-graph-popout.js",
 )
 # The capture relay: how many lines go out in one event, how long a socket read
 # waits before the relay checks whether the page is still there, and how often a
@@ -462,6 +466,8 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
                 self._send_static("index.html")
             elif route in ("/live", "/live.html"):
                 self._send_static("live.html")
+            elif route in ("/render-graph", "/render-graph.html"):
+                self._send_static("render-graph.html")
             elif route == "/api/live":
                 self._relay_live(query)
             elif route == "/api/capture":

@@ -23,6 +23,15 @@
 // Samples and frame metadata are bounded so a long capture stays addressable.
 
 import { createCaptureModel, wholeFileBudgetRefusal } from './capture_model.mjs';
+import {
+  LIVE_SNAPSHOT_BANNER,
+  buildRenderGraphViewModel,
+  emptyRenderGraphViewModel,
+  graphVersionLabel,
+  livePopoutUrl,
+  loadedFilePopoutUrl,
+  renderRenderGraphInto,
+} from './render-graph.js';
 
 // GPU pass names are only used by the side panel; the chart can plot any metric.
 const GPU_TOTAL_METRIC = 'renderer.gpu_ms';
@@ -58,6 +67,10 @@ const state = {
   droppedFiles: new Map(),
   drawnSpans: [],
   hover: null,
+  loadedFilePath: null,
+  renderGraphPanelOpen: false,
+  renderGraphSelection: null,
+  pendingGraphPopout: null,
 };
 
 for (const field of [
@@ -125,6 +138,14 @@ const elements = {
   timelineSummary: document.getElementById('timeline-summary'),
   timelineMessage: document.getElementById('timeline-message'),
   dropHint: document.getElementById('drop-hint'),
+  renderGraphMarkers: document.getElementById('render-graph-markers'),
+  renderGraphToggle: document.getElementById('render-graph-toggle'),
+  renderGraphPanel: document.getElementById('render-graph-panel'),
+  renderGraphSurface: document.getElementById('render-graph-surface'),
+  renderGraphVersion: document.getElementById('render-graph-version'),
+  renderGraphPopout: document.getElementById('render-graph-popout'),
+  renderGraphClose: document.getElementById('render-graph-close'),
+  renderGraphView: document.getElementById('render-graph-view'),
 };
 
 const chartContext = elements.chart.getContext('2d');
@@ -773,6 +794,193 @@ function drawTimeline() {
 }
 
 // -----------------------------------------------------------------------------
+// Render graph markers and panel
+// -----------------------------------------------------------------------------
+
+let renderGraphMarkersSignature = '';
+let renderGraphPanelSignature = '';
+
+/** Rebuilds the per-surface graph markers above the timeline when they change. */
+function updateRenderGraphMarkers() {
+  const versions = model.renderGraphVersions();
+  const selected = state.renderGraphSelection;
+  const signature = `${selected ? `${selected.surface}:${selected.frame}` : ''}|${versions
+    .map((version) => `${version.surface}:${version.frame}:${version.captured ? 1 : 0}:${version.summary}`)
+    .join('|')}`;
+  if (signature === renderGraphMarkersSignature) return;
+  renderGraphMarkersSignature = signature;
+  elements.renderGraphMarkers.replaceChildren();
+  elements.renderGraphMarkers.hidden = versions.length === 0;
+  if (!versions.length) return;
+  const range = model.frameRange();
+  const first = range.first ?? 0;
+  const last = range.last ?? first;
+  const span = Math.max(1, last - first);
+  for (const surface of model.renderGraphSurfaceIds()) {
+    const row = document.createElement('div');
+    row.className = 'render-graph-marker-row';
+    const label = document.createElement('span');
+    label.className = 'render-graph-marker-label';
+    label.textContent = `surface ${surface}`;
+    const track = document.createElement('div');
+    track.className = 'render-graph-marker-track';
+    for (const version of model.renderGraphVersionsForSurface(surface)) {
+      const marker = document.createElement('button');
+      marker.type = 'button';
+      marker.className = 'render-graph-marker';
+      marker.textContent = `#${version.frame}`;
+      marker.title = version.summary || '';
+      marker.dataset.surface = String(surface);
+      marker.dataset.frame = String(version.frame);
+      const percent = first === last ? 50 : ((version.frame - first) / span) * 100;
+      marker.style.left = `${Math.max(0, Math.min(100, percent))}%`;
+      if (selected && selected.surface === surface && selected.frame === version.frame) {
+        marker.classList.add('active');
+      }
+      marker.addEventListener('click', () => openRenderGraphPanel(surface, version.frame));
+      track.append(marker);
+    }
+    row.append(label, track);
+    elements.renderGraphMarkers.append(row);
+  }
+}
+
+/** Opens the graph panel, optionally on one version. */
+function openRenderGraphPanel(surface = null, frame = null) {
+  state.renderGraphPanelOpen = true;
+  if (surface !== null && frame !== null) {
+    state.renderGraphSelection = { surface, frame };
+  }
+  if (!state.renderGraphSelection) {
+    const latest = model.latestRenderGraph();
+    if (latest) state.renderGraphSelection = { surface: latest.surface, frame: latest.frame };
+  }
+  elements.renderGraphPanel.hidden = false;
+  renderRenderGraphPanel(true);
+  updateRenderGraphMarkers();
+  state.dirty = true;
+}
+
+/** Hides the graph panel. */
+function closeRenderGraphPanel() {
+  state.renderGraphPanelOpen = false;
+  elements.renderGraphPanel.hidden = true;
+  renderGraphMarkersSignature = '';
+  state.dirty = true;
+}
+
+/** Redraws the graph panel's pickers and view when the selected version moves. */
+function renderRenderGraphPanel(force = false) {
+  if (!state.renderGraphPanelOpen) return;
+  const surfaces = model.renderGraphSurfaceIds();
+  elements.renderGraphSurface.replaceChildren(
+    ...surfaces.map((surface) => {
+      const option = document.createElement('option');
+      option.value = String(surface);
+      option.textContent = `surface ${surface}`;
+      option.selected = state.renderGraphSelection?.surface === surface;
+      return option;
+    }),
+  );
+  const hasGraphs = surfaces.length > 0;
+  elements.renderGraphSurface.disabled = !hasGraphs;
+  elements.renderGraphVersion.disabled = !hasGraphs;
+  elements.renderGraphPopout.disabled = !hasGraphs;
+  if (!hasGraphs) {
+    if (!force && renderGraphPanelSignature === 'empty') return;
+    renderGraphPanelSignature = 'empty';
+    renderRenderGraphInto(elements.renderGraphView, emptyRenderGraphViewModel());
+    return;
+  }
+  let selection = state.renderGraphSelection;
+  if (!selection || !surfaces.includes(selection.surface)) {
+    const latest = model.latestRenderGraph();
+    selection = { surface: latest.surface, frame: latest.frame };
+    state.renderGraphSelection = selection;
+  }
+  let versions = model.renderGraphVersionsForSurface(selection.surface);
+  if (!versions.some((version) => version.frame === selection.frame)) {
+    const latest = versions[versions.length - 1];
+    selection = { surface: selection.surface, frame: latest.frame };
+    state.renderGraphSelection = selection;
+    versions = model.renderGraphVersionsForSurface(selection.surface);
+  }
+  elements.renderGraphVersion.replaceChildren(
+    ...versions.map((version) => {
+      const option = document.createElement('option');
+      option.value = String(version.frame);
+      option.textContent = graphVersionLabel(version);
+      option.selected = version.frame === selection.frame;
+      return option;
+    }),
+  );
+  const version = model.renderGraphAt(selection.surface, selection.frame);
+  const signature = `${selection.surface}:${selection.frame}:${version?.captured ? 1 : 0}:${
+    version?.summary || ''
+  }:${surfaces.join(',')}:${model.renderGraphKeptCount}`;
+  if (!force && signature === renderGraphPanelSignature) return;
+  renderGraphPanelSignature = signature;
+  if (!version) {
+    renderRenderGraphInto(elements.renderGraphView, emptyRenderGraphViewModel());
+    return;
+  }
+  renderRenderGraphInto(
+    elements.renderGraphView,
+    buildRenderGraphViewModel(
+      version.document,
+      selection.surface,
+      selection.frame,
+      version.summary,
+    ),
+  );
+}
+
+/** The current graph version as the payload a live pop-out receives. */
+function currentRenderGraphPayload() {
+  const selection = state.renderGraphSelection;
+  if (!selection) return null;
+  const version = model.renderGraphAt(selection.surface, selection.frame);
+  if (!version) return null;
+  return {
+    document: version.document,
+    surface: selection.surface,
+    frame: selection.frame,
+    summary: version.summary,
+    snapshotBanner: LIVE_SNAPSHOT_BANNER,
+  };
+}
+
+window.addEventListener('message', (event) => {
+  if (event.origin !== window.location.origin) return;
+  const data = event.data;
+  if (!data || data.type !== 'render-graph-popout-ready') return;
+  const popout = state.pendingGraphPopout;
+  if (!popout || event.source !== popout) return;
+  const payload = currentRenderGraphPayload();
+  if (payload) popout.postMessage({ type: 'render-graph-snapshot', payload }, window.location.origin);
+});
+
+/** Opens the selected graph in its own tab: a file URL or a live snapshot. */
+function popOutRenderGraph() {
+  const selection = state.renderGraphSelection;
+  if (!selection || !model.renderGraphAt(selection.surface, selection.frame)) return;
+  if (state.loadedFilePath) {
+    const popout = window.open(
+      loadedFilePopoutUrl(state.loadedFilePath, selection.surface, selection.frame),
+      '_blank',
+    );
+    if (!popout) setCaptureError('the render graph pop-out was blocked');
+    return;
+  }
+  const popout = window.open(livePopoutUrl(), '_blank');
+  if (!popout) {
+    setCaptureError('the render graph pop-out was blocked');
+    return;
+  }
+  state.pendingGraphPopout = popout;
+}
+
+// -----------------------------------------------------------------------------
 // Text
 // -----------------------------------------------------------------------------
 
@@ -862,10 +1070,18 @@ function updateText() {
   }
 
   const mode = model.mode === 'whole-file' ? 'whole file' : 'stream';
+  const graphInfo = model.renderGraphCapInfo();
+  const graphText = graphInfo.kept
+    ? ` · ${graphInfo.kept.toLocaleString()} render graph${graphInfo.kept === 1 ? '' : 's'}` +
+      (graphInfo.capped
+        ? ` · graph cap ${graphInfo.maximum.toLocaleString()} reached, ${graphInfo.dropped.toLocaleString()} not kept`
+        : '')
+    : '';
   elements.captureSummary.textContent = state.receivedLines
     ? `${state.receivedLines.toLocaleString()} records · ${state.frames.length.toLocaleString()} frames · ` +
       `${state.series.size.toLocaleString()} series` +
       (state.droppedSpans ? ` · ${state.droppedSpans.toLocaleString()} spans dropped` : '') +
+      graphText +
       ` · ${mode}`
     : 'nothing received yet';
   if (elements.captureNote) elements.captureNote.textContent = state.captureLabel || '';
@@ -891,6 +1107,8 @@ function tick(timestamp) {
     drawChart();
     drawTimeline();
     updateText();
+    updateRenderGraphMarkers();
+    renderRenderGraphPanel();
   }
   window.requestAnimationFrame(tick);
 }
@@ -1026,6 +1244,12 @@ function beginCapture(mode) {
   state.drawnSpans = [];
   state.hover = null;
   state.timeline = model.timeline;
+  state.loadedFilePath = null;
+  state.renderGraphSelection = null;
+  state.renderGraphPanelOpen = false;
+  elements.renderGraphPanel.hidden = true;
+  renderGraphMarkersSignature = '';
+  renderGraphPanelSignature = '';
   state.dirty = true;
   refreshSeriesOptions();
 }
@@ -1220,6 +1444,7 @@ async function loadWholeFileFromServer(pathValue) {
       return;
     }
     loadWholeCaptureText(text, `whole file · ${path}`);
+    state.loadedFilePath = path;
     void loadCaptureFiles();
   } catch (error) {
     setCaptureError(`could not load ${path}: ${error}`);
@@ -1325,6 +1550,72 @@ elements.spans.addEventListener('change', () => {
   // The relay filters spans per request, so a change needs a new connection.
   if (state.events) connect(false);
 });
+elements.renderGraphToggle.addEventListener('click', () => {
+  if (state.renderGraphPanelOpen) closeRenderGraphPanel();
+  else openRenderGraphPanel();
+});
+elements.renderGraphClose.addEventListener('click', closeRenderGraphPanel);
+elements.renderGraphPopout.addEventListener('click', popOutRenderGraph);
+elements.renderGraphSurface.addEventListener('change', () => {
+  const surface = Number(elements.renderGraphSurface.value);
+  const versions = model.renderGraphVersionsForSurface(surface);
+  const latest = versions[versions.length - 1];
+  if (!latest) return;
+  state.renderGraphSelection = { surface, frame: latest.frame };
+  renderRenderGraphPanel(true);
+  updateRenderGraphMarkers();
+  state.dirty = true;
+});
+elements.renderGraphVersion.addEventListener('change', () => {
+  const selection = state.renderGraphSelection;
+  if (!selection) return;
+  state.renderGraphSelection = {
+    surface: selection.surface,
+    frame: Number(elements.renderGraphVersion.value),
+  };
+  renderRenderGraphPanel(true);
+  updateRenderGraphMarkers();
+  state.dirty = true;
+});
+
+/** Opens a stored capture named by the live page's URL query. */
+async function openCaptureFromQuery() {
+  const params = new URLSearchParams(window.location.search);
+  const file = params.get('file');
+  if (file) {
+    elements.source.value = 'whole';
+    state.sourceKind = 'whole';
+    state.sourceValues.whole = file;
+    updateSourceControls();
+    await loadWholeFileFromServer(file);
+    return;
+  }
+  const benchmark = params.get('benchmark');
+  const run = params.get('run');
+  if (!benchmark || !run) return;
+  setStatus(`finding capture for ${benchmark}…`);
+  try {
+    const response = await fetch(`/api/captures?benchmark=${encodeURIComponent(benchmark)}`);
+    if (!response.ok) throw new Error(`server answered ${response.status}`);
+    const payload = await response.json();
+    const capture = (payload.captures || []).find((entry) => entry.run_id === run);
+    const fileEntry = (capture?.files || [])[0];
+    const path = typeof fileEntry === 'string' ? fileEntry : fileEntry?.path;
+    if (!path) {
+      setCaptureError(`no capture found for ${benchmark} run ${run}`);
+      setStatus('capture not found');
+      return;
+    }
+    elements.source.value = 'whole';
+    state.sourceKind = 'whole';
+    state.sourceValues.whole = path;
+    updateSourceControls();
+    await loadWholeFileFromServer(path);
+  } catch (error) {
+    setCaptureError(`could not find capture for ${benchmark} run ${run}: ${error}`);
+    setStatus('capture not loaded');
+  }
+}
 
 let dragDepth = 0;
 function setDragging(active) {
@@ -1370,5 +1661,6 @@ updateSourceControls();
 updatePauseButton();
 refreshSeriesOptions();
 void loadCaptureFiles();
+void openCaptureFromQuery();
 window.setInterval(() => void loadCaptureFiles(), CAPTURE_FILES_POLL_MS);
 window.requestAnimationFrame(tick);

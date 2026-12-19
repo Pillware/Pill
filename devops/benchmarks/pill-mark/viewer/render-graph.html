@@ -1,0 +1,22 @@
+<!doctype html>
+<!--
+  DESCRIPTION: one render graph shown on its own page. A loaded-file pop-out
+  reloads from the file/n/surface query; a live pop-out receives one snapshot
+  by postMessage and never opens a capture stream of its own.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PillMark - Render graph</title>
+    <link rel="icon" href="pill_mark.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="render-graph-popout-page">
+    <main>
+      <p id="popout-status" class="render-graph-note">loading render graph…</p>
+      <div id="render-graph-view" class="render-graph-view"></div>
+    </main>
+    <script type="module" src="render-graph-popout.js"></script>
+  </body>
+</html>

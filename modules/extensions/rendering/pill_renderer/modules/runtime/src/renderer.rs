@@ -11,7 +11,8 @@ use pill_core::telemetry::telemetry_target;
 use pill_engine::common_components::TransformComponent;
 use pill_engine::AssetManager;
 use pill_renderer_api::{
-    CameraComponent, PassSurfaces, RawWindowData, ResolvedPass, Role, SurfaceId, SurfaceOptions,
+    CameraComponent, PassSurfaces, RawWindowData, RenderGraphChange, ResolvedPass, Role, SurfaceId,
+    SurfaceOptions,
 };
 // The sky's uniform block, which the lit shaders read beside the camera.
 use pill_rendering_shaders::layouts::SkyBlock;
@@ -476,7 +477,7 @@ impl PillRenderer for Renderer {
         is_captured.then(|| self.frame_json()).flatten()
     }
 
-    fn take_render_graph_changes(&mut self) -> Vec<(u32, String)> {
+    fn take_render_graph_changes(&mut self) -> Vec<RenderGraphChange> {
         self.state.render_graph_changes.take()
     }
 
@@ -516,6 +517,10 @@ impl PillRenderer for Renderer {
         );
         pill_core::capture::report_channel_state(
             "gpu_render_graph",
+            pill_core::capture::ChannelState::Gathered,
+        );
+        pill_core::capture::report_channel_state(
+            "gpu_render_graph_detail",
             pill_core::capture::ChannelState::Gathered,
         );
         let capture_this_frame = self.state.render_graph_capture_frames_remaining > 0;
@@ -568,7 +573,7 @@ impl PillRenderer for Renderer {
             self.finish_capture();
         }
         if outcome == FrameOutcome::Presented {
-            self.record_graph_changes();
+            self.record_graph_changes(capture_this_frame);
         }
         // Texture copies no surface submitted (a skipped or headless frame) go out alone,
         // before the editor previews recorded below can sample those textures.

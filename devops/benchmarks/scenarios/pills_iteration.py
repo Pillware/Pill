@@ -48,7 +48,9 @@ DESCRIPTION
     recorded as the `profiling_feature` parameter so a comparison across builds
     is flagged. A windowed run names `gpu_pass_times` in `PILL_PROFILING_CHANNELS`
     (through `FRAME_CAPTURE_CHANNELS`), so the renderer records each GPU pass's
-    time beside the frame time.
+    time beside the frame time. `--render-graph` (with `--windowed`) adds the
+    render graph detail channel and keeps the capture in the run folder so the
+    stored run opens on the live page with its graph versions.
 
     The first `--warmup-windows` windows are discarded. The profile is always a
     release profile (`release` by default, `release-fast` for throughput):
@@ -57,13 +59,15 @@ DESCRIPTION
 
 USAGE
     python devops/benchmarks/scenarios/pills_iteration.py [shared options]
-        [--project DIR] [--windowed] [--profile release|release-fast]
-        [--window-seconds S] [--warmup-windows N] [--skip-build]
+        [--project DIR] [--windowed] [--render-graph]
+        [--profile release|release-fast] [--window-seconds S]
+        [--warmup-windows N] [--skip-build]
 
 EXAMPLE USAGE
     python devops/benchmarks/scenarios/pills_iteration.py
     python devops/benchmarks/scenarios/pills_iteration.py --profile release-fast --repetitions 15
     python devops/benchmarks/scenarios/pills_iteration.py --windowed
+    python devops/benchmarks/scenarios/pills_iteration.py --windowed --render-graph
     python devops/benchmarks/pill-mark.py run pills_iteration --compare-to previous
 
 --- SCRIPT ---
@@ -106,6 +110,7 @@ from core.metrics_export import (  # noqa: E402
     SCOPE_CAPTURE_CHANNELS,
     MetricsExportReader,
     MetricsWindow,
+    add_render_graph_detail_channel,
 )
 from core.processes import BenchmarkFailure, TimedProcess  # noqa: E402
 from core.statistics import percentile_of_sorted  # noqa: E402
@@ -156,6 +161,11 @@ def add_shared_arguments(parser: argparse.ArgumentParser) -> None:
         "--no-scopes",
         action="store_true",
         help="run with the scope recorder off: the frame-time baseline for an overhead A/B",
+    )
+    parser.add_argument(
+        "--render-graph",
+        action="store_true",
+        help="capture render graph detail records in the run folder (needs --windowed on pills_iteration)",
     )
     parser.add_argument("--skip-build", action="store_true", help="launch the existing binary without building it")
 
@@ -589,14 +599,20 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
     """
     arguments = context.arguments
     recorder = context.recorder
+    if arguments.render_graph and not windowed:
+        raise BenchmarkFailure("--render-graph requires --windowed; the headless run draws no render graph")
     project = resolve_project(arguments.project)
     use_scopes = not arguments.no_scopes
     features: List[str] = ["rendering"] if windowed else []
     if use_scopes:
         features.append("profiling")
     feature_arguments = ("--features", ",".join(features)) if features else ()
+    capture_channels = SCOPE_CAPTURE_CHANNELS if use_scopes else FRAME_CAPTURE_CHANNELS
+    if arguments.render_graph:
+        capture_channels = add_render_graph_detail_channel(capture_channels)
     recorder.parameter("project", repository_relative(project))
     recorder.parameter("windowed", windowed)
+    recorder.parameter("render_graph", arguments.render_graph)
     recorder.parameter("posture", "shipping")
     recorder.parameter("profile", arguments.profile)
     recorder.parameter("source", "capture export")
@@ -611,7 +627,9 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
     )
 
     scratch_directory = SCRATCH_ROOT / scratch_name
-    export_path = scratch_directory / "metrics.jsonl"
+    capture_directory = context.output_directory() if arguments.render_graph else scratch_directory
+    export_path = capture_directory / "metrics.jsonl"
+    export_path.parent.mkdir(parents=True, exist_ok=True)
     # The shipping build copies its artifacts here instead of into the example.
     artifacts_directory = scratch_directory / "artifacts"
     artifacts_directory.mkdir(parents=True, exist_ok=True)
@@ -621,9 +639,7 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
     export_path.unlink(missing_ok=True)
     extra: Dict[str, str] = {
         PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(export_path),
-        PROFILING_CHANNELS_ENVIRONMENT_VARIABLE: (
-            SCOPE_CAPTURE_CHANNELS if use_scopes else FRAME_CAPTURE_CHANNELS
-        ),
+        PROFILING_CHANNELS_ENVIRONMENT_VARIABLE: capture_channels,
     }
     environment = shipping_environment(extra)
 
@@ -683,6 +699,21 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
                 # when the run failed, so the tree never keeps a generation that
                 # a later build could compile against.
                 restore_shipping_bundle_stub()
+    if arguments.render_graph:
+        recorder.attach(
+            "capture",
+            {
+                "files": [export_path.name],
+                "render_graph": True,
+                "scope_profiling": "standard" if use_scopes else "off",
+                "profiling_channels": capture_channels,
+                "reads": (
+                    "One pill-capture version 2 file in this run's folder; with --render-graph it carries "
+                    "render graph structure records and full detail records for stable versions, plus the "
+                    "same windowed frame and GPU pass series as the benchmark."
+                ),
+            },
+        )
 
 
 DEFINITION = runner.BenchmarkDefinition(

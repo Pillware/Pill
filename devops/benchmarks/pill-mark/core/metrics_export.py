@@ -65,6 +65,17 @@ FRAME_CAPTURE_CHANNELS = (
     "system_count,system_durations,gpu_pass_times,gpu_draw_calls,gpu_render_graph"
 )
 SCOPE_CAPTURE_CHANNELS = FRAME_CAPTURE_CHANNELS + ",scopes"
+# The full per-pass render graph capture channel; structure records already
+# ride `gpu_render_graph` in the frame channels.
+RENDER_GRAPH_DETAIL_CHANNEL = "gpu_render_graph_detail"
+
+
+def add_render_graph_detail_channel(channels: str) -> str:
+    """Returns `channels` with `gpu_render_graph_detail` added once."""
+    names = [name.strip() for name in channels.split(",") if name.strip()]
+    if RENDER_GRAPH_DETAIL_CHANNEL not in names:
+        names.append(RENDER_GRAPH_DETAIL_CHANNEL)
+    return ",".join(names)
 
 
 def read_whole_capture(path: Path) -> Optional["MetricsWindow"]:

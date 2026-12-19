@@ -490,6 +490,7 @@ impl Renderer {
         transform: &TransformComponent,
         frame: &RenderFrame,
     ) -> Result<Option<DrawnSurface>> {
+        let is_captured = self.captures_surface(id);
         let Some(target) = self.surface_targets.get_mut(&id) else {
             return Ok(None);
         };
@@ -514,7 +515,7 @@ impl Renderer {
             camera_bind_group: renderer_camera.bind_group.clone(),
             passes: Vec::new(),
             part: Part::default(),
-            is_captured: self.state.render_graph_capture_frames_remaining > 0,
+            is_captured,
             earlier: Vec::new(),
             roles: Vec::new(),
         });
@@ -533,7 +534,6 @@ impl Renderer {
             viewport: opened.viewport,
             size: opened.size,
         };
-        let is_captured = self.state.render_graph_capture_frames_remaining > 0;
         let context = is_captured.then(|| self.frame_context(frame, &view));
         let mut surface_frame = SurfaceFrame::new(view, SURFACE_COLOR, SURFACE_DEPTH, clear_color);
         surface_frame.generation = depth_generation;
@@ -542,11 +542,9 @@ impl Renderer {
             return Ok(None);
         };
         drawn?;
-        let submission = self.state.finish_surface_frame(
-            recording.earlier,
-            recording.encoder,
-            opened.image,
-        )?;
+        let submission =
+            self.state
+                .finish_surface_frame(recording.earlier, recording.encoder, opened.image)?;
         if let Some(target) = self.surface_targets.get_mut(&id) {
             target.frame_gate.submitted(submission);
             target.note_presented();

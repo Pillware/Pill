@@ -120,6 +120,9 @@ pub struct ScopeSample {
 /// One render graph document emitted for a frame and surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderGraphData {
+    /// The frame the record belongs to when it differs from the frame it is
+    /// attached to; `None` uses the frame the record is flushed with.
+    pub frame: Option<u64>,
     /// The renderer surface id.
     pub surface: u32,
     /// The renderer's JSON graph document.
@@ -368,6 +371,12 @@ pub fn any_sink_selects_channel(channel_name: &str) -> bool {
     active_trace_slot()
         .as_ref()
         .is_some_and(|trace| trace.selection.selects_channel(channel_name))
+}
+
+/// Whether any open sink selects either render graph channel.
+pub fn any_sink_selects_render_graph() -> bool {
+    any_sink_selects_channel(Channel::GPU_RENDER_GRAPH.as_str())
+        || any_sink_selects_channel(Channel::GPU_RENDER_GRAPH_DETAIL.as_str())
 }
 
 /// Whether a channel was named explicitly by an active sink; only an explicit
@@ -732,10 +741,17 @@ fn wants_scopes_trace() -> bool {
 
 /// Stores a render graph document for the current frame.
 pub fn attach_render_graph(surface: u32, graph_json: String) {
-    if !any_sink_selects_channel(Channel::GPU_RENDER_GRAPH.as_str()) {
+    attach_render_graph_at(None, surface, graph_json);
+}
+
+/// Stores a render graph document for `frame`, or the current frame when
+/// `frame` is `None`.
+pub fn attach_render_graph_at(frame: Option<u64>, surface: u32, graph_json: String) {
+    if !any_sink_selects_render_graph() {
         return;
     }
     pending_render_graphs().push(RenderGraphData {
+        frame,
         surface,
         graph_json,
     });
@@ -839,7 +855,7 @@ fn filter_frame_for_selection(
     if !selection.selects_channel(Channel::SCOPES.as_str()) {
         frame.scopes.clear();
     }
-    if !selection.selects_channel(Channel::GPU_RENDER_GRAPH.as_str()) {
+    if !selection.selects_render_graph() {
         frame.render_graphs.clear();
     }
     frame
@@ -1624,7 +1640,7 @@ fn lines_for_frame(
     }
 
     // Step 4: render graph documents.
-    if selection.selects_channel(Channel::GPU_RENDER_GRAPH.as_str()) {
+    if selection.selects_render_graph() {
         for graph in &frame.render_graphs {
             lines.push(SinkLine {
                 line: render_graph_line(frame.frame, graph),
@@ -1796,8 +1812,9 @@ fn span_line(span: &SpanData) -> String {
 }
 
 fn render_graph_line(frame: u64, graph: &RenderGraphData) -> String {
+    let record_frame = graph.frame.unwrap_or(frame);
     format!(
-        "{{\"kind\":\"render_graph\",\"n\":{frame},\"surface\":{},\"graph\":{}}}",
+        "{{\"kind\":\"render_graph\",\"n\":{record_frame},\"surface\":{},\"graph\":{}}}",
         graph.surface, graph.graph_json
     )
 }

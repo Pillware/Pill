@@ -8,7 +8,7 @@ use std::fmt::Display;
 use pill_renderer_api::gpu::{BufferId, DepthUse, TextureId};
 use pill_renderer_api::pass::View;
 use pill_renderer_api::pipeline::HeldResource;
-use pill_renderer_api::{CullMode, GBUFFER_DEPTH};
+use pill_renderer_api::{CullMode, GBUFFER_DEPTH, RENDER_GRAPH_SCHEMA_VERSION};
 
 // Current crate
 use super::gpu_interface::{DrawState, Part, PassDetail, RecordedPass};
@@ -24,6 +24,16 @@ pub(super) struct DrawnSurface {
     pub(super) size: (u32, u32),
     pub(super) passes: Vec<RecordedPass>,
     pub(super) context: Option<String>,
+}
+
+impl DrawnSurface {
+    /// Drops what only a captured frame notes.
+    pub(super) fn forget_details(&mut self) {
+        self.context = None;
+        for pass in &mut self.passes {
+            pass.detail = None;
+        }
+    }
 }
 
 impl Part {
@@ -175,7 +185,7 @@ impl Renderer {
     ) -> String {
         let surfaces = surfaces.map(|(id, drawn)| self.surface_json(SurfaceId(*id), drawn));
         object([
-            ("schema_version", "1".to_owned()),
+            ("schema_version", RENDER_GRAPH_SCHEMA_VERSION.to_string()),
             (
                 "timings",
                 object([("frame_sequence", optional(self.timed_frame()))]),
