@@ -55,6 +55,7 @@ pub(crate) use gbuffer::{
 pub use renderer_camera::RendererCamera;
 pub use renderer_material::RendererMaterial;
 pub use renderer_mesh::{RendererMesh, Vertex};
+pub(crate) use renderer_pass::PassPipelineSource;
 pub use renderer_pass::RendererPass;
 pub use renderer_resource_storage::RendererResourceStorage;
 pub use renderer_shader::{RendererShader, UniformGroupReads};

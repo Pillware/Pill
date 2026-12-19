@@ -94,8 +94,17 @@ impl TextureUploader {
         }
     }
 
-    /// Records into `encoder` the level-0 copy of `texels` (rows tightly packed) and the draws of
-    /// the other levels; those need an RGBA8 2D texture with `RENDER_ATTACHMENT`.
+    /// The staging bytes [`Self::upload`] writes for a texture of this size: its rows padded.
+    pub(crate) fn staging_bytes(
+        (width, height): (u32, u32),
+        layer_count: u32,
+        bytes_per_texel: u32,
+    ) -> u64 {
+        u64::from(padded_row_bytes(width, bytes_per_texel)) * u64::from(height * layer_count)
+    }
+
+    /// Records into `encoder` the level-0 copy of `texels` through `staging` (or a new mapped
+    /// buffer), then the draws of the other levels: RGBA8 2D with `RENDER_ATTACHMENT` only.
     pub(crate) fn upload(
         &self,
         device: &wgpu::Device,
@@ -105,15 +114,14 @@ impl TextureUploader {
         (width, height): (u32, u32),
         layer_count: u32,
         bytes_per_texel: u32,
+        staging: Option<&wgpu::Buffer>,
     ) {
         // Step 1: Copy the rows into staging memory, each padded to the row
         // alignment a buffer-to-texture copy requires.
         let row_bytes = (width * bytes_per_texel) as usize;
-        let padded_row_bytes =
-            wgpu::util::align_to(row_bytes as u32, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
-        let row_count = (height * layer_count) as usize;
-        let Some(staging_size) = wgpu::BufferSize::new((padded_row_bytes * row_count) as u64)
-        else {
+        let padded_row_bytes = padded_row_bytes(width, bytes_per_texel) as usize;
+        let staging_bytes = Self::staging_bytes((width, height), layer_count, bytes_per_texel);
+        let Some(staging_size) = wgpu::BufferSize::new(staging_bytes) else {
             return;
         };
         let copy_rows = |mapped: &mut wgpu::BufferViewMut| {
@@ -128,23 +136,29 @@ impl TextureUploader {
                 }
             }
         };
-        // The buffer is freed once the copy that reads it has run on the GPU.
-        let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("texture upload staging"),
-            size: staging_size.get(),
-            usage: wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: true,
-        });
+        // A buffer of its own is freed once the copy that reads it has run on the GPU.
+        let own_buffer;
+        let staging_buffer = match staging {
+            Some(staging) => staging,
+            None => {
+                own_buffer = crate::gpu::staging_pool::mapped_staging_buffer(
+                    device,
+                    staging_size.get(),
+                    "texture upload staging",
+                );
+                &own_buffer
+            }
+        };
         copy_rows(
             &mut staging_buffer
-                .slice(..)
+                .slice(..staging_size.get())
                 .get_mapped_range_mut()
-                .expect("a buffer created mapped stays mapped until it is unmapped"),
+                .expect("a staging buffer is mapped until the upload unmaps it"),
         );
         staging_buffer.unmap();
         encoder.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
-                buffer: &staging_buffer,
+                buffer: staging_buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_row_bytes as u32),
@@ -215,4 +229,9 @@ impl TextureUploader {
             render_pass.draw(0..3, 0..1);
         }
     }
+}
+
+/// A row of `width` texels padded to the alignment a buffer-to-texture copy requires.
+fn padded_row_bytes(width: u32, bytes_per_texel: u32) -> u32 {
+    wgpu::util::align_to(width * bytes_per_texel, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
 }

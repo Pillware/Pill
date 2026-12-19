@@ -35,6 +35,31 @@ use pill_renderer_api::{RenderViewport, RendererError, SurfaceOptions};
 // Current crate
 use crate::StaticProject;
 
+/// The main thread's budget per loop iteration in ms, from `PILL_MAIN_THREAD_BUDGET_MS`. `None`
+/// when unset, so ordinary runs log nothing.
+fn main_thread_budget_ms() -> Option<f64> {
+    static BUDGET: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("PILL_MAIN_THREAD_BUDGET_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    })
+}
+
+/// Logs `main thread over budget` when a span of main-thread work, or a loop
+/// iteration, took longer than the budget. `phase` names what the span was.
+pub fn report_main_thread_span(milliseconds: f64, phase: &str) {
+    if main_thread_budget_ms().is_some_and(|budget| milliseconds > budget) {
+        info!(
+            target: telemetry_target::ENGINE,
+            ms = %format_args!("{milliseconds:.1}"),
+            phase,
+            frame = pill_core::capture::frame_index(),
+            "main thread over budget"
+        );
+    }
+}
+
 // =============================================================================
 // Constants
 // =============================================================================
@@ -152,6 +177,12 @@ pub trait WindowedFrameDriver: FrameDriver {
     /// [`crate::AttachedRenderer::set_surface_ready`].
     fn set_surface_ready(&mut self, id: SurfaceId, ready: bool) {
         self.display_mut().set_surface_ready(id, ready);
+    }
+
+    /// Tell the renderer the refresh period of the display showing surface
+    /// `id`; see [`crate::AttachedRenderer::set_surface_frame_period`].
+    fn set_surface_frame_period(&mut self, id: SurfaceId, period: std::time::Duration) {
+        self.display_mut().set_surface_frame_period(id, period);
     }
 }
 
@@ -277,6 +308,9 @@ impl Runtime {
             .last_frame_started_at
             .replace(frame_start)
             .map(|previous| frame_start.duration_since(previous).as_secs_f64() * 1000.0);
+        if let Some(loop_period_ms) = loop_period_ms {
+            report_main_thread_span(loop_period_ms, "frame");
+        }
 
         // Step 1: Execute one scheduler frame and report its failures.
         if let Err(errors) = self.engine.process_frame() {
