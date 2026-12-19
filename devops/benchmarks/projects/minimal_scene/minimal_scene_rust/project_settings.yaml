@@ -24,3 +24,10 @@ modules:
   # reloads the module and then cascades into a project reload.
   pill_spline:
     enabled: true
+
+host:
+  # The startup benchmarks read the project's source-watcher line as the end
+  # of its registration, and the host logs it at debug.
+  logging:
+    targets:
+      engine::hot_reload: debug

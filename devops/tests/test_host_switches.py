@@ -198,7 +198,9 @@ def check_quiet(monitor, mark: int, absent_tokens: list, seconds: float) -> list
 
 def scenario_defaults(arguments) -> list:
     """One host with no switches set: everything is watched."""
-    process, monitor = launch({})
+    # The source-watcher line is logged at debug, so this scenario asks for
+    # debug logging to observe that the watchers started.
+    process, monitor = launch({"PILL__HOST__LOGGING__LEVEL": "debug"})
     try:
         if not wait_until_running(monitor, arguments.timeout_scale):
             return [(False, "the host started with no switches set")]

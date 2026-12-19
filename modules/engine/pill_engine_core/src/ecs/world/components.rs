@@ -319,10 +319,10 @@ impl World {
         // last-writer-wins rule, and `rehome_native_columns` points live
         // columns at the new table afterwards.
         let native_column_info = if let Some(shared) = T::shared_name() {
-            // One line per registration, so a declared identity shows up in the
-            // startup and reload logs, not only in the periodic ECS report,
-            // which needs frames to run.
-            info!(
+            // One debug line per registration, so a declared identity shows up
+            // in the startup and reload logs when debug logging is on, and not
+            // only in the periodic ECS report, which needs frames to run.
+            debug!(
                 target: telemetry_target::ECS,
                 shared,
                 bit,

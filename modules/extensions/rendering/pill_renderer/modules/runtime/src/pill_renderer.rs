@@ -213,7 +213,7 @@ fn note_default_shader(world: &mut World) {
         );
         return;
     };
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::RENDERING,
         guid = %shader_guid,
         "a created material or pass names the rendering chain's shader"

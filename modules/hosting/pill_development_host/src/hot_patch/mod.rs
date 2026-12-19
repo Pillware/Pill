@@ -545,7 +545,7 @@ impl HotPatchSession {
             return None;
         }
 
-        info!(
+        debug!(
             target: telemetry_target::HOT_RELOAD,
             module = package,
             functions = addressable_function_count,
