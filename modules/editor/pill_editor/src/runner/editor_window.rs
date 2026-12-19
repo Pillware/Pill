@@ -970,6 +970,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             width = size.0,
             height = size.1,
+            scale_factor,
             "window created"
         );
         Ok(editor)

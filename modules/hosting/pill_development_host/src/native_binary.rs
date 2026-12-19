@@ -30,6 +30,18 @@
 // Standard library
 use std::path::Path;
 
+// One file per host platform that preloads engine dylibs. The Windows loader
+// finds them itself, so it has no file.
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) use linux::needed_libraries;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::needed_libraries;
+
 // =============================================================================
 // Constants
 // =============================================================================
@@ -51,22 +63,6 @@ const ELF_DATA_BIG_ENDIAN: u8 = 2;
 const SECTION_TYPE_DYNAMIC: u32 = 6;
 /// `SHT_DYNSYM`: the dynamic symbol table.
 const SECTION_TYPE_DYNAMIC_SYMBOLS: u32 = 11;
-
-/// Bytes of the fixed ELF header this reader takes: the 64-bit header, which
-/// is the longer of the two.
-///
-/// Only [`needed_libraries`], the reader that reads dependencies alone, uses
-/// it. That reader exists for a host that resolves its engine dylibs through
-/// `DT_NEEDED`, which is to say a host that is not Windows.
-#[cfg(not(windows))]
-const ELF_HEADER_LENGTH: usize = 64;
-
-/// The largest table [`needed_libraries`] will read in one piece.
-///
-/// The tables it reads are kilobytes in every real image. The bound only stops
-/// a damaged header from asking for an allocation the size of the file.
-#[cfg(not(windows))]
-const MAX_TABLE_BYTES: usize = 8 * 1024 * 1024;
 
 /// `DT_NEEDED`: a string-table offset holding one dependency's name.
 const DYNAMIC_TAG_NEEDED: i64 = 1;
@@ -273,7 +269,7 @@ pub(crate) fn inspect(path: &Path) -> Option<BinaryInspection> {
         });
     }
 
-    // Step 2: Everything else this host loads is ELF.
+    // Step 2: Anything else is read as ELF, so a Mach-O image returns `None`.
     let image_bytes = std::fs::read(path).ok()?;
     let image = parse_elf(&image_bytes)?;
     Some(BinaryInspection {
@@ -487,150 +483,6 @@ fn parse_elf(image_bytes: &[u8]) -> Option<ElfImage> {
     })
 }
 
-/// The libraries `path` names as dependencies, without reading its symbols.
-///
-/// [`inspect`] reads the whole file and every dynamic symbol. A diagnosis can
-/// afford that, but a load path cannot: the editor's own binary is hundreds of
-/// megabytes, and so is its shared core. This function reads only the fixed
-/// header, the section table, the dynamic table and the few bytes each
-/// dependency name occupies, which comes to kilobytes and is everything a
-/// `DT_NEEDED` entry needs.
-///
-/// A file that starts with `MZ` goes to the analytics reader, which reads the
-/// whole image. That branch costs what this function avoids, and only a PE
-/// file takes it. The function is compiled only where its caller exists, which
-/// is every host except Windows.
-#[cfg(not(windows))]
-pub(crate) fn needed_libraries(path: &Path) -> Option<Vec<String>> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-
-    /// Longest dependency name read from a string table.
-    ///
-    /// No loader accepts a longer one, and the format's own limit is 255 bytes.
-    /// Reading a fixed number of bytes also keeps this from depending on how
-    /// large the surrounding string table is: a debug build's `.dynstr` can be
-    /// over eight megabytes.
-    const MAX_DEPENDENCY_NAME: usize = 1024;
-
-    /// Reads `length` bytes at `offset`.
-    fn read_at(file: &mut std::fs::File, offset: u64, length: usize) -> Option<Vec<u8>> {
-        let mut buffer = vec![0u8; length];
-        file.seek(SeekFrom::Start(offset)).ok()?;
-        file.read_exact(&mut buffer).ok()?;
-        Some(buffer)
-    }
-
-    // Step 1: Identify the file from its first bytes.
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).ok()?;
-    if magic[0..2] == *b"MZ" {
-        return crate::analytics::inspect_pe(path).map(|inspection| inspection.import_dlls);
-    }
-    if magic != ELF_MAGIC {
-        return None;
-    }
-
-    // Step 2: The fixed header, then the section table it points at.
-    let header = read_at(&mut file, 0, ELF_HEADER_LENGTH)?;
-    let (is_64_bit, little_endian) = elf_identity(&header)?;
-    let header_reader = ByteReader {
-        bytes: &header,
-        little_endian,
-    };
-    let (section_table_offset, declared_entry_size, section_count) =
-        section_table_location(&header_reader, is_64_bit)?;
-    let table_length = declared_entry_size.checked_mul(section_count)?;
-    if table_length > MAX_TABLE_BYTES {
-        return None;
-    }
-    let section_table = read_at(&mut file, section_table_offset as u64, table_length)?;
-    let table_reader = ByteReader {
-        bytes: &section_table,
-        little_endian,
-    };
-    let section_at =
-        |index: usize| section_header_at(&table_reader, 0, declared_entry_size, index, is_64_bit);
-
-    // Step 3: Read the dynamic table. Its `DT_NEEDED` entries name the
-    // dependencies, and each name is read from a string table this reader never
-    // loads whole.
-    let mut dynamic_section: Option<SectionHeader> = None;
-    for index in 1..section_count {
-        let Some(section) = section_at(index) else {
-            break;
-        };
-        if section.section_type == SECTION_TYPE_DYNAMIC {
-            dynamic_section = Some(section);
-            break;
-        }
-    }
-    let dynamic_section = dynamic_section?;
-    let string_section = section_at(dynamic_section.link)?;
-    if dynamic_section.size > MAX_TABLE_BYTES {
-        return None;
-    }
-    let dynamic_table = read_at(
-        &mut file,
-        dynamic_section.offset as u64,
-        dynamic_section.size,
-    )?;
-    let dynamic_reader = ByteReader {
-        bytes: &dynamic_table,
-        little_endian,
-    };
-    let entry_size = resolved_entry_size(
-        dynamic_section.entry_size,
-        if is_64_bit {
-            DYNAMIC_ENTRY_SIZE_64
-        } else {
-            DYNAMIC_ENTRY_SIZE_32
-        },
-    );
-    if entry_size == 0 {
-        return None;
-    }
-    let mut libraries = Vec::new();
-    for index in 0..dynamic_section.size / entry_size {
-        let Some(entry_offset) = index.checked_mul(entry_size) else {
-            break;
-        };
-        let Some((tag, entry_value)) = dynamic_entry(&dynamic_reader, is_64_bit, entry_offset)
-        else {
-            break;
-        };
-        if tag == DYNAMIC_TAG_NULL {
-            break;
-        }
-        if tag != DYNAMIC_TAG_NEEDED {
-            continue;
-        }
-        let Ok(name_offset) = usize::try_from(entry_value) else {
-            continue;
-        };
-        // One string, bounded by the table it lives in and by the name limit.
-        let Some(name_start) = string_section.offset.checked_add(name_offset) else {
-            continue;
-        };
-        let Some(remaining) = string_section.size.checked_sub(name_offset) else {
-            continue;
-        };
-        let Some(bytes) = read_at(
-            &mut file,
-            name_start as u64,
-            remaining.min(MAX_DEPENDENCY_NAME),
-        ) else {
-            continue;
-        };
-        let length = bytes
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(bytes.len());
-        libraries.push(String::from_utf8_lossy(&bytes[..length]).into_owned());
-    }
-    Some(libraries)
-}
-
 /// `EI_CLASS` and `EI_DATA`: whether the image is 64-bit, and its byte order.
 fn elf_identity(header: &[u8]) -> Option<(bool, bool)> {
     if header.len() < 6 || header[0..4] != ELF_MAGIC {
@@ -764,11 +616,16 @@ fn string_at(
         .checked_add(string_table.size)?
         .min(reader.bytes.len());
     let table_slice = reader.bytes.get(start..end)?;
-    let length = table_slice
+    Some(text_before_nul(table_slice))
+}
+
+/// The text up to the first NUL, or all of it when there is none.
+fn text_before_nul(bytes: &[u8]) -> String {
+    let length = bytes
         .iter()
         .position(|byte| *byte == 0)
-        .unwrap_or(table_slice.len());
-    Some(String::from_utf8_lossy(&table_slice[..length]).into_owned())
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..length]).into_owned()
 }
 
 // =============================================================================
@@ -843,7 +700,7 @@ mod tests {
     /// The bytes are built here instead of compiled, so the test checks the
     /// reader against known bytes rather than against whatever this machine's
     /// toolchain happens to produce.
-    fn synthetic_elf_image() -> Vec<u8> {
+    pub(super) fn synthetic_elf_image() -> Vec<u8> {
         let mut image = vec![0u8; SECTION_TABLE_OFFSET as usize + 4 * 64];
         // Identification: magic, 64-bit, little-endian, EV_CURRENT.
         image[0..4].copy_from_slice(b"\x7fELF");
@@ -940,23 +797,5 @@ mod tests {
         assert_eq!(inspection.required_symbols, vec!["imported_symbol"]);
         assert_eq!(inspection.exported_symbols, vec!["exported_symbol"]);
         assert!(inspection.imports.is_empty());
-    }
-
-    /// The dependency-only reader reads the same image.
-    ///
-    /// It reads the header, the section table and the dynamic table, and never
-    /// the symbol table, because a load path runs it on files hundreds of
-    /// megabytes long. Only a host that is not Windows has that load path, so
-    /// the reader and this test exist there.
-    #[cfg(not(windows))]
-    #[test]
-    fn dependencies_are_read_without_the_symbol_table() {
-        let directory = ScratchDirectory::new("native_binary_needed");
-        let path = directory.write("libsample.so", synthetic_elf_image());
-
-        assert_eq!(
-            super::needed_libraries(&path),
-            Some(vec!["libc.so.6".to_string()])
-        );
     }
 }
