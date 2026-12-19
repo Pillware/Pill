@@ -8,13 +8,16 @@
 //!
 //! # Design
 //!
-//! Every drawable row's ticks are read; only rows that changed since the last
-//! sync are written.
+//! Every drawable row's ticks are read, on the shared pool. A drawable that
+//! moves every frame keeps its slot, so the same tasks write its matrix and box
+//! there. Every other change moves slots around and is applied afterwards, on
+//! the calling thread.
 
 // Standard library
 use std::collections::HashMap;
 
 // External crates
+use pill_core::rayon::prelude::*;
 use pill_engine::archetype::ArchetypeId;
 use pill_engine::{AssetManager, ComponentId, Entity, Handle, Tick, World};
 use pill_rendering::assets::{Material, Mesh};
@@ -26,6 +29,14 @@ use super::{
 };
 use crate::frame::frame_asset_key;
 use crate::instance::model_rows;
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// The fewest table rows one pool task reads, so a small scene stays on the
+/// calling thread.
+const ROWS_PER_TASK: usize = 2048;
 
 // =============================================================================
 // SyncState
@@ -65,6 +76,32 @@ impl SyncState {
 struct TableCopy {
     entities: Vec<Entity>,
     seen_in_sync: u64,
+}
+
+// =============================================================================
+// SlotWriter
+// =============================================================================
+
+/// Writes matrices and boxes into a scene's slots from several pool tasks.
+struct SlotWriter {
+    matrices: *mut ModelRows,
+    bounds: *mut Aabb,
+}
+
+// SAFETY: the pointers are only used by `write`, whose callers never share a slot.
+unsafe impl Sync for SlotWriter {}
+
+impl SlotWriter {
+    /// # Safety
+    ///
+    /// `slot` is inside both arrays, and no other task reads or writes it.
+    unsafe fn write(&self, slot: u32, matrix: ModelRows, bounds: Aabb) {
+        // SAFETY: the caller keeps `slot` in range and to itself.
+        unsafe {
+            self.matrices.add(slot as usize).write(matrix);
+            self.bounds.add(slot as usize).write(bounds);
+        }
+    }
 }
 
 // =============================================================================
@@ -109,11 +146,12 @@ impl SceneData {
             self.apply_asset_edits(assets);
         }
 
-        // Step 4: Add, restyle, move and classify, row by row.
+        // Step 4: Write the drawables that keep their slot, then change the rest.
         let last_tick = self.sync.last_tick();
         let still_since = self.sync.still_since();
         let newer = |tick: Tick, since: Option<Tick>| {
-            since.is_none_or(|since| tick.is_newer_than(since, this_tick))
+            // A write after the last sync can still carry that sync's tick.
+            since.is_none_or(|since| tick == since || tick.is_newer_than(since, this_tick))
         };
         for archetype in drawable_tables() {
             let transforms = archetype
@@ -126,33 +164,51 @@ impl SceneData {
             let transform_ticks = transforms.ticks();
             let renderer_values = renderers.as_slice::<MeshRendererComponent>();
             let renderer_ticks = renderers.ticks();
-            for (row, &entity) in archetype.entities.iter().enumerate() {
-                let transform = &transform_values[row];
-                let renderer = &renderer_values[row];
-                let restyled = newer(renderer_ticks[row].changed, last_tick);
-                match self.state_of(entity) {
-                    State::Vacant => self.place(entity, transform, renderer, assets),
-                    State::Hidden if restyled => self.place(entity, transform, renderer, assets),
-                    State::Parked if restyled || assets_moved => {
-                        self.place(entity, transform, renderer, assets)
+            let writer = SlotWriter {
+                matrices: self.matrices.as_mut_ptr(),
+                bounds: self.bounds.as_mut_ptr(),
+            };
+            let scene = &*self;
+            let changed_rows: Vec<usize> = archetype
+                .entities
+                .par_iter()
+                .enumerate()
+                .with_min_len(ROWS_PER_TASK)
+                .filter(|&(row, &entity)| {
+                    let restyled = newer(renderer_ticks[row].changed, last_tick);
+                    let (bin, part, slot) = match scene.state_of(entity) {
+                        State::Vacant => return true,
+                        State::Hidden => return restyled,
+                        State::Parked => return restyled || assets_moved,
+                        State::Drawn { bin, part, slot } => (scene.bins.get(bin), part, slot),
+                    };
+                    if restyled && !bin.draws(&renderer_values[row]) {
+                        return true;
                     }
-                    State::Hidden | State::Parked => {}
-                    State::Drawn { bin, part, slot } => {
-                        if restyled && self.restyle(entity, bin, transform, renderer, assets) {
-                            continue;
-                        }
-                        let transform_changed = transform_ticks[row].changed;
-                        if newer(transform_changed, last_tick) {
-                            self.move_drawable(entity, bin, part, slot, transform);
-                        } else if part == Part::Dynamic
-                            && still_since.is_some_and(|since| {
-                                !transform_changed.is_newer_than(since, this_tick)
-                            })
-                        {
-                            self.promote(entity, bin, slot);
-                        }
+                    let transform_changed = transform_ticks[row].changed;
+                    let moved = newer(transform_changed, last_tick);
+                    if part == Part::Static || !moved {
+                        let still = still_since.is_some_and(|since| {
+                            !transform_changed.is_newer_than(since, this_tick)
+                        });
+                        return moved || (part == Part::Dynamic && still);
                     }
-                }
+                    let matrix = model_rows(&transform_values[row]);
+                    let bounds = bin.local_bounds.transformed(&matrix);
+                    // SAFETY: the slot is this entity's own, and an entity is in one row.
+                    unsafe { writer.write(slot, matrix, bounds) };
+                    false
+                })
+                .map(|(row, _)| row)
+                .collect();
+            for row in changed_rows {
+                let entity = archetype.entities[row];
+                self.change_slot(
+                    entity,
+                    &transform_values[row],
+                    &renderer_values[row],
+                    assets,
+                );
             }
         }
 
@@ -179,7 +235,11 @@ impl SceneData {
             visited += 1;
             let copy = self.sync.tables.entry(id).or_default();
             copy.seen_in_sync = this_sync;
-            if copy.entities.as_slice() == entities {
+            if copy
+                .entities
+                .par_chunks(ROWS_PER_TASK)
+                .eq(entities.par_chunks(ROWS_PER_TASK))
+            {
                 continue;
             }
             // Any row whose entity changed may have lost one; the world says
@@ -270,54 +330,29 @@ impl SceneData {
         }
     }
 
-    /// Follows a written mesh renderer. Returns whether the drawable left its
-    /// slot, in which case it is placed anew from its current transform.
-    fn restyle(
+    /// Moves a drawable whose mesh renderer still names its bin to the bin's
+    /// other part, and places any other drawable anew.
+    fn change_slot(
         &mut self,
         entity: Entity,
-        bin: BinId,
         transform: &TransformComponent,
         renderer: &MeshRendererComponent,
         assets: &AssetManager,
-    ) -> bool {
-        let current = self.bins.get(bin);
-        if !renderer.hidden
-            && current.mesh == renderer.mesh
-            && current.material == renderer.material
-        {
-            return false;
-        }
-        self.take_out(entity);
-        self.place(entity, transform, renderer, assets);
-        true
-    }
-
-    /// Writes a moved drawable's matrix and box; a static one moves to the
-    /// dynamic part with them.
-    fn move_drawable(
-        &mut self,
-        entity: Entity,
-        bin: BinId,
-        part: Part,
-        slot: u32,
-        transform: &TransformComponent,
     ) {
-        let matrix = model_rows(transform);
-        let bounds = self.bins.get(bin).local_bounds.transformed(&matrix);
-        match part {
-            Part::Static => {
-                self.remove_slot(bin, Part::Static, slot);
-                self.insert(bin, Part::Dynamic, entity, matrix, bounds);
+        match self.state_of(entity) {
+            State::Drawn { bin, part, slot } if self.bins.get(bin).draws(renderer) => {
+                let other_part = match part {
+                    Part::Static => Part::Dynamic,
+                    Part::Dynamic => Part::Static,
+                };
+                self.remove_slot(bin, part, slot);
+                self.insert_at(bin, other_part, entity, model_rows(transform));
             }
-            Part::Dynamic => self.write_slot(slot, Part::Dynamic, entity, matrix, bounds),
+            _ => {
+                self.take_out(entity);
+                self.place(entity, transform, renderer, assets);
+            }
         }
-    }
-
-    /// Moves a still dynamic drawable to its bin's static range.
-    fn promote(&mut self, entity: Entity, bin: BinId, slot: u32) {
-        let bounds = self.bounds[slot as usize];
-        let matrix = self.remove_slot(bin, Part::Dynamic, slot);
-        self.insert(bin, Part::Static, entity, matrix, bounds);
     }
 
     /// Takes a drawn entity out of its slot; other states own nothing.

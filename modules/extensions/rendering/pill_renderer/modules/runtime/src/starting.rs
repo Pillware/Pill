@@ -39,7 +39,6 @@ enum Stage {
     Building {
         worker: Job<Result<Renderer>>,
         deferred: Vec<Deferred>,
-        snapshots: Vec<SnapshotRequest>,
     },
     Ready(Box<Renderer>),
     /// The build failed, for the reason held here; every frame returns it as
@@ -52,6 +51,7 @@ enum Stage {
 pub(crate) struct StartingRenderer {
     stage: Stage,
     started_at: Instant,
+    held_snapshots: Vec<SnapshotRequest>,
 }
 
 impl Drop for StartingRenderer {
@@ -79,26 +79,23 @@ impl StartingRenderer {
             stage: Stage::Building {
                 worker,
                 deferred: Vec::new(),
-                snapshots: Vec::new(),
             },
             started_at: Instant::now(),
+            held_snapshots: Vec::new(),
         })
     }
 
-    /// Takes the built renderer once its job is done: configures its surface, replays
-    /// the calls kept meanwhile and returns the requests kept for its first frame.
-    fn poll(&mut self) -> Vec<SnapshotRequest> {
+    /// Takes the built renderer once its job is done: configures its surface and
+    /// replays the calls kept meanwhile.
+    fn poll(&mut self) {
         let Stage::Building { worker, .. } = &mut self.stage else {
-            return Vec::new();
+            return;
         };
         let Some(finished) = worker.try_take() else {
-            return Vec::new();
+            return;
         };
-        let Stage::Building {
-            deferred,
-            snapshots,
-            ..
-        } = std::mem::replace(&mut self.stage, Stage::Failed(String::new()))
+        let Stage::Building { deferred, .. } =
+            std::mem::replace(&mut self.stage, Stage::Failed(String::new()))
         else {
             unreachable!("matched above");
         };
@@ -125,7 +122,7 @@ impl StartingRenderer {
                     "the renderer did not start"
                 );
                 self.stage = Stage::Failed(reason);
-                return Vec::new();
+                return;
             }
         };
         for call in deferred {
@@ -137,7 +134,6 @@ impl StartingRenderer {
             "renderer ready"
         );
         self.stage = Stage::Ready(Box::new(renderer));
-        snapshots
     }
 
     fn ready(&self) -> Option<&Renderer> {
@@ -228,18 +224,31 @@ impl PillRenderer for StartingRenderer {
         self.forward(Deferred::Viewport(id, viewport));
     }
 
+    fn sync_scene(&mut self, world: &pill_engine::World, assets: &AssetManager) {
+        // Polled here too, so the first frame a new renderer draws has a scene.
+        self.poll();
+        if let Stage::Ready(renderer) = &mut self.stage {
+            renderer.sync_scene(world, assets);
+        }
+    }
+
     fn render(&mut self, frame: &RenderFrame, assets: &AssetManager) -> Result<FrameOutcome> {
-        let held_snapshots = self.poll();
+        self.poll();
         match &mut self.stage {
-            Stage::Ready(renderer) if held_snapshots.is_empty() => renderer.render(frame, assets),
+            Stage::Ready(renderer) if self.held_snapshots.is_empty() => {
+                renderer.render(frame, assets)
+            }
             Stage::Ready(renderer) => {
                 let mut frame = frame.clone();
-                frame.snapshot_requests.splice(0..0, held_snapshots);
+                frame
+                    .snapshot_requests
+                    .splice(0..0, std::mem::take(&mut self.held_snapshots));
                 renderer.render(&frame, assets)
             }
-            Stage::Building { snapshots, .. } => {
+            Stage::Building { .. } => {
                 // The editor waits for an answer to each request; the first ready frame answers them.
-                snapshots.extend(frame.snapshot_requests.iter().cloned());
+                self.held_snapshots
+                    .extend(frame.snapshot_requests.iter().cloned());
                 Ok(FrameOutcome::Skipped)
             }
             Stage::Failed(reason) => Err(RendererError::Backend {

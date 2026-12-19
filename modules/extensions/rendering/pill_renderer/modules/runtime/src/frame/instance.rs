@@ -1,13 +1,11 @@
-//! `Instance` holds a queued instance's model matrix in the layout the vertex
+//! `Instance` holds one instance's model matrix in the layout the vertex
 //! shader reads, and describes the vertex buffer layout that binds it.
 //!
 //! # Responsibilities
 //!
-//! - Carry one queued instance's model matrix, packed into the three `float4`
+//! - Carry one instance's model matrix, packed into the three `float4`
 //!   rows the shader reads ([`Instance`]).
 //! - Build that matrix from a [`TransformComponent`] (`Instance::new`).
-//! - Build every queued instance's matrix for a frame, in queue order, on
-//!   the shared thread pool ([`build_queued_instances`]).
 //! - Describe the vertex buffer layout for the instance step mode: three
 //!   attributes at consecutive offsets, read once per instance.
 //!
@@ -24,35 +22,16 @@
 //! `[f32; 4]` rows keeps the layout free of padding, so the descriptor's
 //! offsets match the shader's attributes.
 
-// External crates
-use pill_core::rayon::prelude::*;
-
 // Current crate
 use crate::components::TransformComponent;
-use crate::frame::render_queue::QueuedDraw;
-use crate::frame::RenderInstance;
 use crate::resources::Vertex;
-
-// =============================================================================
-// Constants
-// =============================================================================
-
-/// How many instances one chunk of the parallel build holds.
-///
-/// The frame's instances are split into chunks of this size. A small chunk
-/// keeps a large frame spread across the pool. A large one keeps the cost of
-/// scheduling a chunk far below the work inside it.
-const INSTANCES_PER_CHUNK: usize = 2048;
 
 // =============================================================================
 // Instance
 // =============================================================================
 
-/// One instance's model matrix, packed the way the vertex shader reads it.
-///
-/// The renderer builds one for every queued instance and uploads the whole set
-/// as the buffer the draws bind. The shader reads each as three `float4`
-/// attributes.
+/// One instance's model matrix, packed the way the vertex shader reads it: three
+/// `float4` attributes. The buffer the draws bind is an array of these.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Instance {
@@ -110,69 +89,12 @@ impl Vertex for Instance {
 }
 
 // =============================================================================
-// Free Functions
-// =============================================================================
-
-/// Writes the model matrix of every queued instance into `instance_matrices`,
-/// in queue order.
-///
-/// Queue order is draw order. The result is uploaded unchanged, so a draw
-/// finds its instances by their queue positions.
-///
-/// The work runs on Rayon's global pool, which lives in `pill_core.dll` and is
-/// shared by every DLL. Those threads are already running, and this call
-/// returns only after every task has finished, so no pool thread is still
-/// running this DLL's code when the host reloads it.
-///
-/// # Panics
-///
-/// Panics when a queue item names a frame instance index that
-/// `frame_instances` does not have.
-pub(crate) fn build_queued_instances(
-    render_queue_items: &[QueuedDraw],
-    frame_instances: &[RenderInstance],
-    instance_matrices: &mut Vec<Instance>,
-) {
-    // Step 1: Size the output to the queue, so every queue position has a slot.
-    instance_matrices.clear();
-    instance_matrices.resize(render_queue_items.len(), bytemuck::Zeroable::zeroed());
-    // Step 2: Fill the chunks in parallel. Each chunk writes its own slice of
-    // the output, so the queue order is kept.
-    instance_matrices
-        .par_chunks_mut(INSTANCES_PER_CHUNK)
-        .zip(render_queue_items.par_chunks(INSTANCES_PER_CHUNK))
-        .for_each(|(instance_chunk, queue_chunk)| {
-            for (instance, queue_item) in instance_chunk.iter_mut().zip(queue_chunk) {
-                *instance = Instance::new(
-                    &frame_instances[queue_item.frame_instance_index as usize].transform,
-                );
-            }
-        });
-}
-
-// =============================================================================
 // Tests
 // =============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Quat;
-    use pill_renderer_api::AssetKey;
-
-    /// A queue item for `frame_instance_index`. The handles are irrelevant to
-    /// the instance it builds.
-    fn queue_item(frame_instance_index: u32) -> QueuedDraw {
-        let version = std::num::NonZeroU32::new(1).unwrap();
-        QueuedDraw {
-            sort_key: 0,
-            frame_instance_index,
-            shader: crate::resources::RendererShaderHandle::new(0, version),
-            material: crate::resources::RendererMaterialHandle::new(0, version),
-            mesh: crate::resources::RendererMeshHandle::new(0, version),
-            cull_disabled: false,
-        }
-    }
 
     #[test]
     fn the_instance_layout_matches_the_shader_attributes() {
@@ -209,69 +131,5 @@ mod tests {
                 (32, 3, wgpu::VertexFormat::Float32x4),
             ]
         );
-    }
-
-    /// Any live entity handle. The instance tests read only transforms.
-    fn test_entity() -> pill_engine::Entity {
-        pill_engine::World::new().reserve_entity()
-    }
-
-    #[test]
-    fn instances_split_across_tasks_keep_queue_order() {
-        let instance_count = INSTANCES_PER_CHUNK * 3 + 7;
-        let frame_instances: Vec<RenderInstance> = (0..instance_count)
-            .map(|index| RenderInstance {
-                entity: test_entity(),
-                transform: TransformComponent {
-                    translation: [index as f32, 0.0, 0.0],
-                    rotation: Quat::IDENTITY.to_array(),
-                    scale: [1.0; 3],
-                },
-                mesh: AssetKey(0),
-                material: AssetKey(0),
-                rendering_order: 0,
-            })
-            .collect();
-        // The queue in reverse entity order.
-        let queue_items: Vec<QueuedDraw> =
-            (0..instance_count as u32).rev().map(queue_item).collect();
-        let mut built_instances = Vec::new();
-
-        build_queued_instances(&queue_items, &frame_instances, &mut built_instances);
-
-        assert_eq!(built_instances.len(), instance_count);
-        for (position, instance) in built_instances.iter().enumerate() {
-            assert_eq!(
-                instance.model_rows[0][3],
-                (instance_count - 1 - position) as f32
-            );
-        }
-    }
-
-    #[test]
-    fn built_instances_follow_queue_order() {
-        let frame_instances: Vec<RenderInstance> = (0..3)
-            .map(|index| RenderInstance {
-                entity: test_entity(),
-                transform: TransformComponent {
-                    translation: [index as f32, 0.0, 0.0],
-                    rotation: Quat::IDENTITY.to_array(),
-                    scale: [1.0; 3],
-                },
-                mesh: AssetKey(0),
-                material: AssetKey(0),
-                rendering_order: 0,
-            })
-            .collect();
-        let queue_items = [2, 0, 1].map(queue_item);
-        let mut built_instances = Vec::new();
-
-        build_queued_instances(&queue_items, &frame_instances, &mut built_instances);
-
-        let translations: Vec<f32> = built_instances
-            .iter()
-            .map(|instance| instance.model_rows[0][3])
-            .collect();
-        assert_eq!(translations, [2.0, 0.0, 1.0]);
     }
 }

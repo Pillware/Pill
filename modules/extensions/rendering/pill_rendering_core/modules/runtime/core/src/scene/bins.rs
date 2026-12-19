@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use pill_engine::Handle;
 use pill_renderer_api::AssetKey;
 use pill_rendering::assets::{Material, Mesh};
+use pill_rendering::components::MeshRendererComponent;
 
 // Current crate
 use super::{Aabb, SlotRange};
@@ -61,6 +62,11 @@ pub struct Bin {
 }
 
 impl Bin {
+    /// Whether a drawable with this mesh renderer belongs in this bin.
+    pub(super) fn draws(&self, renderer: &MeshRendererComponent) -> bool {
+        !renderer.hidden && renderer.mesh == self.mesh && renderer.material == self.material
+    }
+
     /// Whether neither part holds a drawable of this bin.
     pub fn is_empty(&self) -> bool {
         self.ranges.iter().all(|range| range.len == 0)

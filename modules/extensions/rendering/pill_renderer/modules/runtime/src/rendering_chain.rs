@@ -219,10 +219,16 @@ impl PassPipelines {
 /// pipeline their own material carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DrawRange {
-    /// Positions in the frame's sorted queue (also instance indices).
     pub queue_range: Range<u32>,
     /// Whether the pass's own pipeline draws this run.
     pub uses_own_pipeline: bool,
+}
+
+impl DrawRange {
+    /// The queue items this run covers; panics when it reaches past the queue.
+    pub(crate) fn items<'a>(&self, render_queue: &'a [QueuedDraw]) -> &'a [QueuedDraw] {
+        &render_queue[self.queue_range.start as usize..self.queue_range.end as usize]
+    }
 }
 
 // =============================================================================
@@ -257,12 +263,10 @@ pub(crate) struct PassMaterial {
 pub(crate) enum PassPlan<'a> {
     /// Draws instances, batched by material, into the pass's targets.
     ///
-    /// The pass draws the queue items that `ranges` point at. A position in a
-    /// range is a position in the frame's sorted queue, and that is also the
-    /// instance's index in the instance buffer, so nothing is copied. A pass
-    /// that takes the whole queue, which is the built-in rendering chain's shape, has one
-    /// range. A pass filtered by shader has one range for each run of that
-    /// shader.
+    /// The pass draws the queue items that `ranges` point at, and each item names
+    /// its own instances, so nothing is copied. A pass that takes the whole
+    /// queue, which is the built-in rendering chain's shape, has one range. A
+    /// pass filtered by shader has one range for each run of that shader.
     ///
     /// The first pass that names a shader and writes only the surface also
     /// takes the runs no pass in the rendering chain claimed, so an assigned material is
@@ -358,11 +362,14 @@ impl PassPlan<'_> {
     /// its triangle.
     pub(crate) fn draw_count(&self) -> usize {
         match self {
-            PassPlan::Geometry { ranges, .. } => ranges
+            PassPlan::Geometry {
+                ranges,
+                render_queue,
+                ..
+            } => ranges
                 .iter()
-                .map(|draw_range| {
-                    (draw_range.queue_range.end - draw_range.queue_range.start) as usize
-                })
+                .flat_map(|draw_range| draw_range.items(render_queue))
+                .map(|item| item.instances.len())
                 .sum(),
             PassPlan::Fullscreen { .. } => 1,
         }
@@ -913,7 +920,7 @@ impl GpuRenderingChain {
 
     /// Write the rendering chain to the log, once per change.
     ///
-    /// Each pass is named with the number of draws it was handed, and the
+    /// Each pass is named with the number of instances it was handed, and the
     /// material it draws with when it draws with one. That number shows whether
     /// the rendering chain runs the passes the game asked for, or quietly falls back to
     /// the built-in pass. A line per frame would hide everything else, and an
@@ -1234,7 +1241,7 @@ fn whole_queue_ranges(render_queue: &[QueuedDraw]) -> Vec<Range<u32>> {
 
 /// The runs of the queue whose shader no pass in `claimed_shaders` names.
 ///
-/// These are the instances that a material queued and no geometry pass draws.
+/// These are the draws that a material queued and no geometry pass takes.
 /// Neighbouring items join one run even when their shaders differ, so a run is a
 /// stretch of the queue, not one shader's items.
 fn unclaimed_ranges(
@@ -1257,8 +1264,8 @@ fn unclaimed_ranges(
 
 /// The runs of the queue drawn by `shader_handle`.
 ///
-/// The queue is sorted by draw order first and shader second, so one shader's
-/// items are one run per draw order they appear in: usually a single run.
+/// The queue keeps the scene's bins in order, by draw order first and shader second, so one
+/// shader's items are one run per draw order they appear in: usually a single run.
 fn shader_ranges(
     render_queue: &[QueuedDraw],
     shader_handle: RendererShaderHandle,
@@ -1559,13 +1566,11 @@ mod tests {
         let rendering_chain = vec![pass(PassKind::Geometry, PassTarget::Surface)];
         let queue = vec![
             QueuedDraw {
-                sort_key: 0,
-                frame_instance_index: 0,
+                instances: 0..3,
                 ..item_of_shader(0)
             },
             QueuedDraw {
-                sort_key: 0,
-                frame_instance_index: 1,
+                instances: 8..10,
                 ..item_of_shader(0)
             },
         ];
@@ -1579,6 +1584,7 @@ mod tests {
             PassPlan::Geometry {
                 ranges, pass_index, ..
             } => {
+                assert_eq!(plan[0].draw_count(), 5, "instances, not queue items");
                 // The whole queue as one range: nothing is copied.
                 assert_eq!(ranges.len(), 1);
                 assert_eq!(ranges[0].queue_range, 0..2);
@@ -1595,8 +1601,7 @@ mod tests {
     /// shader handle matters to the ranges.
     fn item_of_shader(shader_index: u8) -> QueuedDraw {
         QueuedDraw {
-            sort_key: u64::from(shader_index) << 48,
-            frame_instance_index: 0,
+            instances: 0..1,
             shader: shader_handle(shader_index),
             material: RendererMaterialHandle::new(0, std::num::NonZeroU32::new(1).unwrap()),
             mesh: RendererMeshHandle::new(0, std::num::NonZeroU32::new(1).unwrap()),

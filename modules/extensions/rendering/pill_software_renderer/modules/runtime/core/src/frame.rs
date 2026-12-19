@@ -30,7 +30,7 @@ use pill_rendering::RenderingManager;
 // Current crate
 use crate::components::{
     AmbientLightComponent, CameraComponent, DirectionalLightComponent, FogComponent,
-    MeshRendererComponent, TransformComponent,
+    TransformComponent,
 };
 
 // =============================================================================
@@ -106,7 +106,6 @@ pub fn rendering_system(
         mut snapshot_requests,
     ): RenderingExtras<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
-    mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
     mut lights: SceneEnvironment<'_>,
 ) -> Result<(), SystemError> {
     let Some(mut frame) = frame.get_mut() else {
@@ -213,9 +212,6 @@ pub fn rendering_system(
         cameras
             .iter_mut()
             .map(|(entity, transform, camera)| (entity, *camera, *transform)),
-        drawables
-            .iter_mut()
-            .map(|(entity, transform, renderer)| (entity, *transform, *renderer)),
     );
     Ok(())
 }

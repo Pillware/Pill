@@ -15,7 +15,8 @@
 //!
 //! The slot space has a static part, then a dynamic part. Drawables still for
 //! [`PROMOTE_AFTER_SYNCS`] syncs sit in the static part, which a GPU renderer
-//! uploads only where it changed; the dynamic part is uploaded whole.
+//! uploads only where it changed; of the dynamic part it uploads every slot in
+//! use.
 
 mod bins;
 mod bounds;
@@ -47,6 +48,10 @@ const MINIMUM_PART_CAPACITY: u32 = 64;
 
 /// The fewest slots a bin's range holds once it holds any.
 const MINIMUM_RANGE_CAPACITY: u32 = 4;
+
+/// Unchanged slots between two changed runs that one upload copies along, as
+/// each separate upload costs more than copying this many.
+const UPLOAD_GAP: u32 = 64;
 
 // =============================================================================
 // Types
@@ -117,7 +122,6 @@ pub struct SceneData {
     parts: [PartSpace; 2],
     static_dirty: Vec<u32>,
     static_all_dirty: bool,
-    layout_version: u64,
     bins: bins::BinTable,
     sync: sync::SyncState,
 }
@@ -139,7 +143,6 @@ impl SceneData {
             parts: [PartSpace::default(), PartSpace::default()],
             static_dirty: Vec::new(),
             static_all_dirty: false,
-            layout_version: 0,
             bins: bins::BinTable::default(),
             sync: sync::SyncState::default(),
         }
@@ -174,25 +177,20 @@ impl SceneData {
     }
 
     /// The slots of the dynamic part that any range has used, as one block.
-    pub fn dynamic_slots(&self) -> Range<u32> {
+    #[cfg(test)]
+    fn dynamic_slots(&self) -> Range<u32> {
         let dynamic = &self.parts[Part::Dynamic as usize];
         dynamic.base..dynamic.base + dynamic.end
     }
 
     /// The slots of the static part that any range has used.
-    pub fn static_slots(&self) -> Range<u32> {
+    fn static_slots(&self) -> Range<u32> {
         0..self.parts[Part::Static as usize].end
     }
 
-    /// Grows by one whenever slots change place in bulk: a part grew or the
-    /// scene was cleared. A GPU copy made under an older version is stale.
-    pub fn layout_version(&self) -> u64 {
-        self.layout_version
-    }
-
     /// The bins, in the order they draw.
-    pub fn bins(&self) -> impl Iterator<Item = (BinId, &Bin)> {
-        self.bins.ordered()
+    pub fn bins(&self) -> impl Iterator<Item = &Bin> {
+        self.bins.ordered().map(|(_, bin)| bin)
     }
 
     /// How many bins exist.
@@ -200,13 +198,13 @@ impl SceneData {
         self.bins.len()
     }
 
-    /// One bin.
-    pub fn bin(&self, id: BinId) -> &Bin {
-        self.bins.get(id)
+    /// The slots a bin's drawables hold: the static ones, then the dynamic ones.
+    pub fn bin_slots(&self, bin: &Bin) -> [Range<u32>; 2] {
+        [Part::Static, Part::Dynamic].map(|part| self.range_slots(bin, part))
     }
 
     /// The slots one of a bin's ranges holds drawables in.
-    pub fn range_slots(&self, bin: &Bin, part: Part) -> Range<u32> {
+    fn range_slots(&self, bin: &Bin, part: Part) -> Range<u32> {
         let range = bin.ranges[part as usize];
         let start = self.parts[part as usize].base + range.start;
         start..start + range.len
@@ -225,30 +223,31 @@ impl SceneData {
             .sum()
     }
 
-    /// Moves the static slots written since the last call into `runs`, sorted
-    /// and with neighbours merged into one run.
-    pub fn take_static_dirty_runs(&mut self, runs: &mut Vec<Range<u32>>) {
+    /// Lists in `runs`, sorted, the slots a copy of the matrices lacks: static slots written
+    /// since the last call, or all of them for a new copy, and every dynamic slot in use.
+    pub fn take_upload_runs(&mut self, new_copy: bool, runs: &mut Vec<Range<u32>>) {
         runs.clear();
-        if std::mem::take(&mut self.static_all_dirty) {
+        if std::mem::take(&mut self.static_all_dirty) || new_copy {
             runs.push(self.static_slots());
-            return;
-        }
-        self.static_dirty.sort_unstable();
-        self.static_dirty.dedup();
-        for &slot in &self.static_dirty {
-            match runs.last_mut() {
-                Some(run) if run.end == slot => run.end += 1,
-                _ => runs.push(slot..slot + 1),
-            }
+        } else {
+            runs.extend(self.static_dirty.iter().map(|&slot| slot..slot + 1));
         }
         self.static_dirty.clear();
+        runs.extend(self.bins().map(|bin| self.range_slots(bin, Part::Dynamic)));
+        runs.retain(|run| !run.is_empty());
+        runs.sort_unstable_by_key(|run| run.start);
+        runs.dedup_by(|next, run| {
+            let joins = next.start <= run.end + UPLOAD_GAP;
+            if joins {
+                run.end = run.end.max(next.end);
+            }
+            joins
+        });
     }
 
     /// Drops every drawable; the next sync adds the world's drawables again.
-    pub fn clear(&mut self) {
-        let layout_version = self.layout_version + 1;
+    fn clear(&mut self) {
         *self = Self::new();
-        self.layout_version = layout_version;
     }
 
     // -------------------------------------------------------------------------
@@ -298,19 +297,21 @@ impl SceneData {
     }
 
     /// Takes a drawable out of its range; the range's last drawable fills the
-    /// gap. Returns the drawable's matrix.
-    fn remove_slot(&mut self, bin: BinId, part: Part, slot: u32) -> ModelRows {
-        let matrix = self.matrices[slot as usize];
+    /// gap, and an emptied range gives its slots back.
+    fn remove_slot(&mut self, bin: BinId, part: Part, slot: u32) {
         let base = self.parts[part as usize].base;
         let range = &mut self.bins.get_mut(bin).ranges[part as usize];
         range.len -= 1;
         let last = base + range.start + range.len;
-        if slot == last {
-            self.slot_entities[last as usize] = Entity::NULL;
-        } else {
+        if slot != last {
             self.relocate(bin, part, last, slot);
+            return;
         }
-        matrix
+        self.slot_entities[last as usize] = Entity::NULL;
+        if range.len == 0 {
+            let emptied = std::mem::take(range);
+            self.release(part, emptied.start, emptied.capacity);
+        }
     }
 
     /// Copies the drawable in slot `from` to slot `to` of the same part and
@@ -366,9 +367,20 @@ impl SceneData {
         }
     }
 
-    /// Moves a full range to a run twice its size in the same part.
+    /// Doubles a full range. The part's last range grows where it is, so one
+    /// large bin leaves no hole its own size; any other moves to a free run.
     fn grow_range(&mut self, bin: BinId, part: Part, old: SlotRange) {
         let capacity = (old.capacity * 2).max(MINIMUM_RANGE_CAPACITY);
+        let space = &self.parts[part as usize];
+        if old.capacity > 0 && old.start + old.capacity == space.end {
+            let end = old.start + capacity;
+            if end > space.capacity {
+                self.grow_part(part, end);
+            }
+            self.parts[part as usize].end = end;
+            self.bins.get_mut(bin).ranges[part as usize].capacity = capacity;
+            return;
+        }
         let start = self.allocate(part, capacity);
         let base = self.parts[part as usize].base;
         for offset in 0..old.len {
@@ -459,7 +471,6 @@ impl SceneData {
                 }
             }
         }
-        self.layout_version += 1;
     }
 }
 

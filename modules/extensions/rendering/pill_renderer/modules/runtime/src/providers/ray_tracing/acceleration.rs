@@ -36,10 +36,11 @@ use std::collections::{HashMap, HashSet};
 
 // External crates
 use ash::vk;
+use pill_rendering_core::scene::{ModelRows, SceneData};
 
 // Current crate
 use crate::{
-    frame::{instance::Instance, render_queue::QueuedDraw},
+    frame::render_queue::QueuedDraw,
     providers::ray_tracing::{
         device::RawDevice,
         indirect_pass::{self, IndirectDispatch},
@@ -119,7 +120,6 @@ const MINIMUM_BUFFER_SIZE: vk::DeviceSize = 1;
 struct InstanceRecord {
     /// The instance's model matrix, row-major as Vulkan wants it.
     transform: [f32; 12],
-    /// The instance's index in the low 24 bits, its mask in the high 8.
     custom_index_and_mask: u32,
     /// The shader binding table record in the low 24 bits, flags in the high 8.
     /// Every instance here uses record 0 with no flags.
@@ -129,10 +129,10 @@ struct InstanceRecord {
 }
 
 impl InstanceRecord {
-    /// Builds the record for instance number `instance_index` of the mesh at
+    /// Builds the record for the instance in scene slot `slot` of the mesh at
     /// `mesh_address`.
     fn new(
-        instance_index: usize,
+        slot: u32,
         model_rows: [[f32; 4]; 3],
         mesh_address: vk::DeviceAddress,
         cull_disabled: bool,
@@ -143,7 +143,7 @@ impl InstanceRecord {
         }
         Self {
             transform,
-            custom_index_and_mask: (instance_index as u32 & 0x00FF_FFFF) | (INSTANCE_MASK << 24),
+            custom_index_and_mask: (slot & 0x00FF_FFFF) | (INSTANCE_MASK << 24),
             // The instance's flags sit in the top byte: bit 0 turns triangle
             // facing culling off for this instance.
             offset_and_flags: if cull_disabled { 1 << 24 } else { 0 },
@@ -157,7 +157,7 @@ impl InstanceRecord {
 // =============================================================================
 
 /// What the scene closest-hit shader reads: the pools that hold every mesh's
-/// vertices and indices, and one entry per draw of the frame.
+/// vertices and indices, and one entry per scene slot.
 ///
 /// The shadow pass does not need any of this. A closest-hit has no vertex
 /// buffer bound for the mesh it hit and no material bind group, so the frame
@@ -170,8 +170,6 @@ struct ReflectionSceneTables {
     vertices: wgpu::Buffer,
     /// The pool's indices, every drawn mesh appended in the same order.
     indices: wgpu::Buffer,
-    /// One entry per draw; the top-level structure's custom index is the draw's
-    /// index in the frame.
     instances: wgpu::Buffer,
     /// How many entries `instances` can hold.
     instance_capacity: usize,
@@ -504,10 +502,9 @@ impl RayTracingScene {
     /// Builds whatever this frame's ray tracing needs and reports what it
     /// built.
     ///
-    /// `queue_items` and `instances` are the frame's draws in queue order, one
-    /// instance per item, so the two lists line up. The mesh structures that are
-    /// missing or stale are built first. Then the frame's top-level structure is
-    /// built over every instance whose mesh has one.
+    /// `queue_items` name the slots of `scene` that the frame draws. The mesh
+    /// structures that are missing or stale are built first. Then the frame's
+    /// top-level structure is built over every instance whose mesh has one.
     ///
     /// # Errors
     ///
@@ -521,8 +518,7 @@ impl RayTracingScene {
         queue: &wgpu::Queue,
         storage: &RendererResourceStorage,
         queue_items: &[QueuedDraw],
-        instances: &[Instance],
-        entities: &[pill_engine::Entity],
+        scene: &SceneData,
         lights: &pill_renderer_api::LightBlock,
         settings: &pill_renderer_api::RayTracingSettings,
         frame_sequence: u32,
@@ -554,7 +550,7 @@ impl RayTracingScene {
         // Step 3: Fill the frame's instance records from the structures that
         // exist and the ones about to be built.
         self.instance_records.clear();
-        for (draw_index, (item, instance)) in queue_items.iter().zip(instances).enumerate() {
+        for item in queue_items {
             let structure_address = match self.meshes.get(&item.mesh) {
                 Some(structure) => Some(structure.acceleration_structure_address),
                 None => pending_meshes
@@ -567,12 +563,15 @@ impl RayTracingScene {
                     }),
             };
             if let Some(structure_address) = structure_address {
-                self.instance_records.push(InstanceRecord::new(
-                    draw_index,
-                    instance.model_rows,
-                    structure_address,
-                    item.cull_disabled,
-                ));
+                self.instance_records
+                    .extend(item.instances.clone().map(|slot| {
+                        InstanceRecord::new(
+                            slot,
+                            scene.matrices()[slot as usize],
+                            structure_address,
+                            item.cull_disabled,
+                        )
+                    }));
             }
         }
         let report = BuildReport {
@@ -633,8 +632,15 @@ impl RayTracingScene {
 
         // Step 6: Answer each drawn entity's previous model rows from last
         // frame, then remember this frame's rows for the next one.
-        let current_rows: Vec<(pill_engine::Entity, [[f32; 4]; 3])> = (0..queue_items.len())
-            .map(|draw_index| (entities[draw_index], instances[draw_index].model_rows))
+        let current_rows: Vec<(pill_engine::Entity, ModelRows)> = queue_items
+            .iter()
+            .flat_map(|item| item.instances.clone())
+            .map(|slot| {
+                (
+                    scene.slot_entities()[slot as usize],
+                    scene.matrices()[slot as usize],
+                )
+            })
             .collect();
         let previous_rows = self.previous_transforms.take_previous_rows(&current_rows);
 
@@ -1153,7 +1159,8 @@ impl RayTracingScene {
     }
 
     /// Uploads what the reflection closest-hit reads for this frame: the pools
-    /// that hold every mesh's vertices and indices, and one entry per draw.
+    /// that hold every mesh's vertices and indices, and one entry per scene slot.
+    /// `previous_rows` holds one entry per drawn instance, in queue order.
     ///
     /// The pools are rebuilt whenever the frame draws a mesh the last build did
     /// not, because a mesh's slice is its position in the buffer. The instance
@@ -1169,8 +1176,13 @@ impl RayTracingScene {
         queue: &wgpu::Queue,
         storage: &RendererResourceStorage,
         queue_items: &[QueuedDraw],
-        previous_rows: &[Option<[[f32; 4]; 3]>],
+        previous_rows: &[Option<ModelRows>],
     ) -> Result<(), String> {
+        let slot_count = queue_items
+            .iter()
+            .map(|item| item.instances.end as usize)
+            .max()
+            .unwrap_or(0);
         // Step 1: Which meshes this frame draws, in queue order and once each.
         let mut drawn_meshes: Vec<RendererMeshHandle> = Vec::new();
         for item in queue_items {
@@ -1234,7 +1246,7 @@ impl RayTracingScene {
                     reflection_tables.instance_capacity,
                 ),
                 None => {
-                    let new_instance_capacity = queue_items.len().max(1);
+                    let new_instance_capacity = slot_count.max(1);
                     let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("reflection_instances"),
                         size: (new_instance_capacity * std::mem::size_of::<TracedInstance>())
@@ -1261,10 +1273,12 @@ impl RayTracingScene {
             });
         }
 
-        // Step 3: One entry per draw, in the frame's order, because the
-        // top-level structure's custom index is the draw's index.
-        let mut reflection_instances: Vec<TracedInstance> = Vec::with_capacity(queue_items.len());
-        for (draw_index, item) in queue_items.iter().enumerate() {
+        // Step 3: One entry per slot, because the top-level structure's custom
+        // index is the instance's slot.
+        let mut reflection_instances: Vec<TracedInstance> =
+            vec![bytemuck::Zeroable::zeroed(); slot_count];
+        let mut drawn_previous_rows = previous_rows.iter().copied();
+        for item in queue_items {
             let Some(reflection_tables) = self.reflection_tables.as_ref() else {
                 return Err("the reflection tables went missing".to_string());
             };
@@ -1283,19 +1297,21 @@ impl RayTracingScene {
                         material.emissive,
                     )
                 });
-            let previous_model_rows = previous_rows.get(draw_index).copied().flatten();
-            reflection_instances.push(TracedInstance {
-                vertex_offset,
-                index_offset,
-                padding: [0, 0],
-                base_color,
-                metallic_roughness: [metallic, roughness],
-                has_history: if previous_model_rows.is_some() { 1 } else { 0 },
-                reserved: 0,
-                emissive,
-                reserved_emissive: 0,
-                previous_rows: previous_model_rows.unwrap_or([[0.0; 4]; 3]),
-            });
+            for slot in item.instances.clone() {
+                let previous_model_rows = drawn_previous_rows.next().flatten();
+                reflection_instances[slot as usize] = TracedInstance {
+                    vertex_offset,
+                    index_offset,
+                    padding: [0, 0],
+                    base_color,
+                    metallic_roughness: [metallic, roughness],
+                    has_history: if previous_model_rows.is_some() { 1 } else { 0 },
+                    reserved: 0,
+                    emissive,
+                    reserved_emissive: 0,
+                    previous_rows: previous_model_rows.unwrap_or([[0.0; 4]; 3]),
+                };
+            }
         }
 
         // Step 4: Grow the table when the frame draws more than it holds, then

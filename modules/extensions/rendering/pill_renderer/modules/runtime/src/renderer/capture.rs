@@ -874,21 +874,14 @@ fn build_work(
                         uses_own_pipeline: range.uses_own_pipeline,
                     })
                     .collect();
-                let mut instance_count = 0u64;
-                let mut material_keys = BTreeSet::new();
-                for range in ranges {
-                    let start = range.queue_range.start as usize;
-                    let end = (range.queue_range.end as usize).min(draw.render_queue.len());
-                    if start < end {
-                        instance_count += (end - start) as u64;
-                        for item in &draw.render_queue[start..end] {
-                            material_keys.insert(format!("{:?}", item.material));
-                        }
-                    }
-                }
+                let material_keys: BTreeSet<String> = ranges
+                    .iter()
+                    .flat_map(|range| range.items(draw.render_queue))
+                    .map(|item| format!("{:?}", item.material))
+                    .collect();
                 (
                     captured_ranges,
-                    Some(instance_count),
+                    Some(draws),
                     Some(material_keys.len() as u64),
                 )
             }
@@ -906,7 +899,11 @@ fn build_work(
     }
     match action {
         RenderGraphAction::GBufferPrepass => {
-            let total = draw.render_queue.len() as u64;
+            let total = draw
+                .render_queue
+                .iter()
+                .map(|item| item.instances.len() as u64)
+                .sum();
             let ranges = if total == 0 {
                 Vec::new()
             } else {
