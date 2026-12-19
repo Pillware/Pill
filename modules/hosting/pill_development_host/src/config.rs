@@ -1659,7 +1659,7 @@ pub(crate) fn running_under_dioxus_cli() -> bool {
 /// `std::fs::canonicalize` returns `\\?\C:\...` on Windows; dx canonicalizes
 /// its own executable with `dunce` (which strips the prefix), and the two
 /// strings must be byte-identical or cargo's metadata hash will not agree.
-fn canonicalize_plain(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonicalize_plain(path: &Path) -> Option<PathBuf> {
     let canonical = std::fs::canonicalize(path).ok()?;
     let canonical_text = canonical.to_string_lossy();
     let plain_text = canonical_text

@@ -180,7 +180,15 @@ fn stage_every_matching_dylib(
                 staged_dylib_count += 1;
                 continue;
             }
-            match std::fs::copy(entry.path(), &destination_path) {
+
+            let staged = std::fs::copy(entry.path(), &destination_path).and_then(|_| {
+                let source_time = std::fs::metadata(entry.path())?.modified()?;
+                std::fs::File::options()
+                    .write(true)
+                    .open(&destination_path)?
+                    .set_modified(source_time)
+            });
+            match staged {
                 Ok(_) => staged_dylib_count += 1,
                 Err(error) => last_copy_error = error.to_string(),
             }

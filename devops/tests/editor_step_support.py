@@ -15,6 +15,7 @@ from core import log_layout
 from core.editor_log_tokens import (
     CONSOLE_DUMP_PATTERN,
     EDITOR_THEME_DUMP_TOKEN,
+    EDITOR_WINDOW_CREATED_TOKEN,
     EGUI_ROWS_TOKEN,
     ENGINE_COMMANDS_APPLIED_TOKEN,
     ENTITIES_DUMP_TOKEN,
@@ -145,6 +146,14 @@ def toolbox_row(session: EditorSession, view: int, item: str) -> tuple:
     )
 
 
+def window_scale_factor(session: EditorSession) -> float:
+    """Physical pixels per logical point of the session's editor window."""
+    pattern = log_layout.message_then_fields_pattern(
+        re.escape(EDITOR_WINDOW_CREATED_TOKEN), r".*\sscale_factor=([\d.]+)"
+    )
+    return float(session.find(pattern).group(1))
+
+
 def toolbox_click(session: EditorSession, view: int, item: str, label: str) -> None:
     """Clicks one toolbox row at its logged center and waits for its token.
 
@@ -153,8 +162,11 @@ def toolbox_click(session: EditorSession, view: int, item: str, label: str) -> N
     miss is retried once with the row's rectangle read again.
     """
     pattern = log_layout.message_then_fields_pattern(re.escape(TOOLBOX_CLICK_TOKEN), rf'\s+view={view}\s+item="{item}"')
+    # The row is logged in points and a click takes pixels. macOS has no switch
+    # that pins the scale to 1, so a Retina display needs the conversion.
+    scale_factor = window_scale_factor(session)
     for attempt in (1, 2):
-        x, y = rect_center(toolbox_row(session, view, item))
+        x, y = (value * scale_factor for value in rect_center(toolbox_row(session, view, item)))
         begin = session.length()
         session.send(f"click {x:.0f} {y:.0f}")
         try:

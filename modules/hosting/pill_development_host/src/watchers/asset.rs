@@ -42,6 +42,7 @@ use pill_core::telemetry::telemetry_target;
 
 // Current crate
 use super::shared::{is_relevant_event, spawn_settled_watcher, WatcherLabels};
+use crate::config::canonicalize_plain;
 
 // =============================================================================
 // Constants
@@ -98,6 +99,9 @@ impl AssetWatcher {
         if !asset_directory.is_dir() {
             return Ok(None);
         }
+        // FSEvents reports resolved paths, which never match a watched path that
+        // still holds a `..` or a symlink.
+        let asset_directory = canonicalize_plain(&asset_directory).unwrap_or(asset_directory);
 
         // Step 1: Create the queue that the worker fills and the main thread
         // drains.
@@ -330,6 +334,33 @@ mod tests {
         );
 
         assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    /// The project directory reaches the watcher as `modules/../<project>`.
+    #[test]
+    fn an_edit_under_an_unresolved_directory_is_reported() {
+        use pill_core::platform::Instant;
+        use std::time::Duration;
+
+        let scratch = ScratchAssetDirectory::new("unresolved");
+        scratch.write("textures/a.png");
+        let watcher = AssetWatcher::spawn(scratch.0.join("textures").join(".."))
+            .expect("the watcher starts")
+            .expect("the directory exists");
+
+        scratch.write("textures/a.png");
+
+        let expected_change = AssetChange::Edited {
+            source: "textures/a.png".to_owned(),
+            through_metadata: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut is_reported = false;
+        while !is_reported && Instant::now() < deadline {
+            is_reported = watcher.drain().contains(&expected_change);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(is_reported);
     }
 
     #[test]

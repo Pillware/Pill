@@ -1268,7 +1268,7 @@ impl Drop for TemporaryCopy {
 /// `std::env::consts` spells it, and every path built for an engine dylib goes
 /// through here - the build output, the host's copy, the staged copy and the
 /// two paths a mismatch report names - so all of them always agree.
-fn engine_dylib_file_name(engine_dylib_stem: &str) -> String {
+pub(crate) fn engine_dylib_file_name(engine_dylib_stem: &str) -> String {
     format!(
         "{}{engine_dylib_stem}{}",
         std::env::consts::DLL_PREFIX,
@@ -1300,7 +1300,7 @@ fn engine_dylib_stem(library_name: &str) -> Option<&'static str> {
 /// at startup, so a copy beside the module is never read. Staging there
 /// would copy hundreds of megabytes per load for nothing, and the mismatch is
 /// reported instead - see [`LoadFailureExplanation::EngineDylibMismatch`].
-fn engine_dylib_staging_can_steer_the_loader() -> bool {
+pub(crate) fn engine_dylib_staging_can_steer_the_loader() -> bool {
     cfg!(windows)
 }
 
@@ -1502,9 +1502,8 @@ fn exported_symbols(library_path: &Path) -> Option<HashSet<String>> {
     Some(inspection.exported_symbols.into_iter().collect())
 }
 
-/// The copies of an imported library the loader would consider, in its own
-/// order: a copy the process already maps (the host's engines), one beside
-/// the loaded module, one in the staged hot directory.
+/// The copies of an imported library the loader would consider, in its order: the
+/// host's, one beside the module, and the staged hot copy where staging applies.
 fn import_candidate_copies(
     library_name: &str,
     artifact_path: &Path,
@@ -1519,11 +1518,13 @@ fn import_candidate_copies(
     if let Some(artifact_directory) = artifact_path.parent() {
         candidate_copies.push(artifact_directory.join(library_name));
     }
-    candidate_copies.push(
-        workspace_root
-            .join(crate::build_runner::PROJECT_HOT_OUTPUT_SUBDIRECTORY)
-            .join(library_name),
-    );
+    if engine_dylib_staging_can_steer_the_loader() {
+        candidate_copies.push(
+            workspace_root
+                .join(crate::build_runner::PROJECT_HOT_OUTPUT_SUBDIRECTORY)
+                .join(library_name),
+        );
+    }
     candidate_copies
 }
 
@@ -1637,15 +1638,14 @@ fn stage_module_engine_dylibs(workspace_root: &Path, generation_directory: &Path
     }
 }
 
-/// Locates the engine dylib with stem `engine_dylib_stem` that the module
-/// build produced: the staged hot-load copy when a build has run, otherwise the
-/// one still in the private build directory.
+/// Locates the module build's copy of the engine dylib `engine_dylib_stem`: the
+/// staged hot-load copy where staging applies, otherwise the private build output.
 fn module_world_engine_dylib(workspace_root: &Path, engine_dylib_stem: &str) -> Option<PathBuf> {
     let library_file_name = engine_dylib_file_name(engine_dylib_stem);
     let staged_library_path = workspace_root
         .join(crate::build_runner::PROJECT_HOT_OUTPUT_SUBDIRECTORY)
         .join(&library_file_name);
-    if staged_library_path.is_file() {
+    if engine_dylib_staging_can_steer_the_loader() && staged_library_path.is_file() {
         return Some(staged_library_path);
     }
     let built_library_path = workspace_root
