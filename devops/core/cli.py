@@ -430,3 +430,6 @@ def main(arguments: Optional[List[str]] = None) -> int:
         # A bad line: a UsageError, or a build target the resolver refused.
         print(f"error: {error}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130

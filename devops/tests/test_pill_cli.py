@@ -51,10 +51,13 @@ EXAMPLE USAGE
 
 from __future__ import annotations
 
+import contextlib
+import io
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -63,6 +66,7 @@ DEVOPS_ROOT = SUITES_DIRECTORY.parent
 if str(DEVOPS_ROOT) not in sys.path:
     sys.path.insert(0, str(DEVOPS_ROOT))
 
+from core import cli as cli_module  # noqa: E402
 from core.projects import (  # noqa: E402
     OFFICIAL_EXAMPLE_PROJECTS,
     REPOSITORY_ROOT,
@@ -420,6 +424,52 @@ def check_module_features_stay_out_of_the_command(failures: list) -> None:
     )
 
 
+def check_interrupt_exits_cleanly(failures: list) -> None:
+    """Ctrl+C waits for the host, whose exit code says whether it left cleanly, and prints no traceback."""
+    for host_exit_code, expected_status in ((0, 0), (1, 130)):
+        check_interrupted_run(host_exit_code, expected_status, failures)
+
+
+# Runs `pill.py run` on a stand-in host that Ctrl+C interrupts once.
+def check_interrupted_run(host_exit_code: int, expected_status: int, failures: list) -> None:
+    """Checks the launcher's status, its waiting and its output for one host exit code."""
+
+    class InterruptedProcess:
+        def __init__(self) -> None:
+            self.wait_calls = 0
+
+        def wait(self) -> int:
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                raise KeyboardInterrupt
+            return host_exit_code
+
+    process = InterruptedProcess()
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with mock.patch.object(
+        cli_module.run.subprocess, "Popen", return_value=process
+    ):
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = cli_module.main(["run", str(RENDERING_PROJECT)])
+    output = stderr.getvalue()
+    check(
+        status == expected_status,
+        f"Ctrl+C on a host that exits with {host_exit_code} returns {expected_status}: got {status}",
+        failures,
+    )
+    check(
+        process.wait_calls == 2,
+        f"Ctrl+C waits for the host to finish shutting down: waits={process.wait_calls}",
+        failures,
+    )
+    check(
+        "Traceback" not in output,
+        f"Ctrl+C prints no traceback: {output!r}",
+        failures,
+    )
+
+
 def check_settings_list(failures: list) -> None:
     """`settings` with no project prints one YAML document of every declaration."""
     completed = cli("settings")
@@ -526,6 +576,7 @@ def main() -> int:
     check_build_defaults_to_standalone(failures)
     check_the_refusals(failures)
     check_the_profiles(failures)
+    check_interrupt_exits_cleanly(failures)
     check_settings_list(failures)
     print()
     if failures:

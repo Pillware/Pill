@@ -9,6 +9,8 @@
 //! - Select what to run - the development host (`development`) or the linked
 //!   project (`shipping`) - and run it through the windowed or headless loop,
 //!   whichever this build compiled.
+//! - Record Ctrl+C as a stop request so the run loops shut down through their
+//!   ordinary teardown.
 //! - Turn the run's failure into one styled miette report, at the single
 //!   place where a run ends.
 //!
@@ -24,6 +26,10 @@
 //!
 //! A bare embedded device runs the project through `pill_embedded`, which is a frontend
 //! of its own. This binary is the desktop's.
+//!
+//! Ctrl+C is recorded by `pill_core::platform`'s interrupt handler, and each
+//! loop polls that flag and leaves through the same teardown a closed window
+//! uses.
 
 // Current crate
 use crate::error::RunError;
@@ -109,12 +115,17 @@ fn run_standalone() -> miette::Result<()> {
     pill_player::install_report_handler();
     // Step 2: install the telemetry stack. A failure only costs telemetry.
     init_telemetry();
-    // Step 3: in a shipping build, log the declarations the image carries.
+    // Step 3: record Ctrl+C as a shutdown request so the loops can leave
+    // through their ordinary teardown.
+    if !pill_core::platform::install_interrupt_handler() {
+        eprintln!("[standalone] Ctrl+C shutdown handling is unavailable");
+    }
+    // Step 4: in a shipping build, log the declarations the image carries.
     // `inventory`'s constructors run before `main` on a static build, so they
     // are already registered here.
     #[cfg(feature = "shipping")]
     pill_player::report_declarations();
-    // Step 4: get the project this build runs. A development build reads
+    // Step 5: get the project this build runs. A development build reads
     // `PROJECT_PATH` and the project's `project_settings.yaml`. A shipping
     // build uses the generated bundle instead, which
     // `devops/tools/generate_shipping_bundle.py` writes from the same settings
@@ -124,11 +135,16 @@ fn run_standalone() -> miette::Result<()> {
     let project = pill_development_host::HostConfig::from_environment()?;
     #[cfg(feature = "shipping")]
     let project = pill_shipping_bundle::static_project();
-    // Step 5: run the project, then turn a failure into the one report.
+    // Step 6: run the project, then turn a failure into the one report. An
+    // interrupt may stop setup with an error; that is the requested shutdown,
+    // not a failure to report.
     #[cfg(not(feature = "rendering"))]
     let project_run_outcome: Result<(), RunError> = headless_standalone::run(project);
     #[cfg(feature = "rendering")]
     let project_run_outcome: Result<(), RunError> = windowed_standalone::run(project);
+    if pill_core::platform::interrupt_requested() {
+        return Ok(());
+    }
 
     project_run_outcome.map_err(pill_player::run_failure_report)
 }
