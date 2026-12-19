@@ -29,15 +29,13 @@
 //! Colour levels are filtered in linear light, because averaging the stored
 //! sRGB values darkens every level below the first.
 
-// External crates
-use pill_rendering::color_space::{linear_to_srgb, srgb_to_linear};
-
 // Current crate
 use crate::{
     assets::TextureType,
     error::{try_run_gpu_work_capturing_errors, Result},
     gpu::sampler::clamp_sampler,
-    gpu::texture::{create_texture_with_view, write_texture_mip_level},
+    gpu::texture::create_texture_with_view,
+    gpu::texture_uploader::TextureUploader,
 };
 
 // =============================================================================
@@ -101,14 +99,16 @@ impl RendererTexture {
     /// Returns [`crate::error::RendererError::Other`] naming the asset when
     /// `texel_bytes` does not match the declared size and type, or when the
     /// driver refuses the texture, the upload, or the sampler.
-    pub fn new_texture(
+    pub(crate) fn new_texture(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &TextureUploader,
+        encoder: &mut wgpu::CommandEncoder,
         texture_name: Option<&str>,
         texel_bytes: &[u8],
         width: u32,
         height: u32,
         texture_type: TextureType,
+        staging: Option<&wgpu::Buffer>,
     ) -> Result<Self> {
         // Step 1: Check that the bytes match the declared size and type.
         // `write_texture` fails validation when they do not, with a report
@@ -144,21 +144,16 @@ impl RendererTexture {
             TextureType::Equirect | TextureType::Cubemap => wgpu::TextureFormat::Rgba16Float,
         };
 
-        // Step 2b: Build the mip chain below level 0. Only the plain RGBA8
-        // images take part: a panorama is one of the great circles a pixel
-        // covers far less of than a tiled surface does, and a cube is filtered
-        // by the hardware along its own seams.
-        let mip_levels = match texture_type {
-            TextureType::Color | TextureType::Normal => {
-                build_mip_levels(texel_bytes, width, height, texture_type)
-            }
-            TextureType::Equirect | TextureType::Cubemap => Vec::new(),
-        };
-        let mip_level_count = 1 + mip_levels.len() as u32;
+        // Step 2b: Only RGBA8 images get mips: panoramas are rarely minified and cubes filter
+        // across their own seams. Levels are drawn on the GPU, so the texture is a render target.
+        let mip_level_count = mip_level_count(width, height, texture_type);
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        if mip_level_count > 1 {
+            usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+        }
 
-        // Step 3: Create the texture and upload its texels. Both calls run
-        // inside an error scope, so a refusal comes back as an error naming
-        // this texture instead of a log line from the device's error handler.
+        // Step 3: Create the texture inside an error scope, so a refusal names this texture
+        // instead of hitting the device's error handler; a refused copy shows at the submit.
         let texture = try_run_gpu_work_capturing_errors(device, || {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: texture_name,
@@ -167,40 +162,25 @@ impl RendererTexture {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                usage,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             })
         })
         .map_err(|detail| texture_failure(texture_name, "creation", detail))?;
 
-        try_run_gpu_work_capturing_errors(device, || {
-            write_texture_mip_level(
-                queue,
-                &texture,
-                0,
-                (width, height),
-                layer_count,
-                bytes_per_texel,
-                texel_bytes,
-            )
-        })
-        .map_err(|detail| texture_failure(texture_name, "upload", detail))?;
-
-        for (level_index, level) in mip_levels.iter().enumerate() {
-            try_run_gpu_work_capturing_errors(device, || {
-                write_texture_mip_level(
-                    queue,
-                    &texture,
-                    level_index as u32 + 1,
-                    (level.width, level.height),
-                    layer_count,
-                    bytes_per_texel,
-                    &level.texels,
-                )
-            })
-            .map_err(|detail| texture_failure(texture_name, "upload", detail))?;
-        }
+        // The copy and mip draws reach the GPU when `encoder` is submitted, which has to happen
+        // before any submit that samples the texture.
+        uploader.upload(
+            device,
+            encoder,
+            &texture,
+            texel_bytes,
+            (width, height),
+            layer_count,
+            bytes_per_texel,
+            staging,
+        );
 
         // Step 4: Create the view. A cubemap's six layers are one cube to a
         // shader.
@@ -416,134 +396,44 @@ fn texture_failure(
     }
 }
 
-/// One mip level below level 0: its size and its texels, tightly packed.
-struct MipLevel {
-    /// How many texels wide the level is.
-    width: u32,
-    /// How many texels tall the level is.
-    height: u32,
-    /// The level's texels, `width * height * 4` bytes.
-    texels: Vec<u8>,
-}
-
-/// Builds the mip levels below level 0, halving each level until one side is a
-/// single texel.
-///
-/// Every level is a box filter of the one above it, which is the filter a
-/// texture needs to stop a distant surface reading single texels. A colour
-/// texture is filtered in linear light and written back as sRGB, because the
-/// average of stored sRGB values is darker than the light it stands for; a
-/// normal map is filtered as it is stored, because the shader normalises what
-/// it samples.
-///
-/// Returns an empty list for a texture type this does not build levels for,
-/// and for an image one texel across.
-fn build_mip_levels(
-    texel_bytes: &[u8],
-    width: u32,
-    height: u32,
-    texture_type: TextureType,
-) -> Vec<MipLevel> {
-    let mut levels = Vec::new();
-    let mut source = MipLevel {
-        width,
-        height,
-        texels: texel_bytes.to_vec(),
-    };
-    while source.width > 1 || source.height > 1 {
-        let next_width = (source.width / 2).max(1);
-        let next_height = (source.height / 2).max(1);
-        let mut texels = Vec::with_capacity(next_width as usize * next_height as usize * 4);
-        for row in 0..next_height {
-            for column in 0..next_width {
-                let mut means = [0.0_f32; 4];
-                for (offset_row, offset_column) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-                    let source_column = (column * 2 + offset_column).min(source.width - 1);
-                    let source_row = (row * 2 + offset_row).min(source.height - 1);
-                    let texel_start = ((source_row * source.width + source_column) * 4) as usize;
-                    for channel in 0..4 {
-                        let stored = source.texels[texel_start + channel] as f32 / 255.0;
-                        // The alpha channel is not colour, so it is averaged
-                        // as stored in both kinds of texture.
-                        means[channel] += match texture_type {
-                            TextureType::Color if channel < 3 => srgb_to_linear(stored),
-                            _ => stored,
-                        };
-                    }
-                }
-                for (channel, mean) in means.iter_mut().enumerate() {
-                    *mean /= 4.0;
-                    let value = match texture_type {
-                        TextureType::Color if channel < 3 => linear_to_srgb(*mean),
-                        _ => *mean,
-                    };
-                    texels.push((value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                }
-            }
+/// Mip levels for this size and type: halving down to 1x1 for RGBA8 images, one level for a
+/// panorama or a cube.
+fn mip_level_count(width: u32, height: u32, texture_type: TextureType) -> u32 {
+    match texture_type {
+        TextureType::Color | TextureType::Normal => {
+            u32::BITS - width.max(height).max(1).leading_zeros()
         }
-        source = MipLevel {
-            width: next_width,
-            height: next_height,
-            texels,
-        };
-        levels.push(MipLevel {
-            width: source.width,
-            height: source.height,
-            texels: source.texels.clone(),
-        });
+        TextureType::Equirect | TextureType::Cubemap => 1,
     }
-    levels
 }
 
 #[cfg(test)]
 mod tests {
-    use super::build_mip_levels;
+    use super::mip_level_count;
     use crate::assets::TextureType;
 
     #[test]
-    fn a_square_texture_halves_down_to_one_texel() {
-        let texels = vec![128_u8; 4 * 4 * 4];
-        let levels = build_mip_levels(&texels, 4, 4, TextureType::Color);
-        let sizes: Vec<(u32, u32)> = levels
-            .iter()
-            .map(|level| (level.width, level.height))
-            .collect();
-        assert_eq!(sizes, vec![(2, 2), (1, 1)]);
-        assert!(levels
-            .iter()
-            .all(|level| level.texels.len() == level.width as usize * level.height as usize * 4));
+    fn mip_count_4x4_colour_is_3() {
+        assert_eq!(mip_level_count(4, 4, TextureType::Color), 3);
     }
 
     #[test]
-    fn an_odd_side_keeps_its_last_column_until_it_reaches_one() {
-        let texels = vec![200_u8; 3 * 2 * 4];
-        let levels = build_mip_levels(&texels, 3, 2, TextureType::Normal);
-        let sizes: Vec<(u32, u32)> = levels
-            .iter()
-            .map(|level| (level.width, level.height))
-            .collect();
-        assert_eq!(sizes, vec![(1, 1)]);
+    fn mip_count_3x2_normal_is_2() {
+        assert_eq!(mip_level_count(3, 2, TextureType::Normal), 2);
     }
 
     #[test]
-    fn a_colour_level_averages_in_linear_light() {
-        // One black texel and three white ones, stored as sRGB.
-        let mut texels = Vec::new();
-        texels.extend_from_slice(&[0, 0, 0, 255]);
-        for _ in 0..3 {
-            texels.extend_from_slice(&[255, 255, 255, 255]);
-        }
-        let levels = build_mip_levels(&texels, 2, 2, TextureType::Color);
-        let level = &levels[0];
-        // Three quarters of the light survives, so the level sits at 225 in
-        // sRGB - not the 191 an average of the stored values would give.
-        assert_eq!(level.texels[0], 225);
-        assert_eq!(level.texels[3], 255);
+    fn mip_count_1x1_is_1() {
+        assert_eq!(mip_level_count(1, 1, TextureType::Color), 1);
     }
 
     #[test]
-    fn a_single_texel_texture_has_no_levels_below_it() {
-        let texels = vec![10_u8, 20, 30, 255];
-        assert!(build_mip_levels(&texels, 1, 1, TextureType::Color).is_empty());
+    fn mip_count_2048_colour_is_12() {
+        assert_eq!(mip_level_count(2048, 1024, TextureType::Color), 12);
+    }
+
+    #[test]
+    fn mip_count_equirect_is_1() {
+        assert_eq!(mip_level_count(2048, 1024, TextureType::Equirect), 1);
     }
 }

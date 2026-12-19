@@ -103,6 +103,12 @@ debug = true
 inherits = "dev"
 opt-level = 3
 
+# Third-party crates build optimized in `dev`; workspace members, generated
+# project wrappers included, stay at opt-level 0. At opt-level 0, wgpu-core's
+# command encoding alone took 39 ms of a 58 ms Bistro frame.
+[profile.dev.package."*"]
+opt-level = 3
+
 # The fork adds `espidf` to `inventory`'s `target_os` list, without which an
 # embedded image registers no components. See `forks/inventory/README.pill.md`.
 [patch.crates-io]

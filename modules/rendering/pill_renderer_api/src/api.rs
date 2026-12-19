@@ -480,6 +480,12 @@ pub trait PillRenderer {
         let _ = (id, present);
     }
 
+    /// The refresh period of the display showing `id`. A renderer with frames in flight waits
+    /// for an earlier frame at most this long, then skips drawing; the default ignores it.
+    fn set_surface_frame_period(&mut self, id: SurfaceId, period: std::time::Duration) {
+        let _ = (id, period);
+    }
+
     /// Takes every snapshot the GPU has finished since the last call.
     ///
     /// A snapshot is read back a few frames after it was asked for, like a

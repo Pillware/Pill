@@ -1472,7 +1472,7 @@ mod tests {
         // and down. That makes the flat shading method, which shades the face, and the
         // Gouraud shading method, which shades the corners, light it differently.
         let mut bent = view_filling_quad();
-        for (index, vertex) in bent.vertices.iter_mut().enumerate() {
+        for (index, vertex) in std::sync::Arc::make_mut(&mut bent.vertices).iter_mut().enumerate() {
             vertex.normal = if index < 2 {
                 [0.0, 1.0, 0.0]
             } else {
@@ -2660,7 +2660,7 @@ mod tests {
     fn a_material_can_ask_for_the_faces_the_camera_cannot_see() {
         let mut assets = AssetManager::new();
         let mut mesh = screen_triangle();
-        mesh.indices.swap(0, 1);
+        std::sync::Arc::make_mut(&mut mesh.indices).swap(0, 1);
         let mesh = assets.add_named("inside-out", mesh).expect("a free name");
         let closed = assets
             .add_named("closed", painted("closed", [1.0; 3]))
