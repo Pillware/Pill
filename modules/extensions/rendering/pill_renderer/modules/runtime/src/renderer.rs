@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 // External crates
-use pill_core::info;
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
+use pill_core::{debug, info};
 use pill_engine::common_components::TransformComponent;
 use pill_engine::AssetManager;
 use pill_renderer_api::{
@@ -1079,7 +1079,7 @@ impl SharedGpuState {
         self.frames_since_ui_report += 1;
         if self.frames_since_ui_report >= UI_REPORT_FRAME_INTERVAL {
             self.frames_since_ui_report = 0;
-            info!(
+            debug!(
                 target: telemetry_target::UI,
                 "surface={} draws={} vertices={}",
                 surface_id,
