@@ -79,10 +79,12 @@ smallvec = { version = "1", features = [
     "union",
 ] }
 
-# Pin: `notify`'s watcher features plus `Win32_System_SystemInformation`, so
-# this resolution matches the other postures'.
+# Pin: `notify`'s watcher features plus the console and system-information
+# APIs the platform layer and the other postures use, so every resolution
+# matches.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
+    "Win32_System_Console",
     "Win32_System_SystemInformation",
     "Win32_System_IO",
     "Win32_System_Threading",

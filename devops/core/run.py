@@ -160,11 +160,23 @@ def main(argv=None) -> int:
     print("$ " + describe_command(command, environment), flush=True)
     launch_environment = dict(os.environ)
     launch_environment.update(environment)
-    return subprocess.call(
+    process = subprocess.Popen(
         [str(part) for part in command],
         cwd=str(MODULES_ROOT),
         env=launch_environment,
     )
+    try:
+        return process.wait()
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        # Ctrl+C reaches cargo and the host too. Wait for the host to finish
+        # its teardown before this launcher returns.
+        try:
+            process.wait()
+        except KeyboardInterrupt:
+            process.kill()
+            process.wait()
+        return 130
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@
 //! - Provide the functions that start a future. Native blocks on it and the
 //!   web spawns it.
 //! - Provide the process id where the target has one ([`process_id`]).
+//! - Record Ctrl+C as a process stop request ([`interrupt`]).
 //! - Provide the terminal styling used on the target. The `&str`
 //!   implementation is colored on native and plain on the web. The same layer
 //!   holds the ANSI styling that every log line uses ([`ansi`]).
@@ -35,6 +36,8 @@ pub mod ansi;
 pub mod clock;
 /// Running futures: block on native, spawn on the web.
 pub mod futures;
+/// Ctrl+C handling: a stop request a frontend loop can poll.
+pub mod interrupt;
 /// Where log output goes: terminal and file on native, the console on the web.
 pub mod log_output;
 /// The process id where the target has one.
@@ -44,5 +47,9 @@ pub mod styling;
 
 /// The monotonic clock, re-exported so callers write `platform::Instant`.
 pub use clock::Instant;
+/// The interrupt handler's install step, re-exported on the platform root.
+pub use interrupt::install_interrupt_handler;
+/// Whether an interrupt asked the process to stop.
+pub use interrupt::interrupt_requested;
 /// The process id, re-exported so callers write `platform::process_id`.
 pub use process::process_id;

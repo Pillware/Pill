@@ -10,6 +10,7 @@
 //!   the frame is done.
 //! - In a development build, start the optional second renderer surface
 //!   (`PILL_SECOND_VIEW=1`, [`SecondView`]).
+//! - Leave the loop on Ctrl+C through the same teardown a window close uses.
 //! - Tear the run down between two log lines, so a crash during teardown
 //!   shows as a missing closing line.
 //!
@@ -59,6 +60,10 @@ const SECOND_VIEW_ENABLED_ENVIRONMENT_VARIABLE: &str = "PILL_SECOND_VIEW";
 /// Environment variable that closes the second window after that many seconds.
 #[cfg(feature = "development")]
 const SECOND_VIEW_SECONDS_ENVIRONMENT_VARIABLE: &str = "PILL_SECOND_VIEW_SECONDS";
+
+/// How long the loop waits while occluded before checking for an interrupt.
+/// Without this wake the loop could sleep indefinitely with no window events.
+const INTERRUPT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The second view's surface id.
 #[cfg(feature = "development")]
@@ -198,6 +203,21 @@ impl WindowedApplication {
 }
 
 impl WindowedApplication {
+    /// Leave the event loop when Ctrl+C asked the process to stop.
+    ///
+    /// Returns `true` when shutdown was requested, so the caller does no more
+    /// work for this event. The request is logged once, before the loop exits.
+    fn leave_if_interrupted(&self, event_loop: &ActiveEventLoop) -> bool {
+        if !pill_core::platform::interrupt_requested() {
+            return false;
+        }
+        if !event_loop.exiting() {
+            info!(target: telemetry_target::ENGINE, "Interrupt requested; leaving the event loop");
+            event_loop.exit();
+        }
+        true
+    }
+
     /// Present one frame while the window is still hidden, then reveal it.
     ///
     /// The window opens already holding a rendered frame, so the white
@@ -293,6 +313,9 @@ impl ApplicationHandler for WindowedApplication {
         if self.window.is_some() || self.deferred_error.is_some() {
             return;
         }
+        if self.leave_if_interrupted(event_loop) {
+            return;
+        }
 
         // Step 1: Set the project up before creating any window. The first
         // development launch compiles the game, which takes tens of seconds,
@@ -302,12 +325,18 @@ impl ApplicationHandler for WindowedApplication {
         let headless_driver = match posture::setup_driver(self.project.clone()) {
             Ok(headless_driver) => headless_driver,
             Err(error) => {
+                if self.leave_if_interrupted(event_loop) {
+                    return;
+                }
                 report_failure("host setup", &error);
                 self.deferred_error = Some(error.into());
                 event_loop.exit();
                 return;
             }
         };
+        if self.leave_if_interrupted(event_loop) {
+            return;
+        }
 
         // Step 2: Create the native window, hidden.
         // `present_first_frame_and_reveal` shows it holding its first frame.
@@ -339,6 +368,9 @@ impl ApplicationHandler for WindowedApplication {
                 // window is still hidden, and then reveal it.
                 self.windowed_driver = Some(windowed_driver);
                 self.window = Some(window);
+                if self.leave_if_interrupted(event_loop) {
+                    return;
+                }
                 self.present_first_frame_and_reveal(event_loop);
                 #[cfg(feature = "development")]
                 self.open_second_view_if_requested(event_loop);
@@ -400,7 +432,8 @@ impl ApplicationHandler for WindowedApplication {
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
                 if occluded {
-                    event_loop.set_control_flow(ControlFlow::Wait);
+                    event_loop
+                        .set_control_flow(ControlFlow::wait_duration(INTERRUPT_CHECK_INTERVAL));
                 } else {
                     event_loop.set_control_flow(ControlFlow::Poll);
                     if let Some(window) = &self.window {
@@ -424,6 +457,17 @@ impl ApplicationHandler for WindowedApplication {
             (translate_device_event(&event), &mut self.windowed_driver)
         {
             windowed_driver.push_input(input);
+        }
+    }
+
+    /// Leave the loop on Ctrl+C, and keep an occluded window waking often
+    /// enough to notice the request.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.leave_if_interrupted(event_loop) {
+            return;
+        }
+        if self.occluded {
+            event_loop.set_control_flow(ControlFlow::wait_duration(INTERRUPT_CHECK_INTERVAL));
         }
     }
 }
@@ -467,6 +511,9 @@ fn teardown_frontend_state<T>(frontend_state: T) {
 
 /// Run the project in a native window.
 ///
+/// The loop leaves when the window closes or Ctrl+C asks it to stop, and
+/// both paths run the same teardown.
+///
 /// # Errors
 ///
 /// Returns [`RunError`] if the event loop cannot be created or run, or if
@@ -490,11 +537,12 @@ pub fn run(project: posture::ProjectSource) -> Result<(), RunError> {
         second_view: None,
     };
 
-    // Step 3: Run the event loop until the window is closed, then tear the
-    // application down, keeping the failure it recorded. The failure is
-    // deliberately not reported here. Every path that records one reports it
-    // where it happens, before this teardown. A crash inside the drop would
-    // end the process before a report made here could reach the console.
+    // Step 3: Run the event loop until the window is closed or an interrupt
+    // asks it to stop, then tear the application down, keeping the failure it
+    // recorded. The failure is deliberately not reported here. Every path
+    // that records one reports it where it happens, before this teardown. A
+    // crash inside the drop would end the process before a report made here
+    // could reach the console.
     let event_loop_result = event_loop.run_app(&mut windowed_application);
     let deferred_error = windowed_application.deferred_error.take();
     teardown_frontend_state(windowed_application);
