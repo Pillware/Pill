@@ -86,7 +86,7 @@ STATIC_FILES = (
     "report-sections.js",
     "charts.js",
     "styles.css",
-    "pill_mark.svg",
+    "pill-mark.svg",
     "live.html",
     "live.js",
     "capture_model.mjs",

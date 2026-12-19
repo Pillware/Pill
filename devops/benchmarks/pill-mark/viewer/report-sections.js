@@ -102,7 +102,7 @@ export function renderSidebar() {
     h(
       'div',
       { class: 'sidebar-brand' },
-      h('img', { class: 'sidebar-logo', src: 'pill_mark.svg', alt: '' }),
+      h('img', { class: 'sidebar-logo', src: 'pill-mark.svg', alt: '' }),
       h('span', { class: 'sidebar-wordmark', text: 'PILL' }),
       h('span', { class: 'sidebar-lab', text: 'LAB' }),
     ),

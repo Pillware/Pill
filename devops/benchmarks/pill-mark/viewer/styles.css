@@ -224,6 +224,8 @@ code,
     width: 34px;
     height: 34px;
     flex-shrink: 0;
+    /* Force the icon to white for the dark sidebar, whatever the favicon's theme. */
+    filter: brightness(0) invert(1);
 }
 .sidebar-wordmark {
     font-size: 26px;
