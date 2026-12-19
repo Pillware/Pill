@@ -246,6 +246,7 @@ mod tests {
             .with(MeshRendererComponent {
                 mesh: Handle::from_raw(0, 0),
                 material: Handle::from_raw(1, 0),
+                ..Default::default()
             })
             .build()
             .unwrap();
