@@ -550,10 +550,10 @@ pub fn pick_camera(
 
 /// Adds one instance to `instances` for every drawable the world offers.
 ///
-/// A drawable whose mesh or material handle no longer points at an asset is
-/// left out, so a dead handle draws nothing instead of failing the frame. Each
-/// instance carries the material's rendering order, which the renderer uses
-/// when it builds its draw queue.
+/// A hidden drawable, or one whose mesh or material handle no longer points
+/// at an asset, is left out, so a dead handle draws nothing instead of failing
+/// the frame. Each instance carries the material's rendering order, which the
+/// renderer uses when it builds its draw queue.
 ///
 /// The mesh and material pair resolved for the previous drawable is kept. Many
 /// drawables share one mesh and one material and usually sit next to each other
@@ -568,6 +568,9 @@ pub fn collect_instances(
     let materials = assets.slots::<Material>();
     let mut last_resolved_pair: Option<(Handle<Mesh>, Handle<Material>, Option<u8>)> = None;
     for (entity, transform, mesh_renderer) in drawables {
+        if mesh_renderer.hidden {
+            continue;
+        }
         let rendering_order = match last_resolved_pair {
             Some((mesh, material, rendering_order))
                 if mesh == mesh_renderer.mesh && material == mesh_renderer.material =>
@@ -1160,7 +1163,15 @@ mod tests {
             )
             .expect("a free name");
         let entity = pill_engine::World::new().reserve_entity();
-        (assets, entity, MeshRendererComponent { mesh, material })
+        (
+            assets,
+            entity,
+            MeshRendererComponent {
+                mesh,
+                material,
+                ..Default::default()
+            },
+        )
     }
 
     #[test]

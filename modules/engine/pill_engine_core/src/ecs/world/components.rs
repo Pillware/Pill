@@ -1195,18 +1195,28 @@ impl World {
         let location = self.storage.entity_locations.get(&entity)?;
         let archetype_id = location.archetype_id;
         let index_in_archetype = location.index_in_archetype;
-        let archetype = self.storage.archetypes.get_mut(&archetype_id)?;
-        if !archetype.has_component_bit(bit) {
+        if !self
+            .storage
+            .archetypes
+            .get(&archetype_id)?
+            .has_component_bit(bit)
+        {
             return None;
         }
 
-        // Step 3: Take the mutable row.
-        Some(
-            archetype
-                .component_storages
-                .column_of_mut::<T>()
-                .get_mut::<T>(index_in_archetype),
-        )
+        // Step 3: Stamp the row as changed, then take it. Handing out `&mut T`
+        // is write access, the same rule `Mut<T>` follows.
+        let tick = self.increment_change_tick();
+        let column = self
+            .storage
+            .archetypes
+            .get_mut(&archetype_id)?
+            .component_storages
+            .column_of_mut::<T>();
+        if let Some(row_ticks) = column.row_ticks_mut(index_in_archetype) {
+            row_ticks.set_changed(tick);
+        }
+        Some(column.get_mut::<T>(index_in_archetype))
     }
 
     /// Returns a raw mutable pointer to a component on an entity.
@@ -1216,29 +1226,13 @@ impl World {
     /// `&mut T` opts out of Rust's `noalias` assumption.
     ///
     /// Returns `None` if the entity doesn't exist or doesn't have the component.
+    /// Stamps the row as changed, like [`Self::get_component_mut`].
     pub(crate) fn get_component_ptr_mut<T>(&mut self, entity: Entity) -> Option<*mut T>
     where
         T: Component,
     {
-        // Step 1: Look up the component's registry bit. The archetype check
-        // below then needs one mask test instead of a search.
-        let component_id = ComponentId::of::<T>();
-        let bit = self.component_registry.get_bit(&component_id)?;
-
-        // Step 2: Find the entity's location and its archetype, and confirm
-        // that the archetype's mask lists the component.
-        let location = self.storage.entity_locations.get(&entity)?;
-        let archetype_id = location.archetype_id;
-        let index_in_archetype = location.index_in_archetype;
-        let archetype = self.storage.archetypes.get_mut(&archetype_id)?;
-        if !archetype.has_component_bit(bit) {
-            return None;
-        }
-
-        // Step 3: Take the raw pointer to the row. Going through `get_mut` and
-        // casting avoids handing out a `&mut` that could alias.
-        let column = archetype.component_storages.column_of_mut::<T>();
-        Some(column.get_mut::<T>(index_in_archetype) as *mut T)
+        self.get_component_mut::<T>(entity)
+            .map(|component| component as *mut T)
     }
 
     /// Removes a component from an entity, moving it to a new archetype.

@@ -263,7 +263,8 @@ impl Tick {
 pub struct ComponentTicks {
     /// Tick at which this component was added to its current entity.
     pub added: Tick,
-    /// Tick at which this component was most recently mutated through `Mut<T>`.
+    /// Tick at which this component was last written: through `Mut<T>`,
+    /// `World::get_component_mut` or a field edit.
     pub changed: Tick,
 }
 

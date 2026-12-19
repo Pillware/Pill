@@ -1042,9 +1042,11 @@ internal static class Program
                 Equal(Marshal.OffsetOf<PhysicsState>(nameof(PhysicsState.Active)).ToInt32(), 24,
                     "PhysicsState.Active offset mismatch");
 
-                Equal(Marshal.SizeOf<MeshRendererComponent>(), 16, "MeshRendererComponent size mismatch");
+                Equal(Marshal.SizeOf<MeshRendererComponent>(), 20, "MeshRendererComponent size mismatch");
                 Equal(Marshal.OffsetOf<MeshRendererComponent>(nameof(MeshRendererComponent.Material)).ToInt32(), 8,
                     "MeshRendererComponent.Material offset mismatch");
+                Equal(Marshal.OffsetOf<MeshRendererComponent>(nameof(MeshRendererComponent.Hidden)).ToInt32(), 16,
+                    "MeshRendererComponent.Hidden offset mismatch");
                 Equal(Marshal.SizeOf<TransformComponent>(), 40, "TransformComponent size mismatch");
             });
 
