@@ -169,6 +169,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "basisu"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa6599689dacf7411a7b8529925ab952ead3fa57a1566dc06fc17f85bbe7c65d"
+dependencies = [
+ "portable-atomic",
+ "ruzstd",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -595,16 +605,6 @@ dependencies = [
  "bytemuck",
  "emath",
  "serde",
-]
-
-[[package]]
-name = "editor_api_editor"
-version = "0.1.0"
-dependencies = [
- "pill_core",
- "pill_editor_core",
- "pill_engine",
- "pill_test",
 ]
 
 [[package]]
@@ -1059,6 +1059,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "goth-gltf"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3cd395642add2f731782c9b753b1a432628f9ad13fdd01a58f3331ebf884a976"
+dependencies = [
+ "nanoserde",
+]
+
+[[package]]
 name = "gpu-allocator"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1168,46 +1177,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
 
 [[package]]
-name = "host_module_editor_api_editor"
-version = "0.1.0"
-dependencies = [
- "editor_api_editor",
- "pill_engine",
-]
-
-[[package]]
-name = "host_module_pill_audio"
-version = "0.1.0"
-dependencies = [
- "pill_audio",
- "pill_engine",
-]
-
-[[package]]
-name = "host_module_pill_editor_shell"
-version = "0.1.0"
-dependencies = [
- "pill_editor_shell",
- "pill_engine",
-]
-
-[[package]]
-name = "host_module_pill_physics"
-version = "0.1.0"
-dependencies = [
- "pill_engine",
- "pill_physics",
-]
-
-[[package]]
-name = "host_module_pill_physics_editor"
-version = "0.1.0"
-dependencies = [
- "pill_engine",
- "pill_physics_editor",
-]
-
-[[package]]
 name = "host_module_pill_renderer"
 version = "0.1.0"
 dependencies = [
@@ -1224,22 +1193,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_module_pill_rendering_core_editor"
-version = "0.1.0"
-dependencies = [
- "pill_engine",
- "pill_rendering_core_editor",
-]
-
-[[package]]
-name = "host_module_pill_software_renderer"
-version = "0.1.0"
-dependencies = [
- "pill_engine",
- "pill_software_renderer",
-]
-
-[[package]]
 name = "host_module_pill_spline"
 version = "0.1.0"
 dependencies = [
@@ -1248,36 +1201,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_module_pill_spline_editor"
-version = "0.1.0"
-dependencies = [
- "pill_engine",
- "pill_spline_editor",
-]
-
-[[package]]
-name = "host_module_pill_test"
-version = "0.1.0"
-dependencies = [
- "pill_engine",
- "pill_test",
-]
-
-[[package]]
-name = "host_module_pill_test_editor"
-version = "0.1.0"
-dependencies = [
- "pill_engine",
- "pill_test_editor",
-]
-
-[[package]]
-name = "host_project_cube_rust"
+name = "host_project_bistro_rust"
 version = "0.1.0"
 dependencies = [
  "glam 0.33.7",
+ "pill_assets",
+ "pill_core",
  "pill_engine",
+ "pill_project_ui",
  "pill_rendering",
+ "serde",
 ]
 
 [[package]]
@@ -1803,6 +1736,21 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "nanoserde"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a36fb3a748a4c9736ed7aeb5f2dfc99665247f1ce306abbddb2bf0ba2ac530a4"
+dependencies = [
+ "nanoserde-derive",
+]
+
+[[package]]
+name = "nanoserde-derive"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a846cbc04412cf509efcd8f3694b114fc700a035fb5a37f21517f9fb019f1ebc"
 
 [[package]]
 name = "ndk"
@@ -2483,7 +2431,12 @@ version = "0.1.0"
 name = "pill_assets"
 version = "0.1.0"
 dependencies = [
+ "basisu",
+ "goth-gltf",
+ "nanoserde",
  "pill_asset_format",
+ "png",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2684,7 +2637,6 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "hashbrown 0.17.1",
- "metrics",
  "miette",
  "pill_asset_format",
  "pill_core",
@@ -2795,6 +2747,7 @@ dependencies = [
  "pill_rendering_core",
  "pill_rendering_shaders",
  "pill_ui_frame",
+ "png",
  "pollster",
  "serde",
  "thiserror 2.0.20",
@@ -2826,6 +2779,7 @@ dependencies = [
  "glam 0.33.7",
  "half",
  "indexmap",
+ "pill_assets",
  "pill_core",
  "pill_core_macros",
  "pill_engine",
@@ -3466,6 +3420,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "ryu"

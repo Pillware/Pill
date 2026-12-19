@@ -45,7 +45,7 @@ pub use directional_light::DirectionalLightComponent;
 pub use fog::{FogColor, FogColorSource, FogComponent};
 pub use mesh_renderer::{MeshRendererComponent, MeshRendererComponentBuilder};
 pub use post_processing_component::PostProcessingComponent;
-pub use sky_component::SkyComponent;
+pub use sky_component::{sky_material, SkyComponent, EQUIRECT_SHADER_PATH, SKY_SLOT};
 
 // =============================================================================
 // Free Functions
@@ -140,7 +140,7 @@ mod tests {
         );
         assert_eq!(
             count_component_fields(ComponentId::of::<MeshRendererComponent>()),
-            2
+            3
         );
         assert_eq!(
             count_component_fields(ComponentId::of::<DirectionalLightComponent>()),

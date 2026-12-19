@@ -27,12 +27,14 @@
 //! [`RenderPass`]: crate::RenderPass
 
 // Standard library
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
 };
 
 // External crates
+use pill_core::jobs::JobSet;
 use pill_core::telemetry::telemetry_target;
 use pill_core::{debug, info, warn};
 use pill_engine::AssetManager;
@@ -41,12 +43,13 @@ use pill_renderer_api::{AssetKey, DEPTH_INPUT};
 // Current crate
 use crate::{
     assets::{asset_key, Shader},
-    frame::{render_queue::QueuedDraw, PassKind, PassTarget, ResolvedPass},
+    frame::{render_queue::QueuedDraw, CullMode, PassKind, PassTarget, ResolvedPass},
     gpu::change_log::ChangeLog,
     renderer::{SharedGpuState, OFFSCREEN_FORMAT},
     resources::{
-        manager::GpuObjectColumn, RendererMaterialHandle, RendererPass, RendererResourceStorage,
-        RendererShaderHandle, RendererTexture, RendererTextureHandle,
+        manager::{GpuObjectColumn, UploadLedger},
+        PassPipelineSource, RendererMaterialHandle, RendererPass, RendererResourceStorage,
+        RendererShader, RendererShaderHandle, RendererTexture, RendererTextureHandle,
     },
 };
 
@@ -85,6 +88,123 @@ pub(crate) enum PassSlot {
     NoSky,
     /// Cannot be recorded, carrying the reason the log reports.
     Unsupported(String),
+    /// Its shader or its pipeline is still being built. It draws nothing and
+    /// is not reported.
+    Pending,
+    /// The pass as it was built before its shader changed, drawn until the
+    /// pipeline for the new shader is built.
+    Replacing(Box<RendererPass>),
+}
+
+impl PassSlot {
+    /// The pass object to record, for a slot that has one.
+    pub(crate) fn drawable(&self) -> Option<&RendererPass> {
+        match self {
+            PassSlot::Drawable(pass) | PassSlot::Replacing(pass) => Some(pass),
+            _ => None,
+        }
+    }
+
+    /// Whether the slot waits for a build, and is rebuilt when one lands.
+    fn waits_for_build(&self) -> bool {
+        matches!(self, PassSlot::Pending | PassSlot::Replacing(_))
+    }
+}
+
+// =============================================================================
+// Pass Pipelines
+// =============================================================================
+
+/// What a pass pipeline is built for. Equal keys share one pipeline, so a pass rebuilt for new
+/// textures or same-format targets reuses it instead of compiling again.
+#[derive(Clone, PartialEq)]
+struct PassPipelineKey {
+    /// The shader object the pipeline's layouts come from. A recompiled shader
+    /// is a new object, so its pipelines are built again.
+    shader: RendererShaderHandle,
+    kind: PassKind,
+    cull: CullMode,
+    depth_write: bool,
+    blend: bool,
+    target_formats: Vec<wgpu::TextureFormat>,
+    depth_format: wgpu::TextureFormat,
+}
+
+/// Where one pass pipeline is.
+enum PassPipelineState {
+    Compiling,
+    Ready(wgpu::RenderPipeline),
+    Failed(String),
+}
+
+/// The rendering chain's pass pipelines, built as jobs on the engine's pool.
+#[derive(Default)]
+struct PassPipelines {
+    compiles: JobSet<(PassPipelineKey, Result<wgpu::RenderPipeline, String>)>,
+    /// A handful of entries, one per distinct pass pipeline.
+    entries: Vec<(PassPipelineKey, PassPipelineState)>,
+}
+
+impl PassPipelines {
+    /// Takes in the pipelines built since the last call, and returns whether
+    /// any landed.
+    fn take_landed(&mut self) -> bool {
+        let landed = self.compiles.take_finished();
+        let any_landed = !landed.is_empty();
+        // The job catches its own panic, so every result carries its key.
+        for (key, result) in landed.into_iter().filter_map(Result::ok) {
+            let state = match result {
+                Ok(pipeline) => PassPipelineState::Ready(pipeline),
+                Err(reason) => PassPipelineState::Failed(reason),
+            };
+            match self
+                .entries
+                .iter_mut()
+                .find(|(entry_key, _)| *entry_key == key)
+            {
+                Some((_, entry_state)) => *entry_state = state,
+                None => self.entries.push((key, state)),
+            }
+        }
+        any_landed
+    }
+
+    /// The pipeline for `key`: built, still compiling (`None`), or refused.
+    /// A key seen for the first time is sent to the thread.
+    fn lookup(
+        &mut self,
+        key: PassPipelineKey,
+        device: &wgpu::Device,
+        source: impl FnOnce() -> PassPipelineSource,
+    ) -> Option<Result<wgpu::RenderPipeline, String>> {
+        if let Some((_, state)) = self.entries.iter().find(|(entry_key, _)| *entry_key == key) {
+            return match state {
+                PassPipelineState::Compiling => None,
+                PassPipelineState::Ready(pipeline) => Some(Ok(pipeline.clone())),
+                PassPipelineState::Failed(reason) => Some(Err(reason.clone())),
+            };
+        }
+        let source = source();
+        let device = device.clone();
+        let job_key = key.clone();
+        self.compiles.spawn("pass pipeline compile", move || {
+            // A panic fails this pipeline alone and keeps its key, so its pass hears back.
+            let result = catch_unwind(AssertUnwindSafe(|| source.compile(&device)))
+                .map_err(|payload| pill_core::jobs::panic_text(payload.as_ref()))
+                .and_then(|compiled| compiled.map_err(|error| error.to_string()));
+            (job_key, result)
+        });
+        self.entries.push((key, PassPipelineState::Compiling));
+        None
+    }
+
+    /// Drops the built pipelines no pass uses any more. Compiling entries
+    /// stay, so their results have somewhere to land.
+    fn retain_used(&mut self, used: &[PassPipelineKey]) {
+        self.entries.retain(|(key, state)| {
+            matches!(state, PassPipelineState::Compiling) || used.contains(key)
+        });
+    }
 }
 
 // =============================================================================
@@ -99,10 +219,16 @@ pub(crate) enum PassSlot {
 /// pipeline their own material carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DrawRange {
-    /// Positions in the frame's sorted queue (also instance indices).
     pub queue_range: Range<u32>,
     /// Whether the pass's own pipeline draws this run.
     pub uses_own_pipeline: bool,
+}
+
+impl DrawRange {
+    /// The queue items this run covers; panics when it reaches past the queue.
+    pub(crate) fn items<'a>(&self, render_queue: &'a [QueuedDraw]) -> &'a [QueuedDraw] {
+        &render_queue[self.queue_range.start as usize..self.queue_range.end as usize]
+    }
 }
 
 // =============================================================================
@@ -137,12 +263,10 @@ pub(crate) struct PassMaterial {
 pub(crate) enum PassPlan<'a> {
     /// Draws instances, batched by material, into the pass's targets.
     ///
-    /// The pass draws the queue items that `ranges` point at. A position in a
-    /// range is a position in the frame's sorted queue, and that is also the
-    /// instance's index in the instance buffer, so nothing is copied. A pass
-    /// that takes the whole queue, which is the built-in rendering chain's shape, has one
-    /// range. A pass filtered by shader has one range for each run of that
-    /// shader.
+    /// The pass draws the queue items that `ranges` point at, and each item names
+    /// its own instances, so nothing is copied. A pass that takes the whole
+    /// queue, which is the built-in rendering chain's shape, has one range. A
+    /// pass filtered by shader has one range for each run of that shader.
     ///
     /// The first pass that names a shader and writes only the surface also
     /// takes the runs no pass in the rendering chain claimed, so an assigned material is
@@ -238,11 +362,14 @@ impl PassPlan<'_> {
     /// its triangle.
     pub(crate) fn draw_count(&self) -> usize {
         match self {
-            PassPlan::Geometry { ranges, .. } => ranges
+            PassPlan::Geometry {
+                ranges,
+                render_queue,
+                ..
+            } => ranges
                 .iter()
-                .map(|draw_range| {
-                    (draw_range.queue_range.end - draw_range.queue_range.start) as usize
-                })
+                .flat_map(|draw_range| draw_range.items(render_queue))
+                .map(|item| item.instances.len())
                 .sum(),
             PassPlan::Fullscreen { .. } => 1,
         }
@@ -275,6 +402,8 @@ pub(crate) struct RenderingChainContext<'a> {
     pub(crate) offscreen_targets: &'a mut HashMap<String, RendererTexture>,
     /// Shader objects by asset key: a pass names its shader by key.
     pub(crate) shader_handles: &'a GpuObjectColumn<RendererShaderHandle>,
+    /// The shaders still compiling, whose passes wait for them.
+    pub(crate) shader_jobs: &'a UploadLedger,
     /// Texture objects by asset key: a pass's committed textures.
     pub(crate) texture_handles: &'a GpuObjectColumn<RendererTextureHandle>,
     /// Goes up whenever a shader or texture object is created, recreated, or
@@ -296,13 +425,8 @@ type OffscreenLayoutKey = (Vec<(String, u32)>, u32, u32);
 // Gpu Rendering Chain
 // =============================================================================
 
-/// The GPU side of a rendering chain: one pass object per pass, and the plan a frame is
-/// recorded from.
-///
-/// The pass objects are rebuilt only when the rendering chain, the resource epoch or the
-/// surface size changes, or when [`invalidate`](Self::invalidate) is called. A
-/// plan is asked for on every frame, and it borrows the frame it was made from,
-/// so it never outlives that frame.
+/// One GPU object per pass of a rendering chain, and the plan each frame is recorded from.
+/// Passes rebuild only on a chain, shader, texture or surface size change, or when invalidated.
 pub(crate) struct GpuRenderingChain {
     /// One entry per pass of the current rendering chain, in the rendering chain's order.
     passes: Vec<PassSlot>,
@@ -318,6 +442,9 @@ pub(crate) struct GpuRenderingChain {
     /// per frame, with no rendering chain cloned or compared, until one of those three
     /// changes.
     frame_dependency_key: Option<(u64, u64, u32, u32)>,
+    /// The GPU texture behind each texture each pass binds, in rendering chain
+    /// order, as of the last build.
+    bound_textures: Vec<Vec<Option<RendererTextureHandle>>>,
     /// The offscreen layout the current targets were built for: each offscreen
     /// target a pass names, with that pass's scale, and the surface size.
     offscreen_layout_key: Option<OffscreenLayoutKey>,
@@ -327,6 +454,8 @@ pub(crate) struct GpuRenderingChain {
     /// Signature of the rendering chain last written to the log, so a rendering chain that does
     /// not change does not write a line per frame.
     logged_rendering_chain_signature: ChangeLog<String>,
+    /// The pass pipelines, built off the frame.
+    pipelines: PassPipelines,
 }
 
 impl GpuRenderingChain {
@@ -336,9 +465,11 @@ impl GpuRenderingChain {
             passes: Vec::new(),
             source_rendering_chain: None,
             frame_dependency_key: None,
+            bound_textures: Vec::new(),
             offscreen_layout_key: None,
             skipped_pass_names: HashSet::new(),
             logged_rendering_chain_signature: ChangeLog::new(),
+            pipelines: PassPipelines::default(),
         }
     }
 
@@ -379,7 +510,24 @@ impl GpuRenderingChain {
             width,
             height,
         );
-        if self.frame_dependency_key == Some(frame_dependency_key) {
+        // The GPU objects behind the textures the passes bind. A texture that
+        // only materials use changes none of them, so it rebuilds no pass.
+        let bound_textures: Vec<Vec<Option<RendererTextureHandle>>> = rendering_chain
+            .iter()
+            .map(|pass| {
+                pass.textures
+                    .iter()
+                    .map(|(_, key)| rendering_chain_context.texture_handles.object_handle(key.0))
+                    .collect()
+            })
+            .collect();
+        let bound_textures_changed = self.bound_textures != bound_textures;
+        // A pipeline that landed lets the passes waiting for it be built.
+        let pipelines_landed = self.pipelines.take_landed();
+        if self.frame_dependency_key == Some(frame_dependency_key)
+            && !bound_textures_changed
+            && !pipelines_landed
+        {
             return;
         }
 
@@ -389,7 +537,10 @@ impl GpuRenderingChain {
             rendering_chain.to_vec(),
             rendering_chain_context.resource_epoch,
         );
-        if !targets_changed && self.source_rendering_chain.as_ref() == Some(&source_rendering_chain)
+        if !targets_changed
+            && !bound_textures_changed
+            && !pipelines_landed
+            && self.source_rendering_chain.as_ref() == Some(&source_rendering_chain)
         {
             self.frame_dependency_key = Some(frame_dependency_key);
             return;
@@ -407,10 +558,25 @@ impl GpuRenderingChain {
             self.offscreen_layout_key = Some(offscreen_layout_key);
         }
 
-        // Step 3: Rebuild one pass object per pass. The slots the loop below
-        // creates replace the old ones, so what was said about the old ones
-        // goes with them.
-        self.forget_passes();
+        // Step 3: Rebuild only the passes a texture change or a landed build touches, else all.
+        // A pass whose new pipeline still compiles keeps its old object while its targets stand.
+        let reuse_unchanged = !targets_changed
+            && self.source_rendering_chain.as_ref() == Some(&source_rendering_chain)
+            && self.passes.len() == rendering_chain.len()
+            && self.bound_textures.len() == bound_textures.len();
+        let previous_names: Vec<String> = self
+            .source_rendering_chain
+            .as_ref()
+            .map(|(passes, _)| passes.iter().map(|pass| pass.name.clone()).collect())
+            .unwrap_or_default();
+        let previous_bound_textures = std::mem::take(&mut self.bound_textures);
+        let mut previous_passes: Vec<Option<PassSlot>> = std::mem::take(&mut self.passes)
+            .into_iter()
+            .map(Some)
+            .collect();
+        if !reuse_unchanged {
+            self.forget_passes();
+        }
 
         // A pass builds its own pipeline from the shader's sources, and the
         // rendering chain names that shader by key while the asset store is walked by
@@ -428,13 +594,47 @@ impl GpuRenderingChain {
         // instead of binding whatever the map happens to hold.
         let mut declared_target_names: HashSet<String> = HashSet::new();
         let mut passes: Vec<PassSlot> = Vec::with_capacity(rendering_chain.len());
-        for pass in rendering_chain {
-            passes.push(build_pass(
-                pass,
-                &shaders_by_key,
-                &declared_target_names,
-                &rendering_chain_context,
-            ));
+        let mut used_pipelines: Vec<PassPipelineKey> = Vec::new();
+        for (pass_index, pass) in rendering_chain.iter().enumerate() {
+            let previous = previous_passes
+                .get_mut(pass_index)
+                .and_then(Option::take)
+                .filter(|_| previous_names.get(pass_index) == Some(&pass.name));
+            let slot = match previous {
+                Some(slot)
+                    if reuse_unchanged
+                        && !slot.waits_for_build()
+                        && previous_bound_textures.get(pass_index)
+                            == bound_textures.get(pass_index) =>
+                {
+                    slot
+                }
+                previous => match (
+                    build_pass(
+                        pass,
+                        &mut self.pipelines,
+                        &mut used_pipelines,
+                        &shaders_by_key,
+                        &declared_target_names,
+                        &rendering_chain_context,
+                    ),
+                    previous,
+                ) {
+                    // The old pass keeps drawing only while the shader binds as it did: its
+                    // draws use materials built against the current shader object.
+                    (
+                        PassSlot::Pending,
+                        Some(PassSlot::Drawable(old_pass) | PassSlot::Replacing(old_pass)),
+                    ) if !targets_changed
+                        && current_shader(pass, &rendering_chain_context)
+                            .is_some_and(|shader| old_pass.binds_like(shader)) =>
+                    {
+                        PassSlot::Replacing(old_pass)
+                    }
+                    (built, _) => built,
+                },
+            };
+            passes.push(slot);
             for target in
                 std::iter::once(&pass.settings.target).chain(pass.settings.extra_targets.iter())
             {
@@ -443,9 +643,13 @@ impl GpuRenderingChain {
                 }
             }
         }
+        if !reuse_unchanged {
+            self.pipelines.retain_used(&used_pipelines);
+        }
         self.passes = passes;
         self.source_rendering_chain = Some(source_rendering_chain);
         self.frame_dependency_key = Some(frame_dependency_key);
+        self.bound_textures = bound_textures;
     }
 
     /// Give each pass the draws it should record.
@@ -521,8 +725,9 @@ impl GpuRenderingChain {
             match pass.settings.kind {
                 PassKind::Geometry => {
                     let skip_reason = match self.passes.get(index) {
-                        Some(PassSlot::Drawable(_)) => None,
+                        Some(PassSlot::Drawable(_) | PassSlot::Replacing(_)) => None,
                         Some(PassSlot::Unshaded) => None,
+                        Some(PassSlot::Pending) => continue,
                         Some(PassSlot::Unsupported(reason)) => Some(reason.clone()),
                         _ => Some("it has no pipeline".to_owned()),
                     };
@@ -589,10 +794,11 @@ impl GpuRenderingChain {
                         }
                         has_taken_unclaimed_runs = true;
                     }
-                    let pass_index = match self.passes.get(index) {
-                        Some(PassSlot::Drawable(_)) => Some(index),
-                        _ => None,
-                    };
+                    let pass_index = self
+                        .passes
+                        .get(index)
+                        .and_then(PassSlot::drawable)
+                        .map(|_| index);
                     plan.push(PassPlan::Geometry {
                         label: pass.name.as_str(),
                         render_queue,
@@ -616,10 +822,11 @@ impl GpuRenderingChain {
                         continue;
                     }
                     let skip_reason = match self.passes.get(index) {
-                        Some(PassSlot::Drawable(_)) => None,
+                        Some(PassSlot::Drawable(_) | PassSlot::Replacing(_)) => None,
                         // A rendering chain whose sky pass names no shader is quiet: no
                         // plan entry, no warning.
                         Some(PassSlot::NoSky) => continue,
+                        Some(PassSlot::Pending) => continue,
                         Some(PassSlot::Unsupported(reason)) => Some(reason.clone()),
                         _ => Some("it has no fullscreen pipeline".to_owned()),
                     };
@@ -713,7 +920,7 @@ impl GpuRenderingChain {
 
     /// Write the rendering chain to the log, once per change.
     ///
-    /// Each pass is named with the number of draws it was handed, and the
+    /// Each pass is named with the number of instances it was handed, and the
     /// material it draws with when it draws with one. That number shows whether
     /// the rendering chain runs the passes the game asked for, or quietly falls back to
     /// the built-in pass. A line per frame would hide everything else, and an
@@ -852,6 +1059,8 @@ fn shaderless_target_refusal_reason(pass: &ResolvedPass) -> Option<String> {
 /// renderer provides for building GPU objects.
 fn build_pass(
     pass: &ResolvedPass,
+    pipelines: &mut PassPipelines,
+    used_pipelines: &mut Vec<PassPipelineKey>,
     shaders_by_key: &HashMap<u64, &Shader>,
     declared_target_names: &HashSet<String>,
     rendering_chain_context: &RenderingChainContext<'_>,
@@ -895,7 +1104,15 @@ fn build_pass(
     let Some(shader) = shaders_by_key.get(&shader_key.0).copied() else {
         return PassSlot::Unsupported("it names no shader the renderer loaded".to_owned());
     };
-    let Some(renderer_shader) = rendering_chain_context
+    // A shader still compiling has no object yet, or an object built from an
+    // older version, whose layouts the new source may not match.
+    if rendering_chain_context
+        .shader_jobs
+        .is_building(shader_key.0)
+    {
+        return PassSlot::Pending;
+    }
+    let Some((shader_handle, renderer_shader)) = rendering_chain_context
         .shader_handles
         .object_handle(shader_key.0)
         .and_then(|shader_handle| {
@@ -904,6 +1121,7 @@ fn build_pass(
                 .renderer_resource_storage
                 .shaders
                 .get(shader_handle)
+                .map(|renderer_shader| (shader_handle, renderer_shader))
         })
     else {
         return PassSlot::Unsupported("its shader has no pipeline".to_owned());
@@ -924,6 +1142,42 @@ fn build_pass(
         })
         .collect();
 
+    // Step 4: Take the pipeline from the cache, or send it to be built.
+    let state = &*rendering_chain_context.state;
+    let renderer_resource_storage = &state.renderer_resource_storage;
+    let pipeline_key = PassPipelineKey {
+        shader: shader_handle,
+        kind: pass.settings.kind,
+        cull: pass.settings.cull,
+        depth_write: pass.settings.depth_write,
+        blend: pass.settings.blend,
+        target_formats: target_formats.clone(),
+        depth_format: state.depth_format,
+    };
+    used_pipelines.push(pipeline_key.clone());
+    let pipeline = match pipelines.lookup(pipeline_key, &state.device, || PassPipelineSource {
+        name: pass.name.clone(),
+        vertex_wgsl: shader.vertex_wgsl.clone(),
+        fragment_wgsl: shader.fragment_wgsl.clone(),
+        parameters_layout: renderer_shader.parameters_bind_group_layout.clone(),
+        textures_layout: renderer_shader.textures_bind_group_layout.clone(),
+        engine_layout: renderer_resource_storage
+            .engine_parameters
+            .engine_parameters_bind_group_layout
+            .clone(),
+        camera_layout: state.camera_bind_group_layout.clone(),
+        kind: pass.settings.kind,
+        cull: pass.settings.cull,
+        depth_write: pass.settings.depth_write,
+        blend: pass.settings.blend,
+        target_formats,
+        depth_format: state.depth_format,
+    }) {
+        None => return PassSlot::Pending,
+        Some(Err(reason)) => return PassSlot::Unsupported(reason),
+        Some(Ok(pipeline)) => pipeline,
+    };
+
     // The textures the pass binds itself, by slot name. They resolve to the
     // same GPU handles a material's textures do, so a pass and a material reach
     // one texture by one key. When a texture is not loaded, the slot gets the
@@ -942,21 +1196,14 @@ fn build_pass(
         }
     }
 
-    // Step 4: Build the pass object.
-    let renderer_resource_storage = &rendering_chain_context.state.renderer_resource_storage;
+    // Step 5: Build the pass object around the pipeline.
     match RendererPass::new(
-        &rendering_chain_context.state.device,
-        &rendering_chain_context.state.queue,
+        &state.device,
+        &state.queue,
         renderer_resource_storage,
-        &renderer_resource_storage
-            .engine_parameters
-            .engine_parameters_bind_group_layout,
-        &rendering_chain_context.state.camera_bind_group_layout,
         pass,
-        shader,
         renderer_shader,
-        &target_formats,
-        rendering_chain_context.state.depth_format,
+        pipeline,
         rendering_chain_context.offscreen_targets,
         rendering_chain_context.depth_texture,
         &textures,
@@ -965,6 +1212,22 @@ fn build_pass(
         Ok(value) => PassSlot::Drawable(Box::new(value)),
         Err(error) => PassSlot::Unsupported(error.to_string()),
     }
+}
+
+/// The shader object `pass` draws with now, when it names one that has an
+/// object.
+fn current_shader<'a>(
+    pass: &ResolvedPass,
+    rendering_chain_context: &'a RenderingChainContext<'_>,
+) -> Option<&'a RendererShader> {
+    let shader_handle = rendering_chain_context
+        .shader_handles
+        .object_handle(pass.shader?.0)?;
+    rendering_chain_context
+        .state
+        .renderer_resource_storage
+        .shaders
+        .get(shader_handle)
 }
 
 /// The whole queue as one range, or none when the queue is empty.
@@ -978,7 +1241,7 @@ fn whole_queue_ranges(render_queue: &[QueuedDraw]) -> Vec<Range<u32>> {
 
 /// The runs of the queue whose shader no pass in `claimed_shaders` names.
 ///
-/// These are the instances that a material queued and no geometry pass draws.
+/// These are the draws that a material queued and no geometry pass takes.
 /// Neighbouring items join one run even when their shaders differ, so a run is a
 /// stretch of the queue, not one shader's items.
 fn unclaimed_ranges(
@@ -1001,8 +1264,8 @@ fn unclaimed_ranges(
 
 /// The runs of the queue drawn by `shader_handle`.
 ///
-/// The queue is sorted by draw order first and shader second, so one shader's
-/// items are one run per draw order they appear in: usually a single run.
+/// The queue keeps the scene's bins in order, by draw order first and shader second, so one
+/// shader's items are one run per draw order they appear in: usually a single run.
 fn shader_ranges(
     render_queue: &[QueuedDraw],
     shader_handle: RendererShaderHandle,
@@ -1303,13 +1566,11 @@ mod tests {
         let rendering_chain = vec![pass(PassKind::Geometry, PassTarget::Surface)];
         let queue = vec![
             QueuedDraw {
-                sort_key: 0,
-                frame_instance_index: 0,
+                instances: 0..3,
                 ..item_of_shader(0)
             },
             QueuedDraw {
-                sort_key: 0,
-                frame_instance_index: 1,
+                instances: 8..10,
                 ..item_of_shader(0)
             },
         ];
@@ -1323,6 +1584,7 @@ mod tests {
             PassPlan::Geometry {
                 ranges, pass_index, ..
             } => {
+                assert_eq!(plan[0].draw_count(), 5, "instances, not queue items");
                 // The whole queue as one range: nothing is copied.
                 assert_eq!(ranges.len(), 1);
                 assert_eq!(ranges[0].queue_range, 0..2);
@@ -1339,8 +1601,7 @@ mod tests {
     /// shader handle matters to the ranges.
     fn item_of_shader(shader_index: u8) -> QueuedDraw {
         QueuedDraw {
-            sort_key: u64::from(shader_index) << 48,
-            frame_instance_index: 0,
+            instances: 0..1,
             shader: shader_handle(shader_index),
             material: RendererMaterialHandle::new(0, std::num::NonZeroU32::new(1).unwrap()),
             mesh: RendererMeshHandle::new(0, std::num::NonZeroU32::new(1).unwrap()),

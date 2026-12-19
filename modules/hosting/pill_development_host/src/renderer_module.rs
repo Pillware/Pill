@@ -246,7 +246,11 @@ impl RendererModule {
             ));
         }
         let source_edit_generation = self.source_edit_generation.load(Ordering::Acquire);
-        if source_edit_generation == self.last_failed_source_edit_generation {
+        // A first load maps its image here, so it waits while another image
+        // is being prepared off the frame.
+        if source_edit_generation == self.last_failed_source_edit_generation
+            || crate::reload::image_preparing()
+        {
             return RendererModuleChange::Unchanged;
         }
         if self.try_first_load(engine, engine_api, workspace_root, source_edit_generation) {
@@ -383,6 +387,10 @@ impl PillRenderer for ModuleRenderer {
         self.module_backend().render_graph_capture_json()
     }
 
+    fn sync_scene(&mut self, world: &pill_engine::World, assets: &AssetManager) {
+        self.module_backend_mut().sync_scene(world, assets);
+    }
+
     fn render(
         &mut self,
         frame: &RenderFrame,
@@ -448,6 +456,15 @@ impl PillRenderer for ModuleRenderer {
         present: pill_renderer_api::PresentPreference,
     ) {
         self.module_backend_mut().set_surface_present(id, present);
+    }
+
+    fn set_surface_frame_period(
+        &mut self,
+        id: pill_renderer_api::SurfaceId,
+        period: std::time::Duration,
+    ) {
+        self.module_backend_mut()
+            .set_surface_frame_period(id, period);
     }
 
     fn set_display_frame_size(&mut self, width: u32, height: u32) {

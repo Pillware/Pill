@@ -56,7 +56,7 @@ use crate::asset::{Asset, AssetGuid, AssetLoadError, AssetLoadResult, AssetManag
 use crate::asset_database::AssetDatabase;
 use crate::asset_metadata::{
     normalize_settings_json, settings_json_for, AssetImport, AssetImportError, ImportedAsset,
-    MetadataPolicy, MetadataSource, METADATA_EXTENSION,
+    MetadataPolicy, MetadataSource, PendingReimport, ReimportStart, METADATA_EXTENSION,
 };
 use crate::asset_standalone::{
     default_standalone_document, normalize_standalone_document, standalone_document_json,
@@ -185,6 +185,7 @@ pub enum ImportChange {
 type ImportFunction = fn(&mut AssetManager, &Path, MetadataPolicy) -> ErasedImportResult;
 /// Decode a loaded path again, in place.
 type ReimportFunction = fn(&mut AssetManager, &Path) -> ErasedImportResult;
+type BeginReimportFunction = fn(&mut AssetManager, &Path) -> Result<ErasedReimportStart, AssetImportError>;
 /// The settings a path would use, as JSON.
 type SettingsJsonFunction = fn(&Path) -> AssetLoadResult<serde_json::Value>;
 /// Settings JSON checked against the type and normalized.
@@ -236,6 +237,7 @@ pub type ErasedImportResult = Result<ErasedImportOutcome, AssetImportError>;
 struct ImportFunctions {
     import: ImportFunction,
     reimport: ReimportFunction,
+    begin_reimport: BeginReimportFunction,
     settings_json: SettingsJsonFunction,
     normalize_settings: NormalizeSettingsFunction,
     follow_move: FollowMoveFunction,
@@ -261,6 +263,7 @@ impl ImportFunctions {
         Self {
             import: import_erased::<T>,
             reimport: reimport_erased::<T>,
+            begin_reimport: begin_reimport_erased::<T>,
             settings_json: settings_json_for::<T>,
             normalize_settings: normalize_settings_json::<T>,
             follow_move: AssetManager::follow_move::<T>,
@@ -283,6 +286,9 @@ impl ImportFunctions {
         Self {
             import: import_standalone_erased::<T>,
             reimport: reimport_standalone_erased::<T>,
+            begin_reimport: |assets, path| {
+                reimport_standalone_erased::<T>(assets, path).map(ErasedReimportStart::Done)
+            },
             settings_json: standalone_document_json::<T>,
             normalize_settings: normalize_standalone_document::<T>,
             follow_move: AssetManager::follow_standalone_move::<T>,
@@ -442,6 +448,91 @@ where
             )
         })
         .collect()
+}
+
+/// [`AssetManager::begin_reimport`] for `T`.
+fn begin_reimport_erased<T: ImportedAsset>(
+    assets: &mut AssetManager,
+    path: &Path,
+) -> Result<ErasedReimportStart, AssetImportError> {
+    let previous_content_version = pack_key(path)
+        .and_then(|name| assets.handle_by_name::<T>(&name))
+        .and_then(|handle| assets.content_version(handle));
+    Ok(match assets.begin_reimport::<T>(path)? {
+        ReimportStart::Imported(outcome) => ErasedReimportStart::Done(ErasedImportOutcome::from_reimport::<T>(
+            assets,
+            T::metadata_type_name(),
+            outcome.handle,
+            outcome.guid,
+            outcome.metadata,
+            previous_content_version,
+        )),
+        ReimportStart::Pending(pending) => ErasedReimportStart::Pending(PendingErasedReimport(Box::new(
+            TypedPendingReimport {
+                pending: Some(pending),
+                decoded: None,
+                previous_content_version,
+            },
+        ))),
+    })
+}
+
+/// What [`ImportRegistry::begin_reimport`] did.
+pub enum ErasedReimportStart {
+    /// The reimport, or the import of a path nothing had loaded, is done.
+    Done(ErasedImportOutcome),
+    /// The source still has to be decoded and written.
+    Pending(PendingErasedReimport),
+}
+
+/// A reimport between [`ImportRegistry::begin_reimport`] and its slot write.
+pub struct PendingErasedReimport(Box<dyn ErasedPendingReimport>);
+
+impl PendingErasedReimport {
+    /// Reads and decodes the source. Touches no [`AssetManager`], so it can
+    /// run on any thread.
+    pub fn decode(&mut self) {
+        self.0.decode();
+    }
+
+    /// Writes the decoded value into its slot, once, after [`Self::decode`]. Fails, leaving the
+    /// slot as it was, on the decode's error or `PathNotFound` if the asset was removed meanwhile.
+    pub fn finish(&mut self, assets: &mut AssetManager) -> ErasedImportResult {
+        self.0.finish(assets)
+    }
+}
+
+trait ErasedPendingReimport: Send + Sync {
+    fn decode(&mut self);
+    fn finish(&mut self, assets: &mut AssetManager) -> ErasedImportResult;
+}
+
+struct TypedPendingReimport<T: ImportedAsset> {
+    pending: Option<PendingReimport<T>>,
+    decoded: Option<Result<T, AssetImportError>>,
+    previous_content_version: Option<u64>,
+}
+
+impl<T: ImportedAsset> ErasedPendingReimport for TypedPendingReimport<T> {
+    fn decode(&mut self) {
+        if let Some(pending) = &self.pending {
+            self.decoded = Some(pending.decode());
+        }
+    }
+
+    fn finish(&mut self, assets: &mut AssetManager) -> ErasedImportResult {
+        let pending = self.pending.take().expect("finish runs once");
+        let asset = self.decoded.take().expect("decode runs before finish")?;
+        let outcome = assets.finish_reimport(pending, asset)?;
+        Ok(ErasedImportOutcome::from_reimport::<T>(
+            assets,
+            T::metadata_type_name(),
+            outcome.handle,
+            outcome.guid,
+            outcome.metadata,
+            self.previous_content_version,
+        ))
+    }
 }
 
 /// [`AssetManager::reimport`] for `T`.
@@ -1186,6 +1277,17 @@ impl ImportRegistry {
     ) -> Result<ErasedImportOutcome, ErasedImportError> {
         let functions = self.functions_for_path(path)?;
         Ok((functions.reimport)(assets, path)?)
+    }
+
+    /// [`Self::reimport`] with the decode left to the caller on any thread, then `finish` on the
+    /// thread owning `assets`. Cheap decodes and paths nothing has loaded complete here.
+    pub fn begin_reimport(
+        &self,
+        assets: &mut AssetManager,
+        path: &Path,
+    ) -> Result<ErasedReimportStart, ErasedImportError> {
+        let functions = self.functions_for_path(path)?;
+        Ok((functions.begin_reimport)(assets, path)?)
     }
 
     /// Write the metadata file of the source at `path` when it has none; see

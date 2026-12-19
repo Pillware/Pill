@@ -44,6 +44,10 @@ use pill_engine::AssetManager;
 use pill_renderer_api::{
     CameraComponent, PassSurfaces, RawWindowData, ResolvedPass, Role, SurfaceId, SurfaceOptions,
 };
+use pill_rendering_core::camera::CameraParameters;
+use pill_rendering_core::roles;
+use pill_rendering_core::scene::visibility::ViewFrustum;
+use pill_rendering_core::scene::{ModelRows, SceneData};
 // The sky's uniform block, which the lit shaders read beside the camera.
 use pill_rendering_shaders::layouts::SkyBlock;
 
@@ -58,11 +62,14 @@ use crate::{
     },
     drawers::mesh_drawer::{draw_mesh_runs, MeshDrawer},
     error::{try_run_gpu_work_capturing_errors, RendererError, Result},
-    frame::render_queue::QueuedDraw,
+    frame::render_queue::{visible_queue, QueuedDraw},
     frame::RenderFrame,
     gpu::change_log::ChangeLog,
-    gpu::layout_entries::{storage_buffer_entry, uniform_buffer_entry},
+    gpu::layout_entries::{
+        float_texture_entry, sampler_entry, storage_buffer_entry, uniform_buffer_entry,
+    },
     gpu::readback::read_buffers_blocking,
+    gpu::screenshot::Screenshot,
     overlay::{self, Overlay, OverlayFrame, OverlayTargets},
     profiler::GpuProfiler,
     render_graph::{
@@ -83,6 +90,10 @@ use crate::{
 };
 
 mod capture;
+mod frame_gate;
+
+use frame_gate::FrameGate;
+pub(crate) use frame_gate::FRAMES_IN_FLIGHT;
 
 #[cfg(ray_tracing_enabled)]
 use crate::resources::GBufferParityParams;
@@ -103,6 +114,9 @@ pub(crate) const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg
 /// from the UI pass. Tracy records every frame, but these two logs report a
 /// sample so they stay readable.
 const GPU_REPORT_FRAME_INTERVAL: u32 = 120;
+
+/// How many instances the snapshots' own buffer starts with and grows by.
+const SNAPSHOT_INSTANCE_GROWTH_STEP: usize = 256;
 
 /// What a frame leaves outside a viewport that does not cover the whole target.
 ///
@@ -268,9 +282,8 @@ pub struct Renderer {
     /// submission times, instance bytes and pass counts. Reported through
     /// [`PillRenderer::metrics`].
     metrics: RenderMetrics,
-    /// The frame's instances in queue order, as uploaded. Kept between frames
-    /// so its allocation is reused.
-    queued_instances: Vec<Instance>,
+    scene: SceneData,
+    scene_check: Option<pill_rendering_core::scene::check::SceneCheck>,
     /// Every surface this renderer draws, by id: the one it was built on under
     /// [`SurfaceId::PRIMARY`], and each one attached since.
     surface_targets: BTreeMap<u32, SurfaceTarget>,
@@ -337,6 +350,9 @@ pub(crate) struct SurfaceTarget {
     minimized: bool,
     /// Whether the surface may present this frame.
     ready: bool,
+    /// How long the next frame may wait for this surface's frames in
+    /// flight before it skips drawing.
+    frame_gate: FrameGate,
     /// Whether a frame has been presented to it, for the one-time line.
     ///
     /// The primary surface's first frame is not announced - it is the window
@@ -517,6 +533,27 @@ impl SurfaceBuffer {
 }
 
 impl SurfaceTarget {
+    /// The region the next frame draws into: the requested viewport, or the
+    /// whole surface.
+    fn drawn_viewport(&self) -> RenderViewport {
+        let (width, height) = self.surface.size();
+        self.viewport
+            .and_then(|requested_viewport| requested_viewport.clamped_to(width, height))
+            .unwrap_or_else(|| RenderViewport::full(width, height))
+    }
+
+    /// What a camera sees through this surface's viewport.
+    fn frustum(&self, camera: &CameraComponent, transform: &TransformComponent) -> ViewFrustum {
+        let viewport = self.drawn_viewport();
+        let mut parameters = CameraParameters::new();
+        parameters.update_from_components(
+            camera,
+            transform,
+            viewport.width as f32 / viewport.height as f32,
+        );
+        ViewFrustum::from_view_projection(&parameters.view_projection_matrix)
+    }
+
     /// Rebuild what is sized to the surface for `width` by `height`.
     ///
     /// The swapchain, the depth buffer and the overlay's targets are rebuilt
@@ -622,8 +659,8 @@ struct SurfaceDraw<'a> {
     camera_component: &'a CameraComponent,
     /// The frame being drawn.
     frame: &'a RenderFrame,
-    /// The frame's queue: in it, a queue position is an instance index.
     render_queue: &'a [QueuedDraw],
+    scene: &'a SceneData,
 }
 
 /// The passes one surface draws: its rendering chain's, then the ones owners appended.
@@ -1503,15 +1540,45 @@ impl Renderer {
         info!(target: telemetry_target::RENDERING, "initializing the renderer");
         // Step 1: Build the shared state and the primary surface's target.
         // SAFETY: forwarded from this function's own contract.
-        let (mut state, primary) = unsafe { SharedGpuState::new(window, width, height) }.await?;
-        // Step 2: Build the cache that keeps the GPU's copy of each asset
-        // current with the asset store.
+        let (state, primary) = unsafe { SharedGpuState::new(window, width, height) }.await?;
+        Self::assemble(state, primary)
+    }
+
+    /// The renderer built on any thread from a surface made on the window's thread. The window's
+    /// thread then configures its primary surface with [`Self::configure_primary_surface`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn build(
+        seed: crate::surface::SurfaceSeed,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        info!(target: telemetry_target::RENDERING, "initializing the renderer");
+        let (state, primary) = SharedGpuState::build(seed, width, height).await?;
+        Self::assemble(state, primary)
+    }
+
+    /// Configures the primary surface of a renderer [`Self::build`] made, on the window's thread.
+    /// Errors when the driver refuses every candidate configuration.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn configure_primary_surface(&mut self) -> Result<()> {
+        let device = &self.state.device;
+        let primary = self
+            .surface_targets
+            .get_mut(&SurfaceId::PRIMARY.0)
+            .expect("a built renderer holds its primary surface");
+        pill_core::platform::futures::block_on(primary.surface.apply_first_configuration(device))
+    }
+
+    /// Step 2 of construction: the cache that keeps the GPU's copy of each
+    /// asset current with the asset store, around the built state.
+    fn assemble(mut state: SharedGpuState, primary: SurfaceTarget) -> Result<Self> {
         let rendering_resources_manager = RenderingResourcesManager::new(&mut state)?;
         Ok(Self {
             state,
             rendering_resources_manager,
             metrics: RenderMetrics::default(),
-            queued_instances: Vec::new(),
+            scene: SceneData::new(),
+            scene_check: pill_rendering_core::scene::check::SceneCheck::from_environment(),
             surface_targets: BTreeMap::from([(primary.id.0, primary)]),
             render_graph_report: RenderGraphReport::new(),
         })
@@ -1526,30 +1593,20 @@ impl Renderer {
     fn build_acceleration_structures(
         &mut self,
         render_queue: &[QueuedDraw],
-        frame_instances: &[pill_renderer_api::RenderInstance],
         lights: &pill_renderer_api::LightBlock,
         settings: &pill_renderer_api::RayTracingSettings,
         frame_sequence: u32,
     ) {
-        let Self {
-            state,
-            queued_instances,
-            ..
-        } = self;
-        let Some(scene) = state.ray_tracing.as_mut() else {
+        let Self { state, scene, .. } = self;
+        let Some(ray_tracing) = state.ray_tracing.as_mut() else {
             return;
         };
-        let entities: Vec<pill_engine::Entity> = render_queue
-            .iter()
-            .map(|item| frame_instances[item.frame_instance_index as usize].entity)
-            .collect();
-        match scene.build_frame(
+        match ray_tracing.build_frame(
             &state.device,
             &state.queue,
             &state.renderer_resource_storage,
             render_queue,
-            queued_instances,
-            &entities,
+            scene,
             lights,
             settings,
             frame_sequence,
@@ -1575,11 +1632,19 @@ impl Renderer {
     fn build_acceleration_structures(
         &mut self,
         _render_queue: &[QueuedDraw],
-        _frame_instances: &[pill_renderer_api::RenderInstance],
         _lights: &pill_renderer_api::LightBlock,
         _settings: &pill_renderer_api::RayTracingSettings,
         _frame_sequence: u32,
     ) {
+    }
+}
+
+impl Renderer {
+    /// Drops the renderer, GPU waits included, as a job on the engine's pool, which may outlive a
+    /// reload: the host keeps module images mapped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn release_off_thread(self) {
+        pill_core::jobs::spawn_detached("renderer release", move || drop(self));
     }
 }
 
@@ -1647,6 +1712,13 @@ impl PillRenderer for Renderer {
         }
     }
 
+    fn sync_scene(&mut self, world: &pill_engine::World, assets: &AssetManager) {
+        self.scene.sync(world, assets);
+        if let Some(check) = &mut self.scene_check {
+            check.run(&self.scene, world, assets);
+        }
+    }
+
     fn render(
         &mut self,
         frame: &RenderFrame,
@@ -1694,35 +1766,25 @@ impl PillRenderer for Renderer {
             return Ok(FrameOutcome::Skipped);
         }
         // Step 3: Sync the GPU with the asset store, build the frame's queue
-        // and instance list, and upload the instances once for every surface.
+        // and upload the matrices that changed, once for every surface.
         let prepare_started_at = Instant::now();
         let sync_zone = pill_core::profile_scope!("renderer: sync assets");
         self.rendering_resources_manager
             .sync(assets_manager, &mut self.state);
         drop(sync_zone);
         let queue_zone = pill_core::profile_scope!("renderer: build queue");
-        let render_queue = self
-            .rendering_resources_manager
-            .build_render_queue(frame, &self.state);
+        let render_queue =
+            self.rendering_resources_manager
+                .build_scene_queue(&self.scene, frame, &self.state);
         drop(queue_zone);
-        let instances_zone = pill_core::profile_scope!(
-            "renderer: build instances",
-            [("{} instances", render_queue.len())]
-        );
-        crate::frame::instance::build_queued_instances(
-            &render_queue,
-            &frame.instances,
-            &mut self.queued_instances,
-        );
-        drop(instances_zone);
         // Once for the whole frame, before any surface draws: every geometry
-        // pass of every surface reads this one buffer, so a frame that draws N
-        // surfaces copies the instance bytes once rather than N times.
+        // pass of every surface reads this one buffer.
         let upload_zone = pill_core::profile_scope!("renderer: upload instances");
-        self.state.mesh_drawer.upload_instances(
+        self.metrics.instances = self.scene.drawn_count() as u32;
+        self.metrics.instance_bytes = self.state.mesh_drawer.upload_scene(
             &self.state.device,
             &self.state.queue,
-            &self.queued_instances,
+            &mut self.scene,
         );
         drop(upload_zone);
         // Step 3b: While ray tracing is on, refresh the acceleration structures
@@ -1730,7 +1792,6 @@ impl PillRenderer for Renderer {
         // instance list over them.
         self.build_acceleration_structures(
             &render_queue,
-            &frame.instances,
             &frame.lights,
             &frame.ray_tracing_settings,
             frame.sequence as u32,
@@ -1747,17 +1808,7 @@ impl PillRenderer for Renderer {
                 .and_then(|view| view.channel())
                 .is_some()
             || graph_role_toggles(&self.state.provider_host, frame).any();
-        if gbuffer_prepass_needed {
-            self.state.prepare_gbuffer_motion(
-                &render_queue,
-                &frame.instances,
-                &self.queued_instances,
-            );
-        } else {
-            self.state.gbuffer_motion_rows.clear();
-        }
         self.metrics.prepare_micros = prepare_started_at.elapsed().as_micros() as u64;
-        self.metrics.instance_bytes = (render_queue.len() * std::mem::size_of::<Instance>()) as u64;
 
         // The scene's sky, as the object the store built for it. Resolved once
         // per frame, because a scene can change its sky between any two frames
@@ -1801,6 +1852,17 @@ impl PillRenderer for Renderer {
         let Some(primary_target) = self.surface_targets.get_mut(&primary_surface_id) else {
             return Ok(FrameOutcome::Skipped);
         };
+        // What the primary surface sees. The traced structures above and the
+        // motion rows below keep the whole queue: rays leave the view.
+        let primary_queue = match frame.surface_views.get(&SurfaceId::PRIMARY) {
+            Some(view) => visible_queue(
+                &render_queue,
+                &self.scene,
+                &primary_target.frustum(&view.camera, &view.transform),
+                &self.state.renderer_resource_storage,
+            ),
+            None => render_queue.clone(),
+        };
         let primary_plan = {
             let rendering_chain_context = self.rendering_resources_manager.rendering_chain_context(
                 &mut self.state,
@@ -1815,7 +1877,9 @@ impl PillRenderer for Renderer {
                 frame.rendering_chain_generation,
                 rendering_chain_context,
             );
-            let rendering_chain_plan = primary_target.rendering_chain.plan(
+            // The log and the pass count come from the whole scene: a pass that
+            // draws nothing there is a fault, one that sees nothing is not.
+            let scene_plan = primary_target.rendering_chain.plan(
                 &frame.passes,
                 &render_queue,
                 self.rendering_resources_manager.shader_handles(),
@@ -1824,13 +1888,19 @@ impl PillRenderer for Renderer {
             );
             primary_target
                 .rendering_chain
-                .log(&rendering_chain_plan, &self.state.renderer_resource_storage);
-            rendering_chain_plan
+                .log(&scene_plan, &self.state.renderer_resource_storage);
+            self.metrics.passes_with_draws = scene_plan
+                .iter()
+                .filter(|entry| entry.draw_count() > 0)
+                .count() as u32;
+            primary_target.rendering_chain.plan(
+                &frame.passes,
+                &primary_queue,
+                self.rendering_resources_manager.shader_handles(),
+                &frame_post_materials,
+                frame_sky_material,
+            )
         };
-        self.metrics.passes_with_draws = primary_plan
-            .iter()
-            .filter(|entry| entry.draw_count() > 0)
-            .count() as u32;
         self.metrics.passes = primary_plan.len() as u32;
 
         drop(plan_zone);
@@ -1844,11 +1914,18 @@ impl PillRenderer for Renderer {
             };
             // The primary's plan is the one prepared above; every other surface
             // keeps a rendering chain of its own, rebuilt from the same frame here.
+            let extra_queue;
             let extra_plan;
-            let surface_plan = if id == primary_surface_id {
-                primary_plan.as_slice()
+            let (surface_queue, surface_plan) = if id == primary_surface_id {
+                (primary_queue.as_slice(), primary_plan.as_slice())
             } else {
                 let _extra_zone = pill_core::profile_scope!("renderer: extra surface");
+                extra_queue = visible_queue(
+                    &render_queue,
+                    &self.scene,
+                    &target.frustum(view_camera, view_transform),
+                    &self.state.renderer_resource_storage,
+                );
                 let rendering_chain_context =
                     self.rendering_resources_manager.rendering_chain_context(
                         &mut self.state,
@@ -1865,12 +1942,12 @@ impl PillRenderer for Renderer {
                 );
                 extra_plan = target.rendering_chain.plan(
                     &frame.passes,
-                    &render_queue,
+                    &extra_queue,
                     self.rendering_resources_manager.shader_handles(),
                     &frame_post_materials,
                     frame_sky_material,
                 );
-                extra_plan.as_slice()
+                (extra_queue.as_slice(), extra_plan.as_slice())
             };
             // The passes appended after this surface's rendering chain. Their objects are
             // built by the same rendering chain builder, so they read the same depth
@@ -1896,7 +1973,7 @@ impl PillRenderer for Renderer {
                 );
                 target.appended_rendering_chain.plan(
                     &appended_passes,
-                    &render_queue,
+                    surface_queue,
                     self.rendering_resources_manager.shader_handles(),
                     &[],
                     None,
@@ -1917,7 +1994,8 @@ impl PillRenderer for Renderer {
                 frame,
                 view_camera,
                 view_transform,
-                &render_queue,
+                surface_queue,
+                &self.scene,
                 self.rendering_resources_manager.shader_handles(),
                 capture_this_frame,
             );
@@ -1951,6 +2029,10 @@ impl PillRenderer for Renderer {
                 ),
             }
         }
+        self.state.gbuffer_previous_rows.clear();
+        if gbuffer_prepass_needed {
+            self.state.remember_gbuffer_rows(&render_queue, &self.scene);
+        }
         drop(submit_zone);
         self.metrics.submit_micros = submit_started_at.elapsed().as_micros() as u64;
         if capture_this_frame && self.render_graph_report.has_capture() {
@@ -1983,6 +2065,12 @@ impl PillRenderer for Renderer {
                     }
                 }
             }
+        }
+        // Texture copies no surface submitted (a skipped or headless frame) go out alone,
+        // before the editor previews recorded below can sample those textures.
+        self.state.submit_upload_commands();
+        if !any_presented {
+            self.state.flush_queued_writes();
         }
         // Step 5: Record the frame's snapshots. Each has its own encoder and
         // submission, after the frame's surfaces, so a preview never delays a
@@ -2104,6 +2192,7 @@ impl PillRenderer for Renderer {
             dropped_passes_log: ChangeLog::new(),
             gbuffer_prepass_log: ChangeLog::new(),
             temporal_ready_this_frame: false,
+            frame_gate: FrameGate::default(),
             last_history_reset_reason: None,
             gbuffer_channels_created_this_frame: false,
             temporal_params: None,
@@ -2211,6 +2300,12 @@ impl PillRenderer for Renderer {
         }
     }
 
+    fn set_surface_frame_period(&mut self, id: SurfaceId, period: std::time::Duration) {
+        if let Some(target) = self.surface_targets.get_mut(&id.0) {
+            target.frame_gate.set_period(period);
+        }
+    }
+
     fn take_snapshot_results(&mut self) -> Vec<pill_renderer_api::editor::SnapshotResult> {
         self.state
             .snapshot
@@ -2229,8 +2324,6 @@ impl PillRenderer for Renderer {
 /// shared GPU objects have one home and the asset caches stay separate.
 /// Nothing sized to a single surface lives here; that belongs to
 /// [`SurfaceTarget`], one per surface.
-type GBufferMotionRow = ([[f32; 4]; 3], [[f32; 4]; 3]);
-
 pub struct SharedGpuState {
     /// The per-type cache of every GPU resource - shaders, textures, meshes,
     /// materials and cameras - and the engine parameters table.
@@ -2252,6 +2345,10 @@ pub struct SharedGpuState {
     /// the two together: whether the ray tracing provider runs decides whether the
     /// scene is asked to trace.
     pub(crate) provider_host: crate::providers::ProviderHost,
+    /// Copies of uploaded textures; they go out ahead of the frame's draws in its submit.
+    pub(crate) upload_commands: Vec<wgpu::CommandBuffer>,
+    /// The staging those copies read, dropped once they are submitted, which returns it to the pool.
+    pub(crate) upload_staging: Vec<crate::gpu::staging_pool::StagingLease>,
     /// The colour format every pipeline that renders to a surface declares.
     ///
     /// All surfaces use one format. A surface attached later is refused if it
@@ -2264,17 +2361,15 @@ pub struct SharedGpuState {
     gbuffer_renderer: GBufferRenderer,
     /// Whether `PILL_FORCE_DEPTH_PREPASS` forces the prepass every frame.
     force_depth_prepass: bool,
-    /// Current and previous model rows for each queue position this frame.
-    gbuffer_motion_rows: Vec<GBufferMotionRow>,
     /// Last frame's model rows per entity, for the custom-vertex motion channel.
-    gbuffer_previous_rows: HashMap<pill_engine::Entity, [[f32; 4]; 3]>,
+    gbuffer_previous_rows: HashMap<pill_engine::Entity, ModelRows>,
     /// The queue every upload and frame submission goes through.
     pub(crate) queue: wgpu::Queue,
     /// Format of the depth buffer each surface owns, and of every geometry
     /// pass's depth attachment.
     pub(crate) depth_format: wgpu::TextureFormat,
-    /// Records the geometry passes and holds the instance buffer they read.
     mesh_drawer: MeshDrawer,
+    snapshot_drawer: MeshDrawer,
     /// GPU timestamps and pipeline statistics, when `engine.gpu_profiling`
     /// asked for them and the device has the features.
     gpu_profiler: Option<GpuProfiler>,
@@ -2285,6 +2380,7 @@ pub struct SharedGpuState {
     render_graph_capture_frames_remaining: u32,
     /// Path a game-run capture writes to, from `PILL_RENDER_GRAPH_CAPTURE`.
     render_graph_capture_output_path: Option<String>,
+    screenshot: Option<Screenshot>,
     /// Layout every camera bind group is built from.
     pub(crate) camera_bind_group_layout: wgpu::BindGroupLayout,
     /// The instance the surfaces were created from; a surface attached later
@@ -2315,37 +2411,75 @@ pub struct SharedGpuState {
 }
 
 impl SharedGpuState {
+    /// Submits the buffer writes of a frame that drew nothing. wgpu keeps their
+    /// memory until a submit, so a covered window would pile up every frame's.
+    fn flush_queued_writes(&self) {
+        self.queue.submit(std::iter::empty());
+        if let Err(error) = self.device.poll(wgpu::PollType::Poll) {
+            pill_core::warn!(
+                target: telemetry_target::RENDERING,
+                "the GPU could not be polled after a skipped frame: {error}"
+            );
+        }
+    }
+
+    /// Submits the texture copies still waiting, if any. A refused copy is logged.
+    fn submit_upload_commands(&mut self) {
+        if self.upload_commands.is_empty() {
+            return;
+        }
+        let Self {
+            device,
+            queue,
+            upload_commands,
+            ..
+        } = self;
+        let submitted = try_run_gpu_work_capturing_errors(device, || {
+            queue.submit(upload_commands.drain(..));
+        });
+        self.upload_staging.clear();
+        if let Err(detail) = submitted {
+            pill_core::warn!(
+                target: telemetry_target::RENDERING,
+                detail = detail.as_str(),
+                "texture uploads were refused"
+            );
+        }
+    }
+
     /// Asks the next `frames` drawn frames to build a full render graph capture.
     fn request_render_graph_capture(&mut self, frames: u32) {
         self.render_graph_capture_frames_remaining = frames.max(1);
     }
 
-    /// The shared state, beside the primary surface's target.
-    ///
-    /// The surface is one of the surfaces the state draws rather than part of
-    /// its own state, so it comes back as a [`SurfaceTarget`] like every
-    /// surface attached later.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`RendererError`] when the surface or device cannot be
-    /// created, the depth buffer cannot be built, the camera bind group layout
-    /// is refused, or the overlay or the resource storage cannot be created.
-    ///
-    /// # Safety
-    ///
-    /// As [`Surface::create`]: `window` must outlive the state.
+    /// The shared state, and the primary surface as a [`SurfaceTarget`] like any attached later.
+    /// `window` must outlive the state: nothing here keeps it alive.
     async unsafe fn new(
         window: RawWindowData,
         width: u32,
         height: u32,
     ) -> Result<(Self, SurfaceTarget)> {
-        // Step 1: Build the surface and the device, queue, instance and
-        // adapter it needs, and the provider host that decided what the device was
-        // asked for.
         // SAFETY: forwarded from this function's own contract.
+        let seed = unsafe { Surface::seed(window) }?;
+        let (state, mut primary) = Self::build(seed, width, height).await?;
+        primary
+            .surface
+            .apply_first_configuration(&state.device)
+            .await?;
+        Ok((state, primary))
+    }
+
+    /// Everything [`Self::new`] builds, on any thread, from a surface made on
+    /// the window's thread. The primary surface is not configured yet.
+    async fn build(
+        seed: crate::surface::SurfaceSeed,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self, SurfaceTarget)> {
+        // Step 1: Build the device, queue, instance and adapter the surface needs, and the
+        // provider host that decided what the device was asked for.
         let (surface, device, queue, instance, adapter, provider_host) =
-            unsafe { Surface::create(window, width, height) }.await?;
+            Surface::create_from(seed, width, height).await?;
         // Step 2: Record the formats, and build the depth buffer and the
         // camera bind group layout every pass shares.
         // The attachment is created with this format and every pipeline that
@@ -2379,11 +2513,12 @@ impl SharedGpuState {
                     // The per-pixel reflected colours the reflection pass
                     // writes, four values per pixel.
                     storage_buffer_entry(4, wgpu::ShaderStages::FRAGMENT, true),
-                    // The panorama's texels, and the block saying how the sky
-                    // pass draws them: what a surface facing the sky is lit by,
-                    // and the light the sky pass draws behind it.
-                    storage_buffer_entry(5, wgpu::ShaderStages::FRAGMENT, true),
-                    uniform_buffer_entry(6, wgpu::ShaderStages::FRAGMENT),
+                    // How the sky pass draws the panorama; its light is the last
+                    // three entries.
+                    uniform_buffer_entry(
+                        roles::SKY_PARAMETERS_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                    ),
                     // The ray traced occlusion state of the surface: whether
                     // the pass ran and the size of the buffer that holds one
                     // value per pixel.
@@ -2395,6 +2530,21 @@ impl SharedGpuState {
                     // The radiance each pixel's hemisphere bounced back, one
                     // value per pixel.
                     storage_buffer_entry(10, wgpu::ShaderStages::FRAGMENT, true),
+                    float_texture_entry(
+                        roles::ENVIRONMENT_DIFFUSE_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                        true,
+                    ),
+                    float_texture_entry(
+                        roles::ENVIRONMENT_SPECULAR_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                        true,
+                    ),
+                    sampler_entry(
+                        roles::ENVIRONMENT_SAMPLER_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                        true,
+                    ),
                 ],
             })
         })
@@ -2412,6 +2562,7 @@ impl SharedGpuState {
         ui_renderer.apply_texture_set(&device, &queue, &overlay::font::texture_set());
         let mut renderer_resource_storage = RendererResourceStorage::new(&device, &queue)?;
         let mesh_drawer = MeshDrawer::new(&device, INSTANCE_BUFFER_GROWTH_STEP);
+        let snapshot_drawer = MeshDrawer::new(&device, SNAPSHOT_INSTANCE_GROWTH_STEP);
         let gpu_profiler = create_gpu_profiler(&device, &queue, surface.gpu_backend());
         let (render_graph_capture_frames_remaining, render_graph_capture_output_path) =
             render_graph_capture_request_from_environment();
@@ -2488,6 +2639,7 @@ impl SharedGpuState {
             dropped_passes_log: ChangeLog::new(),
             gbuffer_prepass_log: ChangeLog::new(),
             temporal_ready_this_frame: false,
+            frame_gate: FrameGate::default(),
             last_history_reset_reason: None,
             gbuffer_channels_created_this_frame: false,
             temporal_params: None,
@@ -2525,20 +2677,23 @@ impl SharedGpuState {
             renderer_resource_storage,
             gbuffer_renderer,
             force_depth_prepass,
-            gbuffer_motion_rows: Vec::new(),
             gbuffer_previous_rows: HashMap::new(),
             #[cfg(ray_tracing_enabled)]
             ray_tracing: create_ray_tracing_scene(&provider_host, &device, &instance),
             provider_host,
+            upload_commands: Vec::new(),
+            upload_staging: Vec::new(),
             surface_format,
             device,
             queue,
             depth_format,
             mesh_drawer,
+            snapshot_drawer,
             gpu_profiler,
             frames_since_gpu_report: 0,
             render_graph_capture_frames_remaining,
             render_graph_capture_output_path,
+            screenshot: Screenshot::from_environment(),
             camera_bind_group_layout,
             instance,
             adapter,
@@ -2553,38 +2708,29 @@ impl SharedGpuState {
         Ok((state, primary))
     }
 
-    /// Records each queued draw's current and previous model rows for the
-    /// G-buffer custom-vertex motion channel.
-    fn prepare_gbuffer_motion(
-        &mut self,
-        render_queue: &[QueuedDraw],
-        frame_instances: &[pill_renderer_api::RenderInstance],
-        queued_instances: &[Instance],
-    ) {
-        self.gbuffer_motion_rows.clear();
-        self.gbuffer_motion_rows.reserve(render_queue.len());
-        let mut next_rows = HashMap::with_capacity(self.gbuffer_previous_rows.len());
-        for (position, item) in render_queue.iter().enumerate() {
-            let model_rows = queued_instances
-                .get(position)
-                .map(|instance| instance.model_rows);
-            let entity = frame_instances
-                .get(item.frame_instance_index as usize)
-                .map(|instance| instance.entity);
-            let (Some(current), Some(entity)) = (model_rows, entity) else {
-                self.gbuffer_motion_rows
-                    .push(([[0.0; 4]; 3], [[0.0; 4]; 3]));
+    /// Whether the G-buffer prepass draws the item's instances one by one, each
+    /// with parameters that hold its current and last model matrix.
+    fn draws_with_gbuffer_params(&self, item: &QueuedDraw) -> bool {
+        self.renderer_resource_storage
+            .shaders
+            .get(item.shader)
+            .is_some_and(|shader| shader.gbuffer_path() != GBufferPrepassPath::Default)
+    }
+
+    /// Keeps the model rows of every instance whose G-buffer stage reads its last
+    /// frame's rows, for the next frame's motion channel.
+    fn remember_gbuffer_rows(&mut self, render_queue: &[QueuedDraw], scene: &SceneData) {
+        for item in render_queue {
+            if !self.draws_with_gbuffer_params(item) {
                 continue;
-            };
-            let previous = self
-                .gbuffer_previous_rows
-                .get(&entity)
-                .copied()
-                .unwrap_or(current);
-            self.gbuffer_motion_rows.push((current, previous));
-            next_rows.insert(entity, current);
+            }
+            for slot in item.instances.clone() {
+                self.gbuffer_previous_rows.insert(
+                    scene.slot_entities()[slot as usize],
+                    scene.matrices()[slot as usize],
+                );
+            }
         }
-        self.gbuffer_previous_rows = next_rows;
     }
 
     /// Draw the debug labels and the frame's UI for `surface_id`.
@@ -2659,12 +2805,13 @@ impl SharedGpuState {
         camera: &CameraComponent,
         transform: &TransformComponent,
         render_queue: &[QueuedDraw],
+        scene: &SceneData,
         shader_handles: &GpuObjectColumn<RendererShaderHandle>,
         capture: bool,
     ) -> Result<SurfaceRenderOutcome> {
         // Step 1: Acquire the image and prepare everything the passes read.
         let Some(draw) =
-            self.begin_surface_frame(target, frame, camera, transform, render_queue)?
+            self.begin_surface_frame(target, frame, camera, transform, render_queue, scene)?
         else {
             return Ok((false, None));
         };
@@ -2723,7 +2870,8 @@ impl SharedGpuState {
         });
         // Step 3: Resolve the profiler's queries, submit the commands and
         // present the image.
-        self.finish_surface_frame(encoder, draw)?;
+        let submission = self.finish_surface_frame(encoder, draw)?;
+        target.frame_gate.submitted(submission);
         Ok((true, Some((graph_execution.resolution, capture_payload))))
     }
 
@@ -4394,6 +4542,7 @@ impl SharedGpuState {
         camera: &'a CameraComponent,
         transform: &TransformComponent,
         render_queue: &'a [QueuedDraw],
+        scene: &'a SceneData,
     ) -> Result<Option<SurfaceDraw<'a>>> {
         // Step 1: Refuse the frame when the device was lost. A lost device
         // draws nothing and reports nothing, so the loss the callback latched
@@ -4405,6 +4554,11 @@ impl SharedGpuState {
         // Step 2: Acquire the image and make the view the passes draw into.
         // The surface and the device are borrowed separately, so the surface
         // can reconfigure itself against the device that created it.
+        let gate_zone = pill_core::profile_scope!("renderer: frame gate");
+        if !target.frame_gate.wait(&self.device) {
+            return Ok(None);
+        }
+        drop(gate_zone);
         let acquire_zone = pill_core::profile_scope!("renderer: acquire surface");
         let Some(image) = target.surface.acquire(&self.device)? else {
             return Ok(None);
@@ -4432,10 +4586,7 @@ impl SharedGpuState {
             ],
             &frame.lights,
         );
-        let viewport = target
-            .viewport
-            .and_then(|requested_viewport| requested_viewport.clamped_to(size.0, size.1))
-            .unwrap_or_else(|| RenderViewport::full(size.0, size.1));
+        let viewport = target.drawn_viewport();
         let camera_handle = target.camera_handle;
         let renderer_camera = self
             .renderer_resource_storage
@@ -4448,24 +4599,19 @@ impl SharedGpuState {
             transform,
             viewport.width as f32 / viewport.height as f32,
         );
-        // The sky the lit shaders sample along each surface normal: the frame
-        // names it, and the texels are the ones the texture upload kept. A frame
-        // with no sky, or one whose panorama is not on the GPU yet, binds the
-        // stand-in and the shaders keep the flat ambient term.
+        // A frame with no sky, or one whose panorama is not on the GPU yet, binds the
+        // stand-in, and the shaders keep the flat ambient term.
+        let environments = &self.renderer_resource_storage.environments;
         let sky = frame.sky.and_then(|view| {
-            self.renderer_resource_storage
-                .texel_buffers
-                .get(&view.texture.0)
-                .map(|panorama| {
-                    let block = SkyBlock::with_sky_panorama(
-                        panorama.texel_size(),
-                        view.exposure,
-                        view.tint,
-                        view.rotation_degrees,
-                        view.irradiance,
-                    );
-                    (view.texture.0, panorama.texel_buffer(), block)
-                })
+            let environment = environments.get(&view.texture.0)?;
+            let block = SkyBlock::with_sky_panorama(
+                environment.panorama_size,
+                view.exposure,
+                view.tint,
+                view.rotation_degrees,
+                view.irradiance,
+            );
+            Some((environment, block))
         });
         renderer_camera.bind_sky(&self.device, &self.queue, sky);
         if let Some(profiler) = &mut self.gpu_profiler {
@@ -4481,6 +4627,7 @@ impl SharedGpuState {
             camera_component: camera,
             frame,
             render_queue,
+            scene,
         }))
     }
 
@@ -4504,18 +4651,13 @@ impl SharedGpuState {
             return;
         };
         let clear = entry.clears();
-        // Whether a GPU timestamp was written before the pass, so the one after
-        // it closes a pair.
-        let timed = match entry {
+        match entry {
             PassPlan::Geometry { .. } => {
                 self.record_geometry_pass(encoder, entry, target, draw, &color_attachments, clear)
             }
             PassPlan::Fullscreen { .. } => {
                 self.record_fullscreen_pass(encoder, entry, target, draw, &color_attachments, clear)
             }
-        };
-        if timed {
-            write_gpu_timestamp(&mut self.gpu_profiler, encoder, entry.label());
         }
     }
 
@@ -4578,8 +4720,6 @@ impl SharedGpuState {
 
     /// Record a geometry pass: the instances it was handed, through the
     /// pipeline it built or through each instance's own material.
-    ///
-    /// Returns whether a GPU timestamp was written before the pass.
     fn record_geometry_pass(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -4588,7 +4728,7 @@ impl SharedGpuState {
         draw: &SurfaceDraw,
         color_attachments: &[Option<wgpu::RenderPassColorAttachment>],
         clear: bool,
-    ) -> bool {
+    ) {
         let PassPlan::Geometry {
             label,
             render_queue,
@@ -4597,24 +4737,27 @@ impl SharedGpuState {
             ..
         } = entry
         else {
-            return false;
+            return;
         };
         let Some(camera) = self
             .renderer_resource_storage
             .cameras
             .get(draw.camera_handle)
         else {
-            return false;
+            return;
         };
-        let timed = write_gpu_timestamp(&mut self.gpu_profiler, encoder, label);
+        let pass_timestamps = reserve_pass_timestamps(&mut self.gpu_profiler, label);
         // A pass that built a pipeline draws through it: the pipeline holds the
         // targets' formats and the pass's depth and culling, none of which an
         // instance may choose.
-        let pass_pipeline =
-            pass_index.and_then(|index| match target.rendering_chain.passes().get(index) {
-                Some(PassSlot::Drawable(pass)) => Some(&pass.pipeline),
-                _ => None,
-            });
+        let pass_pipeline = pass_index.and_then(|index| {
+            target
+                .rendering_chain
+                .passes()
+                .get(index)
+                .and_then(PassSlot::drawable)
+                .map(|pass| &pass.pipeline)
+        });
         self.mesh_drawer.record_draw_commands(
             encoder,
             &self.renderer_resource_storage,
@@ -4630,8 +4773,8 @@ impl SharedGpuState {
             ranges,
             draw.viewport,
             self.gpu_profiler.as_ref(),
+            pass_timestamp_writes(&self.gpu_profiler, pass_timestamps),
         );
-        timed
     }
 
     /// Records this frame's raster G-buffer prepass: the opaque geometry passes
@@ -4666,9 +4809,6 @@ impl SharedGpuState {
             })
             .flatten()
             .collect();
-        if ranges.is_empty() {
-            return;
-        }
         let mode = draw
             .frame
             .gbuffer_debug_view
@@ -4699,42 +4839,44 @@ impl SharedGpuState {
             return;
         };
         let stride = gbuffer_draw_param_stride(&self.device);
-        let mut draw_param_slots = vec![u32::MAX; draw.render_queue.len()];
+        let previous_view_projection = if target.has_previous_view {
+            target.previous_view_projection
+        } else {
+            camera
+                .parameters_data
+                .view_projection_matrix
+                .to_cols_array_2d()
+        };
+        // Indexed by instance, and only as long as the last instance that has any.
+        let mut draw_param_slots: Vec<u32> = Vec::new();
         let mut draw_params: Vec<GBufferDrawParams> = Vec::new();
-        for range in &ranges {
-            for (offset, item) in draw.render_queue
-                [range.queue_range.start as usize..range.queue_range.end as usize]
-                .iter()
-                .enumerate()
-            {
-                let queue_index = range.queue_range.start + offset as u32;
-                let Some(shader) = self.renderer_resource_storage.shaders.get(item.shader) else {
-                    continue;
-                };
-                if shader.gbuffer_path() == GBufferPrepassPath::Default
-                    || draw_param_slots[queue_index as usize] != u32::MAX
-                {
+        for item in ranges
+            .iter()
+            .flat_map(|range| range.items(draw.render_queue))
+        {
+            if !self.draws_with_gbuffer_params(item) {
+                continue;
+            }
+            if draw_param_slots.len() < item.instances.end as usize {
+                draw_param_slots.resize(item.instances.end as usize, u32::MAX);
+            }
+            for instance in item.instances.clone() {
+                let index = instance as usize;
+                if draw_param_slots[index] != u32::MAX {
                     continue;
                 }
-                let (current_rows, previous_rows) = self
-                    .gbuffer_motion_rows
-                    .get(queue_index as usize)
+                let current_rows = draw.scene.matrices()[index];
+                let previous_rows = self
+                    .gbuffer_previous_rows
+                    .get(&draw.scene.slot_entities()[index])
                     .copied()
-                    .unwrap_or(([[0.0; 4]; 3], [[0.0; 4]; 3]));
+                    .unwrap_or(current_rows);
                 let current_model = gbuffer_model_matrix(current_rows);
                 let previous_model = gbuffer_model_matrix(previous_rows);
                 let previous_from_current = previous_model * current_model.inverse();
-                let previous_view_projection = if target.has_previous_view {
-                    target.previous_view_projection
-                } else {
-                    camera
-                        .parameters_data
-                        .view_projection_matrix
-                        .to_cols_array_2d()
-                };
-                let slot = draw_params.len() as u32;
+                draw_param_slots[index] = draw_params.len() as u32;
                 draw_params.push(GBufferDrawParams {
-                    instance_id: [queue_index, 0, 0, 0],
+                    instance_id: [instance, 0, 0, 0],
                     current_model: current_model.to_cols_array_2d(),
                     previous_model: previous_model.to_cols_array_2d(),
                     previous_view_projection,
@@ -4746,7 +4888,6 @@ impl SharedGpuState {
                         draw.viewport.height as f32,
                     ],
                 });
-                draw_param_slots[queue_index as usize] = slot;
             }
         }
         if !draw_params.is_empty() {
@@ -4994,8 +5135,6 @@ impl SharedGpuState {
 
     /// Record a fullscreen pass: its single triangle over the whole target,
     /// clipped to the frame's rectangle.
-    ///
-    /// Returns whether a GPU timestamp was written before the pass.
     fn record_fullscreen_pass(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -5004,7 +5143,7 @@ impl SharedGpuState {
         draw: &SurfaceDraw,
         color_attachments: &[Option<wgpu::RenderPassColorAttachment>],
         clear: bool,
-    ) -> bool {
+    ) {
         let PassPlan::Fullscreen {
             label,
             pass_index,
@@ -5013,20 +5152,24 @@ impl SharedGpuState {
             ..
         } = entry
         else {
-            return false;
+            return;
         };
-        let Some(PassSlot::Drawable(pass)) = target.rendering_chain.passes().get(*pass_index)
+        let Some(pass) = target
+            .rendering_chain
+            .passes()
+            .get(*pass_index)
+            .and_then(PassSlot::drawable)
         else {
-            return false;
+            return;
         };
         let Some(camera) = self
             .renderer_resource_storage
             .cameras
             .get(draw.camera_handle)
         else {
-            return false;
+            return;
         };
-        let timed = write_gpu_timestamp(&mut self.gpu_profiler, encoder, label);
+        let pass_timestamps = reserve_pass_timestamps(&mut self.gpu_profiler, label);
         // A post-processing step has no depth: it overwrites every pixel it
         // covers, so the depth left behind would describe geometry this
         // triangle does not represent. A sky reads that depth without
@@ -5039,7 +5182,7 @@ impl SharedGpuState {
             label: Some(label),
             color_attachments,
             depth_stencil_attachment,
-            timestamp_writes: None,
+            timestamp_writes: pass_timestamp_writes(&self.gpu_profiler, pass_timestamps),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -5122,7 +5265,6 @@ impl SharedGpuState {
             render_pass.set_bind_group(MATERIAL_TEXTURES_BIND_GROUP_LAYOUT_INDEX, bind_group, &[]);
         }
         render_pass.draw(0..3, 0..1);
-        timed
     }
 
     /// Record the overlay and the UI over the rendering chain's picture.
@@ -5193,6 +5335,7 @@ impl SharedGpuState {
                 camera,
                 frame: draw.frame,
                 render_queue: draw.render_queue,
+                scene: draw.scene,
                 instance_buffer: self.mesh_drawer.instance_buffer(),
                 storage: &self.renderer_resource_storage,
                 icons,
@@ -5217,13 +5360,22 @@ impl SharedGpuState {
         &mut self,
         mut encoder: wgpu::CommandEncoder,
         draw: SurfaceDraw,
-    ) -> Result<()> {
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
         // Step 1: Resolve the profiler's queries into the frame it closes.
         if let Some(profiler) = &mut self.gpu_profiler {
             profiler.resolve_timestamp_queries(&self.device, &mut encoder);
             profiler.resolve_pipeline_statistics_queries(&self.device, &mut encoder);
             profiler.resolve_occlusion_queries(&self.device, &mut encoder);
         }
+        let image = &draw.image.texture;
+        let copied_frame = self
+            .screenshot
+            .as_mut()
+            .filter(|_| {
+                draw.surface_id == SurfaceId::PRIMARY.0
+                    && image.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            })
+            .and_then(|screenshot| screenshot.count_frame(&self.device, &mut encoder, image));
         // Step 2: Submit the frame's commands. This is the last step of the
         // frame that can fail while creating GPU objects. wgpu validates a
         // command buffer when it is submitted, and a validation failure would
@@ -5237,16 +5389,27 @@ impl SharedGpuState {
             device,
             queue,
             provider_host,
+            upload_commands,
             ..
         } = self;
-        try_run_gpu_work_capturing_errors(device, || {
+        let mut submission = None;
+        let submitted = try_run_gpu_work_capturing_errors(device, || {
             provider_host.submit_recorded_commands(queue);
-            queue.submit(std::iter::once(encoder.finish()));
-        })
-        .map_err(|detail| RendererError::Other {
+            let frame_commands = upload_commands
+                .drain(..)
+                .chain(std::iter::once(encoder.finish()));
+            submission = queue.submit(frame_commands);
+        });
+        // The copies are drained either way, so their staging goes back to the pool either way.
+        self.upload_staging.clear();
+        submitted.map_err(|detail| RendererError::Other {
             detail: format!("frame submission: {detail}"),
         })?;
         drop(queue_submit_zone);
+        if let Some(copied_frame) = copied_frame {
+            self.screenshot = None;
+            copied_frame.save(&self.device, &self.queue);
+        }
         // Step 3: Hand the image to the surface, then close the profiler's
         // frame and log its numbers when this is a report frame.
         let present_zone = pill_core::profile_scope!("renderer: present");
@@ -5262,7 +5425,7 @@ impl SharedGpuState {
                 );
             }
         }
-        Ok(())
+        Ok(submission)
     }
 
     /// Whether this run builds acceleration structures, which a mesh buffer
@@ -5304,10 +5467,8 @@ impl SharedGpuState {
     pub(crate) fn mesh_structure_removed(&mut self, _mesh: crate::resources::RendererMeshHandle) {}
 }
 
-/// Creates the raw acceleration structures, when the ray tracing provider runs.
-///
-/// The decision is the one [`Surface::create`] logged: the host asked the gates
-/// once, so the structures and the startup line cannot disagree.
+/// Creates the raw acceleration structures when the ray tracing provider runs. The host asked its
+/// gates once, in [`Surface::create_from`], so this and the startup log cannot disagree.
 #[cfg(ray_tracing_enabled)]
 fn create_ray_tracing_scene(
     provider_host: &crate::providers::ProviderHost,
@@ -5436,12 +5597,10 @@ fn draw_scene_snapshot(
     camera: &pill_renderer_api::editor::SnapshotCamera,
 ) -> std::result::Result<(), &'static str> {
     let size = request.size.max(1);
-    // Step 1: Resolve the draw through the same queue builder the frame uses.
-    let mut frame = RenderFrame::default();
-    frame.instances.extend(instances.iter().cloned());
+    // Step 1: Resolve the instances to the objects the frame draws them with.
     let render_queue = renderer
         .rendering_resources_manager
-        .build_render_queue(&frame, &renderer.state);
+        .build_snapshot_queue(instances, &renderer.state);
     if render_queue.is_empty() {
         return Err("the instances have no GPU object yet");
     }
@@ -5463,27 +5622,16 @@ fn draw_scene_snapshot(
         shader = shader_name,
         "preview drew"
     );
-    crate::frame::instance::build_queued_instances(
-        &render_queue,
-        &frame.instances,
-        &mut renderer.queued_instances,
-    );
-    // The id output answers `1 + index` into the request's own instance list,
-    // so its upload keeps the request's order. The colour output answers with
-    // pixels, where only the draw order matters, so it uses the queue's order.
-    if request.output == pill_renderer_api::editor::SnapshotOutput::InstanceIds {
-        renderer.queued_instances.clear();
-        renderer.queued_instances.extend(
-            frame
-                .instances
-                .iter()
-                .map(|instance| crate::Instance::new(&instance.transform)),
-        );
-    }
-    renderer.state.mesh_drawer.upload_instances(
+    // Uploaded in the request's order: the id output answers `1 + index` into
+    // the request's own instance list.
+    let instance_matrices: Vec<Instance> = instances
+        .iter()
+        .map(|instance| Instance::new(&instance.transform))
+        .collect();
+    renderer.state.snapshot_drawer.upload_snapshot(
         &renderer.state.device,
         &renderer.state.queue,
-        &renderer.queued_instances,
+        &instance_matrices,
     );
     // Step 2: Write the parameters and the camera this snapshot draws with.
     // Both are shared with the surfaces, so the next frame writes them again
@@ -5494,14 +5642,15 @@ fn draw_scene_snapshot(
         .renderer_resource_storage
         .engine_parameters
         .light_block;
+    let fog = pill_renderer_api::FogView::default();
     renderer
         .state
         .renderer_resource_storage
         .engine_parameters
         .update(
             &renderer.state.queue,
-            frame.fog.density,
-            frame.fog.color,
+            fog.density,
+            fog.color,
             [size, size],
             [0.0, 0.0, 0.0, 0.0],
             &lights,
@@ -5560,7 +5709,7 @@ fn draw_scene_snapshot(
             else {
                 return Err("the snapshot camera is gone");
             };
-            renderer.state.mesh_drawer.record_draw_commands(
+            renderer.state.snapshot_drawer.record_draw_commands(
                 &mut encoder,
                 &renderer.state.renderer_resource_storage,
                 "snapshot_colour",
@@ -5571,6 +5720,7 @@ fn draw_scene_snapshot(
                 &render_queue,
                 &ranges,
                 RenderViewport::full(size, size),
+                None,
                 None,
             );
         }
@@ -5615,7 +5765,10 @@ fn draw_scene_snapshot(
                 pass.set_viewport(0.0, 0.0, size as f32, size as f32, 0.0, 1.0);
                 pass.set_bind_group(0, &renderer_camera.bind_group, &[]);
                 pass.set_pipeline(renderer.state.snapshot.id_pipeline());
-                pass.set_vertex_buffer(1, renderer.state.mesh_drawer.instance_buffer().slice(..));
+                pass.set_vertex_buffer(
+                    1,
+                    renderer.state.snapshot_drawer.instance_buffer().slice(..),
+                );
                 // The instance index is the request's own position, so a
                 // texel's value names the instance its caller sent.
                 draw_mesh_runs(
@@ -5623,7 +5776,7 @@ fn draw_scene_snapshot(
                     &renderer.state.renderer_resource_storage,
                     render_queue
                         .iter()
-                        .map(|item| (item.mesh, item.frame_instance_index)),
+                        .map(|item| (item.mesh, item.instances.clone())),
                 );
             }
         }
@@ -5651,13 +5804,10 @@ fn create_gpu_profiler(
     if !crate::profiler::gpu_profiling_requested() {
         return None;
     }
-    if !device
-        .features()
-        .contains(crate::profiler::GPU_PROFILING_FEATURES)
-    {
+    if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
         pill_core::warn!(
             target: telemetry_target::RENDERING,
-            "engine.gpu_profiling is on, but this device has no timestamp or pipeline statistics queries"
+            "engine.gpu_profiling is on, but this device has no timestamp queries"
         );
         return None;
     }
@@ -5690,17 +5840,23 @@ fn create_gpu_profiler(
     Some(profiler)
 }
 
-/// Writes a GPU timestamp named `label` between passes, when profiling.
-/// Returns whether one was written.
-fn write_gpu_timestamp(
+/// Reserves the GPU timestamp pair of the pass `label`, when profiling.
+fn reserve_pass_timestamps(
     profiler: &mut Option<GpuProfiler>,
-    encoder: &mut wgpu::CommandEncoder,
     label: &str,
-) -> bool {
+) -> Option<crate::profiler::PassTimestamps> {
     profiler
         .as_mut()
-        .and_then(|profiler| profiler.write_timestamp(encoder, label))
-        .is_some()
+        .and_then(|profiler| profiler.reserve_pass_timestamps(label))
+}
+
+/// The `timestamp_writes` of a pass whose pair [`reserve_pass_timestamps`]
+/// reserved.
+fn pass_timestamp_writes(
+    profiler: &Option<GpuProfiler>,
+    timestamps: Option<crate::profiler::PassTimestamps>,
+) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+    profiler.as_ref()?.pass_timestamp_writes(timestamps?)
 }
 
 /// The depth attachment a geometry pass writes, or a sky reads.
@@ -5962,27 +6118,12 @@ mod tests {
         );
     }
 
-    /// The instance buffer is uploaded once per frame, not once per surface:
-    /// `State::render` runs for the primary surface and again for every extra
-    /// one, all with the same queue.
-    ///
-    /// The upload needs a device, so this reads the frame path instead: one
-    /// upload call for the frame, in `Renderer::render`, and no instance slice
-    /// threaded into the per-surface path at all. A snapshot draws its own
-    /// instances after the frame's submission, so it uploads that set
-    /// separately.
+    /// The scene is uploaded once per frame, not once per surface. The upload
+    /// needs a device, so this counts the calls in the source instead.
     #[test]
-    fn the_instance_buffer_is_uploaded_once_per_frame() {
+    fn the_scene_is_uploaded_once_per_frame() {
         let source = include_str!("renderer.rs");
-        assert_eq!(
-            source.matches(concat!("upload_", "instances(")).count(),
-            2,
-            "a frame draws N surfaces from one instance buffer, and a snapshot uploads its own instances"
-        );
-        assert!(
-            !source.contains(concat!("(inst", "ances, render", "_queue)")),
-            "the per-surface path takes the queue only, not the instances"
-        );
+        assert_eq!(source.matches(concat!("upload_", "scene(")).count(), 1);
     }
 
     fn graph_test_pass(

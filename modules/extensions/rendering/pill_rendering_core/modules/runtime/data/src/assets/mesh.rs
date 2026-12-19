@@ -23,6 +23,9 @@
 //! the renderer rebuilds its buffers when the asset's version moves, and a
 //! game never touches renderer state mid frame.
 
+// Standard library
+use std::sync::Arc;
+
 // External crates
 use pill_engine::{
     asset, pill_mirror_impl, pill_mirror_method, pill_mirror_object, AssetLoadError,
@@ -83,10 +86,11 @@ pub struct Mesh {
     /// Name used in logs and error messages, and as the label of the GPU
     /// buffers built from the mesh.
     pub name: String,
-    /// Vertices, interleaved as [`MeshVertex`] lays them out.
-    pub vertices: Vec<MeshVertex>,
+    /// Vertices, interleaved as [`MeshVertex`] lays them out. Shared, so the
+    /// renderer's upload thread reads them without a copy.
+    pub vertices: Arc<Vec<MeshVertex>>,
     /// Indices into [`Self::vertices`], one triangle per three entries.
-    pub indices: Vec<u32>,
+    pub indices: Arc<Vec<u32>>,
 }
 
 #[pill_mirror_impl]
@@ -103,8 +107,8 @@ impl Mesh {
     ) -> Self {
         Self {
             name: name.into(),
-            vertices,
-            indices,
+            vertices: Arc::new(vertices),
+            indices: Arc::new(indices),
         }
     }
 
@@ -183,11 +187,12 @@ impl Mesh {
     /// For geometry built outside the decoders - a live link from a modelling
     /// tool, a procedural mesh - that still wants normal mapping to work.
     pub fn calculate_tangents(&mut self) {
-        for vertex in &mut self.vertices {
+        let vertices = Arc::make_mut(&mut self.vertices);
+        for vertex in vertices.iter_mut() {
             vertex.tangent = [0.0; 3];
             vertex.bitangent = [0.0; 3];
         }
-        calculate_tangent_space(&mut self.vertices, &self.indices);
+        calculate_tangent_space(vertices, &self.indices);
     }
 
     /// The OBJ decode behind [`Self::from_obj_bytes`] and the metadata import.
@@ -416,7 +421,7 @@ f 1/1 2/2 3/3\n";
     fn decodes_a_minimal_obj_into_an_indexed_triangle() {
         let mesh = Mesh::from_obj_bytes("triangle", TRIANGLE_OBJ.as_bytes()).expect("valid OBJ");
         assert_eq!(mesh.vertices.len(), 3);
-        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        assert_eq!(*mesh.indices, vec![0, 1, 2]);
     }
 
     #[test]
@@ -432,7 +437,7 @@ f 1/1 2/2 3/3\n";
         let top_down = Mesh::from_obj_bytes_top_down("t", TRIANGLE_OBJ.as_bytes()).unwrap();
         assert_eq!(flipped.indices, top_down.indices);
         assert_eq!(flipped.vertices.len(), top_down.vertices.len());
-        for (flipped_vertex, top_down_vertex) in flipped.vertices.iter().zip(&top_down.vertices) {
+        for (flipped_vertex, top_down_vertex) in flipped.vertices.iter().zip(top_down.vertices.iter()) {
             assert_eq!(flipped_vertex.position, top_down_vertex.position);
             assert_eq!(
                 flipped_vertex.texture_coordinates[0],

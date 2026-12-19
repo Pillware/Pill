@@ -10,6 +10,7 @@
 //!   ([`camera`]).
 //! - Project debug geometry to the screen and clip it at the camera's near side
 //!   ([`projection`]).
+//! - Average a panorama into the light it gives a surface ([`environment`]).
 //! - Build an instance's model matrix ([`instance`]) and the one key a draw
 //!   queue sorts by ([`draw_order`]).
 //! - Answer a screen point with a world-space ray and test it against a mesh
@@ -40,6 +41,9 @@ pub mod draw_order;
 /// The 5 by 7 bitmap font debug labels are drawn in, shared by every renderer.
 pub mod debug_font;
 
+/// The diffuse and specular light a panorama gives the surfaces under it.
+pub mod environment;
+
 /// Building a frame from the world.
 pub mod frame;
 
@@ -55,3 +59,6 @@ pub mod projection;
 /// Where each role sits in the camera bind group, and what a shader reads when
 /// no layer fills it.
 pub mod roles;
+
+/// The retained scene both renderers draw from: slots, bins and visibility.
+pub mod scene;

@@ -55,11 +55,7 @@ impl MeshRendererComponentBuilder {
 // =============================================================================
 
 /// What an entity draws: a mesh paired with the material that shades it.
-///
-/// The renderer's post-update `rendering` system collects every entity that
-/// carries this component, then adds one instance for each whose two handles
-/// still resolve in the asset manager. A dangling handle therefore draws
-/// nothing instead of failing the frame.
+/// Draws nothing when it is hidden or either handle no longer resolves.
 #[component(
     shared = "pill_rendering::MeshRendererComponent",
     former = "pill_master_renderer::MeshRendererComponent",
@@ -73,6 +69,9 @@ pub struct MeshRendererComponent {
     /// The material that shades those instances. Each batch takes its pipeline
     /// from this material's shader.
     pub material: Handle<Material>,
+    /// Keeps the entity out of every view while it stays alive. The default,
+    /// `false`, draws it.
+    pub hidden: bool,
 }
 
 impl MeshRendererComponent {

@@ -37,8 +37,14 @@ mod shader_bindings;
 #[cfg(any(test, all(debug_assertions, not(target_arch = "wasm32"))))]
 pub mod shader_hot_reload;
 
+/// A panorama's diffuse and specular light, as the lit shaders sample it.
+pub(crate) mod environment_textures;
+
 /// A texture's texels, in a buffer a shader indexes instead of sampling.
 pub(crate) mod texel_buffer;
+
+/// Texture and mesh objects built as jobs on the engine's pool.
+pub(crate) mod uploads;
 
 // --- Use ---
 
@@ -52,6 +58,7 @@ pub(crate) use gbuffer::{
 pub use renderer_camera::RendererCamera;
 pub use renderer_material::RendererMaterial;
 pub use renderer_mesh::{RendererMesh, Vertex};
+pub(crate) use renderer_pass::PassPipelineSource;
 pub use renderer_pass::RendererPass;
 pub use renderer_resource_storage::RendererResourceStorage;
 pub use renderer_shader::{RendererShader, UniformGroupReads};

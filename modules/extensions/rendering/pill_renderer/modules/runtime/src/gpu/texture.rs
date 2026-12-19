@@ -28,11 +28,12 @@ use wgpu::{
     TextureViewDescriptor,
 };
 
-/// Creates a single-sample, single-mip 2D texture of `size` texels.
+/// Creates a single-sample 2D texture of `size` texels with `mip_level_count` levels.
 pub(crate) fn create_texture_2d(
     device: &Device,
     label: &str,
     (width, height): (u32, u32),
+    mip_level_count: u32,
     format: TextureFormat,
     usage: TextureUsages,
 ) -> Texture {
@@ -43,7 +44,7 @@ pub(crate) fn create_texture_2d(
             height,
             depth_or_array_layers: 1,
         },
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: TextureDimension::D2,
         format,
@@ -62,7 +63,7 @@ pub(crate) fn create_texture_with_view(
     format: TextureFormat,
     usage: TextureUsages,
 ) -> (Texture, TextureView) {
-    let texture = create_texture_2d(device, label, size, format, usage);
+    let texture = create_texture_2d(device, label, size, 1, format, usage);
     let view = texture.create_view(&TextureViewDescriptor::default());
     (texture, view)
 }

@@ -438,8 +438,7 @@ impl World {
     /// is checked against the registered field layout before anything is
     /// written. The write goes through the component's column and stamps that
     /// row's `ComponentTicks::changed`, so a `Changed<T>` system sees the edit
-    /// on its next run. [`Self::get_component_mut`] hands out the same column
-    /// slot without that stamp. Nothing is written when any check fails.
+    /// on its next run. Nothing is written when any check fails.
     ///
     /// # Errors
     ///

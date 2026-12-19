@@ -4,27 +4,27 @@
 //!
 //! - Fill the frame from the values a renderer gathered this update
 //!   ([`update_frame`]): the rendering chain, the camera each surface draws through,
-//!   the instances to draw, the clocks, the debug geometry and the UI.
+//!   the clocks, the debug geometry and the UI.
 //! - Turn the game's pipeline into plain passes ([`resolve_passes`]). Entries
 //!   that are switched off or point at dead assets are left out, and a rendering chain
 //!   whose surface pass is not the last pass is reported in the log.
-//! - Collect the drawables the world offers ([`collect_instances`]) and pick
-//!   the camera the primary surface draws through ([`pick_camera`]).
+//! - Pick the camera the primary surface draws through ([`pick_camera`]).
+//! - Collect the drawables an editor's snapshot shows ([`collect_instances`]).
 //!
 //! # Design
 //!
-//! The frame itself ([`RenderFrame`], [`RenderInstance`] and [`ResolvedPass`])
-//! is plain data from `pill_renderer_api`. Every renderer fills it the same
-//! way, so the filling code lives here and no renderer repeats it.
+//! The frame itself ([`RenderFrame`] and [`ResolvedPass`]) is plain data from
+//! `pill_renderer_api`. Every renderer fills it the same way, so the filling
+//! code lives here and no renderer repeats it.
 //!
 //! A renderer's system reads the world's resources and queries, then hands the
-//! results to [`update_frame`] as [`FrameInput`] plus two iterators: the
-//! cameras and the drawables. Nothing in this file reads a world, so the same
-//! code runs inside a module image and inside a statically linked build.
+//! results to [`update_frame`] as [`FrameInput`] plus the cameras. Nothing in
+//! this file reads a world, so the same code runs inside a module image and
+//! inside a statically linked build.
 //!
 //! Filling the frame also decides things the world data does not say on its
-//! own: which of several cameras to use, what each pipeline pass turns into,
-//! and the draw order each instance carries.
+//! own: which of several cameras to use, and what each pipeline pass turns
+//! into.
 
 // Standard library
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -94,7 +94,7 @@ static REPORTED_POST_PROCESSING: Mutex<Option<String>> = Mutex::new(None);
 /// without a resource hands over `None` or the empty value, and the frame says
 /// what that means: no camera binding, no debug geometry, no outlines, no UI.
 pub struct FrameInput<'a> {
-    /// The store the instances and the rendering chain are resolved from.
+    /// The store the rendering chain is resolved from.
     pub assets: &'a AssetManager,
     /// The pipeline the game selected, or `None` when it selected none.
     pub pipeline: Option<Handle<RenderingPipeline>>,
@@ -548,12 +548,13 @@ pub fn pick_camera(
     selected_camera.map(|(_, camera, transform)| (camera, transform))
 }
 
-/// Adds one instance to `instances` for every drawable the world offers.
+/// Adds one instance to `instances` for every drawable the world offers, which
+/// is what an editor's snapshot request carries.
 ///
-/// A drawable whose mesh or material handle no longer points at an asset is
-/// left out, so a dead handle draws nothing instead of failing the frame. Each
-/// instance carries the material's rendering order, which the renderer uses
-/// when it builds its draw queue.
+/// A hidden drawable, or one whose mesh or material handle no longer points
+/// at an asset, is left out, so a dead handle draws nothing instead of failing
+/// the frame. Each instance carries the material's rendering order, which the
+/// renderer uses when it builds its draw queue.
 ///
 /// The mesh and material pair resolved for the previous drawable is kept. Many
 /// drawables share one mesh and one material and usually sit next to each other
@@ -564,8 +565,13 @@ pub fn collect_instances(
     drawables: impl IntoIterator<Item = (Entity, TransformComponent, MeshRendererComponent)>,
     instances: &mut Vec<RenderInstance>,
 ) {
+    let meshes = assets.slots::<Mesh>();
+    let materials = assets.slots::<Material>();
     let mut last_resolved_pair: Option<(Handle<Mesh>, Handle<Material>, Option<u8>)> = None;
     for (entity, transform, mesh_renderer) in drawables {
+        if mesh_renderer.hidden {
+            continue;
+        }
         let rendering_order = match last_resolved_pair {
             Some((mesh, material, rendering_order))
                 if mesh == mesh_renderer.mesh && material == mesh_renderer.material =>
@@ -573,9 +579,9 @@ pub fn collect_instances(
                 rendering_order
             }
             _ => {
-                let rendering_order = assets
+                let rendering_order = materials
                     .get(mesh_renderer.material)
-                    .filter(|_| assets.contains(mesh_renderer.mesh))
+                    .filter(|_| meshes.contains(mesh_renderer.mesh))
                     .map(|material| material.rendering_order);
                 last_resolved_pair =
                     Some((mesh_renderer.mesh, mesh_renderer.material, rendering_order));
@@ -676,18 +682,17 @@ pub fn consumed_component_names() -> Vec<String> {
 /// The rendering chain is resolved again only when the asset revision, the
 /// pipeline's key or the list of appended pipelines moves, so most frames reuse
 /// the previous result. Everything else is rebuilt every frame: the clock, the
-/// debug geometry, the surfaces' cameras, the UI and the instances.
+/// debug geometry, the surfaces' cameras and the UI. Each renderer keeps the
+/// drawables in its own [`crate::scene::SceneData`].
 ///
-/// `cameras` yields every camera in the world as `(entity, camera, transform)`
-/// and `drawables` every drawable as `(entity, transform, mesh renderer)`. A
-/// world with no enabled camera still gets a frame, but the primary surface has
-/// no view unless a camera is bound to it, and a renderer skips a frame that
-/// has no views at all.
+/// `cameras` yields every camera in the world as `(entity, camera, transform)`.
+/// A world with no enabled camera still gets a frame, but the primary surface
+/// has no view unless a camera is bound to it, and a renderer skips a frame
+/// that has no views at all.
 pub fn update_frame(
     frame: &mut RenderFrame,
     frame_input: FrameInput<'_>,
     cameras: impl IntoIterator<Item = (Entity, CameraComponent, TransformComponent)>,
-    drawables: impl IntoIterator<Item = (Entity, TransformComponent, MeshRendererComponent)>,
 ) {
     let assets = frame_input.assets;
 
@@ -719,7 +724,7 @@ pub fn update_frame(
     }
 
     // Step 2: Copy this update's values into the frame: the clock, the debug
-    // geometry, the outlines, the instances and the lights.
+    // geometry, the outlines and the lights.
     frame.sequence = frame.sequence.wrapping_add(1);
     if let Some(delta_seconds) = frame_input.delta_seconds {
         // Add the step to the frame's own clock instead of reading the world's,
@@ -731,12 +736,6 @@ pub fn update_frame(
     frame.debug = frame_input.debug;
     frame.outlines = frame_input.outlines;
     frame.snapshot_requests = frame_input.snapshot_requests;
-
-    let instances_zone = pill_core::profile_scope!("frame: collect instances");
-    frame.instances.clear();
-    collect_instances(assets, drawables, &mut frame.instances);
-    instances_zone.text(format_args!("{} instances", frame.instances.len()));
-    drop(instances_zone);
 
     if fill_light_block(
         &mut frame.lights,
@@ -1158,7 +1157,15 @@ mod tests {
             )
             .expect("a free name");
         let entity = pill_engine::World::new().reserve_entity();
-        (assets, entity, MeshRendererComponent { mesh, material })
+        (
+            assets,
+            entity,
+            MeshRendererComponent {
+                mesh,
+                material,
+                ..Default::default()
+            },
+        )
     }
 
     #[test]
@@ -1249,7 +1256,6 @@ mod tests {
                 ..FrameInput::new(&assets)
             },
             [],
-            [],
         );
 
         assert_eq!(frame.fog, fog);
@@ -1269,7 +1275,6 @@ mod tests {
                 ..FrameInput::new(&assets)
             },
             [],
-            [],
         );
 
         assert_eq!(frame.delta_seconds, 0.25);
@@ -1283,7 +1288,6 @@ mod tests {
                 delta_seconds: Some(0.5),
                 ..FrameInput::new(&assets)
             },
-            [],
             [],
         );
 
@@ -1306,10 +1310,10 @@ mod tests {
             }
         }
 
-        update_frame(&mut frame, frame_input(&assets), [], []);
+        update_frame(&mut frame, frame_input(&assets), []);
         let rendering_chain_generation = frame.rendering_chain_generation;
 
-        update_frame(&mut frame, frame_input(&assets), [], []);
+        update_frame(&mut frame, frame_input(&assets), []);
 
         assert_eq!(
             frame.rendering_chain_generation, rendering_chain_generation,
@@ -1334,7 +1338,6 @@ mod tests {
                 ..FrameInput::new(&assets)
             },
             [(entity, camera(0, true, 42.0), transform)],
-            [],
         );
 
         let surface_view = frame
@@ -1363,7 +1366,6 @@ mod tests {
                 assets: &assets,
                 ..FrameInput::new(&assets)
             },
-            [],
             [],
         );
 
@@ -1397,10 +1399,10 @@ mod tests {
             }
         }
 
-        update_frame(&mut frame, frame_input(&assets, Some(ui)), [], []);
+        update_frame(&mut frame, frame_input(&assets, Some(ui)), []);
         assert_eq!(frame.ui.draws.len(), 1, "the published frame arrives");
 
-        update_frame(&mut frame, frame_input(&assets, None), [], []);
+        update_frame(&mut frame, frame_input(&assets, None), []);
         assert!(
             frame.ui.draws.is_empty(),
             "a world without a producer carries no UI"
@@ -1664,7 +1666,7 @@ mod tests {
             }),
             ..FrameInput::new(&assets)
         };
-        update_frame(&mut frame, input(first_material, first_panorama), [], []);
+        update_frame(&mut frame, input(first_material, first_panorama), []);
         let rendering_chain_generation = frame.rendering_chain_generation;
         assert_eq!(
             frame.sky.map(|sky| sky.material),
@@ -1675,7 +1677,7 @@ mod tests {
             "the pass holds no sky of its own: the material is bound beside it"
         );
 
-        update_frame(&mut frame, input(second_material, second_panorama), [], []);
+        update_frame(&mut frame, input(second_material, second_panorama), []);
         assert_eq!(
             frame.rendering_chain_generation, rendering_chain_generation,
             "a new sky leaves the rendering chain alone"
@@ -1700,7 +1702,6 @@ mod tests {
                 pipeline: Some(pipeline),
                 ..FrameInput::new(&assets)
             },
-            [],
             [],
         );
         assert_eq!(frame.sky, None, "a scene with no sky says so");
@@ -1789,7 +1790,6 @@ mod tests {
                 ..FrameInput::new(&assets)
             },
             [],
-            [],
         );
 
         assert_eq!(
@@ -1816,7 +1816,6 @@ mod tests {
                 post_processing: Some(other_look),
                 ..FrameInput::new(&assets)
             },
-            [],
             [],
         );
         assert_eq!(
@@ -1863,7 +1862,6 @@ mod tests {
                 ..FrameInput::new(&assets)
             },
             [],
-            [],
         );
 
         assert_eq!(
@@ -1891,7 +1889,6 @@ mod tests {
                 post_processing: Some(removed_look),
                 ..FrameInput::new(&assets)
             },
-            [],
             [],
         );
         assert!(
