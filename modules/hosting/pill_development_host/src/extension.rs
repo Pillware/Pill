@@ -27,6 +27,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 // External crates
 use pill_core::error::{HostError, ModuleError};
@@ -82,6 +83,9 @@ mod slot {
         source_edit_generation: Arc<AtomicU64>,
         /// The generation the reload pass acted on last.
         last_processed_source_edit_generation: u64,
+        /// A reload being built and loaded off the frame, with the generation
+        /// it is for. It commits at the first boundary after it finishes.
+        preparing: Option<(u64, JoinHandle<crate::reload::PreparedImage>)>,
         /// Whether a rebuild was queued without a source edit. This happens to
         /// an editor crate after a runtime crate in its folder reloads. It is
         /// a flag of its own rather than part of the edit counter, so a patch
@@ -283,6 +287,7 @@ mod slot {
                 retired_libraries: Vec::new(),
                 source_edit_generation,
                 last_processed_source_edit_generation: 0,
+                preparing: None,
                 cascade_reload_queued: false,
                 registrations: crate::reload::GenerationRegistrations::from_init(
                     initialized_generation,
@@ -300,7 +305,8 @@ mod slot {
         /// the per-frame reload pass allocates nothing for modules that have no
         /// pending change.
         pub(crate) fn has_pending_reload(&self) -> bool {
-            self.cascade_reload_queued
+            self.preparing.is_some()
+                || self.cascade_reload_queued
                 || self.source_edit_generation.load(Ordering::Acquire)
                     != self.last_processed_source_edit_generation
         }
@@ -352,47 +358,94 @@ mod slot {
             peer_component_names: &[String],
             on_before_commit: &mut dyn FnMut(),
         ) -> ReloadOutcome {
-            // Step 1: Return when nothing is pending, otherwise make one
-            // attempt. The generation is read before the build, so a save that
-            // arrives during the build stays pending (see Step 3).
+            // Step 1: Commit a reload prepared off the frame once it is done.
+            if let Some((generation, worker)) = &self.preparing {
+                if !worker.is_finished() {
+                    return ReloadOutcome::Unchanged;
+                }
+                let generation = *generation;
+                let (_, worker) = self.preparing.take().expect("checked above");
+                let prepared = worker.join();
+                crate::reload::end_preparing_image();
+                let Ok(prepared) = prepared else {
+                    pill_core::error!(
+                        target: telemetry_target::HOT_RELOAD,
+                        module = self.extension_config.name.as_str(),
+                        "the module's build thread panicked; the running generation stays"
+                    );
+                    return ReloadOutcome::Failed { generation };
+                };
+                return self.reload(
+                    engine,
+                    engine_api,
+                    workspace_root,
+                    generation,
+                    peer_component_names,
+                    on_before_commit,
+                    Some(prepared),
+                );
+            }
+
+            // Step 2: Return when nothing is pending, or while another image
+            // is being prepared; the reload then starts at a later boundary.
             let generation = self.source_edit_generation.load(Ordering::Acquire);
             if generation == self.last_processed_source_edit_generation
                 && !self.cascade_reload_queued
             {
                 return ReloadOutcome::Unchanged;
             }
+            if !crate::reload::begin_preparing_image() {
+                return ReloadOutcome::Unchanged;
+            }
             self.cascade_reload_queued = false;
-
-            // Step 2: The reload itself. A refusal leaves the current
-            // generation and its patch state untouched.
+            // Record the generation read before the build: a save during it moves the counter,
+            // cancelling the build and leaving the newer save pending for a later boundary.
+            self.last_processed_source_edit_generation = generation;
             info!(
                 target: telemetry_target::HOT_RELOAD,
                 module = self.extension_config.name.as_str(),
                 generation,
                 "extension reload triggered"
             );
-            let outcome = self.reload(
-                engine,
-                engine_api,
-                workspace_root,
-                generation,
-                peer_component_names,
-                on_before_commit,
-            );
 
-            // Step 3: Record the generation read before the reload, not a fresh
-            // read. A save during the build moves the counter past this value.
-            // Recording the newer value would mark that save as handled
-            // although nothing built it, so the edit would sit on disk
-            // uncompiled until something else touched the crate. Recording the
-            // older value leaves the newer save pending, so the next frame
-            // rebuilds with it.
-            //
-            // The build cancellation in `run_build_command` relies on the same
-            // rule: it stops as soon as the counter moves, so the newer sources
-            // win.
-            self.last_processed_source_edit_generation = generation;
-            outcome
+            // Step 3: Build and load on a thread of their own, so frames keep
+            // coming. A thread that cannot start builds and loads here.
+            let workspace_root_owned = workspace_root.to_path_buf();
+            let extension_config = self.extension_config.clone();
+            let source_edit_generation = Arc::clone(&self.source_edit_generation);
+            let spawned = std::thread::Builder::new()
+                .name("pill-reload-build".to_owned())
+                .spawn(move || -> crate::reload::PreparedImage {
+                    let path = build_extension(
+                        &workspace_root_owned,
+                        &extension_config,
+                        Some((&source_edit_generation, generation)),
+                    )?;
+                    let loaded_library = NativeLibrary::load_copy(
+                        &path,
+                        &workspace_root_owned,
+                        &extension_config.name,
+                    );
+                    Ok((path, loaded_library))
+                });
+            match spawned {
+                Ok(worker) => {
+                    self.preparing = Some((generation, worker));
+                    ReloadOutcome::Unchanged
+                }
+                Err(_) => {
+                    crate::reload::end_preparing_image();
+                    self.reload(
+                        engine,
+                        engine_api,
+                        workspace_root,
+                        generation,
+                        peer_component_names,
+                        on_before_commit,
+                        None,
+                    )
+                }
+            }
         }
 
         /// The crate name of this module: the value the log lines carry in
@@ -581,6 +634,7 @@ mod slot {
         /// returns [`ReloadOutcome::Failed`] with the generation, so the caller
         /// can skip the bookkeeping that only a replaced image justifies and
         /// still log which edit was lost.
+        #[allow(clippy::too_many_arguments)]
         fn reload(
             &mut self,
             engine: &mut Engine,
@@ -589,7 +643,13 @@ mod slot {
             generation: u64,
             peer_component_names: &[String],
             on_before_commit: &mut dyn FnMut(),
+            prepared: Option<crate::reload::PreparedImage>,
         ) -> ReloadOutcome {
+            let (built_path, loaded_library) = match prepared {
+                Some(Ok((path, loaded_library))) => (Some(Ok(path)), Some(loaded_library)),
+                Some(Err(error)) => (Some(Err(error)), None),
+                None => (None, None),
+            };
             // Steps 1 to 3 are shared with the project path and live in
             // `crate::reload`. First the module is compiled before any engine
             // state is touched; a newer save during the build cancels it and
@@ -617,11 +677,15 @@ mod slot {
                 engine,
                 engine_api,
                 workspace_root,
-                |cancel_flag| build_extension(workspace_root, &self.extension_config, cancel_flag),
+                |cancel_flag| match built_path {
+                    Some(outcome) => outcome,
+                    None => build_extension(workspace_root, &self.extension_config, cancel_flag),
+                },
                 Some((&self.source_edit_generation, generation)),
                 crate::reload::LoadValidation::ModuleAbi,
                 on_before_commit,
                 transaction,
+                loaded_library,
             ) else {
                 // A refused step left the previous generation running.
                 return ReloadOutcome::Failed { generation };
@@ -642,6 +706,13 @@ mod slot {
         /// The line is still worth printing, because the log says which
         /// module's code stops being called.
         fn drop(&mut self) {
+            // A build still running for this module is cancelled and waited
+            // for, so its cargo process does not outlive the host.
+            if let Some((_, worker)) = self.preparing.take() {
+                self.source_edit_generation.fetch_add(1, Ordering::AcqRel);
+                let _ = worker.join();
+                crate::reload::end_preparing_image();
+            }
             crate::startup_progress::mark_unloading(self.extension_config.name.as_str());
             info!(
                 target: telemetry_target::HOT_RELOAD,

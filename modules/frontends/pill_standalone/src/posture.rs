@@ -54,7 +54,22 @@ mod compiled_posture {
     /// configuration, build, library loading, extension initialization,
     /// watcher startup or managed backend startup.
     pub fn setup_driver(project: ProjectSource) -> Result<HeadlessDriver, HostError> {
+        #[cfg(feature = "rendering")]
+        {
+            // A windowed run loads the renderer module here too, so only the
+            // window's own part of attaching is left for the frame thread.
+            let mut host = pill_development_host::setup(project)?;
+            pill_development_host::start_renderer(&mut host)?;
+            Ok(host)
+        }
+        #[cfg(not(feature = "rendering"))]
         pill_development_host::setup(project)
+    }
+
+    /// Stops the builds still running, and any that would start, because the
+    /// process is exiting: a cargo build left running would outlive it.
+    pub fn stop_builds() {
+        pill_development_host::stop_builds_for_exit();
     }
 
     /// Loads the renderer module and attaches it to `window`.
@@ -118,6 +133,9 @@ mod compiled_posture {
     pub fn setup_driver(project: ProjectSource) -> Result<HeadlessDriver, HostError> {
         pill_player::setup(project)
     }
+
+    /// The shipping runtime builds nothing, so there is nothing to stop.
+    pub fn stop_builds() {}
 
     /// Registers the linked renderer and attaches it to `window`.
     ///

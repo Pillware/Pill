@@ -42,7 +42,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 
 // External crates
-use pill_core::error::WatcherError;
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_core::{debug, info, warn};
@@ -106,14 +105,12 @@ impl ShaderWatcher {
         tree_label: &str,
         shaders_directory: PathBuf,
         extra_include_directories: Vec<PathBuf>,
-    ) -> Result<Option<Self>, WatcherError> {
+        failure_message: &'static str,
+    ) -> Option<Self> {
         if !shaders_directory.is_dir() {
-            return Ok(None);
+            return None;
         }
 
-        // Step 1: Open the queue that carries cooked files to the main thread,
-        // and record the text each output has on disk now. A file is queued
-        // only once its text differs from that record.
         let (cooked_sender, cooked_shaders) = channel::<CookedShader>();
         info!(
             target: telemetry_target::HOT_RELOAD,
@@ -121,39 +118,59 @@ impl ShaderWatcher {
             directory = %shaders_directory.display(),
             "watching shader sources for edits"
         );
-        let mut known_output_texts_by_path = read_output_texts(&shaders_directory);
+        let tree_label = tree_label.to_owned();
+        let started = std::thread::Builder::new()
+            .name("pill-shader-watch-start".to_owned())
+            .spawn(move || {
+                // Step 1: Record the text each output has on disk now. A file
+                // is queued only once its text differs from that record.
+                let mut known_output_texts_by_path = read_output_texts(&shaders_directory);
 
-        // Step 2: Start the shared watcher on the tree. It accepts only
-        // `.hlsl` files. Its callback cooks the tree once per batch of edits
-        // and queues the outputs whose text changed.
-        spawn_settled_watcher(
-            shaders_directory,
-            WatcherLabels {
-                thread_name: "pill shader watcher",
-                callback_error_message: "shader watcher error",
-            },
-            is_relevant_event,
-            is_shader_source,
-            move |root, edited_paths| {
-                for shader in cook_shader_tree_for_changed_outputs(
-                    root,
-                    &edited_paths,
-                    &mut known_output_texts_by_path,
-                    &extra_include_directories,
-                ) {
-                    if cooked_sender.send(shader).is_err() {
-                        // The host dropped the watcher, so stop the worker.
-                        return false;
-                    }
+                // Step 2: Start the shared watcher on `.hlsl` files; per batch of edits it cooks
+                // the tree and queues the outputs whose text changed.
+                let watching = spawn_settled_watcher(
+                    shaders_directory,
+                    WatcherLabels {
+                        thread_name: "pill shader watcher",
+                        callback_error_message: "shader watcher error",
+                    },
+                    is_relevant_event,
+                    is_shader_source,
+                    move |root, edited_paths| {
+                        for shader in cook_shader_tree_for_changed_outputs(
+                            root,
+                            &edited_paths,
+                            &mut known_output_texts_by_path,
+                            &extra_include_directories,
+                        ) {
+                            if cooked_sender.send(shader).is_err() {
+                                // The host dropped the watcher, so stop the worker.
+                                return false;
+                            }
+                        }
+                        true
+                    },
+                );
+                if let Err(error) = watching {
+                    warn!(
+                        target: telemetry_target::HOT_RELOAD,
+                        module = tree_label.as_str(),
+                        "{failure_message}: {error}"
+                    );
                 }
-                true
-            },
-        )?;
-
-        Ok(Some(Self { cooked_shaders }))
+            });
+        match started {
+            Ok(_) => Some(Self { cooked_shaders }),
+            Err(error) => {
+                warn!(
+                    target: telemetry_target::HOT_RELOAD,
+                    "{failure_message}: {error}"
+                );
+                None
+            }
+        }
     }
 
-    /// Returns every re-cooked file queued since the last call, oldest first.
     pub(crate) fn drain(&self) -> Vec<CookedShader> {
         self.cooked_shaders.try_iter().collect()
     }
@@ -349,8 +366,7 @@ mod tests {
         let missing_directory =
             std::env::temp_dir().join("pill_host_shader_watcher_missing_directory");
 
-        let watcher =
-            ShaderWatcher::spawn("test", missing_directory, Vec::new()).expect("not an error");
+        let watcher = ShaderWatcher::spawn("test", missing_directory, Vec::new(), "not started");
 
         assert!(watcher.is_none());
     }
