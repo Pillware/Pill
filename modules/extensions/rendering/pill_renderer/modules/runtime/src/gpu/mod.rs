@@ -35,6 +35,10 @@ pub(crate) mod readback;
 /// The clamp-to-edge samplers the renderer's sampling passes share.
 pub(crate) mod sampler;
 
+/// Texture uploads through reused staging memory, and mip chains drawn on the
+/// GPU.
+pub(crate) mod texture_uploader;
+
 /// A GPU buffer rewritten every surface, shared by the overlay and the UI
 /// painter.
 pub(crate) mod stream_buffer;

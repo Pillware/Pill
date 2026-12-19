@@ -40,6 +40,9 @@ pub mod shader_hot_reload;
 /// A texture's texels, in a buffer a shader indexes instead of sampling.
 pub(crate) mod texel_buffer;
 
+/// Texture and mesh objects built as jobs on the engine's pool.
+pub(crate) mod uploads;
+
 // --- Use ---
 
 pub use engine_parameters::EngineParameters;

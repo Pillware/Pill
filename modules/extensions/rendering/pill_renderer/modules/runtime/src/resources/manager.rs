@@ -31,8 +31,11 @@
 
 // Standard library
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 // External crates
+use pill_core::jobs::{self, JobSet};
+use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_engine::{AssetManager, Handle};
 
@@ -40,7 +43,7 @@ use pill_engine::{AssetManager, Handle};
 use crate::{
     assets::{
         asset_key, slots_by_name, Material, MaterialParameter, Mesh, Shader, ShaderParameterSlot,
-        ShaderParameterType, ShaderTextureKind, ShaderTextureSlot, Texture, TextureType,
+        ShaderParameterType, ShaderTextureKind, ShaderTextureSlot, Texture,
     },
     error::Result,
     frame::{
@@ -50,9 +53,12 @@ use crate::{
     renderer::SharedGpuState,
     rendering_chain::RenderingChainContext,
     resources::{
-        texel_buffer::TexelBuffer, RendererMaterial, RendererMaterialHandle, RendererMesh,
-        RendererMeshHandle, RendererShader, RendererShaderHandle, RendererTexture,
-        RendererTextureHandle, UniformGroupReads, Vertex,
+        uploads::{
+            MeshJob, TextureJob, TextureObjects, UploadJob, Uploaded, UploadedMesh,
+            UploadedTexture, Uploads,
+        },
+        RendererMaterial, RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
+        RendererShaderHandle, RendererTexture, RendererTextureHandle, UniformGroupReads, Vertex,
     },
     Instance,
 };
@@ -94,6 +100,15 @@ impl<H: Copy> GpuObjectColumn<H> {
         matches!(
             self.objects_by_asset_key.get(&key),
             Some((_, Some(built))) if *built == content_version
+        )
+    }
+
+    /// Whether `key`'s object is newer than `content_version`. Jobs for two versions of one key
+    /// can finish in either order, and the older must not replace the newer.
+    fn holds_newer_than(&self, key: u64, content_version: u64) -> bool {
+        matches!(
+            self.objects_by_asset_key.get(&key),
+            Some((_, Some(built))) if *built > content_version
         )
     }
 
@@ -147,6 +162,9 @@ pub(crate) struct RenderingResourcesManager {
     /// explicit invalidation. The sync runs when it does not match the store's
     /// revision.
     synced_revision: Option<u64>,
+    /// Store revision the mesh and texture columns were last compared against; between
+    /// revisions only finished uploads come in, so the comparison is skipped.
+    scanned_revision: Option<u64>,
     /// Shader objects by asset key.
     shaders: GpuObjectColumn<RendererShaderHandle>,
     /// Material objects by asset key.
@@ -155,16 +173,24 @@ pub(crate) struct RenderingResourcesManager {
     textures: GpuObjectColumn<RendererTextureHandle>,
     /// Mesh objects by asset key.
     meshes: GpuObjectColumn<RendererMeshHandle>,
+    /// Builds the texture and mesh objects as jobs on the engine's pool.
+    upload_jobs: Uploads,
+    /// The texture jobs on their way and the ones that failed.
+    texture_jobs: UploadLedger,
+    /// The mesh jobs on their way and the ones that failed.
+    mesh_jobs: UploadLedger,
+    /// Builds the shader objects off the frame.
+    shader_compiles: JobSet<CompiledShader>,
+    /// The shader builds on their way and the ones that failed.
+    shader_jobs: UploadLedger,
     /// The shader an instance draws with when its material names a shader that
     /// did not load, when its material is not in the resource storage, and when
     /// its material names none while the rendering chain's shader is missing.
     default_shader: RendererShaderHandle,
     /// The material an instance draws with when its material never built.
     default_material: RendererMaterialHandle,
-    /// Generation counter for the shader and texture objects, increased by one
-    /// in each sync that created, recreated or dropped one. Pass bind groups
-    /// reference those objects by handle, so such a change is what puts them
-    /// out of date.
+    /// Bumped by each sync that creates, recreates or drops a shader object, which outdates every
+    /// pass pipeline; passes notice texture changes by handle instead.
     resource_epoch: u64,
     /// Scratch: the keys the store still holds for the column being synced.
     ///
@@ -175,6 +201,76 @@ pub(crate) struct RenderingResourcesManager {
     /// it to decide whether the dependent materials need rebuilding, and it
     /// means nothing outside the sync that filled it.
     changed_asset_keys: HashSet<u64>,
+    /// What was uploaded since the store last had nothing waiting, logged as
+    /// `Uploads drained` once the sync catches up.
+    uploads: UploadTally,
+}
+
+/// The versions one asset type's keys were sent to a builder thread at, and
+/// the versions that failed there.
+#[derive(Default)]
+pub(crate) struct UploadLedger {
+    /// The version each key was sent at, until its object comes back.
+    in_flight: HashMap<u64, u64>,
+    /// The version each key failed at. It is not sent again until its asset
+    /// changes.
+    failed: HashMap<u64, u64>,
+}
+
+impl UploadLedger {
+    /// Whether `key` at `version` is on its way or failed, so it is not sent
+    /// again.
+    fn holds(&self, key: u64, version: u64) -> bool {
+        self.in_flight.get(&key) == Some(&version) || self.failed.get(&key) == Some(&version)
+    }
+
+    fn sent(&mut self, key: u64, version: u64) {
+        self.in_flight.insert(key, version);
+    }
+
+    /// Records that the job for `key` at `version` came back; a stale version leaves the newer
+    /// version's in-flight entry in place.
+    fn returned(&mut self, key: u64, version: u64, failed: bool) {
+        if self.in_flight.get(&key) == Some(&version) {
+            self.in_flight.remove(&key);
+        }
+        if failed {
+            self.failed.insert(key, version);
+        }
+    }
+
+    /// Forgets the failures of keys whose asset is gone.
+    fn retain_failures(&mut self, live_asset_keys: &HashSet<u64>) {
+        self.failed.retain(|key, _| live_asset_keys.contains(key));
+    }
+
+    fn waiting(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
+    /// Whether some version of `key` is on its way.
+    pub(crate) fn is_building(&self, key: u64) -> bool {
+        self.in_flight.contains_key(&key)
+    }
+}
+
+/// The object one shader build produced.
+struct CompiledShader {
+    key: u64,
+    version: u64,
+    name: String,
+    object: std::result::Result<RendererShader, String>,
+}
+
+/// The textures, meshes and bytes uploaded since the sync last caught up.
+#[derive(Default)]
+struct UploadTally {
+    textures: u32,
+    meshes: u32,
+    bytes: u64,
+    started_at: Option<Instant>,
+    frames: u32,
+    longest_frame_ms: f64,
 }
 
 impl RenderingResourcesManager {
@@ -191,15 +287,22 @@ impl RenderingResourcesManager {
         let (default_shader, default_material) = install_default_shader_and_material(state)?;
         Ok(Self {
             synced_revision: None,
+            scanned_revision: None,
             shaders: GpuObjectColumn::new(),
             materials: GpuObjectColumn::new(),
             textures: GpuObjectColumn::new(),
             meshes: GpuObjectColumn::new(),
+            upload_jobs: Uploads::new(&state.device),
+            texture_jobs: UploadLedger::default(),
+            mesh_jobs: UploadLedger::default(),
+            shader_compiles: JobSet::default(),
+            shader_jobs: UploadLedger::default(),
             default_shader,
             default_material,
             resource_epoch: 0,
             live_asset_keys: HashSet::new(),
             changed_asset_keys: HashSet::new(),
+            uploads: UploadTally::default(),
         })
     }
 
@@ -217,33 +320,71 @@ impl RenderingResourcesManager {
     /// every frame in which the store changed and a game that edits assets
     /// changes it often.
     pub(crate) fn sync(&mut self, assets: &AssetManager, state: &mut SharedGpuState) {
-        if self.synced_revision == Some(assets.revision()) {
+        let revision = assets.revision();
+        if self.synced_revision == Some(revision) {
             return;
         }
-        self.synced_revision = Some(assets.revision());
+        self.uploads.started_at.get_or_insert_with(Instant::now);
+        let sync_started_at = Instant::now();
 
-        // Step 1: Textures and shaders first, because materials bind them by
-        // handle. Only these two advance the epoch, because they are the
-        // objects a pass's bind groups hold.
+        // Step 1: Shaders, which materials and passes build against. Only they advance the
+        // epoch; passes notice texture changes by handle.
         self.changed_asset_keys.clear();
-        let mut epoch_advanced = self.sync_textures(assets, state);
-        epoch_advanced |= self.sync_shaders(assets, state);
-        // Step 2: Meshes. The draw path looks up a mesh handle every frame, so
-        // a rebuilt mesh needs no epoch change.
-        self.sync_meshes(assets, state);
-        // Step 3: Rebuild the materials built against an object that just
-        // changed. Their own content version does not change in that case, so
-        // their version record is dropped first. Then rebuild the materials
-        // whose own content changed.
+        let scan = self.scanned_revision != Some(revision);
+        self.scanned_revision = Some(revision);
+        let (epoch_advanced, shaders_deferred) = self.sync_shaders(assets, state, scan);
+        // Step 2: Meshes and textures finished on the pool. A mesh draws once it lands; a
+        // texture's materials bind a stand-in until then.
+        let (mut uploaded_meshes, mut uploaded_textures) = (Vec::new(), Vec::new());
+        for uploaded in self.upload_jobs.take_uploaded() {
+            match uploaded {
+                Uploaded::Mesh(mesh) => uploaded_meshes.push(mesh),
+                Uploaded::Texture(texture) => uploaded_textures.push(texture),
+            }
+        }
+        let meshes_deferred = self.sync_meshes(assets, state, uploaded_meshes, scan);
+        let textures_deferred = self.sync_textures(assets, state, uploaded_textures, scan);
+        // Step 3: Materials built against a just-changed object keep their content version, so
+        // their record is dropped first; then materials whose own content changed are rebuilt.
         if !self.changed_asset_keys.is_empty() {
             self.invalidate_dependent_materials(assets);
         }
         self.sync_materials(assets, state);
-        // Step 4: Increase the epoch once, if a shader or texture object
-        // changed.
         if epoch_advanced {
             self.resource_epoch = self.resource_epoch.wrapping_add(1);
         }
+        self.uploads.frames += 1;
+        self.uploads.longest_frame_ms = self
+            .uploads
+            .longest_frame_ms
+            .max(sync_started_at.elapsed().as_secs_f64() * 1000.0);
+        // Step 4: The revision counts as synced only once nothing is left over.
+        if shaders_deferred || meshes_deferred || textures_deferred {
+            return;
+        }
+        self.synced_revision = Some(revision);
+        self.log_drained_uploads();
+    }
+
+    /// Logs what was uploaded since the sync last caught up, when anything was.
+    fn log_drained_uploads(&mut self) {
+        let uploads = std::mem::take(&mut self.uploads);
+        if uploads.textures == 0 && uploads.meshes == 0 {
+            return;
+        }
+        let milliseconds = uploads.started_at.map_or(0.0, |started_at| {
+            started_at.elapsed().as_secs_f64() * 1000.0
+        });
+        pill_core::info!(
+            target: telemetry_target::RENDERING,
+            textures = uploads.textures,
+            meshes = uploads.meshes,
+            bytes = uploads.bytes,
+            ms = %format_args!("{milliseconds:.1}"),
+            frames = uploads.frames,
+            longest_frame_ms = %format_args!("{:.1}", uploads.longest_frame_ms),
+            "Uploads drained"
+        );
     }
 
     /// Forgets which versions the objects were built from, so the next sync
@@ -255,6 +396,10 @@ impl RenderingResourcesManager {
     /// again.
     pub(crate) fn invalidate(&mut self) {
         self.synced_revision = None;
+        self.scanned_revision = None;
+        self.texture_jobs.failed.clear();
+        self.mesh_jobs.failed.clear();
+        self.shader_jobs.failed.clear();
         self.textures.invalidate_all();
         self.shaders.invalidate_all();
         self.meshes.invalidate_all();
@@ -430,62 +575,86 @@ impl RenderingResourcesManager {
         }
     }
 
-    /// Drops and rebuilds the textures whose asset changed.
-    ///
-    /// Returns whether any texture object was created, recreated or dropped.
-    /// Keys whose object changed are recorded in `changed_asset_keys`, so the
-    /// materials built against them can be rebuilt too.
-    fn sync_textures(&mut self, assets: &AssetManager, state: &mut SharedGpuState) -> bool {
-        let mut texture_object_changed = false;
-        // The keys the store still holds, collected while the rebuild loop goes
-        // over it. These caches key by asset key and `AssetManager` looks assets
-        // up by handle, so reading the whole store is the only way to tell
-        // whether the asset behind a cached key is still live.
-        self.live_asset_keys.clear();
+    /// Takes in finished texture uploads and, when `scan`, sends every changed texture. Returns
+    /// whether one is still on its way; an old object stays bound until its replacement lands.
+    fn sync_textures(
+        &mut self,
+        assets: &AssetManager,
+        state: &mut SharedGpuState,
+        uploaded_textures: Vec<UploadedTexture>,
+        scan: bool,
+    ) -> bool {
+        // Step 1: Take in the finished objects.
+        for uploaded in uploaded_textures {
+            self.texture_jobs
+                .returned(uploaded.key, uploaded.version, uploaded.objects.is_err());
+            if self
+                .textures
+                .holds_newer_than(uploaded.key, uploaded.version)
+            {
+                continue;
+            }
+            let TextureObjects {
+                texture: texture_object,
+                texel_buffer,
+                commands,
+            } = match uploaded.objects {
+                Ok(objects) => objects,
+                Err(error) => {
+                    pill_core::warn!(
+                        target: telemetry_target::RENDERING,
+                        "texture `{}` is not uploaded: {error}",
+                        uploaded.name
+                    );
+                    continue;
+                }
+            };
+            self.changed_asset_keys.insert(uploaded.key);
+            state.upload_commands.push(commands);
+            let storage = &mut state.renderer_resource_storage;
+            if let Some(old_handle) = self.textures.remove(uploaded.key) {
+                storage.textures.remove(old_handle);
+            }
+            let gpu_handle = storage.textures.insert(texture_object);
+            self.textures
+                .insert(uploaded.key, gpu_handle, uploaded.version);
+            storage.texel_buffers.remove(&uploaded.key);
+            if let Some(texel_buffer) = texel_buffer {
+                storage.texel_buffers.insert(uploaded.key, texel_buffer);
+            }
+            self.uploads.textures += 1;
+            self.uploads.bytes += uploaded.bytes;
+        }
+        if !scan {
+            return self.texture_jobs.waiting();
+        }
 
+        // Step 2: Send every changed texture not already in flight or failed at this version.
+        // Caches key by asset key, so reading the whole store is the only liveness check.
+        self.live_asset_keys.clear();
         for (handle, texture) in assets.iter_handles::<Texture>() {
             let key = asset_key(handle);
             self.live_asset_keys.insert(key);
             let content_version = assets.content_version(handle).unwrap_or(0);
-            if self.textures.is_current(key, content_version) {
+            if self.textures.is_current(key, content_version)
+                || self.texture_jobs.holds(key, content_version)
+            {
                 continue;
             }
-            // Recorded before the rebuild: a creation that fails has already
-            // dropped the old texture that materials were built against.
-            self.changed_asset_keys.insert(key);
-            if let Some(old_handle) = self.textures.remove(key) {
-                state.renderer_resource_storage.textures.remove(old_handle);
+            if !self.upload_jobs.has_texture_room() {
+                self.scanned_revision = None;
+                continue;
             }
-            match RendererTexture::new_texture(
-                &state.device,
-                &state.queue,
-                Some(&texture.name),
-                &texture.rgba,
-                texture.width,
-                texture.height,
-                texture.texture_type,
-            ) {
-                Ok(texture_object) => {
-                    let gpu_handle = state
-                        .renderer_resource_storage
-                        .textures
-                        .insert(texture_object);
-                    self.textures.insert(key, gpu_handle, content_version);
-                    texture_object_changed = true;
-                    self.upload_texel_buffer(state, key, texture);
-                }
-                // The key stays unrecorded, so a later revision tries again,
-                // and the warning names the asset that is not on the GPU.
-                Err(error) => pill_core::warn!(
-                    target: telemetry_target::RENDERING,
-                    "texture `{}` is not uploaded: {error}",
-                    texture.name
-                ),
-            }
+            self.texture_jobs.sent(key, content_version);
+            self.upload_jobs.send(UploadJob::Texture(TextureJob {
+                key,
+                version: content_version,
+                texture: texture.clone(),
+            }));
         }
 
-        // A key the store no longer holds belongs to a removed asset, so its
-        // object goes with it.
+        // Step 3: A key the store no longer holds belongs to a removed asset,
+        // so its object goes with it.
         let removed_keys: Vec<u64> = self
             .textures
             .keys()
@@ -495,114 +664,145 @@ impl RenderingResourcesManager {
             if let Some(gpu_handle) = self.textures.remove(removed_key) {
                 state.renderer_resource_storage.textures.remove(gpu_handle);
                 self.changed_asset_keys.insert(removed_key);
-                texture_object_changed = true;
             }
             state
                 .renderer_resource_storage
                 .texel_buffers
                 .remove(&removed_key);
         }
-        texture_object_changed
+        self.texture_jobs.retain_failures(&self.live_asset_keys);
+        self.texture_jobs.waiting()
     }
 
-    /// Rebuilds the texels behind one texture, replacing whatever the last
-    /// upload left for it.
-    ///
-    /// Which textures get one is this function's decision, not the buffer's: an
-    /// equirectangular image is the kind a shader reads by direction, so the sky
-    /// pass and the traced reflection need its texels. A texture of another type
-    /// is copied here the day something reads it that way, and only here.
-    ///
-    /// The texture column's version record decides when this runs, so an
-    /// unchanged image is not uploaded twice.
-    fn upload_texel_buffer(&mut self, state: &mut SharedGpuState, key: u64, texture: &Texture) {
-        state.renderer_resource_storage.texel_buffers.remove(&key);
-        if texture.texture_type != TextureType::Equirect {
-            return;
-        }
-        if let Some(texel_buffer) = TexelBuffer::new(&state.device, &texture.name, texture) {
-            state
-                .renderer_resource_storage
-                .texel_buffers
-                .insert(key, texel_buffer);
-        }
-    }
-
-    /// Drops and rebuilds the shaders whose asset changed.
-    ///
-    /// Returns whether any shader object was created, recreated or dropped.
-    /// Keys whose object changed are recorded in `changed_asset_keys`, so the
-    /// materials built against them can be rebuilt too.
-    fn sync_shaders(&mut self, assets: &AssetManager, state: &mut SharedGpuState) -> bool {
+    /// Takes in finished compiles and, when `scan`, sends changed shaders and drops removed ones.
+    /// Returns (a shader object changed, a shader is still compiling).
+    fn sync_shaders(
+        &mut self,
+        assets: &AssetManager,
+        state: &mut SharedGpuState,
+        scan: bool,
+    ) -> (bool, bool) {
         let mut shader_object_changed = false;
-        // See `sync_textures`: reading the store is how this learns which cached
-        // keys are still live.
-        self.live_asset_keys.clear();
+        // Step 1: Take in the finished objects. Replacing an existing object is a recompile,
+        // which the log line below reports.
+        for compiled in self.shader_compiles.take_finished() {
+            let compiled = match compiled {
+                Ok(compiled) => compiled,
+                // The job catches its own panic, so this is never reached.
+                Err(reason) => {
+                    pill_core::error!(
+                        target: telemetry_target::RENDERING,
+                        reason = reason.as_str(),
+                        "a shader compile job ended without a result"
+                    );
+                    continue;
+                }
+            };
+            self.shader_jobs
+                .returned(compiled.key, compiled.version, compiled.object.is_err());
+            // Compiles run in parallel, so an older version can land after a newer one.
+            if self
+                .shaders
+                .holds_newer_than(compiled.key, compiled.version)
+            {
+                continue;
+            }
+            let shader_object = match compiled.object {
+                Ok(shader_object) => shader_object,
+                Err(error) => {
+                    pill_core::warn!(
+                        target: telemetry_target::RENDERING,
+                        "shader `{}` is not compiled: {error}",
+                        compiled.name
+                    );
+                    continue;
+                }
+            };
+            let storage = &mut state.renderer_resource_storage;
+            let shader_recompiled = match self.shaders.remove(compiled.key) {
+                Some(old_handle) => {
+                    storage.shaders.remove(old_handle);
+                    true
+                }
+                None => false,
+            };
+            let gpu_handle = storage.shaders.insert(shader_object);
+            self.shaders
+                .insert(compiled.key, gpu_handle, compiled.version);
+            self.changed_asset_keys.insert(compiled.key);
+            shader_object_changed = true;
+            if shader_recompiled {
+                pill_core::info!(
+                    target: telemetry_target::RENDERING,
+                    shader = compiled.name.as_str(),
+                    version = compiled.version,
+                    "shader recompiled"
+                );
+            }
+        }
+        if !scan {
+            return (shader_object_changed, self.shader_jobs.waiting());
+        }
 
+        // Step 2: Send every changed shader not already compiling or failed at this version.
+        // As in `sync_textures`, reading the store is the only liveness check for cached keys.
+        self.live_asset_keys.clear();
         for (handle, shader) in assets.iter_handles::<Shader>() {
             let key = asset_key(handle);
             self.live_asset_keys.insert(key);
             let content_version = assets.content_version(handle).unwrap_or(0);
-            if self.shaders.is_current(key, content_version) {
+            if self.shaders.is_current(key, content_version)
+                || self.shader_jobs.holds(key, content_version)
+            {
                 continue;
             }
-            self.changed_asset_keys.insert(key);
-            // An object already in the cache makes this a rebuild rather than
-            // the asset's first compile, which is what the log line below
-            // reports.
-            let previous_handle = self.shaders.remove(key);
-            let shader_recompiled = previous_handle.is_some();
-            if let Some(old_handle) = previous_handle {
-                state.renderer_resource_storage.shaders.remove(old_handle);
-            }
-            let compiled_shader = RendererShader::new(
-                &shader.name,
-                &state.device,
-                state.surface_format,
-                Some(state.depth_format),
-                &[
-                    RendererMesh::vertex_buffer_layout(),
-                    Instance::vertex_buffer_layout(),
-                ],
-                &shader.vertex_wgsl,
-                &shader.fragment_wgsl,
-                &shader.parameter_slots,
-                &shader.texture_slots,
-                &state
-                    .renderer_resource_storage
-                    .engine_parameters
-                    .engine_parameters_bind_group_layout,
-                &state.camera_bind_group_layout,
-                UniformGroupReads {
-                    reads_engine_parameters: shader.pass_engine_parameters,
-                    reads_camera_parameters: shader.pass_camera_parameters,
-                },
-            );
-            match compiled_shader {
-                Ok(shader_object) => {
-                    let gpu_handle = state
-                        .renderer_resource_storage
-                        .shaders
-                        .insert(shader_object);
-                    self.shaders.insert(key, gpu_handle, content_version);
-                    if shader_recompiled {
-                        pill_core::info!(
-                            target: telemetry_target::RENDERING,
-                            shader = shader.name.as_str(),
-                            version = content_version,
-                            "shader recompiled"
-                        );
-                    }
-                    shader_object_changed = true;
+            self.shader_jobs.sent(key, content_version);
+            let shader = shader.clone();
+            let device = state.device.clone();
+            let (color_format, depth_format) = (state.surface_format, state.depth_format);
+            let engine_layout = state
+                .renderer_resource_storage
+                .engine_parameters
+                .engine_parameters_bind_group_layout
+                .clone();
+            let camera_layout = state.camera_bind_group_layout.clone();
+            self.shader_compiles.spawn("shader compile", move || {
+                // A panic fails this shader alone and keeps its key, so the ledger hears back.
+                let object = catch_unwind(AssertUnwindSafe(|| {
+                    RendererShader::new(
+                        &shader.name,
+                        &device,
+                        color_format,
+                        Some(depth_format),
+                        &[
+                            RendererMesh::vertex_buffer_layout(),
+                            Instance::vertex_buffer_layout(),
+                        ],
+                        &shader.vertex_wgsl,
+                        &shader.fragment_wgsl,
+                        &shader.parameter_slots,
+                        &shader.texture_slots,
+                        &engine_layout,
+                        &camera_layout,
+                        UniformGroupReads {
+                            reads_engine_parameters: shader.pass_engine_parameters,
+                            reads_camera_parameters: shader.pass_camera_parameters,
+                        },
+                    )
+                }))
+                .map_err(|payload| jobs::panic_text(payload.as_ref()))
+                .and_then(|object| object.map_err(|error| error.to_string()));
+                CompiledShader {
+                    key,
+                    version: content_version,
+                    name: shader.name,
+                    object,
                 }
-                Err(error) => pill_core::warn!(
-                    target: telemetry_target::RENDERING,
-                    "shader `{}` is not compiled: {error}",
-                    shader.name
-                ),
-            }
+            });
         }
 
+        // Step 3: A key the store no longer holds belongs to a removed asset,
+        // so its object goes with it.
         let removed_keys: Vec<u64> = self
             .shaders
             .keys()
@@ -615,26 +815,64 @@ impl RenderingResourcesManager {
                 shader_object_changed = true;
             }
         }
-        shader_object_changed
+        self.shader_jobs.retain_failures(&self.live_asset_keys);
+        (shader_object_changed, self.shader_jobs.waiting())
     }
 
-    /// Updates or rebuilds the meshes whose asset changed.
-    ///
-    /// A mesh that kept its vertex and index counts is written into its
-    /// existing buffers; any other change replaces them. Meshes need no epoch
-    /// increase. The draw path resolves a mesh handle per frame, so a rebuilt
-    /// mesh is picked up without any pipeline going out of date.
-    fn sync_meshes(&mut self, assets: &AssetManager, state: &mut SharedGpuState) {
-        self.live_asset_keys.clear();
+    /// Same-sized mesh changes are written in place, others rebuilt on the upload thread. No epoch
+    /// bump: draws resolve mesh handles per frame. Returns whether a mesh is still on its way.
+    fn sync_meshes(
+        &mut self,
+        assets: &AssetManager,
+        state: &mut SharedGpuState,
+        uploaded_meshes: Vec<UploadedMesh>,
+        scan: bool,
+    ) -> bool {
+        // Step 1: Take in the finished objects.
+        for uploaded in uploaded_meshes {
+            self.mesh_jobs
+                .returned(uploaded.key, uploaded.version, uploaded.object.is_err());
+            if self.meshes.holds_newer_than(uploaded.key, uploaded.version) {
+                continue;
+            }
+            let mesh_object = match uploaded.object {
+                Ok(mesh_object) => mesh_object,
+                Err(error) => {
+                    pill_core::warn!(
+                        target: telemetry_target::RENDERING,
+                        "mesh `{}` is not on the GPU: {error}",
+                        uploaded.name
+                    );
+                    continue;
+                }
+            };
+            if let Some(old_handle) = self.meshes.remove(uploaded.key) {
+                state.renderer_resource_storage.meshes.remove(old_handle);
+                state.mesh_structure_removed(old_handle);
+            }
+            let gpu_handle = state.renderer_resource_storage.meshes.insert(mesh_object);
+            self.meshes
+                .insert(uploaded.key, gpu_handle, uploaded.version);
+            state.mesh_structure_changed(gpu_handle);
+            self.uploads.meshes += 1;
+            self.uploads.bytes += uploaded.bytes;
+        }
+        if !scan {
+            return self.mesh_jobs.waiting();
+        }
 
+        // Step 2: Write a same-sized change into the buffers it has, and send
+        // every other change that is not already on its way, or failed.
+        self.live_asset_keys.clear();
         for (handle, mesh) in assets.iter_handles::<Mesh>() {
             let key = asset_key(handle);
             self.live_asset_keys.insert(key);
             let content_version = assets.content_version(handle).unwrap_or(0);
-            if self.meshes.is_current(key, content_version) {
+            if self.meshes.is_current(key, content_version)
+                || self.mesh_jobs.holds(key, content_version)
+            {
                 continue;
             }
-            // Step 1: a same-sized change goes into the buffers it has.
             if let Some(gpu_handle) = self.meshes.object_handle(key) {
                 let updated_in_place = state
                     .renderer_resource_storage
@@ -647,25 +885,17 @@ impl RenderingResourcesManager {
                     continue;
                 }
             }
-            // Step 2: anything else replaces them.
-            if let Some(old_handle) = self.meshes.remove(key) {
-                state.renderer_resource_storage.meshes.remove(old_handle);
-                state.mesh_structure_removed(old_handle);
-            }
-            match RendererMesh::new(&state.device, &mesh.name, mesh, state.traces_rays()) {
-                Ok(mesh_object) => {
-                    let gpu_handle = state.renderer_resource_storage.meshes.insert(mesh_object);
-                    self.meshes.insert(key, gpu_handle, content_version);
-                    state.mesh_structure_changed(gpu_handle);
-                }
-                Err(error) => pill_core::warn!(
-                    target: telemetry_target::RENDERING,
-                    "mesh `{}` is not on the GPU: {error}",
-                    mesh.name
-                ),
-            }
+            self.mesh_jobs.sent(key, content_version);
+            self.upload_jobs.send(UploadJob::Mesh(MeshJob {
+                key,
+                version: content_version,
+                mesh: mesh.clone(),
+                traces_rays: state.traces_rays(),
+            }));
         }
 
+        // Step 3: A key the store no longer holds belongs to a removed asset,
+        // so its object goes with it.
         let removed_keys: Vec<u64> = self
             .meshes
             .keys()
@@ -677,6 +907,8 @@ impl RenderingResourcesManager {
                 state.mesh_structure_removed(gpu_handle);
             }
         }
+        self.mesh_jobs.retain_failures(&self.live_asset_keys);
+        self.mesh_jobs.waiting()
     }
 
     /// Brings the materials up to date with their assets.
@@ -705,6 +937,9 @@ impl RenderingResourcesManager {
                 rendering_chain_shader.unwrap_or(self.default_shader)
             } else if let Some(shader_handle) = self.shaders.object_handle(shader_key) {
                 shader_handle
+            } else if self.shader_jobs.is_building(shader_key) {
+                // Rebuilt against the shader when it lands.
+                self.default_shader
             } else {
                 pill_core::warn!(
                     target: telemetry_target::RENDERING,
@@ -988,6 +1223,24 @@ mod tests {
         assert!(!column.is_current(1, 0));
         assert!(column.is_current(2, 0), "its neighbour is untouched");
         assert_eq!(column.object_handle(2), Some(20));
+    }
+
+    #[test]
+    fn landed_v1_after_installed_v2_is_older() {
+        let mut column: GpuObjectColumn<u32> = GpuObjectColumn::new();
+        column.insert(1, 10, 2);
+
+        assert!(column.holds_newer_than(1, 1), "v1 is dropped");
+        assert!(!column.holds_newer_than(1, 3), "v3 replaces v2");
+        assert!(
+            !column.holds_newer_than(2, 1),
+            "an empty key takes any version"
+        );
+        column.invalidate(1);
+        assert!(
+            !column.holds_newer_than(1, 1),
+            "a stale entry takes any version"
+        );
     }
 
     /// A material that names no shader is built against the rendering chain's shader, so

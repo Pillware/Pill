@@ -1984,6 +1984,9 @@ impl PillRenderer for Renderer {
                 }
             }
         }
+        // Texture copies no surface submitted (a skipped or headless frame) go out alone,
+        // before the editor previews recorded below can sample those textures.
+        self.state.submit_upload_commands();
         // Step 5: Record the frame's snapshots. Each has its own encoder and
         // submission, after the frame's surfaces, so a preview never delays a
         // presented frame.
@@ -2252,6 +2255,8 @@ pub struct SharedGpuState {
     /// the two together: whether the ray tracing provider runs decides whether the
     /// scene is asked to trace.
     pub(crate) provider_host: crate::providers::ProviderHost,
+    /// Copies of uploaded textures; they go out ahead of the frame's draws in its submit.
+    pub(crate) upload_commands: Vec<wgpu::CommandBuffer>,
     /// The colour format every pipeline that renders to a surface declares.
     ///
     /// All surfaces use one format. A surface attached later is refused if it
@@ -2315,6 +2320,28 @@ pub struct SharedGpuState {
 }
 
 impl SharedGpuState {
+    /// Submits the texture copies still waiting, if any. A refused copy is logged.
+    fn submit_upload_commands(&mut self) {
+        if self.upload_commands.is_empty() {
+            return;
+        }
+        let Self {
+            device,
+            queue,
+            upload_commands,
+            ..
+        } = self;
+        if let Err(detail) = try_run_gpu_work_capturing_errors(device, || {
+            queue.submit(upload_commands.drain(..));
+        }) {
+            pill_core::warn!(
+                target: telemetry_target::RENDERING,
+                detail = detail.as_str(),
+                "texture uploads were refused"
+            );
+        }
+    }
+
     /// Asks the next `frames` drawn frames to build a full render graph capture.
     fn request_render_graph_capture(&mut self, frames: u32) {
         self.render_graph_capture_frames_remaining = frames.max(1);
@@ -2530,6 +2557,7 @@ impl SharedGpuState {
             #[cfg(ray_tracing_enabled)]
             ray_tracing: create_ray_tracing_scene(&provider_host, &device, &instance),
             provider_host,
+            upload_commands: Vec::new(),
             surface_format,
             device,
             queue,
@@ -5217,7 +5245,7 @@ impl SharedGpuState {
         &mut self,
         mut encoder: wgpu::CommandEncoder,
         draw: SurfaceDraw,
-    ) -> Result<()> {
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
         // Step 1: Resolve the profiler's queries into the frame it closes.
         if let Some(profiler) = &mut self.gpu_profiler {
             profiler.resolve_timestamp_queries(&self.device, &mut encoder);
@@ -5237,11 +5265,16 @@ impl SharedGpuState {
             device,
             queue,
             provider_host,
+            upload_commands,
             ..
         } = self;
+        let mut submission = None;
         try_run_gpu_work_capturing_errors(device, || {
             provider_host.submit_recorded_commands(queue);
-            queue.submit(std::iter::once(encoder.finish()));
+            let frame_commands = upload_commands
+                .drain(..)
+                .chain(std::iter::once(encoder.finish()));
+            submission = queue.submit(frame_commands);
         })
         .map_err(|detail| RendererError::Other {
             detail: format!("frame submission: {detail}"),
@@ -5262,7 +5295,7 @@ impl SharedGpuState {
                 );
             }
         }
-        Ok(())
+        Ok(submission)
     }
 
     /// Whether this run builds acceleration structures, which a mesh buffer
