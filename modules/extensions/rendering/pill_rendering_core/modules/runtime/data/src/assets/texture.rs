@@ -29,6 +29,7 @@
 
 // Standard library
 use std::f32::consts::PI;
+use std::sync::Arc;
 
 // External crates
 use glam::Vec3;
@@ -196,12 +197,9 @@ impl TexturePlacement {
 pub struct Texture {
     /// Label for the GPU resource. The logs and error messages use it too.
     pub name: String,
-    /// The texels in RGBA order, laid out as [`Self::texture_type`] says.
-    /// Colour and normal maps use four bytes per texel, an environment uses
-    /// four little-endian half floats, and a cubemap holds its six faces one
-    /// after another. The constructors check the length against the dimensions
-    /// before a texture exists.
-    pub rgba: Vec<u8>,
+    /// RGBA texels laid out per [`Self::texture_type`], length checked by the constructors.
+    /// Shared so the renderer's upload thread reads them without a copy.
+    pub rgba: Arc<Vec<u8>>,
     /// Width in texels; for a cubemap, of each face.
     pub width: u32,
     /// Height in texels; for a cubemap, of each face.
@@ -211,6 +209,17 @@ pub struct Texture {
     /// Where a target with a small RAM budget keeps the packed copy: its own
     /// `.meta` choice, or the budget's by size.
     pub placement: TexturePlacement,
+    /// Decodes the texels when [`Self::rgba`] is empty. The renderer decodes
+    /// them for each upload and drops them after it.
+    pub source: Option<Arc<dyn TexelSource>>,
+}
+
+/// Decodes a texture's texels when the renderer uploads it, so a large scene
+/// does not keep them in memory once they are on the GPU.
+pub trait TexelSource: std::fmt::Debug + Send + Sync {
+    /// The texels as the texture's [`TextureType`] lays them out, at its width
+    /// and height.
+    fn decode(&self) -> Result<Vec<u8>, String>;
 }
 
 #[pill_mirror_impl]
@@ -339,11 +348,39 @@ impl Texture {
         }
         Ok(Self {
             name,
-            rgba,
+            rgba: Arc::new(rgba),
             width,
             height,
             texture_type,
             placement: TexturePlacement::Auto,
+            source: None,
+        })
+    }
+
+    /// Builds a texture whose texels `source` decodes at upload. Errors for an environment
+    /// texture, since the renderers read its texels on the CPU and it must keep them.
+    pub fn from_source(
+        name: impl Into<String>,
+        texture_type: TextureType,
+        width: u32,
+        height: u32,
+        source: Arc<dyn TexelSource>,
+    ) -> AssetLoadResult<Self> {
+        let name = name.into();
+        if texture_type.is_high_dynamic_range() {
+            return Err(AssetLoadError::Decode {
+                label: name,
+                detail: format!("a {texture_type:?} keeps its texels, so it cannot be decoded at upload"),
+            });
+        }
+        Ok(Self {
+            name,
+            rgba: Arc::new(Vec::new()),
+            width,
+            height,
+            texture_type,
+            placement: TexturePlacement::Auto,
+            source: Some(source),
         })
     }
 
@@ -783,7 +820,7 @@ mod tests {
             Texture::import("textures/n.png", &encode_one_pixel_png(), &import_settings).unwrap();
         assert_eq!(texture.texture_type, TextureType::Normal);
         assert_eq!(texture.name, "textures/n.png");
-        assert_eq!(texture.rgba, [10, 20, 30, 255]);
+        assert_eq!(*texture.rgba, [10, 20, 30, 255]);
     }
 
     /// A `.meta` that asks for a depth buffer fails to load. Depth is a slot's
@@ -1041,11 +1078,12 @@ mod tests {
     fn an_empty_texture_averages_to_black() {
         let texture = Texture {
             name: "empty".to_owned(),
-            rgba: Vec::new(),
+            rgba: Arc::default(),
             width: 0,
             height: 0,
             texture_type: TextureType::Equirect,
             placement: TexturePlacement::Auto,
+            source: None,
         };
         assert_eq!(texture.average_radiance(), [0.0; 3]);
         assert_eq!(texture.horizon_radiance(), [0.0; 3]);
@@ -1068,10 +1106,10 @@ mod tests {
         let colour = load_shipped_texture(DEFAULT_COLOR_TEXTURE_PATH, TextureType::Color)
             .expect("the colour stand-in is shipped");
         assert_eq!((colour.width, colour.height), (1, 1));
-        assert_eq!(colour.rgba, [255, 255, 255, 255]);
+        assert_eq!(*colour.rgba, [255, 255, 255, 255]);
 
         let normal = load_shipped_texture(DEFAULT_NORMAL_TEXTURE_PATH, TextureType::Normal)
             .expect("the normal stand-in is shipped");
-        assert_eq!(normal.rgba, [128, 128, 255, 255]);
+        assert_eq!(*normal.rgba, [128, 128, 255, 255]);
     }
 }
