@@ -5,10 +5,10 @@ asset:
   shader: 8cf45cb8fcc8501c07d8665419da6ff3
   textures: {}
   parameters:
-    # Brightness a pixel has to exceed before it blooms.
+    # Brightness a pixel has to exceed before it blooms. A lens has no such limit, so 0.
     threshold:
-      Scalar: 1.0
+      Scalar: 0.0
     # How softly the bloom ramps in above the threshold.
     knee:
-      Scalar: 0.6
+      Scalar: 0.0
   rendering_order: 255

@@ -36,6 +36,6 @@ PixelOutput fs_main(LitVaryings input)
     float4 sampled = color_texture.Sample(color_sampler, input.vertex_texture_coords);
     float3 colour = apply_fog(sampled.rgb * material.tint.rgb, input.world_position);
 
-    result.output = float4(colour, sampled.a);
+    result.output = float4(storable_light(colour), sampled.a);
     return result;
 }

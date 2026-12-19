@@ -4,6 +4,7 @@
 // External crates
 use pill_assets::gltf_scene::SceneMaterial;
 use pill_engine::{system, AssetManager, Handle, Res, ResMut, Resource, SystemError, Time, World};
+use pill_rendering::gltf::{texture_slots, GltfImport};
 use pill_rendering::{Material, Texture};
 
 /// Seconds between the unload and the load that brings the textures back.
@@ -15,6 +16,7 @@ pub struct SwapState {
     at_seconds: f32,
     started_at: Option<f32>,
     phase: Phase,
+    import: GltfImport,
     texture_handles: Vec<Handle<Texture>>,
     materials: Vec<(SceneMaterial, Handle<Material>)>,
     unloaded: Vec<(usize, Texture)>,
@@ -32,6 +34,7 @@ impl Resource for SwapState {}
 pub(crate) fn insert_state(
     world: &mut World,
     at_seconds: f32,
+    import: GltfImport,
     texture_handles: Vec<Handle<Texture>>,
     materials: Vec<(SceneMaterial, Handle<Material>)>,
 ) {
@@ -39,6 +42,7 @@ pub(crate) fn insert_state(
         at_seconds,
         started_at: None,
         phase: Phase::Waiting,
+        import,
         texture_handles,
         materials,
         unloaded: Vec::new(),
@@ -103,14 +107,14 @@ impl SwapState {
     /// Rebuilds every material that uses a swapped texture, with it when `with_swapped`.
     fn rebind_materials(&self, assets: &mut AssetManager, with_swapped: bool) {
         for (scene_material, handle) in &self.materials {
-            let uses_swapped = crate::texture_slots(scene_material)
+            let uses_swapped = texture_slots(scene_material)
                 .into_iter()
                 .filter_map(|(_, texture)| texture)
                 .any(is_swapped);
             if !uses_swapped {
                 continue;
             }
-            let material = crate::to_material(scene_material, |index| {
+            let material = self.import.material(scene_material, |index| {
                 (with_swapped || !is_swapped(index)).then(|| self.texture_handles[index])
             });
             if let Some(slot) = assets.get_mut(*handle) {

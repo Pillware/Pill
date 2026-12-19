@@ -5,19 +5,10 @@ asset:
   shader: 24e12b2b8b69f414616e6b7b35ed2b2b
   textures: {}
   parameters:
-    # The curve's contrast exponent.
-    contrast:
-      Scalar: 1.6
-    # The exponent that shapes how the curve bends its highlights down.
-    shoulder:
-      Scalar: 0.977
-    # The range the display has to fit, in scene units.
-    hdr_max:
-      Scalar: 8.0
-    # Where mid grey enters the curve, in scene units.
-    mid_grey_in:
-      Scalar: 0.18
-    # The display value mid grey is mapped to.
-    mid_grey_out:
-      Scalar: 0.267
+    # Base colours up to this brightness show as authored; anything brighter is compressed.
+    highlight_start:
+      Scalar: 0.8
+    # How fast a compressed highlight fades to white.
+    highlight_desaturation:
+      Scalar: 0.15
   rendering_order: 255

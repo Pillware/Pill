@@ -78,24 +78,30 @@ PixelOutput fs_main(PixelInput input)
     // Barrel distortion about the centre.
     float2 warped = centred * (1.0 + material.barrel_k1.x * r2) * 0.5 + 0.5;
 
+    float3 colour = source_texture.Sample(source_sampler, warped).rgb;
+
     // Lateral chromatic aberration: red and blue are sampled along the radius,
     // so the split is zero on axis and grows with r^2. A constant offset would
     // have a direction discontinuity at the centre and displace edges there.
-    float2 offset = (warped - 0.5) * (r2 * material.chromatic_aberration.x);
-    float red = source_texture.Sample(source_sampler, warped - offset).r;
-    float green = source_texture.Sample(source_sampler, warped).g;
-    float blue = source_texture.Sample(source_sampler, warped + offset).b;
-    float3 colour = float3(red, green, blue);
+    if (material.chromatic_aberration.x != 0.0)
+    {
+        float2 offset = (warped - 0.5) * (r2 * material.chromatic_aberration.x);
+        colour.r = source_texture.Sample(source_sampler, warped - offset).r;
+        colour.b = source_texture.Sample(source_sampler, warped + offset).b;
+    }
 
     // Per-channel gamma behind a smoothstep ramp; max() keeps pow away from a
     // negative base.
-    float3 gamma = float3(material.gamma_red.x, material.gamma_green.x, material.gamma_blue.x);
-    float3 graded = smoothstep(
-        material.grade_edge0.x,
-        material.grade_edge1.x,
-        pow(max(colour, 0.0), gamma)
-    );
-    colour = lerp(colour, graded, material.grade_mix.x);
+    if (material.grade_mix.x != 0.0)
+    {
+        float3 gamma = float3(material.gamma_red.x, material.gamma_green.x, material.gamma_blue.x);
+        float3 graded = smoothstep(
+            material.grade_edge0.x,
+            material.grade_edge1.x,
+            pow(max(colour, 0.0), gamma)
+        );
+        colour = lerp(colour, graded, material.grade_mix.x);
+    }
 
     // After the grade: ahead of a descending ramp, the darkened corners are what
     // come out bright.
@@ -109,11 +115,14 @@ PixelOutput fs_main(PixelInput input)
     // Film grain, the reference's formulation: the tile is sampled in screen
     // pixels, so its texels stay the size the amplitude was chosen for. The
     // black limit keeps a negative grain from crushing blacks.
-    float2 grain_uv = input.position.xy / (material.grain_pixels_per_texel.x * material.grain_tile_size.x);
-    float3 grain = grain_texture.Sample(grain_sampler, grain_uv).rgb * 2.0 - 1.0;
-    float black_limit = material.grain_amplitude.x * 0.5;
-    float grain_amount = material.grain_amplitude.x * 0.75;
-    colour = grain * min(colour + black_limit, grain_amount) + colour;
+    if (material.grain_amplitude.x != 0.0)
+    {
+        float2 grain_uv = input.position.xy / (material.grain_pixels_per_texel.x * material.grain_tile_size.x);
+        float3 grain = grain_texture.Sample(grain_sampler, grain_uv).rgb * 2.0 - 1.0;
+        float black_limit = material.grain_amplitude.x * 0.5;
+        float grain_amount = material.grain_amplitude.x * 0.75;
+        colour = grain * min(colour + black_limit, grain_amount) + colour;
+    }
 
     result.output = float4(colour, 1.0);
     return result;

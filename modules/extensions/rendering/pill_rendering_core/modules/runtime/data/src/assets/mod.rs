@@ -63,7 +63,8 @@ pub use shader::{
     ShaderTextureKind, ShaderTextureSlot,
 };
 pub use texture::{
-    cube_face_direction, equirect_footprint, equirect_uv, load_shipped_texture,
+    cube_face_direction, equirect_direction, equirect_footprint, equirect_footprint_at,
+    equirect_uv, expected_byte_count, half_float_bytes, load_shipped_texture,
     project_equirect_to_cubemap, EquirectFootprint, TexelSource, Texture, TextureImportSettings,
     TexturePlacement, TextureType, DEFAULT_COLOR_TEXTURE_PATH, DEFAULT_NORMAL_TEXTURE_PATH,
 };

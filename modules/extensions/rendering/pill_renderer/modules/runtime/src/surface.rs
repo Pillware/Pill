@@ -244,8 +244,17 @@ impl Surface {
         // for it after the attach ([`Self::set_present_preference`]), which
         // falls back to `Fifo` when the driver refuses the mode.
         let present_mode = wgpu::PresentMode::Fifo;
+        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if crate::gpu::screenshot::requested_path().is_some() {
+            if crate::gpu::screenshot::is_supported(color_format) {
+                usage |= wgpu::TextureUsages::COPY_SRC & surface_capabilities.usages;
+            }
+            if !usage.contains(wgpu::TextureUsages::COPY_SRC) {
+                warn!(target: telemetry_target::RENDERING, "no screenshot: this window's images cannot be copied");
+            }
+        }
         let surface_configuration = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             format: color_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width,

@@ -278,6 +278,7 @@ impl UiRenderer {
                 device,
                 "pill_ui_frame texture",
                 texture_size,
+                1,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
                 wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             ),

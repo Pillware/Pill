@@ -171,16 +171,7 @@ impl RendererTexture {
 
         // The copy and mip draws reach the GPU when `encoder` is submitted, which has to happen
         // before any submit that samples the texture.
-        uploader.upload(
-            device,
-            encoder,
-            &texture,
-            texel_bytes,
-            (width, height),
-            layer_count,
-            bytes_per_texel,
-            staging,
-        );
+        uploader.upload(device, encoder, &texture, texel_bytes, staging);
 
         // Step 4: Create the view. A cubemap's six layers are one cube to a
         // shader.
