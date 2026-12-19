@@ -23,14 +23,14 @@
 //! by texel, so its targets are made per surface and follow a resize.
 
 // Standard library
-use std::collections::HashSet;
+use std::ops::Range;
 
 // External crates
 use pill_core::math::Matrix4f;
 use pill_core::telemetry::telemetry_target;
-use pill_engine::Entity;
 use pill_renderer_api::editor::icons::{IconQuad, IconShape};
 use pill_renderer_api::HiddenLook;
+use pill_rendering_core::scene::SceneData;
 use pill_ui_frame::UiTexture;
 
 // Current crate
@@ -41,7 +41,7 @@ use super::{
 use crate::assets::MeshVertex;
 use crate::components::RenderViewport;
 use crate::drawers::mesh_drawer::draw_mesh_runs;
-use crate::frame::{render_queue::QueuedDraw, RenderFrame};
+use crate::frame::RenderFrame;
 use crate::gpu::change_log::ChangeLog;
 use crate::gpu::layout_entries::{float_texture_entry, sampler_entry, uniform_buffer_entry};
 use crate::gpu::sampler::clamp_sampler;
@@ -129,8 +129,7 @@ pub(crate) struct EditorDrawInputs<'a, 'b> {
     pub overlay_targets: &'a OverlayTargets,
     /// The surface's frame as the overlay sees it.
     pub overlay_frame: &'a OverlayFrame<'b>,
-    /// The queue positions of the outlined instances.
-    pub outlined_queue_positions: &'a [u32],
+    pub outlined_slots: &'a [u32],
     /// The scene grid's cell size, when the surface draws one.
     pub grid_cell_size: Option<f32>,
 }
@@ -525,16 +524,11 @@ impl EditorDrawer {
         let overlay_targets = inputs.overlay_targets;
         let overlay_frame = inputs.overlay_frame;
         let render_frame = overlay_frame.frame;
-        let outlined_queue_positions = inputs.outlined_queue_positions;
+        let outlined_slots = inputs.outlined_slots;
         let grid_cell_size = inputs.grid_cell_size;
-        let draws_outline = !outlined_queue_positions.is_empty();
+        let draws_outline = !outlined_slots.is_empty();
         if draws_outline {
-            self.record_outline_mask(
-                encoder,
-                overlay_targets,
-                overlay_frame,
-                outlined_queue_positions,
-            );
+            self.record_outline_mask(encoder, overlay_targets, overlay_frame, outlined_slots);
             let outline_parameters = OutlineParameters {
                 color: render_frame.outlines.color,
                 width_and_padding: [OUTLINE_WIDTH, 0.0, 0.0, 0.0],
@@ -670,7 +664,7 @@ impl EditorDrawer {
         encoder: &mut wgpu::CommandEncoder,
         overlay_targets: &OverlayTargets,
         overlay_frame: &OverlayFrame,
-        outlined_queue_positions: &[u32],
+        outlined_slots: &[u32],
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("overlay_outline_mask"),
@@ -695,39 +689,33 @@ impl EditorDrawer {
         draw_mesh_runs(
             &mut pass,
             overlay_frame.storage,
-            outlined_queue_positions
-                .iter()
-                .filter_map(|&queue_position| {
-                    overlay_frame
-                        .render_queue
-                        .get(queue_position as usize)
-                        .map(|queue_item| (queue_item.mesh, queue_position))
-                }),
+            overlay_frame.render_queue.iter().flat_map(|item| {
+                slots_within(outlined_slots, &item.instances)
+                    .iter()
+                    .map(|&slot| (item.mesh, slot..slot + 1))
+            }),
         );
     }
 }
 
-/// The queue positions of the instances whose entity is outlined.
-pub(super) fn outlined_queue_positions(
-    render_frame: &RenderFrame,
-    render_queue: &[QueuedDraw],
-) -> Vec<u32> {
-    if render_frame.outlines.entities.is_empty() {
-        return Vec::new();
-    }
-    let outlined_entities: HashSet<Entity> =
-        render_frame.outlines.entities.iter().copied().collect();
-    render_queue
+/// The scene slots of the outlined entities that are drawn, sorted.
+pub(super) fn outlined_slots(render_frame: &RenderFrame, scene: &SceneData) -> Vec<u32> {
+    let mut slots: Vec<u32> = render_frame
+        .outlines
+        .entities
         .iter()
-        .enumerate()
-        .filter(|(_, queue_item)| {
-            render_frame
-                .instances
-                .get(queue_item.frame_instance_index as usize)
-                .is_some_and(|instance| outlined_entities.contains(&instance.entity))
-        })
-        .map(|(queue_position, _)| queue_position as u32)
-        .collect()
+        .filter_map(|entity| scene.slot_of(*entity))
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+
+/// The part of a sorted slot list that falls inside `instances`.
+fn slots_within<'a>(sorted_slots: &'a [u32], instances: &Range<u32>) -> &'a [u32] {
+    let start = sorted_slots.partition_point(|slot| *slot < instances.start);
+    let end = sorted_slots.partition_point(|slot| *slot < instances.end);
+    &sorted_slots[start..end]
 }
 
 /// Turns one surface's icon quads into vertices, in two lists: the depth-tested
@@ -802,6 +790,15 @@ fn icon_vertices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outlined_slots_split_by_the_run_that_draws_them() {
+        let slots = [2, 5, 6, 40];
+
+        assert_eq!(slots_within(&slots, &(0..6)), [2, 5]);
+        assert_eq!(slots_within(&slots, &(6..40)), [6]);
+        assert!(slots_within(&slots, &(10..40)).is_empty());
+    }
 
     /// The editor's icons become two vertex sets: the depth-tested one the
     /// scene's own depth decides, and the covered one, muted and checkered the

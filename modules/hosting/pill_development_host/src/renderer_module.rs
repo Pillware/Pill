@@ -387,6 +387,10 @@ impl PillRenderer for ModuleRenderer {
         self.module_backend().render_graph_capture_json()
     }
 
+    fn sync_scene(&mut self, world: &pill_engine::World, assets: &AssetManager) {
+        self.module_backend_mut().sync_scene(world, assets);
+    }
+
     fn render(
         &mut self,
         frame: &RenderFrame,

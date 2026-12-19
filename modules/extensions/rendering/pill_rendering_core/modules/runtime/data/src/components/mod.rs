@@ -140,7 +140,7 @@ mod tests {
         );
         assert_eq!(
             count_component_fields(ComponentId::of::<MeshRendererComponent>()),
-            2
+            3
         );
         assert_eq!(
             count_component_fields(ComponentId::of::<DirectionalLightComponent>()),

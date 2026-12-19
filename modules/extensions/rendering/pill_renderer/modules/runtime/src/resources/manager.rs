@@ -38,6 +38,7 @@ use pill_core::jobs::{self, JobSet};
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_engine::{AssetManager, Handle};
+use pill_rendering_core::scene::SceneData;
 
 // Current crate
 use crate::{
@@ -48,14 +49,12 @@ use crate::{
     error::Result,
     frame::{
         render_queue::{compose_render_queue_key, QueuedDraw},
-        RenderFrame,
+        RenderFrame, RenderInstance,
     },
     renderer::SharedGpuState,
     rendering_chain::RenderingChainContext,
     resources::{
-        uploads::{
-            MeshJob, TextureObjects, Uploaded, UploadedMesh, UploadedTexture, Uploads,
-        },
+        uploads::{MeshJob, TextureObjects, Uploaded, UploadedMesh, UploadedTexture, Uploads},
         RendererMaterial, RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
         RendererShaderHandle, RendererTexture, RendererTextureHandle, UniformGroupReads, Vertex,
     },
@@ -408,28 +407,20 @@ impl RenderingResourcesManager {
         self.materials.invalidate_all();
     }
 
-    /// Builds one queue item per drawable instance, sorted so that draws
-    /// sharing a key are recorded as one instanced draw.
+    /// Builds the queue of a snapshot's own instances, one item each, in draw
+    /// order.
     ///
     /// An instance whose mesh never uploaded is skipped. One whose material
     /// never built draws with the default material, and a material the
     /// resource storage does not hold draws with the default shader. A partly
     /// broken revision therefore still draws something, which is what the two
     /// defaults are for.
-    pub(crate) fn build_render_queue(
+    pub(crate) fn build_snapshot_queue(
         &self,
-        frame: &RenderFrame,
+        instances: &[RenderInstance],
         state: &SharedGpuState,
     ) -> Vec<QueuedDraw> {
-        let resolve_zone = pill_core::profile_scope!("build queue: resolve instances");
-        let mut queue = Vec::with_capacity(frame.instances.len());
-        // An instance drawn by any pass that culls no faces must not be culled
-        // by the traced primary rays either, so the instance's acceleration
-        // structure record turns culling off for it.
-        let cull_disabled = frame.passes.iter().any(|pass| {
-            pass.settings.kind == pill_renderer_api::PassKind::Geometry
-                && pass.settings.cull == pill_renderer_api::CullMode::None
-        });
+        let mut sorted_draws = Vec::with_capacity(instances.len());
         // The mesh and material keys resolved last time round, with the handles
         // they resolved to. Instances that use the same mesh and material are
         // usually many and close together (one archetype's worth), so keeping
@@ -438,7 +429,7 @@ impl RenderingResourcesManager {
         // material. Nothing changes the caches during the call, so a remembered
         // answer is the one a fresh lookup would give.
         let mut last_resolved_draw = None;
-        for (index, instance) in frame.instances.iter().enumerate() {
+        for (index, instance) in instances.iter().enumerate() {
             let draw_handles = match last_resolved_draw {
                 Some((mesh_key, material_key, resolved_handles))
                     if mesh_key == instance.mesh && material_key == instance.material =>
@@ -454,26 +445,54 @@ impl RenderingResourcesManager {
                     resolved_handles
                 }
             };
-            let Some((shader_handle, material_handle, mesh_handle)) = draw_handles else {
+            let Some(handles @ (shader, material, mesh)) = draw_handles else {
                 continue;
             };
-            queue.push(QueuedDraw {
-                sort_key: compose_render_queue_key(
-                    instance.rendering_order,
-                    shader_handle,
-                    material_handle,
-                    mesh_handle,
-                ),
-                frame_instance_index: index as u32,
-                shader: shader_handle,
-                material: material_handle,
-                mesh: mesh_handle,
-                cull_disabled,
-            });
+            let sort_key =
+                compose_render_queue_key(instance.rendering_order, shader, material, mesh);
+            sorted_draws.push((sort_key, index as u32, handles));
         }
-        drop(resolve_zone);
-        let _sort_zone = pill_core::profile_scope!("build queue: sort");
-        queue.sort_unstable();
+        sorted_draws.sort_unstable_by_key(|(sort_key, index, _)| (*sort_key, *index));
+        sorted_draws
+            .into_iter()
+            .map(|(_, index, (shader, material, mesh))| QueuedDraw {
+                shader,
+                material,
+                mesh,
+                instances: index..index + 1,
+                cull_disabled: false,
+            })
+            .collect()
+    }
+
+    /// The scene's bins as queue items, in their draw order: one item for a
+    /// bin's static slots and one for its dynamic slots.
+    pub(crate) fn build_scene_queue(
+        &self,
+        scene: &SceneData,
+        frame: &RenderFrame,
+        state: &SharedGpuState,
+    ) -> Vec<QueuedDraw> {
+        let mut queue = Vec::with_capacity(2 * scene.bin_count());
+        let cull_disabled = any_pass_culls_no_faces(frame);
+        for bin in scene.bins() {
+            let Some((shader, material, mesh)) =
+                self.resolve_draw_handles(bin.key.mesh.0, bin.key.material.0, state)
+            else {
+                continue;
+            };
+            for instances in scene.bin_slots(bin) {
+                if !instances.is_empty() {
+                    queue.push(QueuedDraw {
+                        shader,
+                        material,
+                        mesh,
+                        instances,
+                        cull_disabled,
+                    });
+                }
+            }
+        }
         queue
     }
 
@@ -648,7 +667,10 @@ impl RenderingResourcesManager {
             {
                 continue;
             }
-            if !self.upload_jobs.try_send_texture(key, content_version, texture) {
+            if !self
+                .upload_jobs
+                .try_send_texture(key, content_version, texture)
+            {
                 refused = true;
                 continue;
             }
@@ -1176,6 +1198,15 @@ fn install_default_shader_and_material(
     )?;
     let material_handle = state.renderer_resource_storage.materials.insert(material);
     Ok((shader_handle, material_handle))
+}
+
+/// Whether any geometry pass culls no faces. An instance such a pass draws must
+/// not be culled by the traced primary rays either.
+fn any_pass_culls_no_faces(frame: &RenderFrame) -> bool {
+    frame.passes.iter().any(|pass| {
+        pass.settings.kind == pill_renderer_api::PassKind::Geometry
+            && pass.settings.cull == pill_renderer_api::CullMode::None
+    })
 }
 
 // =============================================================================

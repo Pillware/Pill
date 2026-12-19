@@ -88,6 +88,8 @@ pub struct RendererShader {
     /// drawer binds that group before the draw.
     pub reads_camera_parameters: bool,
 
+    pub has_custom_vertex_stage: bool,
+
     /// The G-buffer prepass path and the extra pipelines it needs.
     gbuffer_prepass: ShaderGBufferPrepass,
 }
@@ -357,6 +359,7 @@ impl RendererShader {
             parameters_bind_group_layout,
             reads_engine_parameters: uniform_groups.reads_engine_parameters,
             reads_camera_parameters: uniform_groups.reads_camera_parameters,
+            has_custom_vertex_stage: custom_vertex,
             gbuffer_prepass,
         };
 

@@ -119,11 +119,12 @@ namespace pill_rendering
 namespace pill_rendering
 {
 
-    [StructLayout(LayoutKind.Explicit, Size = 16)]
+    [StructLayout(LayoutKind.Explicit, Size = 20)]
     public partial struct MeshRendererComponent
     {
         [FieldOffset(0)] public global::TracyLive.Handle<global::pill_rendering.Mesh> Mesh;
         [FieldOffset(8)] public global::TracyLive.Handle<global::pill_rendering.Material> Material;
+        [FieldOffset(16)] public byte Hidden;
         /// Live ABI bytes of this component row (safe code).
         public readonly Span<byte> Raw =>
             MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref Unsafe.AsRef(in this), 1));

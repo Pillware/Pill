@@ -1377,6 +1377,24 @@ fn test_create_entities_with_different_components() {
     println!("\nâœ“ All 3 archetypes verified successfully!");
 }
 
+#[test]
+fn get_component_mut_stamps_changed_after_prior_tick() {
+    let mut world = setup_world();
+    let entity = world
+        .create_entity()
+        .with(Position { x: 1.0, y: 2.0 })
+        .build()
+        .unwrap();
+    let before_write = world.increment_change_tick();
+
+    world.get_component_mut::<Position>(entity).unwrap().x = 5.0;
+
+    let ticks = ticks_of_row(&world, entity, ComponentId::of::<Position>());
+    assert!(ticks
+        .changed
+        .is_newer_than(before_write, world.increment_change_tick()));
+}
+
 /// Adding a component migrates the entity into the archetype that carries it,
 /// and the archetype it left is removed once it is empty.
 #[test]
