@@ -28,7 +28,7 @@ DESCRIPTION
       frames          how many frames the ride recorded
       ride time       the ride's frames added up
       frames/second   the ride's frames over their total time
-      slow frames     frames at least twice the ride's median
+      slow frames     frames of 1 ms or more
 
     The capture files stay beside the measurement, and `attachments.capture`
     names them. `--spans` is off by default: a standard-level span stream is
@@ -114,7 +114,7 @@ from core.metrics_export import (  # noqa: E402
     MetricsExportReader,
 )
 from core.processes import BenchmarkFailure, TimedLine, TimedProcess  # noqa: E402
-from core.statistics import median, percentile_of_sorted  # noqa: E402
+from core.statistics import percentile_of_sorted  # noqa: E402
 
 # Shared devops code: the project catalogue the suites read too.
 from devops.core.projects import OPEN_WORLD_PROJECT_ROOT  # noqa: E402
@@ -132,8 +132,8 @@ SCOPE_LEVEL = "standard"
 STARTUP_TIMEOUT_SECONDS = 900.0
 # Long enough for a stall to be reported rather than waited out.
 RIDE_TIMEOUT_MARGIN_SECONDS = 120.0
-# A frame at least this many times the ride's median is a hitch.
-SLOW_FRAME_FACTOR = 2.0
+# An engine frame this long is slow.
+SLOW_FRAME_MS = 1.0
 # The renderer's per-frame GPU series (`engine.gpu_profiling`): one per pass,
 # labelled `{pass=...}`, and the frame's total.
 GPU_PASS_METRIC_PREFIX = "renderer.gpu_pass_ms{pass="
@@ -339,16 +339,15 @@ def _record_ride(context: runner.BenchmarkContext, frame_times: List[float]) -> 
         group=group,
         description="The ride's frames over their total time.",
     )
-    median_frame = median(frame_times)
-    slow_frames = sum(1 for value in frame_times if value >= median_frame * SLOW_FRAME_FACTOR)
+    slow_frames = sum(1 for value in frame_times if value >= SLOW_FRAME_MS)
     context.recorder.add_sample(
-        "slow_frames",
+        f"frames_over_{SLOW_FRAME_MS:g}ms",
         float(slow_frames),
-        label="slow frames",
+        label=f"frames of {SLOW_FRAME_MS:g} ms or more",
         unit="count",
         better="lower",
         group=group,
-        description=f"Frames at least {SLOW_FRAME_FACTOR:g} times the ride's median: the hitches the capture localises.",
+        description=f"Engine frames of at least {SLOW_FRAME_MS:g} ms: the hitches the capture localises.",
     )
     return f"{len(frame_times)} frames, mean {mean:.2f} ms, p99 {p99:.2f} ms, worst {frame_times[-1]:.2f} ms"
 
