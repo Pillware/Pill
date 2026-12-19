@@ -45,6 +45,7 @@ EVENT_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
     (re.compile(r"Load `([^`]+)` ready"), "{0} ready"),
     (re.compile(r"Uploads drained"), "uploads drained"),
     (re.compile(r"renderer ready"), "renderer ready"),
+    (re.compile(r"\] swap (unloaded|loaded)"), "swap {0}"),
 )
 
 

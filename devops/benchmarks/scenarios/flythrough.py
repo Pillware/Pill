@@ -43,6 +43,12 @@ DESCRIPTION
     watchers are off, so nothing polls the disk while frames are measured. The
     capture stream is off: a benchmark file is the durable form.
 
+    `--present-mode fifo` waits for the display instead, as a player sees it.
+    `--profile release|release-fast` builds the shipping binary (`pill.py
+    build`) with the project linked in and the settings above baked in, and
+    launches it instead of the development host. A windowed run also records
+    the time between submitted frames, from the first frame to the ride's end.
+
     With `--isolated-host`, the benchmark mirrors the engine workspace and the
     project to `local/pill-mark/isolated_host/`, builds `pill_standalone` there
     and launches that private host. It neither takes the machine host lock nor
@@ -52,8 +58,8 @@ DESCRIPTION
 
 USAGE
     python devops/benchmarks/scenarios/flythrough.py [shared options]
-        [--project DIR] [--ride-seconds S] [--profile dev|development-optimized]
-        [--headless] [--spans] [--skip-build] [--isolated-host] [--no-warmup]
+        [--project DIR] [--ride-seconds S] [--profile dev|development-optimized|release|release-fast]
+        [--present-mode immediate|fifo] [--headless] [--spans] [--skip-build] [--isolated-host] [--no-warmup]
 
 EXAMPLE USAGE
     python devops/benchmarks/scenarios/flythrough.py
@@ -67,11 +73,12 @@ EXAMPLE USAGE
 
 # Standard library
 import argparse
+import contextlib
 import re
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pill-mark"))
@@ -87,13 +94,18 @@ from core.host_logs import (  # noqa: E402
 )
 from core.host_runs import (  # noqa: E402
     OPTIMIZED_DEVELOPMENT_PROFILE,
+    SHIPPING_PROFILES,
+    build_shipping_binary,
     exclusive_host,
     host_environment,
     isolated_host,
     prepare_host,
     resolve_project,
+    restore_shipping_bundle_stub,
+    shipping_artifact,
+    shipping_environment,
 )
-from core.locations import MODULES_ROOT, repository_relative  # noqa: E402
+from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
 from core.metrics_export import (  # noqa: E402
     EXPORT_ENVIRONMENT_VARIABLE,
     FRAME_TIME_METRIC,
@@ -107,6 +119,7 @@ from core.statistics import median, percentile_of_sorted  # noqa: E402
 # Shared devops code: the project catalogue the suites read too.
 from devops.core.projects import OPEN_WORLD_PROJECT_ROOT  # noqa: E402
 from hot_reload import EditPoint  # noqa: E402
+from pills_iteration import WINDOWED_SETTINGS_OVERRIDES  # noqa: E402
 
 DEFAULT_PROJECT = repository_relative(OPEN_WORLD_PROJECT_ROOT)
 DEFAULT_RIDE_SECONDS = 30.0
@@ -152,6 +165,10 @@ RELOAD_BUDGET_TAIL_SECONDS = 0.5
 RELOAD_TRIGGERED_PATTERN = re.compile(r"reload triggered")
 RELOAD_ENDED_PATTERN = re.compile(rf"(?:{TOTAL_RELOAD_PATTERN.pattern})|reload failed")
 RELOAD_CASCADE_SETTLE_SECONDS = 1.0
+# Shipping builds, one folder per project, profile and baked settings.
+SHIPPING_ARTIFACTS = SCRATCH_ROOT / "flythrough" / "artifacts"
+# The renderer's time from one submitted surface frame to the next.
+FRAME_INTERVAL_METRIC = "renderer.frame_interval_ms"
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -166,8 +183,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--profile",
         default="dev",
-        choices=("dev", OPTIMIZED_DEVELOPMENT_PROFILE),
-        help="cargo profile of the host and its modules (default: dev)",
+        choices=("dev", OPTIMIZED_DEVELOPMENT_PROFILE, *SHIPPING_PROFILES),
+        help="cargo profile of the host and its modules; release and release-fast build the shipping binary (default: dev)",
+    )
+    parser.add_argument(
+        "--present-mode",
+        default="immediate",
+        choices=("immediate", "fifo"),
+        help="immediate draws uncapped; fifo waits for the display, as a player sees it (default: immediate)",
     )
     parser.add_argument("--headless", action="store_true", help="run without the renderer and measure the update only")
     parser.add_argument(
@@ -185,6 +208,20 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument("--no-warmup", action="store_true", help="record the first ride too")
+    parser.add_argument(
+        "--swap-at-s",
+        type=float,
+        default=0.0,
+        help="Bistro only: this many seconds after the scene is in, unload every other texture and load "
+        "them back 5 s later (PILL_BISTRO_SWAP_AT_S; default: 0, no swap)",
+    )
+    parser.add_argument(
+        "--max-texture",
+        type=int,
+        default=0,
+        help="Bistro only: halve each texture until its longer edge is at most this many texels "
+        "(PILL_BISTRO_MAX_TEXTURE; default: 0, full size)",
+    )
     parser.add_argument(
         "--budget-ms",
         type=float,
@@ -317,11 +354,13 @@ def _record_ride(context: runner.BenchmarkContext, frame_times: List[float]) -> 
 
 
 def _record_startup(
-    context: runner.BenchmarkContext, process: TimedProcess, project_loop: TimedLine, first_frame: Optional[TimedLine]
+    context: runner.BenchmarkContext, process: TimedProcess, project_loop: Optional[TimedLine], first_frame: Optional[TimedLine]
 ) -> None:
-    """Records how long one launch took to reach the project loop and, windowed, its first frame."""
+    """Records how long one launch took to reach the project loop (a development host's) and, windowed, its first frame."""
     group = "Startup (spawn to the first frame)"
-    rows = [("startup.project_loop", "spawn to project loop", project_loop.seconds, "From spawn to the project loop: host setup, the module build check and the project's init.")]
+    rows = []
+    if project_loop is not None:
+        rows.append(("startup.project_loop", "spawn to project loop", project_loop.seconds, "From spawn to the project loop: host setup, the module build check and the project's init."))
     if first_frame is not None:
         prepare = next(
             (
@@ -405,6 +444,23 @@ def _record_main_thread(
     periods = window.histogram_by_frame(LOOP_PERIOD_METRIC)
     ride_periods = [periods[frame] for frame in frames if frame in periods]
     _record_budget(context, group, "main.ride", "ride", [period for period in ride_periods if period > budget_ms])
+
+
+def _record_presented(context: runner.BenchmarkContext, window, frames: List[int], budget_ms: float) -> None:
+    """Records the intervals between submitted surface frames, from the first one to the ride's end."""
+    intervals = window.histogram_by_frame(FRAME_INTERVAL_METRIC)
+    launch = [value for frame, value in intervals.items() if frame <= frames[-1]]
+    ride = [intervals[frame] for frame in frames if frame in intervals]
+    if not launch or not ride:
+        return
+    group = "Presented frames (first frame to the ride's end)"
+    over = [value for value in launch if value > budget_ms]
+    for identifier, label, value, unit, better, description in (
+        ("presented.over_budget", "intervals over budget", float(len(over)), "count", "lower", "Submitted frames that came more than --budget-ms after the one before."),
+        ("presented.longest", "longest interval", max(launch), "ms", "lower", "The longest time between two submitted frames."),
+        ("presented.ride_fps", "ride frames per second", 1000.0 * len(ride) / sum(ride), "fps", "higher", "Submitted frames per second during the ride."),
+    ):
+        context.recorder.add_sample(identifier, value, label=label, unit=unit, better=better, group=group, description=description)
 
 
 def _toggle_reload_marker(content: str) -> str:
@@ -545,6 +601,30 @@ def _measure_reloads(
         edit_point.restore()
 
 
+@contextlib.contextmanager
+def _shipping_stub(generated: bool) -> Iterator[None]:
+    """Puts the committed shipping bundle stub back after a build generated it, even when the run failed."""
+    try:
+        yield
+    finally:
+        if generated:
+            restore_shipping_bundle_stub()
+
+
+def _shipping_binary(context: runner.BenchmarkContext, project: Path, features: Tuple[str, str], settings: Dict[str, str]) -> Path:
+    """Builds the project's shipping binary, or with --skip-build finds the last one built with the same settings."""
+    arguments = context.arguments
+    artifacts = SHIPPING_ARTIFACTS / project.name / f"{arguments.profile}-{arguments.present_mode}{'-spans' if arguments.spans else ''}"
+    if arguments.skip_build:
+        binary = shipping_artifact(artifacts, arguments.profile)
+        if binary is None or not binary.is_relative_to(artifacts):
+            raise BenchmarkFailure(f"--skip-build: no shipping binary in {repository_relative(artifacts)}")
+        return binary
+    artifacts.mkdir(parents=True, exist_ok=True)
+    context.step(f"building the shipping binary ({arguments.profile})")
+    return build_shipping_binary(project, features, arguments.profile, artifacts, echo=context.verbose, settings_overrides=settings)
+
+
 def run(context: runner.BenchmarkContext) -> None:
     """Launches the host once per ride (plus a warm-up) and records each ride."""
     arguments = context.arguments
@@ -564,23 +644,36 @@ def run(context: runner.BenchmarkContext) -> None:
     recorder.parameter("warmup", not arguments.no_warmup)
     recorder.parameter("reload_edits", arguments.reload_edits)
     recorder.parameter("budget_ms", arguments.budget_ms)
+    recorder.parameter("present_mode", arguments.present_mode)
+    recorder.parameter("swap_at_s", arguments.swap_at_s)
+    recorder.parameter("max_texture", arguments.max_texture)
     recorder.note(
         "The capture is the engine's metrics export: one frame time and one rail progress sample per frame, "
         "with the zone spans beside it when --spans is on."
     )
+    shipping = arguments.profile in SHIPPING_PROFILES
+    if shipping and (arguments.isolated_host or arguments.reload_edits > 0 or arguments.headless):
+        raise BenchmarkFailure("a shipping profile is windowed with no development host: --isolated-host, --reload-edits and --headless need dev")
+    # Baked in at build time for a shipping binary; read at launch by a development host.
+    settings = {**WINDOWED_SETTINGS_OVERRIDES, "PILL__ENGINE__PRESENT_MODE": arguments.present_mode} if windowed else {}
+    if arguments.spans:
+        settings[SCOPE_PROFILING_ENVIRONMENT_VARIABLE] = SCOPE_LEVEL
 
-    with isolated_host(project) if arguments.isolated_host else exclusive_host() as host_workspace:
+    with isolated_host(project) if arguments.isolated_host else exclusive_host() as host_workspace, _shipping_stub(shipping and not arguments.skip_build):
         modules_root = host_workspace.modules_root if host_workspace is not None else MODULES_ROOT
         host_project = host_workspace.project_root if host_workspace is not None else project
-        binary = prepare_host(
-            context,
-            "pill_standalone",
-            features,
-            arguments.profile,
-            arguments.skip_build,
-            modules_root=host_workspace.modules_root if arguments.isolated_host else None,
-            build_step="building the host",
-        )
+        if shipping:
+            binary = _shipping_binary(context, project, features, settings)
+        else:
+            binary = prepare_host(
+                context,
+                "pill_standalone",
+                features,
+                arguments.profile,
+                arguments.skip_build,
+                modules_root=host_workspace.modules_root if arguments.isolated_host else None,
+                build_step="building the host",
+            )
 
         output_directory = context.output_directory()
         capture_files: List[str] = []
@@ -593,23 +686,25 @@ def run(context: runner.BenchmarkContext) -> None:
                 "OPEN_WORLD_RIDE_SECONDS": repr(ride_seconds),
                 BUDGET_ENVIRONMENT_VARIABLE: f"{arguments.budget_ms:g}",
             }
+            if arguments.swap_at_s > 0.0:
+                extra["PILL_BISTRO_SWAP_AT_S"] = f"{arguments.swap_at_s:g}"
+            if arguments.max_texture > 0:
+                extra["PILL_BISTRO_MAX_TEXTURE"] = str(arguments.max_texture)
             if arguments.spans:
                 extra[SPAN_EXPORT_ENVIRONMENT_VARIABLE] = str(spans_path)
-                extra[SCOPE_PROFILING_ENVIRONMENT_VARIABLE] = SCOPE_LEVEL
-            if windowed:
-                # Uncapped, so a frame is the work rather than the display's refresh.
-                extra["PILL__ENGINE__PRESENT_MODE"] = "immediate"
-                # Each pass's GPU time as a per-frame series beside the frame
-                # time, which is what the renderer needs to record it.
-                extra["PILL__ENGINE__GPU_PROFILING"] = "1"
-            environment = _launch_environment(host_project, binary, quiet=True, extra=extra)
+            if shipping:
+                environment = shipping_environment(extra)
+            else:
+                extra.update(settings)
+                environment = _launch_environment(host_project, binary, quiet=True, extra=extra)
             with TimedProcess([str(binary)], modules_root, environment, echo=context.verbose) as process:
-                project_loop = process.wait_for(
-                    STARTUP_TOKEN,
+                # A shipping binary has no project loop line; its first milestone is the window.
+                startup_line = process.wait_for(
+                    WINDOW_SHOWN_PATTERN if shipping else STARTUP_TOKEN,
                     context.timeout(STARTUP_TIMEOUT_SECONDS),
-                    description="the project loop",
+                    description="the window" if shipping else "the project loop",
                 )
-                # The first frame uploads the scene, so the ride's timeout starts after it.
+                # The scene loads after the first frame, so the ride's timeout covers the load.
                 first_frame = (
                     process.wait_for(FIRST_FRAME_TOKEN, context.timeout(STARTUP_TIMEOUT_SECONDS), description="the first frame")
                     if windowed
@@ -629,8 +724,9 @@ def run(context: runner.BenchmarkContext) -> None:
                 continue
             summary = _record_ride(context, frame_times)
             _record_gpu_passes(context, window, frames)
-            _record_startup(context, process, project_loop, first_frame)
+            _record_startup(context, process, None if shipping else startup_line, first_frame)
             _record_main_thread(context, process, window, frames, arguments.budget_ms)
+            _record_presented(context, window, frames, arguments.budget_ms)
             timelines.append(
                 frame_timeline.write(
                     metrics_path,

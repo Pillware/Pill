@@ -24,8 +24,7 @@ const EYE_HEIGHT: f32 = 2.0;
 const LOOK_AHEAD_METRES: f32 = 6.0;
 /// Ride length when `OPEN_WORLD_RIDE_SECONDS` is unset.
 const DEFAULT_RIDE_SECONDS: f32 = 30.0;
-/// Frames at the rail's start before the ride clock runs: the first frame
-/// uploads every mesh and texture and takes minutes in a debug build.
+/// Frames at the rail's start before the ride clock runs.
 const SETTLE_FRAMES: u32 = 10;
 /// Rail samples per segment for the arc-length table.
 const SAMPLES_PER_SEGMENT: usize = 16;
@@ -43,11 +42,8 @@ pub struct RailState {
 impl Resource for RailState {}
 
 pub(crate) fn insert_state(world: &mut World) {
-    let ride_seconds = std::env::var("OPEN_WORLD_RIDE_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<f32>().ok())
-        .filter(|seconds| *seconds > 0.0)
-        .unwrap_or(DEFAULT_RIDE_SECONDS);
+    let ride_seconds =
+        crate::env_seconds("OPEN_WORLD_RIDE_SECONDS").unwrap_or(DEFAULT_RIDE_SECONDS);
     let (points, distances) = sample_rail();
     world.insert_resource(RailState {
         points,

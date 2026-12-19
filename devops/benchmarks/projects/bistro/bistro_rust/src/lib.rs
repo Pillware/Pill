@@ -19,6 +19,7 @@ use pill_rendering::{
 extern crate self as bistro_rust;
 
 mod rail;
+mod swap;
 
 pub use rail::RailState;
 
@@ -29,8 +30,8 @@ const SUN_TRAVEL_DIRECTION: [f32; 3] = [-0.45, -0.55, -0.7];
 const SUN_INTENSITY: f32 = 3.0;
 const AMBIENT_INTENSITY: f32 = 0.15;
 
-/// Starts loading Bistro: glTF decode on a load thread, then scene, lights and rail camera enter
-/// the world a few per frame. First load only; a reload runs [`register`].
+/// Adds the camera, so frames draw from the start, and starts loading Bistro: glTF decode on a
+/// load thread, then scene and lights enter the world a few per frame. Reloads run [`register`].
 #[pill_project(register = register)]
 pub fn init(engine: &mut Engine) -> u32 {
     let started = std::time::Instant::now();
@@ -43,7 +44,17 @@ pub fn init(engine: &mut Engine) -> u32 {
         );
         return 1;
     }
-    engine.world_mut().spawn_load(
+    let world = engine.world_mut();
+    let camera = world
+        .create_entity()
+        .with(TransformComponent::default())
+        .with(CameraComponent::default())
+        .build();
+    if let Err(error) = camera {
+        pill_core::error!(target: "project", "camera creation failed: {error}");
+        return 1;
+    }
+    world.spawn_load(
         "bistro",
         move |_progress| decode_bistro(started),
         |world, bistro: &mut DecodedBistro| bistro.apply_one(world),
@@ -71,6 +82,7 @@ struct DecodedBistro {
     material_handles: Vec<Handle<Material>>,
     mesh_handles: Vec<(Handle<Mesh>, usize)>,
     entities_spawned: usize,
+    swap_at_seconds: Option<f32>,
 }
 
 /// Reads the glTF into engine meshes and textures (texels decoded by the renderer at upload).
@@ -97,10 +109,7 @@ fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
         .into_iter()
         .map(|texture| to_texture(texture, max_texture))
         .collect::<Result<Vec<Texture>, String>>()?;
-    let texture_bytes: usize = textures
-        .iter()
-        .map(|texture| texture.width as usize * texture.height as usize * 4)
-        .sum();
+    let texture_bytes: usize = textures.iter().map(level0_bytes).sum();
     let meshes: Vec<(Mesh, usize)> = meshes
         .into_iter()
         .map(|mesh| {
@@ -121,12 +130,13 @@ fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
         materials,
         meshes: meshes.into_iter(),
         entities_spawned: 0,
+        swap_at_seconds: env_seconds("PILL_BISTRO_SWAP_AT_S"),
     })
 }
 
 impl DecodedBistro {
-    /// Adds one texture, material, mesh or entity per call, in that order, then the lights and
-    /// rail camera. `Ok(true)` once the whole scene is in.
+    /// Adds one texture, material, mesh or entity per call, in that order, then the lights, the
+    /// rail and the swap. `Ok(true)` once the whole scene is in.
     fn apply_one(&mut self, world: &mut World) -> Result<bool, String> {
         if self.entities_spawned == 0 {
             let assets = world
@@ -137,7 +147,9 @@ impl DecodedBistro {
                 return Ok(false);
             }
             if let Some(material) = self.materials.get(self.material_handles.len()) {
-                let handle = assets.add(to_material(material, &self.texture_handles));
+                let texture_handles = &self.texture_handles;
+                let handle =
+                    assets.add(to_material(material, |index| Some(texture_handles[index])));
                 self.material_handles.push(handle);
                 return Ok(false);
             }
@@ -162,13 +174,16 @@ impl DecodedBistro {
             return Ok(false);
         }
         spawn_lights(world)?;
-        world
-            .create_entity()
-            .with(TransformComponent::default())
-            .with(CameraComponent::default())
-            .build()
-            .map_err(|error| error.to_string())?;
         rail::insert_state(world);
+        if let Some(at_seconds) = self.swap_at_seconds {
+            let materials = self
+                .materials
+                .iter()
+                .cloned()
+                .zip(self.material_handles.iter().copied())
+                .collect();
+            swap::insert_state(world, at_seconds, self.texture_handles.clone(), materials);
+        }
 
         pill_core::info!(
             target: "project",
@@ -185,9 +200,12 @@ impl DecodedBistro {
     }
 }
 
-/// Scene material → engine material, its textures named by the handles they
-/// were added under.
-fn to_material(material: &SceneMaterial, texture_handles: &[Handle<Texture>]) -> Material {
+/// Scene material → engine material, each texture index named by the handle `texture_handle`
+/// gives it; a slot whose texture has none is left out.
+fn to_material(
+    material: &SceneMaterial,
+    texture_handle: impl Fn(usize) -> Option<Handle<Texture>>,
+) -> Material {
     let mut builder = Material::builder(format!("bistro_{}", material.name))
         .color_parameter(
             "pbr_base",
@@ -200,17 +218,35 @@ fn to_material(material: &SceneMaterial, texture_handles: &[Handle<Texture>]) ->
         .scalar_parameter("pbr_roughness", material.roughness)
         .scalar_parameter("pbr_metallic", material.metallic)
         .color_parameter("pbr_emissive", material.emissive_factor);
-    for (slot, texture) in [
+    for (slot, texture) in texture_slots(material) {
+        if let Some(handle) = texture.and_then(&texture_handle) {
+            builder = builder.texture(slot, &handle);
+        }
+    }
+    builder.build()
+}
+
+/// Each material texture slot with the scene texture index it samples.
+fn texture_slots(material: &SceneMaterial) -> [(&'static str, Option<usize>); 4] {
+    [
         ("base_color", material.base_color),
         ("normal", material.normal),
         ("metallic_roughness", material.metallic_roughness),
         ("emissive", material.emissive),
-    ] {
-        if let Some(texture) = texture {
-            builder = builder.texture(slot, &texture_handles[texture]);
-        }
-    }
-    builder.build()
+    ]
+}
+
+/// The RGBA8 bytes of `texture`'s level 0.
+fn level0_bytes(texture: &Texture) -> usize {
+    texture.width as usize * texture.height as usize * 4
+}
+
+/// A positive number of seconds from the environment variable `name`.
+fn env_seconds(name: &str) -> Option<f32> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|seconds| *seconds > 0.0)
 }
 
 /// CPU mesh → engine mesh; the bitangent follows the glTF tangent's handedness.
