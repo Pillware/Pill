@@ -153,33 +153,48 @@ impl ScopeGuard {
     }
 
     /// Adds a diagnostic message to this scope. Tracy shows it in the scope's
-    /// tooltip and detail view.
+    /// tooltip and detail view, and the capture viewer shows it on the scope.
     #[inline]
     pub fn text(&self, message_text: Arguments<'_>) {
         #[cfg(feature = "profiling-tracy")]
-        {
-            if let Some(scope) = &self.tracy {
-                scope.text(&message_text.to_string());
-            }
-        }
+        let tracy_text = self.tracy.as_ref().map(|scope| {
+            let text = message_text.to_string();
+            scope.text(&text);
+            text
+        });
         #[cfg(not(feature = "profiling-tracy"))]
-        {
-            let _ = message_text;
+        let tracy_text: Option<String> = None;
+        if let Some(token) = self.recorder {
+            if crate::profiling::recorder::scope_has_capture(token) {
+                let text = tracy_text.unwrap_or_else(|| message_text.to_string());
+                crate::profiling::recorder::set_scope_text(token, text);
+            }
         }
     }
 
     /// Adds a diagnostic message that is built only when the scope records it.
     #[inline]
     pub fn text_lazy(&self, build_message_text: impl FnOnce() -> String) {
+        let mut build_message_text = Some(build_message_text);
         #[cfg(feature = "profiling-tracy")]
-        {
-            if let Some(scope) = &self.tracy {
-                scope.text(&build_message_text());
-            }
-        }
+        let tracy_text = self.tracy.as_ref().and_then(|scope| {
+            let message = build_message_text.take()?();
+            scope.text(&message);
+            Some(message)
+        });
         #[cfg(not(feature = "profiling-tracy"))]
-        {
-            let _ = build_message_text;
+        let tracy_text: Option<String> = None;
+        if let Some(token) = self.recorder {
+            if crate::profiling::recorder::scope_has_capture(token) {
+                let message = match tracy_text {
+                    Some(message) => message,
+                    None => match build_message_text.take() {
+                        Some(build_message_text) => build_message_text(),
+                        None => return,
+                    },
+                };
+                crate::profiling::recorder::set_scope_text(token, message);
+            }
         }
     }
 
@@ -187,9 +202,8 @@ impl ScopeGuard {
     fn open(call_site: &'static CallSite, name: ScopeName, color: u32) -> Self {
         #[cfg(feature = "profiling-tracy")]
         let tracy = crate::profiling::tracy_backend::Scope::open(call_site, name, color);
-        #[cfg(not(feature = "profiling-tracy"))]
-        let _ = color;
-        let recorder = crate::profiling::recorder::enter(call_site, name, call_site.lane());
+        let recorder =
+            crate::profiling::recorder::enter_colored(call_site, name, call_site.lane(), color);
         Self {
             #[cfg(feature = "profiling-tracy")]
             tracy,
@@ -210,7 +224,7 @@ impl ScopeGuard {
     fn close(&mut self) {
         #[cfg(feature = "profiling-tracy")]
         {
-            // Taking the scope drops it, and its `Drop` ends the span here,
+            // Taking the scope drops it, and its `Drop` ends the scope here,
             // inside this crate.
             self.tracy.take();
         }

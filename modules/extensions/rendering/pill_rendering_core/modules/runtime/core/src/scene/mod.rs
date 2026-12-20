@@ -171,7 +171,7 @@ impl SceneData {
         }
     }
 
-    /// How many slots the two parts span together.
+    /// How many slots the two parts cover together.
     pub fn slot_capacity(&self) -> u32 {
         self.matrices.len() as u32
     }

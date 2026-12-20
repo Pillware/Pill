@@ -464,7 +464,7 @@ pub fn drag_zones(
     drawn_rects.extend(menubar_session.slot_rects.get(&MenubarSlot::Toolbar));
     drawn_rects.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
     // Step 2: the gaps between them, up to the window buttons.
-    let drag_span = egui::Rect::from_min_max(
+    let drag_region = egui::Rect::from_min_max(
         caption_strip_rect.min,
         egui::pos2(
             buttons_left.min(caption_strip_rect.right()),
@@ -472,25 +472,25 @@ pub fn drag_zones(
         ),
     );
     let mut zones = Vec::new();
-    let mut cursor_x = drag_span.left();
+    let mut cursor_x = drag_region.left();
     for rect in drawn_rects {
-        let drawn_left_x = rect.left().max(drag_span.left());
-        let drawn_right_x = rect.right().min(drag_span.right());
+        let drawn_left_x = rect.left().max(drag_region.left());
+        let drawn_right_x = rect.right().min(drag_region.right());
         if drawn_right_x <= drawn_left_x {
             continue;
         }
         if drawn_left_x - cursor_x >= caption_metrics.drag_zone_min {
             zones.push(egui::Rect::from_min_max(
-                egui::pos2(cursor_x, drag_span.top()),
-                egui::pos2(drawn_left_x, drag_span.bottom()),
+                egui::pos2(cursor_x, drag_region.top()),
+                egui::pos2(drawn_left_x, drag_region.bottom()),
             ));
         }
         cursor_x = cursor_x.max(drawn_right_x);
     }
-    if drag_span.right() - cursor_x >= caption_metrics.drag_zone_min {
+    if drag_region.right() - cursor_x >= caption_metrics.drag_zone_min {
         zones.push(egui::Rect::from_min_max(
-            egui::pos2(cursor_x, drag_span.top()),
-            egui::pos2(drag_span.right(), drag_span.bottom()),
+            egui::pos2(cursor_x, drag_region.top()),
+            egui::pos2(drag_region.right(), drag_region.bottom()),
         ));
     }
     zones
@@ -717,12 +717,12 @@ mod tests {
             egui::Rect::from_min_max(egui::pos2(360.0, 4.0), egui::pos2(440.0, 26.0)),
         );
         let zones = drag_zones(&menubar_session, caption_strip_rect, buttons_left);
-        let spans: Vec<(f32, f32)> = zones
+        let regions: Vec<(f32, f32)> = zones
             .iter()
             .map(|zone| (zone.left(), zone.right()))
             .collect();
         assert_eq!(
-            spans,
+            regions,
             vec![(0.0, 36.0), (168.0, 360.0), (440.0, buttons_left)],
             "the strip's left end, the gap after the titles, and the gap after the controls"
         );

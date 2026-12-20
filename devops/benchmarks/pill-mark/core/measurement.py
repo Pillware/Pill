@@ -150,7 +150,7 @@ class MeasurementRecorder:
 
         A report nests the breakdown's phases under `parent_metric_identifier`,
         or under the total when there is one: a breakdown of one total's phases
-        needs no parent, while a breakdown that re-splits a phase's span from
+        needs no parent, while a breakdown that re-splits a phase's timing from
         the outside (`module loads` into its modules) names that phase.
         """
         existing = self._breakdowns.get(identifier)

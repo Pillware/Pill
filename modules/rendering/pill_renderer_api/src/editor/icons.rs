@@ -72,7 +72,7 @@ pub enum IconShape {
     /// A cell of the sheet, addressed by the quad's `uv`.
     Sheet,
     /// A plain filled dot, for an entity no type gives an icon to. The quad's
-    /// `uv` is ignored: the renderer spans the whole image and fills a soft
+    /// `uv` is ignored: the renderer covers the whole image and fills a soft
     /// circle at its centre.
     Dot,
 }

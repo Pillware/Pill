@@ -42,7 +42,7 @@ use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_input::gamepads::Gamepads;
 use pill_input::winit_events::{translate_device_event, translate_window_event};
-use pill_player::{report_failure, report_main_thread_span, FrameDriver, WindowedFrameDriver};
+use pill_player::{report_failure, report_main_thread_time, FrameDriver, WindowedFrameDriver};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -295,7 +295,7 @@ impl WindowedApplication {
             window_size.width,
             window_size.height,
         );
-        report_main_thread_span(
+        report_main_thread_time(
             attach_started.elapsed().as_secs_f64() * 1000.0,
             "renderer attach",
         );

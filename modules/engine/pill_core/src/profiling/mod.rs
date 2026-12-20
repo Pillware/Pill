@@ -13,7 +13,7 @@
 //!
 //! # Design
 //!
-//! `profiling` compiles the scope recorder, the scope tree and the spans a
+//! `profiling` compiles the scope recorder, the scope tree and the scopes a
 //! capture can record. `profiling-tracy` adds the Tracy backend (scopes, text,
 //! plots, messages, frame marks and the Tracy log layer) and implies
 //! `profiling`. `profiling-fine` adds the per-entity lane and implies
@@ -43,12 +43,12 @@ mod macros;
 /// The scope recorder, compiled with the `profiling` feature.
 #[cfg(feature = "profiling")]
 pub mod recorder;
-/// Interned scope names.
-pub mod scope_name;
-/// The span bridge to the unified capture sinks, compiled with the
+/// The scope bridge to the unified capture sinks, compiled with the
 /// `profiling` feature.
 #[cfg(feature = "profiling")]
-pub mod span_export;
+pub mod scope_export;
+/// Interned scope names.
+pub mod scope_name;
 /// The Tracy backend, and its no-op fallback.
 mod tracy_backend;
 

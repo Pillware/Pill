@@ -276,7 +276,7 @@ pub(crate) const ENGINE_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::n
             "",
             "job_threads",
             SettingDefault::Integer(0),
-            "How many threads run background jobs, such as asset loading, that span frames. 0 \
+            "How many threads run background jobs, such as asset loading, that take several frames. 0 \
              takes a quarter of the cores, rounded up.",
         )
         .with_minimum(0.0),

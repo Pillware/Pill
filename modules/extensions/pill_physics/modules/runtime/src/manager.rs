@@ -1019,7 +1019,7 @@ mod tests {
         }
     }
 
-    /// A box collider spanning the test floor, whose top face is
+    /// A box collider covering the test floor, whose top face is
     /// [`FLOOR_TOP`] above the origin.
     fn floor_collider() -> ColliderComponent {
         ColliderComponent {

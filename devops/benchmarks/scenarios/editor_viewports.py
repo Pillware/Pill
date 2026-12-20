@@ -316,7 +316,7 @@ def record_tab_window(recorder: MeasurementRecorder, tab_window: TabWindow) -> s
             "the editor drew no frames, or the export did not reach it"
         )
 
-    # The export's histograms: the frame's spans, each a mean over the window.
+    # The export's histograms: the frame parts, each a mean over the window.
     loop_period_mean = compute_mean(loop_periods)
     recorder.add_sample(
         f"{tab_name}.loop_period_ms",
@@ -336,7 +336,7 @@ def record_tab_window(recorder: MeasurementRecorder, tab_window: TabWindow) -> s
         group=group,
         description="The 95th percentile of the loop period: the slow frames of the window.",
     )
-    span_metrics = [
+    frame_part_metrics = [
         (FRAME_TIME_METRIC, "frame_time_ms", "engine frame", "The frame up to the end of the systems."),
         (
             PRESENT_TIME_METRIC,
@@ -351,14 +351,14 @@ def record_tab_window(recorder: MeasurementRecorder, tab_window: TabWindow) -> s
             "The renderer's GPU time per frame, from its timestamp queries.",
         ),
     ]
-    for metric_name, identifier_suffix, label_suffix, description in span_metrics:
-        span_mean = compute_mean(tab_window.metrics_window.histogram(metric_name))
+    for metric_name, identifier_suffix, label_suffix, description in frame_part_metrics:
+        frame_part_mean = compute_mean(tab_window.metrics_window.histogram(metric_name))
         # A metric the build or the adapter does not record is left out, not recorded as zero.
-        if span_mean is None:
+        if frame_part_mean is None:
             continue
         recorder.add_sample(
             f"{tab_name}.{identifier_suffix}",
-            span_mean,
+            frame_part_mean,
             label=f"{tab_label}: {label_suffix}",
             unit="ms",
             better="lower",

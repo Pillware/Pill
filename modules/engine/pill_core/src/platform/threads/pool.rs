@@ -1,4 +1,5 @@
-//! The native thread pools: the cores split between the ECS pool and the job pool, `pill-job-N`.
+//! The native thread pools: the cores split between the ECS pool, `pill worker N`, and the job
+//! pool, `pill-job-N`.
 //! # Responsibilities: size and build both pools once, start jobs, lower the job threads' priority.
 
 // External crates
@@ -19,6 +20,7 @@ pub(crate) fn start(ecs_setting: usize, job_setting: usize) {
         let _ = JOB_THREADS.set(job_threads);
         if let Err(error) = ThreadPoolBuilder::new()
             .num_threads(ecs_threads)
+            .thread_name(|index| format!("pill worker {index}"))
             .build_global()
         {
             crate::warn!(

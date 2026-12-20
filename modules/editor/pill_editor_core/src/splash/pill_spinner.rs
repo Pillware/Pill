@@ -415,11 +415,11 @@ fn sample_track(track: &[Keyframe], cycle_fraction: f32) -> f32 {
         let (start_fraction, start_value, easing) = pair[0];
         let (end_fraction, end_value, _) = pair[1];
         if cycle_fraction <= end_fraction {
-            let segment_span = end_fraction - start_fraction;
-            if segment_span <= f32::EPSILON {
+            let segment_length = end_fraction - start_fraction;
+            if segment_length <= f32::EPSILON {
                 return end_value;
             }
-            let eased_share = ease(easing, (cycle_fraction - start_fraction) / segment_span);
+            let eased_share = ease(easing, (cycle_fraction - start_fraction) / segment_length);
             return start_value + (end_value - start_value) * eased_share;
         }
     }

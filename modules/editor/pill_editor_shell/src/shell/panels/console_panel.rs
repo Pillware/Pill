@@ -1126,11 +1126,11 @@ mod tests {
         let stripe = stripes[0];
         assert!(
             stripe.min.y <= second_row_rect.min.y && second_row_rect.max.y <= stripe.max.y,
-            "the stripe spans the second row: {stripe:?} around {second_row_rect:?}"
+            "the stripe covers the second row: {stripe:?} around {second_row_rect:?}"
         );
         assert!(
             stripe.width() > 200.0,
-            "the stripe spans the panel's width: {stripe:?}"
+            "the stripe covers the panel's width: {stripe:?}"
         );
         assert!(
             third_row_rect.min.y >= stripe.max.y - 0.5,

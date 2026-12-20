@@ -13,6 +13,25 @@ use crate::profiling::call_site::{CallSite, Lane};
 use crate::profiling::guard::ScopeGuard;
 use crate::profiling::level::{self, ScopeLevel, ScopeProfilingConfiguration};
 
+static FINE_SITE: CallSite = CallSite::new(
+    "recorder test fine",
+    "tests",
+    "tests.rs",
+    13,
+    1,
+    0,
+    Lane::Fine,
+);
+
+static FINE_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn collect_fine_line(line: &str) {
+    FINE_LINES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(line.to_owned());
+}
+
 static OUTER: CallSite = CallSite::new(
     "recorder test outer",
     "tests",
@@ -276,5 +295,106 @@ fn a_named_dynamic_scope_carries_its_interned_name() {
     assert_eq!(
         crate::profiling::scope_name::text_by_id(node.name),
         "recorder test managed name"
+    );
+}
+
+#[test]
+fn fine_scopes_past_the_budget_are_dropped_and_counted() {
+    let _capture_lock = crate::capture::capture_test_lock();
+    crate::capture::reset_direct_sink_for_test();
+    FINE_LINES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    assert!(crate::capture::install_direct_sink(
+        crate::capture::ChannelSelection::from_names(["scopes"]),
+        collect_fine_line
+    ));
+    let _lock = begin(RecordingLevel::Detailed);
+    let total = FINE_SCOPE_BUDGET + 5;
+    let fine_name = name("recorder test fine name");
+    for _ in 0..total {
+        let token = enter(&FINE_SITE, fine_name, Lane::Fine).expect("a fine scope records");
+        exit(token);
+    }
+    end_frame();
+    crate::capture::reset_direct_sink_for_test();
+    let lines: Vec<String> = FINE_LINES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let mut recorded = 0u64;
+    let mut dropped = 0u64;
+    for line in &lines {
+        let record: serde_json::Value = serde_json::from_str(line).expect("a sink line is JSON");
+        if record["kind"] == "scope_batch" {
+            recorded += record["s"].as_array().map_or(0, |ids| ids.len() as u64);
+        } else if record["kind"] == "dropped" {
+            dropped += record["count"].as_u64().unwrap_or(0);
+        }
+    }
+    assert_eq!(recorded, FINE_SCOPE_BUDGET, "scopes recorded in the batch");
+    assert_eq!(dropped, total - FINE_SCOPE_BUDGET, "dropped scopes");
+    assert_eq!(recorded + dropped, total, "every fine scope accounted for");
+}
+
+#[test]
+fn a_runtime_named_colored_scope_sends_its_name_color_and_text() {
+    let _capture_lock = crate::capture::capture_test_lock();
+    crate::capture::reset_direct_sink_for_test();
+    FINE_LINES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    assert!(crate::capture::install_direct_sink(
+        crate::capture::ChannelSelection::from_names(["scopes"]),
+        collect_fine_line
+    ));
+    let _lock = begin(RecordingLevel::Standard);
+    let runtime_name = name("recorder test runtime name");
+    let colored = ScopeGuard::enter_named_colored(&OUTER, runtime_name, 0x33_66_99);
+    colored.text(format_args!("bodies={}", 64));
+    drop(colored);
+    let long_text = "x".repeat(300);
+    let truncated = ScopeGuard::enter(&INNER);
+    truncated.text(format_args!("{long_text}"));
+    drop(truncated);
+    end_frame();
+    crate::capture::reset_direct_sink_for_test();
+    let lines: Vec<String> = FINE_LINES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let records: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("a sink line is JSON"))
+        .collect();
+    let named_node = records
+        .iter()
+        .find(|record| {
+            record["kind"] == "scope_node" && record["name"] == "recorder test runtime name"
+        })
+        .expect("the runtime-named node is sent with its name");
+    assert_eq!(named_node["color"], 0x33_66_99, "{named_node}");
+    let batch = records
+        .iter()
+        .find(|record| record["kind"] == "scope_batch")
+        .expect("the scopes are sent in a batch");
+    let texts = batch["text"]
+        .as_array()
+        .expect("the batch has a text column");
+    assert!(
+        texts.iter().any(|entry| entry[1] == "bodies=64"),
+        "{texts:?}"
+    );
+    let cut = texts
+        .iter()
+        .map(|entry| entry[1].as_str().expect("text entries are strings"))
+        .find(|text| text.ends_with('…'))
+        .expect("the long text is cut with an ellipsis");
+    assert_eq!(
+        cut.len(),
+        256,
+        "cut text keeps 256 bytes including the ellipsis"
     );
 }

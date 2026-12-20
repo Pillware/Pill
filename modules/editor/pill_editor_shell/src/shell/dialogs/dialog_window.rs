@@ -238,7 +238,7 @@ mod tests {
         (close_button_rect, title_rect, painted_fills)
     }
 
-    /// The strip has the tab strips' colour and spans the dialog, with the title
+    /// The strip has the tab strips' colour and covers the dialog, with the title
     /// at its left edge and the close button at its right.
     #[test]
     fn the_strip_is_dark_with_its_title_on_the_left() {

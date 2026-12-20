@@ -27,7 +27,7 @@
 //! translation planes, `11..=13` for rotate rings and `21..=23` for scale
 //! axes, and `24` for the cube that scales every axis. A pick answers with the
 //! id alone, and [`handle_kind`] decodes it into the mode and the axis it
-//! belongs to (or the axis pair a plane spans), so the renderer never needs to
+//! belongs to (or the axis pair a plane covers), so the renderer never needs to
 //! know what a handle means.
 
 // External crates
@@ -449,7 +449,7 @@ pub const fn axis_handle_id(mode: GizmoMode, axis_index: usize) -> u32 {
     }
 }
 
-/// The three translation planes, as the axis pairs they span.
+/// The three translation planes, as the axis pairs that define them.
 pub const PLANE_PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
 
 /// The handle id that picks one translation plane: the square between its two
@@ -478,7 +478,7 @@ pub enum HandleKind {
         /// The axis index, `0..=2` for X, Y and Z.
         axis: usize,
     },
-    /// A translation plane, spanned by two axes.
+    /// A translation plane, defined by two axes.
     Plane {
         /// The first axis of the plane.
         first: usize,
@@ -499,7 +499,7 @@ impl HandleKind {
         }
     }
 
-    /// The axis pair a plane handle spans; `None` for any other handle.
+    /// The axis pair a plane handle covers; `None` for any other handle.
     pub fn plane(self) -> Option<(usize, usize)> {
         match self {
             HandleKind::Plane { first, second } => Some((first, second)),
@@ -1599,13 +1599,13 @@ pub fn scale_handle_lengths(
     handle_lengths
 }
 
-/// Returns the two ends of the guide line a single-axis drag draws: `span`
+/// Returns the two ends of the guide line a single-axis drag draws: `length`
 /// long on both sides of `origin`, along `axis`.
-pub fn build_axis_guide(origin: [f32; 3], axis: [f32; 3], span: f32) -> ([f32; 3], [f32; 3]) {
+pub fn build_axis_guide(origin: [f32; 3], axis: [f32; 3], length: f32) -> ([f32; 3], [f32; 3]) {
     let axis = normalize(axis).unwrap_or(AXES[0]);
     (
-        subtract(origin, scale(axis, span)),
-        add(origin, scale(axis, span)),
+        subtract(origin, scale(axis, length)),
+        add(origin, scale(axis, length)),
     )
 }
 
@@ -1845,7 +1845,7 @@ pub fn ray_triangle_intersection(
 // Small vector helpers
 // =============================================================================
 
-/// Two unit vectors spanning the plane whose normal is `normal`.
+/// Two unit vectors lying in the plane whose normal is `normal`.
 pub fn plane_axes(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let normal = normalize(normal).unwrap_or([0.0, 1.0, 0.0]);
     let reference_axis = if normal[0].abs() < 0.9 {
@@ -2273,7 +2273,7 @@ mod tests {
 
     /// The guides: a symmetric axis line and evenly spaced dashes.
     #[test]
-    fn guides_span_both_directions_and_dash_evenly() {
+    fn guides_extend_both_directions_and_dash_evenly() {
         let (start, end) = build_axis_guide([1.0, 0.0, 0.0], AXES[1], 5.0);
         assert_eq!(start, [1.0, -5.0, 0.0]);
         assert_eq!(end, [1.0, 5.0, 0.0]);

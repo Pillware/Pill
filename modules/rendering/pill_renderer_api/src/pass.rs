@@ -513,7 +513,7 @@ impl<'a> FrameContext<'a> {
         )
     }
 
-    /// Begins a pass whose triangle spans the whole target and changes the camera's part of it.
+    /// Begins a pass whose triangle covers the whole target and changes the camera's part of it.
     pub fn begin_fullscreen_pass(
         &mut self,
         label: &str,

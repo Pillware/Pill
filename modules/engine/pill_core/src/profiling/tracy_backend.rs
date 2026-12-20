@@ -277,13 +277,13 @@ mod enabled {
 
         /// Opens a GPU scope called `name`, recorded now on the calling thread.
         /// Its GPU start and end arrive later through
-        /// [`GpuTimelineSpan::upload`]. `None` when Tracy has too many spans
+        /// [`GpuTimelineScope::upload`]. `None` when Tracy has too many scopes
         /// waiting for their timestamps.
         #[inline(never)]
-        pub fn begin_span(&self, name: &str, file: &str, line: u32) -> Option<GpuTimelineSpan> {
-            let span = self.context.span_alloc(name, "", file, line).ok()?;
-            Some(GpuTimelineSpan {
-                span: ManuallyDrop::new(span),
+        pub fn begin_scope(&self, name: &str, file: &str, line: u32) -> Option<GpuTimelineScope> {
+            let gpu_scope = self.context.span_alloc(name, "", file, line).ok()?;
+            Some(GpuTimelineScope {
+                gpu_scope: ManuallyDrop::new(gpu_scope),
             })
         }
     }
@@ -300,25 +300,25 @@ mod enabled {
     /// One GPU scope of a [`GpuTimeline`].
     ///
     /// It is begun and ended as its commands are recorded, and it is timed
-    /// once the GPU's timestamps are read back. A span dropped before its
+    /// once the GPU's timestamps are read back. A scope dropped before its
     /// timestamps are uploaded is placed at the start of the timeline, so it
     /// does not overlap the real scopes.
-    pub struct GpuTimelineSpan {
-        span: ManuallyDrop<tracy_client::GpuSpan>,
+    pub struct GpuTimelineScope {
+        gpu_scope: ManuallyDrop<tracy_client::GpuSpan>,
     }
 
-    impl GpuTimelineSpan {
+    impl GpuTimelineScope {
         /// Marks the end of the scope's commands, recorded now.
         #[inline(never)]
         pub fn end(&mut self) {
-            self.span.end_zone();
+            self.gpu_scope.end_zone();
         }
 
         /// Gives the scope the GPU timestamps, in ticks, of its start and end.
         #[inline(never)]
         pub fn upload(&self, start_timestamp: i64, end_timestamp: i64) {
-            self.span.upload_timestamp_start(start_timestamp);
-            self.span.upload_timestamp_end(end_timestamp);
+            self.gpu_scope.upload_timestamp_start(start_timestamp);
+            self.gpu_scope.upload_timestamp_end(end_timestamp);
         }
 
         /// Drops the scope without reporting anything to Tracy.
@@ -330,12 +330,12 @@ mod enabled {
         }
     }
 
-    impl Drop for GpuTimelineSpan {
+    impl Drop for GpuTimelineScope {
         #[inline(never)]
         fn drop(&mut self) {
-            // SAFETY: `span` is dropped exactly once, here, and never used
-            // again: `self` is being dropped.
-            unsafe { ManuallyDrop::drop(&mut self.span) }
+            // SAFETY: `gpu_scope` is dropped exactly once, here, and never
+            // used again: `self` is being dropped.
+            unsafe { ManuallyDrop::drop(&mut self.gpu_scope) }
         }
     }
 
@@ -447,15 +447,20 @@ mod enabled {
 
         /// Compile-time no-op: opens no scope.
         #[inline(always)]
-        pub fn begin_span(&self, _name: &str, _file: &str, _line: u32) -> Option<GpuTimelineSpan> {
+        pub fn begin_scope(
+            &self,
+            _name: &str,
+            _file: &str,
+            _line: u32,
+        ) -> Option<GpuTimelineScope> {
             None
         }
     }
 
     /// Compile-time no-op GPU scope.
-    pub struct GpuTimelineSpan;
+    pub struct GpuTimelineScope;
 
-    impl GpuTimelineSpan {
+    impl GpuTimelineScope {
         /// Compile-time no-op: ends nothing.
         #[inline(always)]
         pub fn end(&mut self) {}

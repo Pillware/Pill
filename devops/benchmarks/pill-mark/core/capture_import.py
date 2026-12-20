@@ -1,5 +1,5 @@
 """
-Importing a pill-capture version 2 capture or game trace as a PillMark run.
+Importing a pill-capture version 3 capture or game trace as a PillMark run.
 
 REQUIREMENTS: Python 3.11+ (standard library only).
 
@@ -285,15 +285,18 @@ def build_measurement_document(
     try:
         window = MetricsExportReader(path).read_new()
     except BenchmarkFailure as error:
-        raise CaptureImportError(f"{capture_path} is not a readable pill-capture v2 file: {error}") from error
+        raise CaptureImportError(
+            f"{capture_path} is not a readable pill-capture v{SUPPORTED_EXPORT_VERSION} file: {error}"
+        ) from error
     header = window.header
     if not header:
         raise CaptureImportError(
             f"{capture_path} is not a pill-capture version {SUPPORTED_EXPORT_VERSION} capture: no header record"
         )
-    if header.get("format") != EXPORT_FORMAT_NAME or int(header.get("version", 0)) != SUPPORTED_EXPORT_VERSION:
+    if header.get("format") != EXPORT_FORMAT_NAME or header.get("version") != SUPPORTED_EXPORT_VERSION:
         raise CaptureImportError(
-            f"{capture_path} is not a pill-capture version {SUPPORTED_EXPORT_VERSION} capture: {header}"
+            f"{capture_path} is not a pill-capture version {SUPPORTED_EXPORT_VERSION} capture: "
+            f"found {header.get('format', 'no format')} version {header.get('version', 'no version')}: {header}"
         )
 
     recorder = MeasurementRecorder()

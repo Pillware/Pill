@@ -1,9 +1,11 @@
-//! Tests for the v2 capture writer's record shapes.
+//! Tests for the v3 capture writer's record shapes.
 //!
 //! # Responsibilities
 //!
 //! - Prove every record the checked-in sample capture holds is the exact line
 //!   the writer serializes for the matching value.
+//! - Prove a full writer queue reports its drops against the frame they came
+//!   from.
 
 use std::collections::BTreeMap;
 
@@ -80,7 +82,7 @@ fn the_sample_capture_matches_the_writer_serialization() {
         }),
         TraceEvent::CallSite(CallSiteData {
             id: 3,
-            name: "physics".to_owned(),
+            name: "step".to_owned(),
             function: "step".to_owned(),
             file: "src/physics.rs".to_owned(),
             line: 42,
@@ -95,27 +97,26 @@ fn the_sample_capture_matches_the_writer_serialization() {
             node: 1,
             parent: 0,
             call_site: 2,
+            name: None,
+            color: None,
         },
         TraceEvent::ScopeNode {
             node: 2,
             parent: 1,
             call_site: 3,
+            name: Some("physics".to_owned()),
+            color: Some(16_711_680),
         },
-        TraceEvent::Span(SpanData {
-            span: 1,
-            node: 1,
-            parent: 0,
+        TraceEvent::ScopeBatch(ScopeBatch {
+            frame: 12,
             thread: 0,
-            begin_ns: 100,
-            end_ns: 900,
-        }),
-        TraceEvent::Span(SpanData {
-            span: 2,
-            node: 2,
-            parent: 1,
-            thread: 0,
-            begin_ns: 200,
-            end_ns: 600,
+            t0: 100,
+            ids: vec![1, 2],
+            nodes: vec![1, 2],
+            parents: vec![0, 1],
+            begins: vec![0, 100],
+            ends: vec![800, 500],
+            texts: vec![(1, "bodies=64".to_owned())],
         }),
         TraceEvent::Frame(CapturedFrame {
             frame: 12,
@@ -137,14 +138,14 @@ fn the_sample_capture_matches_the_writer_serialization() {
                     value: 0.35,
                 },
             ],
-            scopes: vec![
-                ScopeSample {
+            scope_totals: vec![
+                ScopeTotalsRow {
                     node: 1,
                     inclusive_ms: 0.8,
                     self_ms: 0.4,
                     calls: 1,
                 },
-                ScopeSample {
+                ScopeTotalsRow {
                     node: 2,
                     inclusive_ms: 0.4,
                     self_ms: 0.4,
@@ -165,7 +166,11 @@ fn the_sample_capture_matches_the_writer_serialization() {
                 graph_json: "{\"schema_version\":1}".to_owned(),
             }],
         }),
-        TraceEvent::Dropped { total: 4 },
+        TraceEvent::Dropped {
+            frame: 12,
+            count: 4,
+            total: 4,
+        },
     ];
     let writer_lines: Vec<String> = events.iter().flat_map(serialize_trace_event).collect();
     let sample_body: Vec<String> = lines[1..lines.len() - 1]
@@ -178,5 +183,87 @@ fn the_sample_capture_matches_the_writer_serialization() {
     assert_eq!(
         end,
         json!({"kind": "end", "frames": 12, "duration_ms": 200.5})
+    );
+}
+
+#[test]
+fn a_full_writer_queue_reports_drops_with_their_frame() {
+    let _capture_lock = crate::capture::capture_test_lock();
+    let path = std::env::temp_dir().join(format!(
+        "pill_capture_drop_queue_test_{}.jsonl",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    WRITER_PAUSED.store(true, Ordering::Relaxed);
+    assert!(install_environment_capture(
+        Some(path.clone()),
+        None,
+        ChannelSelection::from_names(["scopes"])
+    ));
+    let mut dropped = 0;
+    for index in 0..WRITER_QUEUE_CAPACITY + 8 {
+        dropped += send_scope_batch(ScopeBatch {
+            frame: 5,
+            thread: 0,
+            t0: 0,
+            ids: vec![index as u64 + 1],
+            nodes: vec![1],
+            parents: vec![0],
+            begins: vec![0],
+            ends: vec![10],
+            texts: Vec::new(),
+        });
+    }
+    record_frame_drops(5, dropped);
+    WRITER_PAUSED.store(false, Ordering::Relaxed);
+    assert!(dropped > 0, "the paused writer queue did not fill");
+    let deadline = crate::platform::Instant::now() + Duration::from_secs(5);
+    while !pending_drops()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_empty()
+        && crate::platform::Instant::now() < deadline
+    {
+        flush_pending_drops();
+        std::thread::yield_now();
+    }
+    let deadline = crate::platform::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (ack_sender, ack_receiver) = sync_channel(1);
+        if send_command(WriterCommand::Flush(ack_sender))
+            && ack_receiver.recv_timeout(Duration::from_secs(2)).is_ok()
+        {
+            break;
+        }
+        if crate::platform::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    reset_environment_capture_for_test();
+    let text = std::fs::read_to_string(&path).expect("the export is readable");
+    let _ = std::fs::remove_file(&path);
+
+    let dropped_records: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("an export line is JSON"))
+        .filter(|record: &Value| record["kind"] == "dropped")
+        .collect();
+    assert!(
+        dropped_records.iter().any(|record| record["n"] == 5
+            && record["count"].as_u64() == Some(dropped)
+            && record["total"].as_u64() == Some(dropped)),
+        "dropped {dropped}: {dropped_records:#?}"
+    );
+    let batch_scopes: u64 = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("an export line is JSON"))
+        .filter(|record| record["kind"] == "scope_batch")
+        .map(|record| record["s"].as_array().map_or(0, |ids| ids.len() as u64))
+        .sum();
+    assert_eq!(
+        batch_scopes + dropped,
+        WRITER_QUEUE_CAPACITY as u64 + 8,
+        "every scope either queued or dropped"
     );
 }

@@ -237,7 +237,7 @@ const GIZMO_HEARTBEAT_FRAME_COUNT: u64 = 210;
 /// How far the axis constraint guide reaches on both sides of the gizmo, as
 /// a fraction of the handle length. It is long enough to run past the edge of
 /// any view.
-const GIZMO_GUIDE_SPAN_HANDLE_LENGTHS: f32 = 200.0;
+const GIZMO_GUIDE_HANDLE_LENGTHS: f32 = 200.0;
 
 /// The default radius around a handle that the hover test uses, as a fraction
 /// of the handle length. It is about as wide as the line the overlay draws.
@@ -263,7 +263,7 @@ const ASSET_REFRESH_FRAME_COUNT: u64 = 120;
 /// which is also the most a crash can lose.
 ///
 /// It is measured in time, not frames: a change must reach the file within the
-/// same span on a software renderer, which draws only a few frames a second.
+/// same time on a software renderer, which draws only a few frames a second.
 const RECOVERY_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Frames between unconditional re-reads of the editor's state files - the
@@ -4947,7 +4947,7 @@ pub(super) struct ViewGizmo {
     /// How long the handles are in the world, in world units. The hit test's
     /// radius follows it.
     handle_length: f32,
-    /// How many world units one physical pixel spans at the gizmo's origin in
+    /// How many world units one physical pixel covers at the gizmo's origin in
     /// the view: the hit test's pixel padding converts with it.
     world_per_pixel: f32,
 }
@@ -6339,7 +6339,7 @@ fn find_dragged_axis_name(kind: HandleKind) -> &'static str {
     kind.axis().map_or("all", |(_, axis)| gizmo_axis_name(axis))
 }
 
-/// The display name of a plane handle, as the axis pair it spans.
+/// The display name of a plane handle, as the axis pair it covers.
 fn gizmo_plane_name(first_axis: usize, second_axis: usize) -> &'static str {
     match (first_axis, second_axis) {
         (0, 1) => "xy",
@@ -6376,8 +6376,8 @@ fn draw_gizmo_guides(
         ..DebugStyle::default()
     };
     if let Some((_, axis)) = kind.axis() {
-        let span = reference_handle_length * GIZMO_GUIDE_SPAN_HANDLE_LENGTHS;
-        let (guide_start, guide_end) = gizmo::build_axis_guide(current_pivot, basis[axis], span);
+        let length = reference_handle_length * GIZMO_GUIDE_HANDLE_LENGTHS;
+        let (guide_start, guide_end) = gizmo::build_axis_guide(current_pivot, basis[axis], length);
         let mut color = gizmo::AXIS_COLORS[axis];
         color[3] = 0.9;
         debug_draw.line(guide_start, guide_end, style(color));

@@ -3713,7 +3713,7 @@ serde v1.0.229
 
     /// A coloured diagnostic reaches the Problems text without its escapes.
     ///
-    /// These are the header and span lines a CI build printed under
+    /// These are the header and location lines a CI build printed under
     /// `CARGO_TERM_COLOR=always`; with the escapes kept, the parser found
     /// neither the `error` header nor the `-->` location.
     #[test]

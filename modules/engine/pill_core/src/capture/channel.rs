@@ -46,6 +46,8 @@ impl Channel {
     pub const ARCHETYPE_COUNT: Self = Self::new("archetype_count");
     /// The registered component type count (`ecs.components`).
     pub const COMPONENT_COUNT: Self = Self::new("component_count");
+    /// The estimated world memory (`ecs.memory_estimate_kb`).
+    pub const MEMORY: Self = Self::new("memory");
     /// The registered system count (`ecs.systems`).
     pub const SYSTEM_COUNT: Self = Self::new("system_count");
     /// The per-system durations (`ecs.system_time_ms{system=…}`).
@@ -63,7 +65,7 @@ impl Channel {
     /// Pipeline statistics of each rendered pass (`renderer.pipeline.*`);
     /// naming the channel is what switches the queries on.
     pub const GPU_PIPELINE_STATISTICS: Self = Self::new("gpu_pipeline_statistics");
-    /// The recorded scope tree and every scope's span.
+    /// The recorded scope tree and every recorded scope.
     pub const SCOPES: Self = Self::new("scopes");
 
     /// The built-in channel names, in the order a capture lists them.
@@ -73,6 +75,7 @@ impl Channel {
         Self::ENTITY_COUNT,
         Self::ARCHETYPE_COUNT,
         Self::COMPONENT_COUNT,
+        Self::MEMORY,
         Self::SYSTEM_COUNT,
         Self::SYSTEM_DURATIONS,
         Self::GPU_PASS_TIMES,

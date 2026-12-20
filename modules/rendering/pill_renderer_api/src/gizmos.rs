@@ -1070,7 +1070,7 @@ fn rotate_vector(rotation: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// Two unit vectors spanning the plane whose normal is `normal`.
+/// Two unit vectors lying in the plane whose normal is `normal`.
 fn plane_axes(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let length = vector_length(normal);
     let unit_normal = if length > f32::EPSILON {

@@ -22,7 +22,7 @@ DESCRIPTION
     committed stub is put back after the run, whatever it did.
 
     The binary is started with `PILL_PROFILING_OUTPUT_FILE` and
-    `PILL_PROFILING_CHANNELS`, so the engine writes pill-capture version 2 frames
+    `PILL_PROFILING_CHANNELS`, so the engine writes pill-capture version 3 frames
     to a file (`pill-mark/core/metrics_export.py`). One sample of each metric is
     one `--window-seconds` window of frames:
 
@@ -126,7 +126,7 @@ STARTUP_TIMEOUT_SECONDS = 900.0
 WINDOWED_SETTINGS_OVERRIDES = {
     "PILL__ENGINE__PRESENT_MODE": "immediate",
 }
-# The histograms the engine records every frame. Each covers one span: the
+# The histograms the engine records every frame. Each covers one interval: the
 # loop's period (start to start), the frame up to the end of the systems, the
 # engine's own pass, and the draw and present that follow the frame.
 LOOP_PERIOD_METRIC = "engine.loop_period_ms"
@@ -369,7 +369,7 @@ def _record_frame_window(recorder: MeasurementRecorder, window: MetricsWindow, w
         recorder.add_sample(identifier, value, label=label, unit="ms", better="lower", group=group, description=description)
 
     # The window's own length is the denominator, so the rate agrees with
-    # `frame_count`. Dividing time taken alone would report a rate for a span
+    # `frame_count`. Dividing time taken alone would report a rate for an interval
     # that leaves out the draw and the present - a rate the demo never runs at.
     recorder.add_sample(
         "frames_per_second",
@@ -497,7 +497,7 @@ def _measure_with_export(
     """Discards the warm-up windows, then records one window per repetition.
 
     Returns the captured windows, so capture metrics (the GPU passes) can be
-    recorded from the same span.
+    recorded from the same interval.
     """
     arguments = context.arguments
     reader.wait_until_started(context.timeout(30.0))
@@ -708,7 +708,7 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
                 "scope_profiling": "standard" if use_scopes else "off",
                 "profiling_channels": capture_channels,
                 "reads": (
-                    "One pill-capture version 2 file in this run's folder; with --render-graph it carries "
+                    "One pill-capture version 3 file in this run's folder; with --render-graph it carries "
                     "render graph structure records and full detail records for stable versions, plus the "
                     "same windowed frame and GPU pass series as the benchmark."
                 ),

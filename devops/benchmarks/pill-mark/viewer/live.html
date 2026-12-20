@@ -12,6 +12,9 @@
     <link rel="icon" href="pill-mark.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="styles.css" />
     <style>
+      html {
+        scrollbar-gutter: stable;
+      }
       body.live-page {
         margin: 0;
         min-height: 100vh;
@@ -150,25 +153,32 @@
         gap: 16px;
         min-width: 0;
       }
-      .live-chart-panel {
+      .live-timeline-panel {
         border: 1px solid var(--border);
         border-radius: 10px;
         background: var(--surface-elevated);
         padding: 12px;
         min-height: 380px;
       }
-      .live-chart-panel canvas {
+      .live-timeline-panel canvas {
         width: 100%;
         height: 300px;
         display: block;
         touch-action: none;
       }
-      .live-chart-panel #overview {
-        height: 110px;
-        margin-bottom: 10px;
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        background: var(--surface);
+      .live-timeline-stage {
+        position: relative;
+        width: 100%;
+        min-height: 240px;
+      }
+      .live-timeline-stage canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+      .live-timeline-stage #timeline-overlay {
+        cursor: crosshair;
       }
       .live-panel-head {
         display: flex;
@@ -186,48 +196,9 @@
         text-transform: uppercase;
         color: var(--text-muted);
       }
-      .live-chart-controls {
-        display: flex;
-        align-items: center;
-        gap: 6px 14px;
-        flex-wrap: wrap;
-      }
-      .live-chart-controls label {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        color: var(--text-muted);
-        font-size: 12px;
-      }
-      .live-chart-controls select {
-        background: var(--surface);
-        color: var(--text-primary);
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        padding: 4px 6px;
-        font: inherit;
-        font-size: 12px;
-        max-width: 280px;
-      }
-      .live-overview-head {
-        margin-top: 2px;
-      }
-      .live-legend {
-        display: flex;
-        gap: 12px;
-        color: var(--text-secondary);
-        font-size: 12px;
-      }
-      .live-legend span {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-      }
-      .live-legend i {
-        width: 14px;
-        height: 3px;
-        border-radius: 2px;
-        display: inline-block;
+      .live-small-button.active {
+        background: var(--brand-500);
+        color: #fff;
       }
       .live-note {
         color: var(--text-muted);
@@ -320,39 +291,26 @@
       </label>
       <button id="connect" type="button">Connect</button>
       <button id="pause" type="button" disabled>Pause</button>
-      <label class="live-check" for="spans"><input id="spans" type="checkbox" checked /> <span>scopes</span></label>
+      <label class="live-check" for="scopes-toggle"><input id="scopes-toggle" type="checkbox" checked /> <span>scopes</span></label>
       <span id="status" class="live-status" role="status">idle</span>
       <span id="capture-error" class="live-error" role="alert"></span>
       <span id="stats" class="live-stats"></span>
     </header>
     <main class="live-main">
       <div class="live-views">
-        <section class="live-chart-panel">
-          <div class="live-panel-head">
-            <h2 id="chart-title">Capture chart</h2>
-            <div class="live-chart-controls">
-              <label for="series">y <select id="series"></select></label>
-              <label for="x-axis">x <select id="x-axis"><option value="">frame</option></select></label>
-              <div id="legend" class="live-legend"></div>
-            </div>
-          </div>
-          <div class="live-panel-head live-overview-head">
-            <h2>Capture overview</h2>
-            <span class="live-note">drag to brush · double-click to show all</span>
-          </div>
-          <canvas id="overview"></canvas>
-          <canvas id="chart"></canvas>
-        </section>
-        <section class="live-chart-panel">
+        <section class="live-timeline-panel">
           <div class="live-panel-head">
             <h2>Timeline</h2>
-            <span class="live-note">wheel zooms · drag pans · double-click follows</span>
+            <span class="live-note">wheel zooms · right-drag pans · left-drag measures · double-click follows</span>
+            <button id="follow-button" type="button" class="live-small-button" aria-pressed="false">Follow</button>
             <span id="timeline-summary" class="live-note"></span>
             <span id="timeline-message" class="live-note"></span>
             <button id="render-graph-toggle" type="button" class="live-small-button">render graph</button>
           </div>
-          <div id="render-graph-markers" class="render-graph-markers" hidden></div>
-          <canvas id="timeline"></canvas>
+          <div id="timeline-stage" class="live-timeline-stage">
+            <canvas id="timeline-gl"></canvas>
+            <canvas id="timeline-overlay"></canvas>
+          </div>
         </section>
         <section class="render-graph-panel" id="render-graph-panel" hidden>
           <div class="render-graph-panel-head">

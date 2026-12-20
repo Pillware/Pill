@@ -23,8 +23,8 @@
 
 /// Creates a CPU profiling scope on the `profile::coarse` lane.
 ///
-/// Scope details (the `[...]` form) are shown by Tracy, so they compile only
-/// under `profiling-tracy`.
+/// Scope details (the `[...]` form) are shown by Tracy and recorded on the
+/// scope by a capture that wants scopes, so they compile under `profiling`.
 ///
 /// The scope opens through the shared guard, which asks the lanes whether any
 /// backend wants it before doing any work. A dynamic name is formatted only
@@ -276,8 +276,9 @@ macro_rules! profile_scope_fine {
 }
 
 /// Internal helper: dispatches a single detail element to `scope.text()`.
-/// Only active under `profiling-tracy`, the one backend that shows scope text.
-#[cfg(feature = "profiling-tracy")]
+/// Active under `profiling`, because Tracy and the capture recorder both show
+/// scope text.
+#[cfg(feature = "profiling")]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! profile_scope_detail {
@@ -290,8 +291,8 @@ macro_rules! profile_scope_detail {
 }
 
 /// Compile-time no-op of the detail helper in [`profile_scope!`] when the
-/// `profiling-tracy` feature is off.
-#[cfg(not(feature = "profiling-tracy"))]
+/// `profiling` feature is off.
+#[cfg(not(feature = "profiling"))]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! profile_scope_detail {

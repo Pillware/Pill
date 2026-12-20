@@ -1,19 +1,109 @@
-// The live capture page's data model: records, series, frames, scopes and
-// channels, kept free of the DOM so Node can check it.
+// The live capture page's data model: records, series, frames, per-thread
+// scope columns and channels, kept free of the DOM so Node can check it.
 //
-// A capture is either streamed from `/api/live` (rolling limits keep a long
-// run addressable) or loaded whole from `/api/capture` or a dropped file
-// (nothing is trimmed). Both paths ingest the same newline-delimited JSON
-// records: pill-capture version 2 tables, frames, late values, scopes and
-// spans.
+// A capture is either streamed from `/api/live` or loaded whole from
+// `/api/capture` or a dropped file. Both paths ingest the same
+// newline-delimited JSON records: pill-capture version 3 tables, frames, late
+// values and scope batches. Scope batches become growable typed-array columns
+// per thread; past the memory budget the oldest frames' scopes are dropped
+// while frames and metrics stay. A capture of another format or version is
+// refused.
 
 export const MAX_SERIES_SAMPLES = 1000000;
-export const MAX_FRAMES = 50000;
-export const MAX_KEPT_SPANS = 600000;
-export const MAX_SPANS_PER_FRAME = 4000;
 export const MAXIMUM_RENDER_GRAPHS = 1000;
 export const WHOLE_FILE_MAXIMUM_BYTES = 64 * 1024 * 1024;
 export const WHOLE_FILE_BUDGET_LABEL = '64 MiB';
+export const DEFAULT_SCOPE_BUDGET_BYTES = 1024 * 1024 * 1024;
+const SCOPE_COLUMN_BYTES = 8 + 8 + 4 + 2 + 4 + 4;
+const SCOPE_TEXT_OVERHEAD_BYTES = 16;
+const SCOPE_TRIM_TARGET = 0.9;
+
+function scopeTextByteEstimate(text) {
+  return SCOPE_TEXT_OVERHEAD_BYTES + text.length * 2;
+}
+
+/** One thread's scope columns: begin, end, node, depth, parent, text index. */
+export class ThreadScopeColumns {
+  constructor() {
+    this.count = 0;
+    this.committedCount = 0;
+    this.capacity = 0;
+    this.droppedPrefix = 0;
+    this.begin = new Float64Array(0);
+    this.end = new Float64Array(0);
+    this.node = new Uint32Array(0);
+    this.depth = new Uint16Array(0);
+    this.parent = new Int32Array(0);
+    this.textIndex = new Int32Array(0);
+  }
+
+  append(begin, end, node, textIndex) {
+    this.ensureCapacity(this.count + 1);
+    const row = this.count;
+    this.begin[row] = begin;
+    this.end[row] = end;
+    this.node[row] = node;
+    this.depth[row] = 0;
+    this.parent[row] = -1;
+    this.textIndex[row] = textIndex;
+    this.count = row + 1;
+    return row;
+  }
+
+  ensureCapacity(required) {
+    if (required <= this.capacity) return;
+    let capacity = this.capacity ? this.capacity * 2 : 256;
+    while (capacity < required) capacity *= 2;
+    const grow = (old, Type) => {
+      const next = new Type(capacity);
+      if (this.count) next.set(old.subarray(0, this.count));
+      return next;
+    };
+    this.begin = grow(this.begin, Float64Array);
+    this.end = grow(this.end, Float64Array);
+    this.node = grow(this.node, Uint32Array);
+    this.depth = grow(this.depth, Uint16Array);
+    this.parent = grow(this.parent, Int32Array);
+    this.textIndex = grow(this.textIndex, Int32Array);
+    this.capacity = capacity;
+  }
+
+  dropPrefix(amount, scopeTexts) {
+    const dropped = Math.min(Math.max(0, amount), this.count);
+    if (!dropped) return { dropped: 0, textBytes: 0 };
+    let textBytes = 0;
+    for (let row = 0; row < dropped; row += 1) {
+      const textIndex = this.textIndex[row];
+      if (textIndex < 0) continue;
+      const text = scopeTexts[textIndex];
+      if (typeof text === 'string') {
+        textBytes += scopeTextByteEstimate(text);
+        scopeTexts[textIndex] = null;
+      }
+    }
+    const remaining = this.count - dropped;
+    if (remaining > 0) {
+      for (const column of [
+        this.begin,
+        this.end,
+        this.node,
+        this.depth,
+        this.parent,
+        this.textIndex,
+      ]) {
+        column.copyWithin(0, dropped, this.count);
+      }
+      for (let row = 0; row < remaining; row += 1) {
+        const parent = this.parent[row];
+        if (parent >= 0) this.parent[row] = parent >= dropped ? parent - dropped : -1;
+      }
+    }
+    this.count = remaining;
+    this.committedCount = Math.max(0, this.committedCount - dropped);
+    this.droppedPrefix += dropped;
+    return { dropped, textBytes };
+  }
+}
 
 /** A short human size for a whole-file message. */
 export function byteSizeText(sizeBytes) {
@@ -36,18 +126,6 @@ export function frameOffsetAtOrAfter(frames, target) {
   while (low < high) {
     const middle = (low + high) >> 1;
     if (frames[middle] < target) low = middle + 1;
-    else high = middle;
-  }
-  return low;
-}
-
-/** First offset in an ascending frame array after `target`. */
-function frameOffsetAfter(frames, target) {
-  let low = 0;
-  let high = frames.length;
-  while (low < high) {
-    const middle = (low + high) >> 1;
-    if (frames[middle] <= target) low = middle + 1;
     else high = middle;
   }
   return low;
@@ -118,24 +196,37 @@ export class CaptureModel {
     this.nodeCallSites = new Map();
     this.nodeParents = new Map();
     this.nodes = new Map();
+    this.nodeColors = new Map();
+    this.nodeNamesExplicit = new Set();
+    this.threads = new Map();
+    this.scopeStores = new Map();
+    this.scopeTexts = [];
+    this.scopeTextBytes = 0;
+    this.scopeBytes = 0;
+    this._scopeBudgetBytes = DEFAULT_SCOPE_BUDGET_BYTES;
+    this.scopeTrimFrameOffset = 0;
+    this.trimmedScopeRange = { start: null, end: null };
+    this.trimmedScopeCount = 0;
+    this.pendingThreadStarts = new Map();
+    this.pendingThreadBatches = new Map();
+    this.pendingFrameMinBegin = null;
+    this.nodeStatistics = new Map();
     this.metrics = new Map();
     this.channels = new Map();
     this.header = null;
+    this.refusal = null;
     this.frameNode = null;
     this.series = new Map();
+    this.seriesRevision = 0;
     this.frames = [];
-    this.keptSpanCount = 0;
-    this.spanTrimCursor = 0;
-    this.pendingSpans = [];
-    this.lastFrameSpans = [];
     this.lastFrameSummaryScopes = [];
-    this.scopes = [];
     this.lastFrameMilliseconds = 0;
-    this.droppedSpans = 0;
+    this.droppedScopes = 0;
+    this.droppedScopesByFrame = new Map();
     this.receivedLines = 0;
     this.lastRecordAt = 0;
     this.frameRecordCount = 0;
-    this.spanRecordCount = 0;
+    this.scopeRecordCount = 0;
     this.renderGraphCount = 0;
     this.renderGraphKeptCount = 0;
     this.renderGraphDroppedCount = 0;
@@ -144,10 +235,6 @@ export class CaptureModel {
     this.renderGraphsBySurface = new Map();
     this.captureEnded = false;
     this.endRecord = null;
-    this.yMetric = null;
-    this.xMetric = null;
-    this.view = { set: false, start: null, end: null };
-    this.timeline = { frames: 120, endIndex: null };
     this.dirty = true;
     return this;
   }
@@ -185,9 +272,16 @@ export class CaptureModel {
     } catch {
       return null;
     }
+    if (this.refusal) return null;
     this.receivedLines += 1;
     this.lastRecordAt = Date.now();
     if (record.kind === 'header') {
+      if (record.format !== 'pill-capture' || record.version !== 3) {
+        this.refusal = `unsupported capture: ${record.format ?? 'unknown format'} version ${
+          record.version ?? 'unknown version'
+        }; this page reads pill-capture version 3`;
+        return record;
+      }
       this.header = record;
     } else if (record.kind === 'metric' && typeof record.id === 'number') {
       this.metrics.set(record.id, record);
@@ -200,31 +294,58 @@ export class CaptureModel {
         state: record.state || 'unknown',
         reason: record.reason || '',
       });
-    } else if (record.kind === 'call_site') {
-      this.callSites.set(record.id, record.name);
-      for (const [node, callSite] of this.nodeCallSites) {
-        if (callSite !== record.id) continue;
-        this.nodes.set(node, record.name);
-        if (record.name === 'frame' && !this.nodeParents.get(node)) this.frameNode = node;
+    } else if (record.kind === 'call_site' && typeof record.id === 'number') {
+      const callSite = {
+        id: record.id,
+        name: record.name || '',
+        function: record.function || '',
+        file: record.file || '',
+        line: Number.isFinite(record.line) ? record.line : 0,
+        lane: record.lane || '',
+        color: typeof record.color === 'number' ? record.color : 0,
+      };
+      this.callSites.set(record.id, callSite);
+      for (const [node, callSiteId] of this.nodeCallSites) {
+        if (callSiteId !== record.id) continue;
+        if (!this.nodeNamesExplicit.has(node)) this.nodes.set(node, callSite.name);
+        if (callSite.name === 'frame' && !this.nodeParents.get(node)) this.frameNode = node;
       }
     } else if (record.kind === 'scope_node' && typeof record.node === 'number') {
       if (typeof record.parent === 'number') this.nodeParents.set(record.node, record.parent);
       if (typeof record.call_site === 'number') this.nodeCallSites.set(record.node, record.call_site);
-      const name = record.name || this.callSites.get(record.call_site);
+      if (typeof record.color === 'number') this.nodeColors.set(record.node, record.color);
+      const callSiteName = this.callSites.get(record.call_site)?.name;
+      const name = record.name || callSiteName;
+      if (record.name) this.nodeNamesExplicit.add(record.node);
       if (name) this.nodes.set(record.node, name);
       if (name === 'frame' && !record.parent) this.frameNode = record.node;
-    } else if (record.kind === 'span') {
-      this.onSpan(record);
+    } else if (record.kind === 'thread' && typeof record.id === 'number') {
+      this.threads.set(record.id, {
+        id: record.id,
+        name: record.name || `thread ${record.id}`,
+        root: record.root || 'other',
+        frameThread: record.root === 'frame',
+      });
+    } else if (record.kind === 'scope_batch') {
+      this.onScopeBatch(record);
     } else if (record.kind === 'frame' && typeof record.n === 'number') {
       this.frameRecordCount += 1;
       if (Array.isArray(record.values)) this.onFrameValues(record.values, record.n);
       this.commitFrame(record.n, record.t_ns);
-      this.lastFrameSummaryScopes = this.scopeSummary(record.scopes);
+      this.lastFrameSummaryScopes = this.scopeSummary(record.scope_totals);
       this.dirty = true;
     } else if (record.kind === 'late_values' && typeof record.n === 'number') {
       if (Array.isArray(record.values)) this.onFrameValues(record.values, record.n);
     } else if (record.kind === 'dropped' && typeof record.total === 'number') {
-      this.droppedSpans = record.total;
+      this.droppedScopes = record.total;
+      if (typeof record.n === 'number' && typeof record.count === 'number') {
+        this.droppedScopesByFrame.set(
+          record.n,
+          (this.droppedScopesByFrame.get(record.n) || 0) + record.count,
+        );
+        const frame = this.findFrame(record.n);
+        if (frame) frame.drops = (frame.drops || 0) + record.count;
+      }
     } else if (record.kind === 'render_graph') {
       this.onRenderGraph(record);
     } else if (record.kind === 'end') {
@@ -238,15 +359,149 @@ export class CaptureModel {
   nodeNameForId(node) {
     return (
       this.nodes.get(node) ||
-      this.callSites.get(this.nodeCallSites.get(node)) ||
-      this.callSites.get(node) ||
+      this.callSites.get(this.nodeCallSites.get(node))?.name ||
+      this.callSites.get(node)?.name ||
       `node ${node}`
     );
   }
 
-  /** The name of the scope node a span recorded. */
-  nodeName(span) {
-    return this.nodeNameForId(span.n);
+  /** The name of the scope node a scope recorded. */
+  nodeName(scope) {
+    return this.nodeNameForId(scope.n);
+  }
+
+  /** The explicit `0xRRGGBB` color of a scope node, or `0` for the default. */
+  nodeColor(node) {
+    return (
+      this.nodeColors.get(node) ||
+      this.callSites.get(this.nodeCallSites.get(node))?.color ||
+      0
+    );
+  }
+
+  /** The node's name, call-site location and color for tooltips. */
+  nodeInfo(node) {
+    const callSite =
+      this.callSites.get(this.nodeCallSites.get(node)) || this.callSites.get(node) || null;
+    return {
+      node,
+      name: this.nodeNameForId(node),
+      function: callSite?.function || '',
+      file: callSite?.file || '',
+      line: callSite?.line ?? 0,
+      lane: callSite?.lane || '',
+      color: this.nodeColor(node),
+      parent: this.nodeParents.get(node) || 0,
+    };
+  }
+
+  /** Thread records in display order: frame thread first, then first seen. */
+  scopeThreads() {
+    return [...this.threads.values()].sort(
+      (left, right) => Number(right.frameThread) - Number(left.frameThread),
+    );
+  }
+
+  ensureThread(threadId) {
+    let thread = this.threads.get(threadId);
+    if (!thread) {
+      thread = { id: threadId, name: `thread ${threadId}`, root: 'other', frameThread: false };
+      this.threads.set(threadId, thread);
+    }
+    return thread;
+  }
+
+  ensureScopeStore(threadId) {
+    let store = this.scopeStores.get(threadId);
+    if (!store) {
+      store = new ThreadScopeColumns();
+      this.scopeStores.set(threadId, store);
+    }
+    return store;
+  }
+
+  scopeStore(threadId) {
+    return this.scopeStores.get(threadId) || null;
+  }
+
+  scopeText(textIndex) {
+    if (textIndex < 0 || textIndex >= this.scopeTexts.length) return '';
+    return this.scopeTexts[textIndex] || '';
+  }
+
+  storedScopeCount() {
+    let total = 0;
+    for (const store of this.scopeStores.values()) total += store.count;
+    return total;
+  }
+
+  scopeBytesEstimate() {
+    return this.scopeBytes;
+  }
+
+  get scopeBudgetBytes() {
+    return this._scopeBudgetBytes;
+  }
+
+  set scopeBudgetBytes(bytes) {
+    this.setScopeBudget(bytes);
+  }
+
+  setScopeBudget(bytes) {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
+      throw new RangeError('scope budget must be a non-negative number of bytes');
+    }
+    this._scopeBudgetBytes = bytes;
+    this.trimScopeBudget();
+    this.dirty = true;
+    return this;
+  }
+
+  scopeBudgetInfo() {
+    return {
+      budgetBytes: this._scopeBudgetBytes,
+      usedBytes: this.scopeBytes,
+      scopeCount: this.storedScopeCount(),
+      trimmedCount: this.trimmedScopeCount,
+      trimmedRange: { ...this.trimmedScopeRange },
+    };
+  }
+
+  recordNodeStatistic(node, inclusiveNanoseconds) {
+    let stats = this.nodeStatistics.get(node);
+    if (!stats) {
+      stats = { count: 0, totalInclusiveNanoseconds: 0 };
+      this.nodeStatistics.set(node, stats);
+    }
+    stats.count += 1;
+    stats.totalInclusiveNanoseconds += inclusiveNanoseconds;
+  }
+
+  nodeStatisticsFor(node) {
+    const stats = this.nodeStatistics.get(node);
+    if (!stats || !stats.count) {
+      return { count: 0, totalInclusiveNanoseconds: 0, meanInclusiveNanoseconds: 0 };
+    }
+    return {
+      count: stats.count,
+      totalInclusiveNanoseconds: stats.totalInclusiveNanoseconds,
+      meanInclusiveNanoseconds: stats.totalInclusiveNanoseconds / stats.count,
+    };
+  }
+
+  findFrame(index) {
+    let low = 0;
+    let high = this.frames.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (this.frames[middle].index < index) low = middle + 1;
+      else high = middle;
+    }
+    return low < this.frames.length && this.frames[low].index === index ? this.frames[low] : null;
+  }
+
+  get trimmedRange() {
+    return this.trimmedScopeRange;
   }
 
   /** Builds the sidebar's scope totals from a v2 frame's scope summary rows. */
@@ -271,6 +526,15 @@ export class CaptureModel {
     return series;
   }
 
+  /** The metric table entry for a resolved series name (labels stripped). */
+  metricDefinition(metric) {
+    const base = String(metric).split('{', 1)[0];
+    for (const definition of this.metrics.values()) {
+      if (definition.name === base) return definition;
+    }
+    return null;
+  }
+
   /** Whether a metric series draws as a carry-forward step line. */
   seriesIsGauge(metric) {
     const series = metric ? this.series.get(metric) : null;
@@ -279,7 +543,6 @@ export class CaptureModel {
 
   /** Appends or updates one per-frame series sample, keeping frame order. */
   appendSeriesSample(metric, frame, value, type = 'histogram') {
-    const existed = this.series.has(metric);
     const series = this.seriesOf(metric, true);
     series.type = type;
     let index = series.frames.length - 1;
@@ -302,7 +565,7 @@ export class CaptureModel {
       series.frames.splice(0, excess);
       series.values.splice(0, excess);
     }
-    if (!existed && !this.yMetric) this.yMetric = metric;
+    this.seriesRevision += 1;
     this.dirty = true;
   }
 
@@ -324,15 +587,55 @@ export class CaptureModel {
     }
   }
 
-  /** Collects a span; a `frame` marker closes the frame when the capture has one. */
-  onSpan(span) {
-    this.spanRecordCount += 1;
-    if (this.mode === 'whole-file' || this.pendingSpans.length < MAX_SPANS_PER_FRAME) {
-      this.pendingSpans.push(span);
+  /** Appends one `scope_batch` into its thread's scope columns. */
+  onScopeBatch(batch) {
+    const ids = Array.isArray(batch.s) ? batch.s : [];
+    const nodes = Array.isArray(batch.node) ? batch.node : [];
+    const parents = Array.isArray(batch.p) ? batch.p : [];
+    const begins = Array.isArray(batch.b) ? batch.b : [];
+    const ends = Array.isArray(batch.e) ? batch.e : [];
+    const count = Math.min(ids.length, nodes.length, parents.length, begins.length, ends.length);
+    if (!count) return;
+    const texts = new Map();
+    if (Array.isArray(batch.text)) {
+      for (const entry of batch.text) {
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        if (!Number.isInteger(entry[0]) || typeof entry[1] !== 'string') continue;
+        texts.set(entry[0], entry[1]);
+      }
     }
-    if (this.frameNode !== null && span.n === this.frameNode) {
-      this.commitFrame(null, span.e);
+    const t0 = Number(batch.t0) || 0;
+    const threadId = Number(batch.th) || 0;
+    this.ensureThread(threadId);
+    const store = this.ensureScopeStore(threadId);
+    if (!this.pendingThreadStarts.has(threadId)) {
+      this.pendingThreadStarts.set(threadId, store.count);
     }
+    const start = store.count;
+    for (let index = 0; index < count; index += 1) {
+      const begin = t0 + Number(begins[index]);
+      const end = t0 + Number(ends[index]);
+      const node = Number(nodes[index]) || 0;
+      let textIndex = -1;
+      const text = texts.get(index);
+      if (text !== undefined) {
+        textIndex = this.scopeTexts.length;
+        this.scopeTexts.push(text);
+        const textBytes = scopeTextByteEstimate(text);
+        this.scopeTextBytes += textBytes;
+        this.scopeBytes += textBytes;
+      }
+      store.append(begin, end, node, textIndex);
+      this.scopeBytes += SCOPE_COLUMN_BYTES;
+      this.recordNodeStatistic(node, Math.max(0, end - begin));
+      this.pendingFrameMinBegin =
+        this.pendingFrameMinBegin === null ? begin : Math.min(this.pendingFrameMinBegin, begin);
+      this.scopeRecordCount += 1;
+    }
+    const batches = this.pendingThreadBatches.get(threadId) || [];
+    batches.push({ start, count, ids, parents });
+    this.pendingThreadBatches.set(threadId, batches);
+    this.dirty = true;
   }
 
   /** Stores one render graph record, merging a detail document over structure. */
@@ -465,68 +768,116 @@ export class CaptureModel {
     };
   }
 
-  /** Closes a frame: keeps it for the timeline and updates the readouts. */
+  /** Closes a frame: resolves pending parents and depths, then trims old scopes. */
   commitFrame(index, endNanoseconds) {
-    const spans = this.pendingSpans;
-    this.pendingSpans = [];
     const previous = this.frames[this.frames.length - 1];
-    if (!spans.length && typeof index === 'number' && previous && previous.index === index) return;
-    let begin;
-    if (spans.length) {
-      begin = spans[0].b;
-      for (const span of spans) {
-        if (span.b < begin) begin = span.b;
+    const frameIndex =
+      typeof index === 'number' ? index : previous ? previous.index + 1 : 0;
+    if (
+      !this.pendingThreadStarts.size &&
+      typeof index === 'number' &&
+      previous &&
+      previous.index === frameIndex
+    ) {
+      return;
+    }
+    const scopeThreads = [];
+    for (const [threadId, start] of this.pendingThreadStarts) {
+      const store = this.scopeStores.get(threadId);
+      if (!store || store.count <= start) continue;
+      scopeThreads.push([threadId, start, store.count - start]);
+      const batches = this.pendingThreadBatches.get(threadId) || [];
+      const rowById = new Map();
+      for (const batch of batches) {
+        for (let offset = 0; offset < batch.count; offset += 1) {
+          rowById.set(batch.ids[offset], batch.start + offset);
+        }
       }
-    } else {
-      const previousFrame = this.frames[this.frames.length - 1];
-      begin = previousFrame ? previousFrame.end : Number.isFinite(endNanoseconds) ? endNanoseconds : 0;
+      for (const batch of batches) {
+        for (let offset = 0; offset < batch.count; offset += 1) {
+          const parentId = batch.parents[offset];
+          let parentRow = -1;
+          if (Number.isFinite(parentId) && parentId !== 0) {
+            const resolved = rowById.get(parentId);
+            if (resolved !== undefined) parentRow = resolved;
+          }
+          store.parent[batch.start + offset] = parentRow;
+        }
+      }
+      const depthMemo = new Map();
+      const depthOf = (row) => {
+        const known = depthMemo.get(row);
+        if (known !== undefined) return known;
+        const parent = store.parent[row];
+        let depth;
+        if (parent < 0 || parent === row) depth = 0;
+        else if (parent < start) depth = store.depth[parent] + 1;
+        else depth = depthOf(parent) + 1;
+        depthMemo.set(row, depth);
+        return depth;
+      };
+      for (let row = start; row < store.count; row += 1) {
+        store.depth[row] = Math.min(65535, depthOf(row));
+      }
+      store.committedCount = store.count;
+    }
+    let scopeCount = 0;
+    for (const [, , count] of scopeThreads) scopeCount += count;
+    let begin = this.pendingFrameMinBegin;
+    if (begin === null) {
+      begin = previous ? previous.end : Number.isFinite(endNanoseconds) ? endNanoseconds : 0;
     }
     const end = Number.isFinite(endNanoseconds) ? Math.max(endNanoseconds, begin) : begin;
+    this.pendingThreadStarts.clear();
+    this.pendingThreadBatches.clear();
+    this.pendingFrameMinBegin = null;
     this.frames.push({
-      index: typeof index === 'number' ? index : previous ? previous.index + 1 : 0,
+      index: frameIndex,
       begin,
       end,
-      spans,
+      drops: this.droppedScopesByFrame.get(frameIndex) || 0,
+      scopeCount,
+      scopeThreads,
+      scopeTrimmed: false,
     });
-    this.keptSpanCount += spans.length;
-    if (this.mode !== 'whole-file') {
-      while (this.frames.length > MAX_FRAMES) {
-        const removed = this.frames.shift();
-        this.keptSpanCount -= removed.spans.length;
-        if (this.spanTrimCursor > 0) this.spanTrimCursor -= 1;
-      }
-      while (this.keptSpanCount > MAX_KEPT_SPANS && this.spanTrimCursor < this.frames.length) {
-        const frame = this.frames[this.spanTrimCursor];
-        if (frame.spans.length) {
-          this.keptSpanCount -= frame.spans.length;
-          frame.spans = [];
-        }
-        this.spanTrimCursor += 1;
-      }
-    }
-    this.lastFrameSpans = spans;
     this.lastFrameMilliseconds = (end - begin) / 1e6;
+    if (scopeCount > 0) this.trimScopeBudget();
     this.dirty = true;
   }
 
-  /** Turns one frame's spans into each scope's self time, largest first. */
-  scopeTotals(spans) {
-    const childTime = new Map();
-    for (const span of spans) {
-      if (!span.p) continue;
-      childTime.set(span.p, (childTime.get(span.p) || 0) + (span.e - span.b));
+  /** Drops the oldest frames' scopes once their estimated bytes exceed the budget. */
+  trimScopeBudget() {
+    if (this.scopeBytes <= this._scopeBudgetBytes) return;
+    const target = this._scopeBudgetBytes * SCOPE_TRIM_TARGET;
+    const dropCounts = new Map();
+    let trimmed = false;
+    while (this.scopeBytes > target && this.scopeTrimFrameOffset < this.frames.length - 1) {
+      const frame = this.frames[this.scopeTrimFrameOffset];
+      this.scopeTrimFrameOffset += 1;
+      if (!frame || frame.scopeTrimmed || !frame.scopeCount) continue;
+      frame.scopeTrimmed = true;
+      trimmed = true;
+      this.trimmedScopeCount += frame.scopeCount;
+      this.scopeBytes -= frame.scopeCount * SCOPE_COLUMN_BYTES;
+      for (const [threadId, , count] of frame.scopeThreads || []) {
+        dropCounts.set(threadId, (dropCounts.get(threadId) || 0) + count);
+      }
+      if (this.trimmedScopeRange.start === null || frame.begin < this.trimmedScopeRange.start) {
+        this.trimmedScopeRange.start = frame.begin;
+      }
+      if (this.trimmedScopeRange.end === null || frame.end > this.trimmedScopeRange.end) {
+        this.trimmedScopeRange.end = frame.end;
+      }
     }
-    const totals = new Map();
-    for (const span of spans) {
-      const name = this.nodeName(span);
-      if (name === 'frame') continue;
-      const self = Math.max(0, span.e - span.b - (childTime.get(span.s) || 0));
-      totals.set(name, (totals.get(name) || 0) + self);
+    for (const [threadId, count] of dropCounts) {
+      const store = this.scopeStores.get(threadId);
+      if (!store) continue;
+      const result = store.dropPrefix(count, this.scopeTexts);
+      this.scopeBytes -= result.textBytes;
+      this.scopeTextBytes = Math.max(0, this.scopeTextBytes - result.textBytes);
     }
-    return [...totals.entries()]
-      .map(([name, nanoseconds]) => ({ name, milliseconds: nanoseconds / 1e6 }))
-      .sort((left, right) => right.milliseconds - left.milliseconds)
-      .slice(0, 10);
+    if (this.scopeBytes < 0) this.scopeBytes = 0;
+    if (trimmed) this.dirty = true;
   }
 
   /** The first and last frame numbers the capture carries, from frames or series. */
@@ -561,10 +912,10 @@ export class CaptureModel {
     }));
   }
 
-  /** Whether the timeline has spans, and why it is empty when it does not. */
+  /** Whether the timeline has scopes, and why it is empty when it does not. */
   timelineStatus() {
     const base = {
-      spanRecords: this.spanRecordCount,
+      scopeRecords: this.scopeRecordCount,
       frames: this.frames.length,
       frameRecords: this.frameRecordCount,
     };
@@ -576,108 +927,15 @@ export class CaptureModel {
         reason: `missing: ${scopesChannel.reason || 'this build has no scope recording'}`,
       };
     }
-    const hasSpans =
-      this.spanRecordCount > 0 ||
-      this.lastFrameSpans.length > 0 ||
-      this.lastFrameSummaryScopes.length > 0 ||
-      this.frames.some((frame) => frame.spans.length > 0);
-    if (hasSpans) return { ...base, state: 'present', reason: null };
+    const hasScopes =
+      this.scopeRecordCount > 0 ||
+      this.storedScopeCount() > 0 ||
+      this.lastFrameSummaryScopes.length > 0;
+    if (hasScopes) return { ...base, state: 'present', reason: null };
     if (this.frames.length > 0 || this.frameRecordCount > 0) {
-      return { ...base, state: 'empty', reason: 'no spans recorded' };
+      return { ...base, state: 'empty', reason: 'no scopes recorded' };
     }
     return { ...base, state: 'waiting', reason: null };
-  }
-
-  /** The slice of a series inside the view brush, or the whole series. */
-  frameRangeOffsets(series) {
-    const frames = series.frames;
-    if (!this.view.set || this.view.start === null || this.view.end === null) return [0, frames.length];
-    const start = frameOffsetAtOrAfter(frames, this.view.start);
-    const end = frameOffsetAfter(frames, this.view.end);
-    return [start, end];
-  }
-
-  /** The selected series' points inside the brush, joined on frame number. */
-  chartPoints(options = {}) {
-    if (typeof options === 'string') options = { metric: options };
-    const metric = options.metric ?? this.yMetric;
-    const xMetric = options.xMetric !== undefined ? options.xMetric : this.xMetric;
-    const points = [];
-    const xLabel = xMetric || 'frame';
-    const ySeries = metric ? this.seriesOf(metric) : null;
-    if (!ySeries || !ySeries.frames.length) return { points, xLabel };
-    const [startOffset, endOffset] = this.frameRangeOffsets(ySeries);
-    if (!xMetric) {
-      for (let offset = startOffset; offset < endOffset; offset += 1) {
-        points.push({ x: ySeries.frames[offset], y: ySeries.values[offset] });
-      }
-      return { points, xLabel };
-    }
-    const xSeries = this.seriesOf(xMetric);
-    if (!xSeries) return { points, xLabel };
-    const xByFrame = new Map();
-    xSeries.frames.forEach((frame, offset) => xByFrame.set(frame, xSeries.values[offset]));
-    for (let offset = startOffset; offset < endOffset; offset += 1) {
-      const frame = ySeries.frames[offset];
-      const x = xByFrame.get(frame);
-      if (x === undefined || !Number.isFinite(x)) continue;
-      points.push({ x, y: ySeries.values[offset] });
-    }
-    return { points, xLabel };
-  }
-
-  /** Step points for a gauge: its change points carried to the viewed range ends. */
-  gaugeStepPoints(metricOrOptions, maybeOptions = {}) {
-    const options =
-      typeof metricOrOptions === 'string'
-        ? { ...maybeOptions, metric: metricOrOptions }
-        : metricOrOptions || {};
-    const metric = options.metric ?? this.yMetric;
-    const series = metric ? this.series.get(metric) : null;
-    if (!series || !series.frames.length) return [];
-    const frames = series.frames;
-    const values = series.values;
-    const range = this.frameRange();
-    let start = options.startFrame;
-    let end = options.endFrame;
-    if (start === undefined || start === null) {
-      start = this.view.set && this.view.start !== null ? this.view.start : range.first ?? frames[0];
-    }
-    if (end === undefined || end === null) {
-      end = this.view.set && this.view.end !== null ? this.view.end : range.last ?? frames[frames.length - 1];
-    }
-    if (start === null || end === null) {
-      start = frames[0];
-      end = frames[frames.length - 1];
-    }
-    if (end < start) [start, end] = [end, start];
-
-    const points = [];
-    let lastValue = null;
-    const beforeStart = frameOffsetAtOrAfter(frames, start) - 1;
-    const previousChange = frames[beforeStart] === start ? -1 : beforeStart;
-    if (previousChange >= 0) {
-      lastValue = values[previousChange];
-      points.push({ x: start, y: lastValue });
-    }
-    const firstOffset = frameOffsetAtOrAfter(frames, start);
-    for (let index = firstOffset; index < frames.length; index += 1) {
-      const frame = frames[index];
-      if (frame > end) break;
-      const value = values[index];
-      if (frame === start) {
-        if (points.length && points[points.length - 1].x === start) points[points.length - 1].y = value;
-        else points.push({ x: start, y: value });
-        lastValue = value;
-      } else if (lastValue === null || value !== lastValue) {
-        points.push({ x: frame, y: value });
-        lastValue = value;
-      }
-    }
-    if (lastValue === null) return [];
-    const lastPoint = points[points.length - 1];
-    if (lastPoint.x < end) points.push({ x: end, y: lastValue });
-    return points;
   }
 }
 

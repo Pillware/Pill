@@ -96,7 +96,7 @@ pub(crate) struct CSharpProject {
     ///
     /// It is armed when the frame loop consumes the source signal that starts
     /// a reload, and finished when the loader swaps the new assembly in. The
-    /// log can then report the whole save-to-swap span instead of the compile
+    /// log can then report the whole save-to-swap interval instead of the compile
     /// alone.
     reload_timing: Option<ManagedReloadTiming>,
 }

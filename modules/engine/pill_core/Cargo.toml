@@ -124,7 +124,7 @@ log = "0.4"
 
 [features]
 dev-logs = []
-# The scope recorder, the scope tree and spans for captures.
+# The scope recorder, the scope tree and scopes for captures.
 profiling = []
 # Adds the Tracy backend: scopes, text, plots, messages, frame marks, log
 # lines, sampling and context switches.

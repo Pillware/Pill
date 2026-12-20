@@ -23,7 +23,7 @@ DESCRIPTION
     module, the renderer module, the GPU adapter, the surface, the splash
     hiding, the game surface, the scene surface, the window, the shell's first
     UI session, and the scene viewport's first frame. Beside the per-module
-    spans it records the same spans summed by phase (build/stage/load,
+    timings it records the same timings summed by phase (build/stage/load,
     registration, watchers), and the shutdown split the same way (the quit
     being noticed, the modules unloading, the exit).
 
@@ -88,15 +88,15 @@ from core.startup_timeline import (  # noqa: E402
     MODULE_LOADS_PHASE_IDENTIFIER,
     STARTUP_BUILD,
     Milestone,
-    ModuleSpan,
+    ModuleTiming,
     capture_startup_metrics,
     milestone_times,
-    module_spans,
+    module_timings,
     record_capture_module_phase_totals,
-    record_capture_module_spans,
+    record_capture_module_timings,
     record_capture_startup_analytics,
     record_milestones,
-    record_module_spans,
+    record_module_timings,
     record_startup_analytics,
     startup_log_tokens,
 )
@@ -121,7 +121,7 @@ def scene_milestones(surface_id: int) -> Sequence[Milestone]:
     The phases keep the shared startup milestones' ids where they mean the same
     thing, so a phase is comparable across runs of this benchmark. The ones
     this benchmark narrows - the engine's start, the GPU setup, the window and
-    the last frame - carry the description of the span they now measure.
+    the last frame - carry the description of the timing they now measure.
     """
     return [
         FIRST_OUTPUT,
@@ -204,7 +204,7 @@ def scene_milestones(surface_id: int) -> Sequence[Milestone]:
 
 def record_module_phase_totals(
     recorder: MeasurementRecorder,
-    spans: Sequence[ModuleSpan],
+    timings: Sequence[ModuleTiming],
     parent_metric_identifier: str,
 ) -> None:
     """Records what the modules' shared phases cost in total, summed across the modules.
@@ -213,15 +213,15 @@ def record_module_phase_totals(
     module loads phase; the per-module breakdown shows the same data split by
     module instead.
     """
-    if not spans:
+    if not timings:
         return
-    prepare = [span.dll_loaded - span.started for span in spans if span.dll_loaded is not None]
+    prepare = [timing.dll_loaded - timing.started for timing in timings if timing.dll_loaded is not None]
     register = [
-        span.registered - span.dll_loaded
-        for span in spans
-        if span.dll_loaded is not None and span.registered is not None
+        timing.registered - timing.dll_loaded
+        for timing in timings
+        if timing.dll_loaded is not None and timing.registered is not None
     ]
-    settle = [span.ended - span.registered for span in spans if span.registered is not None]
+    settle = [timing.ended - timing.registered for timing in timings if timing.registered is not None]
     phases = [
         (
             "module_phase.prepare",
@@ -475,12 +475,12 @@ def run(context: runner.BenchmarkContext) -> None:
                 record_capture_module_phase_totals(
                     recorder, capture["modules"], MODULE_LOADS_PHASE_IDENTIFIER
                 )
-                record_capture_module_spans(recorder, capture["modules"])
+                record_capture_module_timings(recorder, capture["modules"])
             else:
                 captured_launches.append(False)
-                spans = module_spans(lines)
-                record_module_phase_totals(recorder, spans, MODULE_LOADS_PHASE_IDENTIFIER)
-                record_module_spans(recorder, spans)
+                timings = module_timings(lines)
+                record_module_phase_totals(recorder, timings, MODULE_LOADS_PHASE_IDENTIFIER)
+                record_module_timings(recorder, timings)
             # The lines this launch's timeline and shutdown split are read from.
             context.check_log_tokens(
                 lines + final_lines,

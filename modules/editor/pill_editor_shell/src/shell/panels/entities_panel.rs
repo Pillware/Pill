@@ -228,7 +228,7 @@ pub struct EntitiesPanelSession<'a> {
 /// the row's label at its left and its component icons at its right.
 ///
 /// The whole rectangle is the selectable element, so its selection fill and
-/// hover fill span the row and a press anywhere on it, icon included, is the
+/// hover fill cover the row and a press anywhere on it, icon included, is the
 /// row's press. The label is cut off where the icon strip starts rather than
 /// pushing the strip out of the row.
 pub fn draw_entity_row(
@@ -379,7 +379,7 @@ pub fn entities_panel(
             if row_interaction.clicked() {
                 let selection_click = ui.input(|input| click_from_modifiers(&input.modifiers));
                 // The list's own order, which a Shift-click reads to select a
-                // range. Built only on a click, since it spans every row.
+                // range. Built only on a click, since it covers every row.
                 let row_entities: Vec<Entity> =
                     snapshot.entities.iter().map(|entry| entry.entity).collect();
                 select_entity_click(selection, entity, selection_click, &row_entities);
@@ -482,7 +482,7 @@ mod tests {
         assert!(entity_row_icons(&snapshot, &entry_with_component_types(&[])).is_empty());
     }
 
-    /// An Entities row is one selectable element: its selection fill spans the
+    /// An Entities row is one selectable element: its selection fill covers the
     /// row, and the component icons sit inside it at the row's right edge, at the
     /// same x whatever the label's length.
     #[test]
@@ -582,7 +582,7 @@ mod tests {
         for (index, fill) in row_fills.iter().enumerate() {
             assert!(
                 fill.width() >= tab_rect.width() - 16.0,
-                "row {index}'s selection fill spans the tab: fill {fill:?} of tab {tab_rect:?}"
+                "row {index}'s selection fill covers the tab: fill {fill:?} of tab {tab_rect:?}"
             );
             let row_texts: Vec<(String, egui::Rect)> = painted_texts
                 .iter()

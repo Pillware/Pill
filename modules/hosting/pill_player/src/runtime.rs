@@ -47,9 +47,9 @@ fn main_thread_budget_ms() -> Option<f64> {
     })
 }
 
-/// Logs `main thread over budget` when a span of main-thread work, or a loop
-/// iteration, took longer than the budget. `phase` names what the span was.
-pub fn report_main_thread_span(milliseconds: f64, phase: &str) {
+/// Logs `main thread over budget` when a piece of main-thread work, or a loop
+/// iteration, took longer than the budget. `phase` names what the work was.
+pub fn report_main_thread_time(milliseconds: f64, phase: &str) {
     if main_thread_budget_ms().is_some_and(|budget| milliseconds > budget) {
         info!(
             target: telemetry_target::ENGINE,
@@ -231,7 +231,7 @@ pub struct Runtime {
     /// The frames of the reporting window in progress, read from the capture.
     report_window: ReportWindow,
     /// When the previous frame started, so the loop's period can be measured:
-    /// the span from one frame's start to the next. `None` until the first
+    /// the interval from one frame's start to the next. `None` until the first
     /// frame runs, because there is no period before one.
     last_frame_started_at: Option<Instant>,
 }
@@ -331,7 +331,7 @@ impl Runtime {
             .replace(frame_start)
             .map(|previous| frame_start.duration_since(previous).as_secs_f64() * 1000.0);
         if let Some(loop_period_ms) = loop_period_ms {
-            report_main_thread_span(loop_period_ms, "frame");
+            report_main_thread_time(loop_period_ms, "frame");
         }
 
         // Step 1: Execute one scheduler frame and report its failures.
@@ -451,9 +451,9 @@ impl Runtime {
     /// Report one frame's numbers to the capture module, for a running
     /// profiling trace and for a connected Tracy profiler.
     ///
-    /// Each histogram covers one span, so no series mixes two meanings.
+    /// Each histogram covers one interval, so no series mixes two meanings.
     ///
-    /// - `frame_time_ms` is the caller's span. It runs from the `frame_start`
+    /// - `frame_time_ms` is the caller's interval. It runs from the `frame_start`
     ///   the frontend passed in to the end of this frame's systems, so work
     ///   the frontend did before the frame is part of it.
     /// - `loop_period_ms` is the time from the previous frame's start to this
@@ -461,7 +461,7 @@ impl Runtime {
     ///   call, and the wait for the next redraw.
     /// - `fps` is the rate the reporting window measured.
     ///
-    /// The engine's own pass records its span as `ecs.frame_time_ms` from
+    /// The engine's own pass records its interval as `ecs.frame_time_ms` from
     /// inside `Engine::process_frame`, and the windowed driver reports the draw
     /// and the present as `engine.present_time_ms`; see
     /// [`Self::record_present_time`].
@@ -482,7 +482,7 @@ impl Runtime {
     /// Record how long the draw and the present took.
     ///
     /// A driver whose present happens after [`Self::run_frame_from`] returns
-    /// calls this with the span it measured. The draw and the present are
+    /// calls this with the interval it measured. The draw and the present are
     /// outside the frame that was recorded, so no other metric accounts for
     /// that part of the loop.
     #[cfg(feature = "rendering")]
@@ -655,7 +655,7 @@ impl FrameErrorLine {
 ///
 /// The capture writes one frame record per engine frame, with the frame's end
 /// timestamp and the metrics recorded during it. The window keeps those
-/// frames until they span [`FRAME_REPORT_INTERVAL_SECONDS`], then answers the
+/// frames until they cover [`FRAME_REPORT_INTERVAL_SECONDS`], then answers the
 /// frame rate, the average frame period and the entity count from them. The
 /// console frame breakdown uses the same frames, so the heartbeat and the
 /// block describe one window.
@@ -707,7 +707,7 @@ impl ReportWindow {
     }
 
     /// Adds the captured frames of one engine frame; returns the finished
-    /// window's numbers once its frames span the reporting interval.
+    /// window's numbers once its frames cover the reporting interval.
     fn accept_frames(
         &mut self,
         new_frames: Vec<pill_core::capture::CapturedFrame>,
@@ -1270,9 +1270,9 @@ mod tests {
     }
 
     /// One frame records one sample per metric, each under a name that says
-    /// which span it measured.
+    /// which interval it measured.
     ///
-    /// The spans are not the same number. In order:
+    /// The intervals are not the same number. In order:
     ///
     /// - the engine's own pass, measured inside `Engine::process_frame`;
     /// - the caller's frame, from the start it passed in to the end of the

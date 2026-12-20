@@ -77,7 +77,7 @@ pub const GRID_LINE_WIDTH_RANGE: (f32, f32) = (0.25, 8.0);
 ///
 /// A frontend sets it through [`SurfaceCameras`], next to the surface camera
 /// bindings. The spacing itself is not fixed: the renderer's shader picks each
-/// pixel's cell size from how many world units a pixel spans there, between
+/// pixel's cell size from how many world units a pixel covers there, between
 /// [`SceneGrid::cell_size`] and [`COARSEST_GRID_LEVEL`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneGrid {

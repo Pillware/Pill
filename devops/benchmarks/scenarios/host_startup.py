@@ -16,11 +16,11 @@ DESCRIPTION
       startup cargo build             the batch build; a no-op when warm
       module loads                    every module's stage, load and register
 
-    Inside "module loads" every module gets its own span split into the
+    Inside "module loads" every module gets its own timing split into the
     build check and DLL load, its registration, and the watchers that follow,
     and the host's own analytics table is recorded beside it, so a slow
     startup says which module and which step. Each launch writes a capture
-    export; the phases and module spans come from the host's own metrics
+    export; the phases and module timings come from the host's own metrics
     (`host.startup.phase_ms`, `host.module.*_ms`), and a launch with no
     capture fails.
 
@@ -75,7 +75,7 @@ from core.startup_timeline import (  # noqa: E402
     Milestone,
     capture_startup_metrics,
     milestone_times,
-    record_capture_module_spans,
+    record_capture_module_timings,
     record_capture_startup_analytics,
     record_milestones,
     startup_log_tokens,
@@ -183,7 +183,7 @@ def run(context: runner.BenchmarkContext) -> None:
             # A headless host presents no frame, so only its own phases are expected.
             expected = MILESTONES if arguments.windowed else [m for m in MILESTONES if m is not FIRST_FRAME]
             context.check_log_tokens(lines, startup_log_tokens(expected))
-            record_capture_module_spans(recorder, capture["modules"])
+            record_capture_module_timings(recorder, capture["modules"])
             record_capture_startup_analytics(recorder, capture, lines)
             context.progress(repetition, f"spawn to project loop {loop_line.milliseconds:.0f} ms")
 

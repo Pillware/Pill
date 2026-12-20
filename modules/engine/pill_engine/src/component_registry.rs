@@ -498,7 +498,7 @@ struct ValueTypeLayoutScope {
     ///
     /// A raw pointer because the entry point calls back into the engine between
     /// construction and drop, so the scope cannot keep a reference to the world
-    /// for that whole span.
+    /// for that whole time.
     world: *mut World,
     /// Resolvers the world held before this scope installed its own.
     previous_resolvers: PreviousLayoutResolvers,

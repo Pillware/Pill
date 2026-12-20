@@ -111,6 +111,7 @@ extern "C" fn handle_interrupt_signal(_signal: libc::c_int) {
 // =============================================================================
 
 /// Sets the stop request and returns whether this interrupt was the first.
+#[cfg(any(windows, all(unix, not(target_os = "espidf")), test))]
 fn record_interrupt() -> bool {
     !INTERRUPT_REQUESTED.swap(true, Ordering::SeqCst)
 }

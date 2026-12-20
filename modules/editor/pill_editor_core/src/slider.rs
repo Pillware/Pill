@@ -114,11 +114,11 @@ impl<'a> ValueSlider<'a> {
     fn track_fraction(&self) -> f32 {
         let lowest_value = *self.value_range.start();
         let highest_value = *self.value_range.end();
-        let value_span = highest_value - lowest_value;
-        if value_span <= 0.0 || !value_span.is_finite() {
+        let value_range = highest_value - lowest_value;
+        if value_range <= 0.0 || !value_range.is_finite() {
             return 0.0;
         }
-        (((*self.current_value - lowest_value) / value_span) as f32).clamp(0.0, 1.0)
+        (((*self.current_value - lowest_value) / value_range) as f32).clamp(0.0, 1.0)
     }
 
     /// Returns the value a drag from `drag_start` reaches with the pointer at

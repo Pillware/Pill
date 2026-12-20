@@ -60,7 +60,7 @@ pub(crate) struct PatchAttempt {
     pub(super) stages: PatchStages,
     /// When the attempt began. The reported total is measured from here, so it
     /// covers preparation, the build and the wait for the next frame boundary.
-    /// The frame that collects the attempt cannot time that whole span itself,
+    /// The frame that collects the attempt cannot time that whole interval itself,
     /// because the build happens between frames.
     pub(crate) started: Instant,
 }

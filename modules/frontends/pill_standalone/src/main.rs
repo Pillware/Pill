@@ -76,7 +76,7 @@ compile_error!(
 ///
 /// Terminal logging is always on. A file lane is added when `ECS_LOG_DIR` is
 /// set, naming the directory to write it in, and the `profiling` features send
-/// spans to Tracy. `pill_player` sets up both. Setup is best-effort: a failure
+/// scopes to Tracy. `pill_player` sets up both. Setup is best-effort: a failure
 /// only costs telemetry, so its message goes to stderr and the run continues.
 fn init_telemetry() {
     if let Err(error) = pill_player::init_frontend_telemetry() {
@@ -108,7 +108,7 @@ fn init_telemetry() {
 /// - A module entry in those settings is refused.
 ///
 /// Otherwise, returns the styled report of the failure that ended the run. The
-/// failure is logged first, so it appears among the spans that were active and
+/// failure is logged first, so it appears among the scopes that were active and
 /// next to the run's other log lines.
 fn run_standalone() -> miette::Result<()> {
     // Step 1: install the miette report handler before anything can fail.

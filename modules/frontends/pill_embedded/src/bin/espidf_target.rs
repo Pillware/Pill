@@ -86,6 +86,7 @@ impl Sdk for EspIdf {
         if let Err(error) = pill_core::rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .stack_size(RAYON_WORKER_STACK_BYTES)
+            .thread_name(|index| format!("pill worker {index}"))
             .build_global()
         {
             pill_core::warn!(

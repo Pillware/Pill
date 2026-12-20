@@ -5,16 +5,14 @@ them with `devops/benchmarks/plot_timeline.py`.
 REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
-    `write()` reads the launch's metrics export and writes, beside it:
+    `write()` reads the launch's capture export and writes, beside it:
         <stem>.frames.csv   t_s,frame,loop_period_ms,frame_time_ms,present_time_ms,gpu_ms
         <stem>.events.csv   t_s,event
         <stem>.timeline.svg the plot script's output
     t_s is in seconds since the export started. A frame's time is when it
-    ended: a `frames` line names the frames that ended before its flush, so
-    the last of them ends at the flush and each earlier one a loop period
-    before the next. Log lines carry PillMark's clock, which starts at the
-    spawn; the engine's `metrics export started` line marks the export's zero
-    on it.
+    ended, which its `frame` record carries as `t_ns`. Log lines carry
+    PillMark's clock, which starts at the spawn; the engine's `capture export
+    started` line marks the export's zero on it.
 """
 
 # Standard library
@@ -39,7 +37,7 @@ COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("gpu_ms", "renderer.gpu_ms"),
 )
 
-EXPORT_STARTED_TOKEN = "metrics export started"
+EXPORT_STARTED_TOKEN = "capture export started"
 
 EVENT_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
     (re.compile(re.escape(FIRST_FRAME_TOKEN)), "first frame"),
@@ -67,16 +65,11 @@ def dump(metrics_path: Path, events: Sequence[Tuple[float, str]], stem: Path) ->
     """Writes `<stem>.frames.csv` and `<stem>.events.csv`; returns the frames CSV."""
     window = MetricsExportReader(metrics_path).read_new()
     series = {column: window.histogram_by_frame(metric) for column, metric in COLUMNS}
-    loop = series["loop_period_ms"]
-    ends: Dict[int, float] = {}
-    for record in window.records:
-        first, count, flushed = record.get("first"), record.get("count"), record.get("t")
-        if record.get("kind") != "frames" or not isinstance(first, int) or not isinstance(count, int) or flushed is None:
-            continue
-        end = float(flushed)
-        for frame in range(first + count - 1, first - 1, -1):
-            ends[frame] = end
-            end -= loop.get(frame, 0.0) / 1000.0
+    ends: Dict[int, float] = {
+        record["n"]: record["t_ns"] / 1e9
+        for record in window.records
+        if record.get("kind") == "frame" and isinstance(record.get("n"), int) and isinstance(record.get("t_ns"), int)
+    }
 
     frames_path = stem.with_name(f"{stem.name}.frames.csv")
     with frames_path.open("w", newline="") as handle:

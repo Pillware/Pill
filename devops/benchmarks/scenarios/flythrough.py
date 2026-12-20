@@ -11,12 +11,12 @@ DESCRIPTION
     Launches the development host on the `open_world` benchmark project, whose
     camera rides a spline from one end to the other at a rate the benchmark
     sets, and records the ride as a **capture**: the engine's pill-capture
-    version 2 file, with the scopes channel included when `--scopes` is on.
+    version 3 file, with the scopes channel included when `--scopes` is on.
 
     A capture is frames, not a format of its own. The project contributes one
     metric - `open_world.rail.progress`, the camera's place on the rail, one
     sample per frame - and the engine contributes the frame time, the per-system
-    times, gauges and, with `--scopes`, one span per scope. The frame time and the
+    times, gauges and, with `--scopes`, one record per scope. The frame time and the
     rail progress are two per-frame series in the same file, so "frame 812 of
     the ride" is one frame in both.
 
@@ -121,6 +121,7 @@ from core.metrics_export import (  # noqa: E402
     FRAME_TIME_METRIC,
     SCOPE_CAPTURE_CHANNELS,
     MetricsExportReader,
+    add_channels,
     add_render_graph_detail_channel,
 )
 from core.processes import BenchmarkFailure, TimedLine, TimedProcess  # noqa: E402
@@ -175,6 +176,9 @@ RELOAD_CASCADE_SETTLE_SECONDS = 1.0
 SHIPPING_ARTIFACTS = SCRATCH_ROOT / "flythrough" / "artifacts"
 # The renderer's time from one submitted surface frame to the next.
 FRAME_INTERVAL_METRIC = "renderer.frame_interval_ms"
+# The metrics read here that no channel carries: a capture that names its
+# channels records them only when it names them too.
+UNDECLARED_METRICS = (PROGRESS_METRIC, FRAME_INTERVAL_METRIC)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -202,7 +206,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--scopes",
         action="store_true",
-        help="also record every scope as a span (about 16 KB per frame)",
+        help="also record every scope (about 16 KB per frame)",
     )
     parser.add_argument(
         "--render-graph",
@@ -394,26 +398,26 @@ def _over_budget(
     end_seconds: float = float("inf"),
     before_frame: Optional[int] = None,
 ) -> List[float]:
-    """The over-budget spans, in milliseconds, the host logged between two moments,
+    """The over-budget times, in milliseconds, the host logged between two moments,
     and before a frame when `before_frame` is given."""
-    spans = []
+    over_budget_milliseconds = []
     for line in process.lines(0):
         match = OVER_BUDGET_PATTERN.search(line.text)
         if not match or not start_seconds <= line.seconds <= end_seconds:
             continue
         if before_frame is not None and int(match.group(2)) >= before_frame:
             continue
-        spans.append(float(match.group(1)))
-    return spans
+        over_budget_milliseconds.append(float(match.group(1)))
+    return over_budget_milliseconds
 
 
 def _record_budget(
-    context: runner.BenchmarkContext, group: str, prefix: str, label: str, spans: List[float]
+    context: runner.BenchmarkContext, group: str, prefix: str, label: str, over_budget_milliseconds: List[float]
 ) -> None:
-    """Records how many main-thread spans in a window went over budget, and the longest."""
+    """Records how many main-thread steps in a window went over budget, and the longest."""
     context.recorder.add_sample(
         f"{prefix}.over_budget",
-        float(len(spans)),
+        float(len(over_budget_milliseconds)),
         label=f"{label}: iterations over budget",
         unit="count",
         better="lower",
@@ -422,19 +426,19 @@ def _record_budget(
     )
     context.recorder.add_sample(
         f"{prefix}.longest_over_budget",
-        max(spans, default=0.0),
+        max(over_budget_milliseconds, default=0.0),
         label=f"{label}: longest over budget",
         unit="ms",
         better="lower",
         group=group,
-        description="The longest main-thread span over budget; 0 when none was.",
+        description="The longest main-thread step over budget; 0 when none was.",
     )
 
 
 def _record_main_thread(
     context: runner.BenchmarkContext, process: TimedProcess, window, frames: List[int], budget_ms: float
 ) -> None:
-    """Records when the window was shown and the scene was ready, the over-budget spans
+    """Records when the window was shown and the scene was ready, the over-budget times
     before the ride's first frame, and the ride's loop periods over budget."""
     group = "Main-thread budget (startup, then the ride)"
     lines = process.lines(0)
@@ -596,8 +600,8 @@ def _measure_reloads(
                     if value is not None:
                         context.recorder.add_sample(identifier, value, label=label, unit="ms", better="lower", group=group, description=description)
                 time.sleep(RELOAD_BUDGET_TAIL_SECONDS)
-                spans = _over_budget(process, written, report_line.seconds + RELOAD_BUDGET_TAIL_SECONDS)
-                _record_budget(context, group, "reload.main", "reload", spans)
+                over_budget_milliseconds = _over_budget(process, written, report_line.seconds + RELOAD_BUDGET_TAIL_SECONDS)
+                _record_budget(context, group, "reload.main", "reload", over_budget_milliseconds)
                 context.progress(edit_index, f"reload {wall:.0f} ms (host {phases.get('build_ms', 0):.0f} ms build)")
         return frame_timeline.write(
             metrics_path,
@@ -653,6 +657,8 @@ def run(context: runner.BenchmarkContext) -> None:
     selected_channels = (
         SCOPE_CAPTURE_CHANNELS if arguments.scopes else FRAME_CAPTURE_CHANNELS if windowed else None
     )
+    if selected_channels is not None:
+        selected_channels = add_channels(selected_channels, UNDECLARED_METRICS)
     if arguments.render_graph and selected_channels is not None:
         selected_channels = add_render_graph_detail_channel(selected_channels)
     recorder.parameter("project", repository_relative(project))
@@ -670,7 +676,7 @@ def run(context: runner.BenchmarkContext) -> None:
     recorder.parameter("swap_at_s", arguments.swap_at_s)
     recorder.parameter("max_texture", arguments.max_texture)
     recorder.note(
-        "The capture is the engine's pill-capture version 2 file: one frame time and one rail progress "
+        "The capture is the engine's pill-capture version 3 file: one frame time and one rail progress "
         "sample per frame, with the scopes channel in the same file when --scopes is on. Capture export "
         "needs no profiling feature; --scopes builds the host with the profiling feature."
     )
@@ -784,7 +790,7 @@ def run(context: runner.BenchmarkContext) -> None:
             "progress_metric": PROGRESS_METRIC,
             "reads": (
                 "One capture per recorded ride in this run's folder; with --scopes the scopes channel is in the "
-                "same pill-capture version 2 file. The frame time, the rail progress and - in a windowed run - "
+                "same pill-capture version 3 file. The frame time, the rail progress and - in a windowed run - "
                 "every GPU pass's time are per-frame series naming the frame they belong to."
             ),
         },

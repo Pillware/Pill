@@ -42,7 +42,7 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 pill_engine = { path = "../pill_engine" }
 
 [features]
-# The scope recorder, the scope tree and spans for captures.
+# The scope recorder, the scope tree and scopes for captures.
 profiling = ["pill_core/profiling"]
 # Adds the Tracy backend: scopes, plots, frame marks, log lines, sampling and
 # context switches.

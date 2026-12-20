@@ -361,7 +361,7 @@ impl EditorWindow {
             .clamp(0.05, 50.0)
     }
 
-    /// Returns how many world units one physical pixel of `view` spans at
+    /// Returns how many world units one physical pixel of `view` covers at
     /// `point`: the perspective scale grows with the point's depth from the
     /// eye, while an orthographic view has one scale everywhere. `None` when
     /// the view has no window.
@@ -603,7 +603,7 @@ impl EditorWindow {
                 (press_distance_along_axis, None)
             }
             HandleKind::Plane { first, second } => {
-                // The plane is the one the pair spans. Its normal is the
+                // The plane is the one the pair lies in. Its normal is the
                 // remaining axis, in world space and local space alike.
                 let normal = basis[3 - first - second];
                 let Some(point) =

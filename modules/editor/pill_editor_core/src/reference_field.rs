@@ -1360,7 +1360,7 @@ mod tests {
     /// Every dropdown row is one rectangle as wide as the list, and every row
     /// name starts at the same x.
     #[test]
-    fn every_dropdown_row_spans_the_lists_width() {
+    fn every_dropdown_row_covers_the_lists_width() {
         let egui_context = Context::default();
         crate::style::apply_current_theme(&egui_context);
         let candidates = [
@@ -1414,7 +1414,7 @@ mod tests {
         );
     }
 
-    /// Only the current value's row carries the selection fill, and it spans
+    /// Only the current value's row carries the selection fill, and it covers
     /// the whole row.
     #[test]
     fn the_current_row_carries_a_full_width_highlight() {

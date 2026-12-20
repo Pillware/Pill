@@ -297,7 +297,7 @@ impl EditorDock {
     pub fn new() -> Self {
         let mut dock_state = DockState::new(vec![EditorPanel::Scene(0), EditorPanel::Game]);
         let tree = dock_state.main_surface_mut();
-        // Step 1: split the bottom row off the root first, because it spans
+        // Step 1: split the bottom row off the root first, because it covers
         // the full window width. The node that was there keeps the space
         // above it.
         let [upper_node, _assets] = tree.split_below(

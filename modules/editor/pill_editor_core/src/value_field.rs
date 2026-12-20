@@ -252,7 +252,7 @@ pub fn read_continuous_phase(response: &Response) -> Option<FieldEditPhase> {
     response.drag_stopped().then_some(FieldEditPhase::Committed)
 }
 
-/// Adds a drag value that spans the whole width left in the row, the way every
+/// Adds a drag value that covers the whole width left in the row, the way every
 /// value field runs to its column's right edge.
 ///
 /// egui centres a drag value in a larger slot instead of stretching it, and
