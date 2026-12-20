@@ -25,6 +25,7 @@
 //! keep them verbatim instead of deriving a new one.
 
 mod ambient_light;
+mod animation;
 mod directional_light;
 mod fog;
 mod mesh_renderer;
@@ -32,6 +33,7 @@ mod point_light;
 mod post_processing_component;
 mod sky_component;
 mod spot_light;
+mod wetness;
 
 // External crates
 pub use pill_engine::common_components::TransformComponent;
@@ -40,6 +42,7 @@ pub use pill_renderer_api::components::{CameraComponent, RenderViewport};
 
 // Current crate
 pub use ambient_light::AmbientLightComponent;
+pub use animation::AnimationComponent;
 pub use directional_light::DirectionalLightComponent;
 pub use fog::{FogColor, FogColorSource, FogComponent};
 pub use mesh_renderer::{MeshRendererComponent, MeshRendererComponentBuilder};
@@ -47,6 +50,7 @@ pub use point_light::PointLightComponent;
 pub use post_processing_component::PostProcessingComponent;
 pub use sky_component::{sky_material, SkyComponent, EQUIRECT_SHADER_PATH, SKY_SLOT};
 pub use spot_light::SpotLightComponent;
+pub use wetness::WetnessComponent;
 
 // =============================================================================
 // Free Functions
@@ -57,6 +61,7 @@ pub use spot_light::SpotLightComponent;
 pub fn register_components(world: &mut World) {
     pill_renderer_api::components::register_contract_components(world);
     mesh_renderer::register(world);
+    animation::register(world);
     directional_light::register(world);
     ambient_light::register(world);
     point_light::register(world);
@@ -64,6 +69,7 @@ pub fn register_components(world: &mut World) {
     sky_component::register(world);
     post_processing_component::register(world);
     fog::register(world);
+    wetness::register(world);
 }
 
 // =============================================================================
@@ -156,11 +162,11 @@ mod tests {
         );
         assert_eq!(
             count_component_fields(ComponentId::of::<PointLightComponent>()),
-            3
+            4
         );
         assert_eq!(
             count_component_fields(ComponentId::of::<SpotLightComponent>()),
-            5
+            6
         );
         assert_eq!(count_component_fields(ComponentId::of::<FogComponent>()), 3);
     }

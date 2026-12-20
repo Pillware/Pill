@@ -1,21 +1,34 @@
-// What a PBR material binds. `PBR_CUTOUT` adds the values of a material with holes or two sides.
+// What a PBR material binds. The shader that includes this declares its values at binding 0 of
+// group 2, as one of the three structs.
 
 // Each value takes a `float4`: a colour fills xyz and a scalar x, and the rest is padding.
-// Below the cutoff in the base colour's alpha is a hole; `pbr_double_sided` is 1 for two sides.
 struct MaterialParams
 {
     float4 pbr_base;
     float4 pbr_roughness;
     float4 pbr_metallic;
     float4 pbr_emissive;
-#ifdef PBR_CUTOUT
-    float4 pbr_alpha_cutoff;
-    float4 pbr_double_sided;
-#endif
+    float4 pbr_clearcoat;
+    float4 pbr_clearcoat_roughness;
 };
 
-[[vk::binding(0, 2)]]
-ConstantBuffer<MaterialParams> material;
+// A material with holes or two sides. Below the cutoff in the base colour's alpha is a hole;
+// `pbr_double_sided` is 1 for two sides, and `pbr_transparency` the share of pixels left out.
+struct CutoutParams
+{
+    MaterialParams shared;
+    float4 pbr_alpha_cutoff;
+    float4 pbr_double_sided;
+    float4 pbr_transparency;
+};
+
+// A material that shows what is behind it: the share of it that `pbr_transparency` says, or all of
+// it where `pbr_additive` is 1.
+struct TranslucentParams
+{
+    CutoutParams cutout;
+    float4 pbr_additive;
+};
 
 [[vk::binding(0, 3)]]
 Texture2D base_color_texture;

@@ -17,6 +17,8 @@
 //! metallic-roughness texture when a material has none, because the Bistro
 //! conversion stores occlusion/roughness/metal (R/G/B) there.
 
+mod animation;
+
 // Standard library
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -24,9 +26,54 @@ use std::path::Path;
 use std::sync::Arc;
 
 // External crates
+use goth_gltf::default_extensions;
+use goth_gltf::extensions::{KhrMaterialsSpecular, KhrMaterialsTransmission};
 use goth_gltf::{ComponentType, NodeTransform, PrimitiveMode};
 
-type Document = goth_gltf::Gltf<goth_gltf::default_extensions::Extensions>;
+// Current crate
+pub use animation::{
+    SceneChannel, SceneClip, SceneInterpolation, SceneNode, ScenePlace, SceneProperty, SceneSkin,
+    SceneWeights,
+};
+
+type Document = goth_gltf::Gltf<Extensions>;
+
+/// The extensions `goth_gltf` reads by default, and those of a material it does not know.
+#[derive(Debug, Default, Clone, Copy, nanoserde::DeJson, nanoserde::SerJson)]
+struct Extensions;
+
+impl goth_gltf::Extensions for Extensions {
+    type RootExtensions = default_extensions::RootExtensions;
+    type TextureExtensions = default_extensions::TextureExtensions;
+    type TextureInfoExtensions = default_extensions::TextureInfoExtensions;
+    type MaterialExtensions = MaterialExtensions;
+    type BufferExtensions = default_extensions::BufferExtensions;
+    type NodeExtensions = default_extensions::NodeExtensions;
+    type NodeExtras = default_extensions::NodeExtras;
+    type BufferViewExtensions = default_extensions::BufferViewExtensions;
+    type PrimitiveExtensions = default_extensions::PrimitiveExtensions;
+}
+
+#[derive(Debug, Default, Clone, nanoserde::DeJson, nanoserde::SerJson)]
+struct MaterialExtensions {
+    #[nserde(rename = "KHR_materials_specular")]
+    khr_materials_specular: Option<KhrMaterialsSpecular<Extensions>>,
+    #[nserde(rename = "KHR_materials_transmission")]
+    khr_materials_transmission: Option<KhrMaterialsTransmission<Extensions>>,
+    #[nserde(rename = "KHR_materials_clearcoat")]
+    khr_materials_clearcoat: Option<KhrMaterialsClearcoat>,
+}
+
+/// `KHR_materials_clearcoat` without its textures.
+#[derive(Debug, Default, Clone, Copy, nanoserde::DeJson, nanoserde::SerJson)]
+struct KhrMaterialsClearcoat {
+    #[nserde(rename = "clearcoatFactor")]
+    #[nserde(default)]
+    clearcoat_factor: f32,
+    #[nserde(rename = "clearcoatRoughnessFactor")]
+    #[nserde(default)]
+    clearcoat_roughness_factor: f32,
+}
 
 /// Column-major 4×4 matrix, as glTF stores them.
 type Matrix = [f32; 16];
@@ -48,7 +95,8 @@ pub struct SceneVertex {
     pub tangent: [f32; 4],
 }
 
-/// One drawn primitive.
+/// One drawn primitive. With `weights` it is in the space its skin's matrices start from, not in
+/// the world, and with `flat_normals` every 3 vertices are a triangle and share its normal.
 #[derive(Clone, Debug)]
 pub struct SceneMesh {
     pub name: String,
@@ -59,6 +107,8 @@ pub struct SceneMesh {
     /// False when the file has no `TANGENT`: the tangents are zero and the
     /// caller builds its own.
     pub has_tangents: bool,
+    pub flat_normals: bool,
+    pub weights: Option<SceneWeights>,
 }
 
 /// How a texture's texels are meant to be read.
@@ -115,7 +165,8 @@ pub enum AlphaMode {
     Blend,
 }
 
-/// One material: indices into [`Scene::textures`] and factors.
+/// One material: indices into [`Scene::textures`] and factors. `transmission` is the share of
+/// light that goes through it, and `clearcoat` how much of a clear layer lies on top.
 #[derive(Clone, Debug)]
 pub struct SceneMaterial {
     pub name: String,
@@ -129,14 +180,20 @@ pub struct SceneMaterial {
     pub emissive_factor: [f32; 3],
     pub alpha_mode: AlphaMode,
     pub double_sided: bool,
+    pub transmission: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
 }
 
-/// A whole glTF scene, flattened.
+/// A whole glTF scene, flattened. Its nodes are only needed to pose its skins.
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     pub meshes: Vec<SceneMesh>,
     pub textures: Vec<SceneTexture>,
     pub materials: Vec<SceneMaterial>,
+    pub nodes: Vec<SceneNode>,
+    pub skins: Vec<SceneSkin>,
+    pub clips: Vec<SceneClip>,
 }
 
 /// Loads a `.gltf` or `.glb` from disk; relative uris resolve against its folder.
@@ -193,10 +250,18 @@ pub fn parse(
             .as_ref()
             .and_then(|specular| specular.specular_texture.as_ref())
             .map(|info| info.index);
-        let own_metallic_roughness = pbr.metallic_roughness_texture.as_ref().map(|info| info.index);
+        let own_metallic_roughness = pbr
+            .metallic_roughness_texture
+            .as_ref()
+            .map(|info| info.index);
         let metallic_roughness = own_metallic_roughness.or(specular);
         // The factor scales the metallic-roughness texture, not the specular one standing in for it.
         let specular_stands_in = own_metallic_roughness.is_none() && specular.is_some();
+        let transmission = material.extensions.khr_materials_transmission.as_ref();
+        let coat = material
+            .extensions
+            .khr_materials_clearcoat
+            .unwrap_or_default();
         let mut slot = |texture: Option<usize>, kind| {
             texture_slot(&document, texture, kind, &mut textures_by_use, &mut jobs)
         };
@@ -217,7 +282,11 @@ pub fn parse(
             )?,
             base_color_factor: pbr.base_color_factor,
             metallic: pbr.metallic_factor,
-            roughness: if specular_stands_in { 1.0 } else { pbr.roughness_factor },
+            roughness: if specular_stands_in {
+                1.0
+            } else {
+                pbr.roughness_factor
+            },
             emissive_factor: material.emissive_factor,
             alpha_mode: match material.alpha_mode {
                 goth_gltf::AlphaMode::Opaque => AlphaMode::Opaque,
@@ -225,6 +294,9 @@ pub fn parse(
                 goth_gltf::AlphaMode::Blend => AlphaMode::Blend,
             },
             double_sided: material.double_sided,
+            transmission: transmission.map_or(0.0, |share| share.transmission_factor),
+            clearcoat: coat.clearcoat_factor,
+            clearcoat_roughness: coat.clearcoat_roughness_factor,
         });
     }
 
@@ -270,10 +342,14 @@ pub fn parse(
         })
         .collect();
 
-    // Step 4: Walk the scene graph and bake each node's world transform.
+    // Step 4: Walk the scene graph and bake each node's world transform. A skin places its mesh by
+    // its joints alone.
+    let nodes = animation::read_nodes(&document)?;
+    let skins = animation::read_skins(&document, &buffers)?;
+    let clips = animation::read_clips(&document, &buffers)?;
     let mut meshes = Vec::new();
     let mut default_material = None;
-    let instances: Vec<(String, usize, Matrix)> = match document
+    let instances: Vec<(String, usize, Option<usize>, Matrix)> = match document
         .scenes
         .get(document.scene)
         .or_else(|| document.scenes.first())
@@ -297,17 +373,17 @@ pub fn parse(
                 }
                 let world = multiply(&parent, &local_matrix(node.transform()));
                 if let Some(mesh) = node.mesh {
-                    instances.push((format!("node_{node_index}"), mesh, world));
+                    instances.push((format!("node_{node_index}"), mesh, node.skin, world));
                 }
                 stack.extend(node.children.iter().map(|&child| (child, world)));
             }
             instances
         }
         None => (0..document.meshes.len())
-            .map(|mesh| (format!("mesh_{mesh}"), mesh, IDENTITY))
+            .map(|mesh| (format!("mesh_{mesh}"), mesh, None, IDENTITY))
             .collect(),
     };
-    for (label, mesh_index, world) in instances {
+    for (label, mesh_index, skin, world) in instances {
         let mesh = document.meshes.get(mesh_index).ok_or_else(|| {
             format!(
                 "mesh {mesh_index} out of range ({} defined)",
@@ -330,20 +406,25 @@ pub fn parse(
                     materials.len() - 1
                 }),
             };
-            let (vertices, indices, has_tangents) =
-                read_primitive(&document, &buffers, primitive, &world).map_err(|error| {
+            let skin = match skin {
+                Some(skin) => {
+                    let held = skins
+                        .get(skin)
+                        .ok_or_else(|| format!("{label}: skin {skin} out of range"))?;
+                    Some((skin, held.joints.len()))
+                }
+                None => None,
+            };
+            let mut mesh =
+                read_primitive(&document, &buffers, primitive, &world, skin).map_err(|error| {
                     format!("mesh {mesh_index} primitive {primitive_index}: {error}")
                 })?;
-            if indices.is_empty() {
+            if mesh.indices.is_empty() {
                 continue;
             }
-            meshes.push(SceneMesh {
-                name: format!("{label}_{primitive_index}"),
-                vertices,
-                indices,
-                material,
-                has_tangents,
-            });
+            mesh.name = format!("{label}_{primitive_index}");
+            mesh.material = material;
+            meshes.push(mesh);
         }
     }
 
@@ -351,6 +432,9 @@ pub fn parse(
         meshes,
         textures,
         materials,
+        nodes,
+        skins,
+        clips,
     })
 }
 
@@ -369,6 +453,9 @@ impl Default for SceneMaterial {
             emissive_factor: [0.0; 3],
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
+            transmission: 0.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
         }
     }
 }
@@ -540,14 +627,21 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     Ok((pixels, u32::from(info.width), u32::from(info.height)))
 }
 
-/// Reads one triangle primitive in world space: (vertices, indices, has tangents).
+/// Reads one triangle primitive, with no name or material yet: in world space, or where the skin
+/// of that number and that many joints starts from.
 fn read_primitive(
     document: &Document,
     buffers: &[Vec<u8>],
-    primitive: &goth_gltf::Primitive<goth_gltf::default_extensions::Extensions>,
+    primitive: &goth_gltf::Primitive<Extensions>,
     world: &Matrix,
-) -> Result<(Vec<SceneVertex>, Vec<u32>, bool), String> {
+    skin: Option<(usize, usize)>,
+) -> Result<SceneMesh, String> {
     let attributes = &primitive.attributes;
+    let mut weights = match skin {
+        Some(skin) => animation::read_weights(document, buffers, primitive, skin)?,
+        None => None,
+    };
+    let world = weights.as_ref().map_or(world, |_| &IDENTITY);
     let position = attributes
         .position
         .ok_or_else(|| "no POSITION".to_string())?;
@@ -568,7 +662,13 @@ fn read_primitive(
     };
     let normals = optional(attributes.normal, 3)?;
     let uvs = optional(attributes.texcoord_0, 2)?;
-    let tangents = optional(attributes.tangent, 4)?;
+    // glTF has tangents count only next to normals.
+    let tangents = optional(attributes.tangent, 4)?.filter(|_| normals.is_some());
+    if let Some(weights) = &weights {
+        if weights.joints.len() != count || weights.weights.len() != count {
+            return Err(format!("not every one of {count} vertices has weights"));
+        }
+    }
 
     let mut indices = match primitive.indices {
         Some(accessor) => read_indices(document, buffers, accessor)?,
@@ -587,7 +687,7 @@ fn read_primitive(
             triangle.swap(1, 2);
         }
     }
-    let vertices = (0..count)
+    let mut vertices: Vec<SceneVertex> = (0..count)
         .map(|i| {
             let position = transform_point(
                 world,
@@ -624,7 +724,44 @@ fn read_primitive(
             }
         })
         .collect();
-    Ok((vertices, indices, tangents.is_some()))
+    let flat_normals = normals.is_none();
+    if flat_normals {
+        let corners: Vec<usize> = indices.iter().map(|&index| index as usize).collect();
+        vertices = corners.iter().map(|&corner| vertices[corner]).collect();
+        if let Some(weights) = &mut weights {
+            weights.joints = corners
+                .iter()
+                .map(|&corner| weights.joints[corner])
+                .collect();
+            weights.weights = corners
+                .iter()
+                .map(|&corner| weights.weights[corner])
+                .collect();
+        }
+        indices = (0..vertices.len() as u32).collect();
+        for triangle in vertices.as_chunks_mut::<3>().0 {
+            let normal = triangle_normal(triangle.map(|vertex| vertex.position));
+            for vertex in triangle {
+                vertex.normal = normal;
+            }
+        }
+    }
+    Ok(SceneMesh {
+        name: String::new(),
+        vertices,
+        indices,
+        material: 0,
+        has_tangents: tangents.is_some(),
+        flat_normals,
+        weights,
+    })
+}
+
+/// The side a triangle shows with its corners counter-clockwise.
+fn triangle_normal([a, b, c]: [[f32; 3]; 3]) -> [f32; 3] {
+    let edge = |to: [f32; 3]| [to[0] - a[0], to[1] - a[1], to[2] - a[2]];
+    let ([ax, ay, az], [bx, by, bz]) = (edge(b), edge(c));
+    normalize([ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx])
 }
 
 // --- Accessors -----------------------------------------------------------------------------
@@ -1007,9 +1144,13 @@ mod tests {
         let mut rgba = vec![128, 128, 0, 255, 218, 128, 0, 255];
         fill_missing_blue(&mut rgba);
         for texel in rgba.as_chunks::<4>().0 {
-            let [x, y, z] = [texel[0], texel[1], texel[2]].map(|value| f32::from(value) / 127.5 - 1.0);
+            let [x, y, z] =
+                [texel[0], texel[1], texel[2]].map(|value| f32::from(value) / 127.5 - 1.0);
             assert!(z > 0.0, "{texel:?} points into the surface");
-            assert!(((x * x + y * y + z * z).sqrt() - 1.0).abs() < 0.01, "{texel:?} is not unit length");
+            assert!(
+                ((x * x + y * y + z * z).sqrt() - 1.0).abs() < 0.01,
+                "{texel:?} is not unit length"
+            );
         }
     }
 
@@ -1035,7 +1176,9 @@ mod tests {
         let parse_material = |material: &str| {
             let gltf = triangle_gltf("", material, None).replacen(
                 r#""buffers":"#,
-                &format!(r#""images":[{{"uri":"{pixel}"}}],"textures":[{{"source":0}}],"buffers":"#),
+                &format!(
+                    r#""images":[{{"uri":"{pixel}"}}],"textures":[{{"source":0}}],"buffers":"#
+                ),
                 1,
             );
             let scene = parse(gltf.as_bytes(), |_| Err("no files".to_string())).expect("parses");
@@ -1045,11 +1188,34 @@ mod tests {
             r#"{"pbrMetallicRoughness":{"roughnessFactor":0.55},
                 "extensions":{"KHR_materials_specular":{"specularTexture":{"index":0}}}}"#,
         );
-        assert_eq!((stand_in.metallic_roughness, stand_in.roughness), (Some(0), 1.0));
+        assert_eq!(
+            (stand_in.metallic_roughness, stand_in.roughness),
+            (Some(0), 1.0)
+        );
         let own = parse_material(
             r#"{"pbrMetallicRoughness":{"roughnessFactor":0.55,"metallicRoughnessTexture":{"index":0}}}"#,
         );
         assert_eq!((own.metallic_roughness, own.roughness), (Some(0), 0.55));
+    }
+
+    #[test]
+    fn material_extensions_give_glass_and_clear_coat() {
+        let parse_material = |material: &str| {
+            let gltf = triangle_gltf("", material, None);
+            let scene = parse(gltf.as_bytes(), |_| Err("no files".to_string())).expect("parses");
+            let material = &scene.materials[0];
+            (
+                material.transmission,
+                material.clearcoat,
+                material.clearcoat_roughness,
+            )
+        };
+        let glass = r#"{"extensions":{"KHR_materials_transmission":{"transmissionFactor":0.8}}}"#;
+        assert_eq!(parse_material(glass), (0.8, 0.0, 0.0));
+        let lacquer = r#"{"extensions":{"KHR_materials_clearcoat":{
+            "clearcoatFactor":1,"clearcoatRoughnessFactor":0.2}}}"#;
+        assert_eq!(parse_material(lacquer), (0.0, 1.0, 0.2));
+        assert_eq!(parse_material("{}"), (0.0, 0.0, 0.0));
     }
 
     #[test]
@@ -1061,9 +1227,29 @@ mod tests {
     }
 
     #[test]
+    fn gltf_without_normals_gets_one_per_triangle() {
+        let gltf = triangle_gltf(r#","rotation":[0.7071068,0,0,0.7071068]"#, "{}", None);
+        let scene = parse(gltf.as_bytes(), |_| Err("no files".to_string())).expect("parses");
+        assert!(scene.meshes[0].flat_normals);
+        for vertex in &scene.meshes[0].vertices {
+            let [x, y, z] = vertex.normal;
+            assert!(
+                x.abs() < 1e-6 && (y + 1.0).abs() < 1e-6 && z.abs() < 1e-6,
+                "{vertex:?}"
+            );
+        }
+    }
+
+    #[test]
     fn gltf_mirroring_node_flips_the_winding() {
         let gltf = triangle_gltf(r#","scale":[-1,1,1]"#, "{}", None);
         let scene = parse(gltf.as_bytes(), |_| Err("no files".to_string())).expect("parses");
-        assert_eq!(scene.meshes[0].indices, vec![0, 2, 1]);
+        let mesh = &scene.meshes[0];
+        let corners = mesh
+            .indices
+            .iter()
+            .map(|&index| mesh.vertices[index as usize].position);
+        assert!(corners.eq([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]]));
+        assert_eq!(mesh.vertices[0].normal, [0.0, 0.0, 1.0]);
     }
 }

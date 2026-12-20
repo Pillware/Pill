@@ -1,14 +1,4 @@
-// Bloom composite, ported from the reference's `bloom_composite_fragment.hlsl`.
-//
-// Edit here - `pill_assets` regenerates the .wgsl.
-//
-// The bloom replaces a share of the frame: a lens spreads light and adds none.
-// The reference's `use_karis` switch drives its upsample chain, and that chain
-// only exists because the reference builds bloom as a pyramid; with one level
-// the only parameter left is the strength.
-//
-// Bindings follow the engine's convention - the pass's own parameters in set 2,
-// the frames it reads in set 3 - rather than the reference's own numbering.
+// The bloom replaces a share of the picture: a lens spreads light and adds none.
 
 struct MaterialParams
 {

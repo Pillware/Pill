@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 // External crates
 use pill_core::jobs::{self, JobSet};
 use pill_core::telemetry::telemetry_target;
-use pill_rendering_core::environment::EnvironmentMaps;
 
 // Current crate
 use crate::{
@@ -316,9 +315,6 @@ fn upload_texture(
     } = job;
     let objects = decode_texels(&mut texture).and_then(|()| {
         let is_panorama = texture.texture_type == TextureType::Equirect;
-        let environment_maps = is_panorama
-            .then(|| EnvironmentMaps::from_panorama(&texture))
-            .flatten();
         let _gpu_work = gpu_work
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -337,8 +333,21 @@ fn upload_texture(
             Some(staging.buffer(device)),
         )
         .map_err(|error| error.to_string())?;
-        let environment = environment_maps
-            .map(|maps| EnvironmentTextures::new(device, &mut encoder, &texture, &maps));
+        let panorama = &texture_object.texture;
+        let environment = is_panorama
+            .then(|| EnvironmentTextures::new(device, &mut encoder, &texture.name, panorama));
+        // The sky shows without its light.
+        let environment = environment.and_then(|light| {
+            light
+                .inspect_err(|error| {
+                    pill_core::error!(
+                        target: telemetry_target::RENDERING,
+                        reason = error.to_string().as_str(),
+                        "a sky gives no light"
+                    );
+                })
+                .ok()
+        });
         // A refused copy or mip draw shows when the encoder is finished, and fails this texture.
         let commands = try_run_gpu_work_capturing_errors(device, || encoder.finish())
             .map_err(|detail| format!("its copy to the GPU was refused: {detail}"))?;

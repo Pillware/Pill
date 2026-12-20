@@ -5,6 +5,9 @@
 /// that turns wgpu's errors into them.
 pub mod error;
 
+/// The system that plays the clips of animated meshes.
+pub mod animation;
+
 /// The system that turns the world into the frame the renderer draws.
 pub mod frame;
 
@@ -302,9 +305,15 @@ pub unsafe fn attach(
 // =============================================================================
 
 #[cfg(test)]
+mod animation_tests;
+#[cfg(test)]
 mod engine_pass_tests;
 #[cfg(test)]
+mod global_illumination_tests;
+#[cfg(test)]
 mod light_tests;
+#[cfg(test)]
+mod material_tests;
 #[cfg(test)]
 mod model_pictures;
 #[cfg(test)]
@@ -313,6 +322,10 @@ mod motion_tests;
 mod pass_tests;
 #[cfg(test)]
 mod post_tests;
+#[cfg(test)]
+mod screen_light_tests;
+#[cfg(test)]
+mod shading_view_tests;
 #[cfg(test)]
 mod windowless_tests;
 

@@ -5,25 +5,29 @@
 use std::ops::Range;
 
 // External crates
+use glam::Vec3;
 use pill_engine::{AssetManager, World};
 use pill_renderer_api::error::Result;
 use pill_renderer_api::gpu::{Gpu, GpuMaterial, GpuMesh};
 use pill_renderer_api::pass::{UploadContext, View, WorldQuery};
+use pill_renderer_api::AssetKey;
 
 // Current crate
 use super::InstanceBuffer;
 use crate::scene::check::SceneCheck;
 use crate::scene::visibility::{find_visible_runs, ViewFrustum};
-use crate::scene::{Bin, SceneData};
+use crate::scene::{Bin, Part, SceneData};
 
 /// How many matrices the instance buffer grows by, so a growing scene replaces it rarely.
 const INSTANCE_GROWTH_STEP: u32 = 10_000;
 
-/// One draw: a mesh, its material and the instances that share both.
+/// One draw: a mesh, its material and the instances that share both. `versions` change with what
+/// the mesh and the material hold, which can change under the same ids.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SceneDraw {
     pub mesh: GpuMesh,
     pub material: GpuMaterial,
+    pub versions: [Option<u64>; 2],
     pub instances: Range<u32>,
 }
 
@@ -99,21 +103,62 @@ impl SceneQuery {
 
     /// [`Self::draws`] for a view that is not a surface's, such as a light's.
     pub fn draws_in(&self, gpu: &dyn Gpu, frustum: &ViewFrustum) -> Vec<SceneDraw> {
-        self.draws_of(gpu, frustum, |bin| self.scene.bin_slots(bin))
+        self.draws_of(gpu, Some(frustum), |bin| self.scene.bin_slots(bin))
+    }
+
+    /// Every draw of one part of the scene, wherever it is.
+    pub fn draws_of_part(&self, gpu: &dyn Gpu, part: Part) -> Vec<SceneDraw> {
+        self.draws_of(gpu, None, |bin| {
+            [self.scene.bin_slots(bin)[part as usize].clone()]
+        })
     }
 
     /// The draws a view can see of drawables that moved in the last few frames.
     pub fn moving_draws(&self, gpu: &dyn Gpu, view: &View) -> Vec<SceneDraw> {
-        self.draws_of(gpu, &ViewFrustum::of_view(view), |bin| {
+        self.draws_of(gpu, Some(&ViewFrustum::of_view(view)), |bin| {
             let [_, dynamic] = self.scene.bin_slots(bin);
             [dynamic]
         })
     }
 
+    /// The draws a view can see in materials of one shader, each of one drawable, farthest first.
+    pub fn draws_far_to_near(
+        &self,
+        gpu: &dyn Gpu,
+        view: &View,
+        shader: Option<AssetKey>,
+    ) -> Vec<SceneDraw> {
+        let Some(shader) = shader else {
+            return Vec::new();
+        };
+        let mut draws = self.draws_of(gpu, Some(&ViewFrustum::of_view(view)), |bin| {
+            match bin.key.shader == shader {
+                true => self.scene.bin_slots(bin),
+                false => [0..0, 0..0],
+            }
+        });
+        // Until its own material is built a mesh is drawn with another, of another shader.
+        draws.retain(|draw| draw.material.shader == Some(shader));
+        let eye = Vec3::from(view.transform.translation);
+        let distance = |slot: u32| self.scene.bounds()[slot as usize].center().distance(eye);
+        let of_one = |draw: SceneDraw| {
+            let slots = draw.instances.clone();
+            slots.map(move |slot| SceneDraw {
+                instances: slot..slot + 1,
+                ..draw.clone()
+            })
+        };
+        let mut draws: Vec<_> = draws.into_iter().flat_map(of_one).collect();
+        draws.sort_by(|one, other| {
+            distance(other.instances.start).total_cmp(&distance(one.instances.start))
+        });
+        draws
+    }
+
     fn draws_of<const RANGES: usize>(
         &self,
         gpu: &dyn Gpu,
-        frustum: &ViewFrustum,
+        frustum: Option<&ViewFrustum>,
         slots_of: impl Fn(&Bin) -> [Range<u32>; RANGES],
     ) -> Vec<SceneDraw> {
         let _zone = pill_core::profile_scope!("scene query: draws");
@@ -135,14 +180,23 @@ impl SceneQuery {
                 if slots.is_empty() {
                     continue;
                 }
-                if material.moves_vertices {
-                    runs.clear();
-                    runs.push(slots);
-                } else {
-                    find_visible_runs(self.scene.bounds(), frustum, slots, &mut runs);
+                match frustum {
+                    Some(frustum) if !material.moves_vertices => {
+                        find_visible_runs(self.scene.bounds(), frustum, slots, &mut runs);
+                    }
+                    _ => {
+                        runs.clear();
+                        runs.push(slots);
+                    }
                 }
                 for instances in runs.drain(..) {
-                    add_draw(&mut draws, mesh, material, instances);
+                    let draw = SceneDraw {
+                        mesh,
+                        material,
+                        versions: [bin.mesh_version, bin.material_version],
+                        instances,
+                    };
+                    add_draw(&mut draws, draw);
                 }
             }
         }
@@ -156,21 +210,13 @@ impl SceneQuery {
 }
 
 /// Adds a run of instances, to the last draw when it continues that one.
-fn add_draw(
-    draws: &mut Vec<SceneDraw>,
-    mesh: GpuMesh,
-    material: GpuMaterial,
-    instances: Range<u32>,
-) {
+fn add_draw(draws: &mut Vec<SceneDraw>, draw: SceneDraw) {
     if let Some(last) = draws.last_mut() {
-        if last.instances.end == instances.start && last.mesh == mesh && last.material == material {
-            last.instances.end = instances.end;
+        let is_next = last.instances.end == draw.instances.start;
+        if is_next && last.mesh == draw.mesh && last.material == draw.material {
+            last.instances.end = draw.instances.end;
             return;
         }
     }
-    draws.push(SceneDraw {
-        mesh,
-        material,
-        instances,
-    });
+    draws.push(draw);
 }

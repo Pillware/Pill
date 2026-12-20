@@ -8,13 +8,17 @@
 
 // Standard library
 use std::ops::Range;
+use std::sync::Arc;
 
 // External crates
-use glam::Mat4;
+use glam::{Mat4, Quat, Vec3};
 use pill_engine::{AssetManager, Entity, Handle, World};
-use pill_rendering::assets::{Material, Mesh};
+use pill_rendering::assets::{
+    AnimationClip, ClipChannel, ClipInterpolation, ClipProperty, Joints, Material, Mesh, MeshSkin,
+    NodePlace, Skeleton, SkeletonNode,
+};
 use pill_rendering::components::{
-    AmbientLightComponent, MeshRendererComponent, TransformComponent,
+    AmbientLightComponent, AnimationComponent, MeshRendererComponent, TransformComponent,
 };
 
 // Current crate
@@ -215,6 +219,66 @@ fn still_for_promote_syncs_promoted_moved_demoted_same_sync() {
     fixture.sync();
     assert_eq!(fixture.part_of(entity), Some(Part::Dynamic));
     assert_eq!(fixture.translation_in_slot(entity), [0.0, 1.0, 0.0]);
+}
+
+#[test]
+fn animated_drawable_is_boxed_in_its_pose_and_moves_until_it_stops() {
+    let mut fixture = Fixture::new();
+    let node = SkeletonNode {
+        parent: None,
+        rest: NodePlace {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        },
+    };
+    let slide = ClipChannel {
+        node: 0,
+        property: ClipProperty::Translation,
+        interpolation: ClipInterpolation::Linear,
+        times: vec![0.0, 1.0],
+        values: vec![0.0, 0.0, 0.0, 10.0, 0.0, 0.0],
+    };
+    let clip = AnimationClip {
+        name: "slide".to_owned(),
+        channels: vec![slide],
+        duration: 1.0,
+    };
+    let joints = Joints {
+        nodes: vec![0],
+        inverse_bind: vec![Mat4::IDENTITY],
+    };
+    let skeleton = Skeleton::new(vec![node], vec![joints], vec![clip]);
+    let weights = (vec![[0; 4]; 3], vec![[1.0, 0.0, 0.0, 0.0]; 3]);
+    let mesh = fixture.assets.get_mut(fixture.mesh).unwrap();
+    let skin = MeshSkin::new(Arc::new(skeleton), 0, weights, false, &mesh.vertices);
+    mesh.skin = Some(Arc::new(skin));
+    let entity = fixture.spawn([0.0, 5.0, 0.0]);
+    let animation = AnimationComponent::default();
+    fixture.world.add_component(entity, animation).unwrap();
+    let left_edge = |fixture: &Fixture| {
+        let slot = fixture.scene.slot_of(entity).unwrap();
+        fixture.scene.bounds()[slot as usize].min[0]
+    };
+    for step in 0..PROMOTE_AFTER_SYNCS + 4 {
+        let time = step as f32 * 0.05;
+        let animation = fixture
+            .world
+            .get_component_mut::<AnimationComponent>(entity);
+        animation.unwrap().time = time;
+        fixture.sync();
+        assert!((left_edge(&fixture) - (10.0 * time - 0.5)).abs() < 1e-5);
+        assert_eq!(fixture.part_of(entity), Some(Part::Dynamic));
+    }
+    let left = left_edge(&fixture);
+    for _ in 0..=PROMOTE_AFTER_SYNCS {
+        fixture.sync();
+    }
+    assert_eq!(fixture.part_of(entity), Some(Part::Static));
+    fixture.assets.get_mut(fixture.mesh).unwrap();
+    fixture.sync();
+    assert_eq!(left_edge(&fixture), left);
+    fixture.assert_matches_rebuild();
 }
 
 #[test]

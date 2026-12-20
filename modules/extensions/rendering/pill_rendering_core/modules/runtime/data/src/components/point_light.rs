@@ -5,7 +5,7 @@
 use pill_engine::{component, World};
 
 /// A light that shines from its entity's position in every direction, up to `range`. It falls off
-/// with the square of the distance and casts no shadows.
+/// with the square of the distance.
 #[component(shared = "pill_rendering::PointLightComponent", persistable)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -17,6 +17,8 @@ pub struct PointLightComponent {
     pub intensity: f32,
     /// The distance past which the light reaches nothing.
     pub range: f32,
+    /// Whether what stands in the light throws a shadow.
+    pub casts_shadows: bool,
 }
 
 impl Default for PointLightComponent {
@@ -25,6 +27,7 @@ impl Default for PointLightComponent {
             color: [1.0; 3],
             intensity: 10.0,
             range: 10.0,
+            casts_shadows: false,
         }
     }
 }

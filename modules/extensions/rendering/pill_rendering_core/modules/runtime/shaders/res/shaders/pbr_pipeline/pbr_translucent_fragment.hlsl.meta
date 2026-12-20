@@ -1,0 +1,45 @@
+format_version: 1
+asset_type: pill_rendering::Shader
+guid: c248c7a0923d25af652a0b0b136b7f08
+settings:
+  vertex: shaders/common_shaders/default_vertex.wgsl
+  parameters:
+  - name: pbr_base
+    type: Color
+  - name: pbr_roughness
+    type: Scalar
+  - name: pbr_metallic
+    type: Scalar
+  - name: pbr_emissive
+    type: Color
+  - name: pbr_clearcoat
+    type: Scalar
+  - name: pbr_clearcoat_roughness
+    type: Scalar
+  - name: pbr_alpha_cutoff
+    type: Scalar
+  - name: pbr_double_sided
+    type: Scalar
+  - name: pbr_transparency
+    type: Scalar
+  - name: pbr_additive
+    type: Scalar
+  textures:
+  - name: base_color
+    type: Color
+    texture_binding: 0
+    sampler_binding: 1
+  - name: normal
+    type: Normal
+    texture_binding: 2
+    sampler_binding: 3
+  - name: metallic_roughness
+    type: Color
+    texture_binding: 4
+    sampler_binding: 5
+  - name: emissive
+    type: Color
+    texture_binding: 6
+    sampler_binding: 7
+  engine_parameters: true
+  camera_parameters: true

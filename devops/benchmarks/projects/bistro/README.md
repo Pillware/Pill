@@ -9,8 +9,11 @@ python3 devops/benchmarks/pill-mark.py run flythrough --project devops/benchmark
 ```
 
 - Fly camera: WASD moves, Q/E sink and rise, left Shift goes 4 times faster, a mouse drag or a two-finger touchpad swipe looks around. Moving or looking ends the ride. Off when `OPEN_WORLD_RIDE_SECONDS` is set, as PillMark does.
-- Keys: K sun shadow, F depth of field, M motion blur, X FXAA. Shadow and FXAA start on.
-- Each of the 102 meshes that glow has a point light in its colour. They cast no shadows.
+- The "Bistro" panel in the top left corner, folded at the start, has the hour, how far the sun's path is turned, the sun's intensity, the rain, a switch for each effect and the views. Off when `OPEN_WORLD_RIDE_SECONDS` is set.
+- `[` and `]` change the hour by 30 minutes, from 17:30 at the start. The table `DAY` in `hour.rs` has the light of each hour.
+- Each of the 102 meshes that glow has a point light in its colour. At night these lamps burn, flicker and cast shadows, and the meshes glow 100 times as strong as by day.
+- Keys that turn an effect off and on: K shadows of sun and lamps, G global illumination, R reflections, O ambient occlusion, B bloom, T eye adaptation, X FXAA. F depth of field, M motion blur and N the light probes of the global illumination start off.
+- P makes the street wet. V shows one part of the picture after the other: the light, the light with normal maps, the base colour, the number of lamps, the bounced light, the reflections.
 - The report has frame time plus each GPU pass's p50/p95 (`renderer.gpu_pass_ms{pass}`). Every frame's per-pass GPU ms is in the run folder's `ride_N.metrics.jsonl`.
 - `--profile development-optimized`: under `dev` the scene load takes about 200 s, longer than the ride timeout.
 - Assets (546 MB) go to `local/assets/bistro/`, which is gitignored. `PILL_BISTRO_DIR` overrides the folder.

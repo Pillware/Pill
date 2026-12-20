@@ -26,11 +26,7 @@ pub fn game_pipeline() -> Pipeline {
     let raycast = pipeline.scaled_target("raycast", TextureFormat::Rgba8UnormSrgb, 4);
 
     pipeline.pass(OpaquePass {
-        inputs: OpaqueInputs {
-            scene,
-            sun_shadow: None,
-            lamps: None,
-        },
+        inputs: OpaqueInputs::new(scene),
         outputs: OpaqueOutputs { color: hdr, depth },
     });
     pipeline.pass(SkyPass {
@@ -38,7 +34,10 @@ pub fn game_pipeline() -> Pipeline {
         outputs: SkyOutputs { color: hdr },
     });
     pipeline.pass(TonemapPass {
-        inputs: TonemapInputs { lit: hdr },
+        inputs: TonemapInputs {
+            lit: hdr,
+            exposure: None,
+        },
         outputs: TonemapOutputs { ldr: surface },
         settings: TonemapSettings::default(),
     });

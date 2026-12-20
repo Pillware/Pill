@@ -980,7 +980,7 @@ impl RayTracingScene {
             .vertex_data(vk::DeviceOrHostAddressConstKHR {
                 device_address: vertex_address,
             })
-            .vertex_stride(std::mem::size_of::<crate::assets::MeshVertex>() as u64)
+            .vertex_stride(std::mem::size_of::<crate::assets::PackedVertex>() as u64)
             .max_vertex(mesh.vertex_count.saturating_sub(1))
             .index_type(vk::IndexType::UINT32)
             .index_data(vk::DeviceOrHostAddressConstKHR {

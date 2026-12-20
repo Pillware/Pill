@@ -26,14 +26,12 @@ struct MaterialParams
     float4 middle_out;
 };
 
-[[vk::binding(0, 2)]]
-ConstantBuffer<MaterialParams> material;
+[[vk::binding(0, 2)]] ConstantBuffer<MaterialParams> material; // all
 
-[[vk::binding(0, 3)]]
-Texture2D<float4> hdr_texture;
-
-[[vk::binding(1, 3)]]
-SamplerState hdr_sampler;
+[[vk::binding(0, 3)]] Texture2D<float4> hdr_texture; // all
+[[vk::binding(1, 3)]] SamplerState hdr_sampler;      // all
+// 1 = what the exposure pass scales light by.
+[[vk::binding(2, 3)]] StructuredBuffer<float> measured_exposure; // fs_measured
 
 struct PixelInput
 {
@@ -98,14 +96,13 @@ float3 lottes(float3 colour)
     return powered / (pow(powered, shoulder) * scale + offset);
 }
 
-[shader("fragment")]
-PixelOutput fs_main(PixelInput input)
+PixelOutput shown_light(PixelInput input, float exposure)
 {
     PixelOutput result;
 
     float3 hdr = max(hdr_texture.Sample(hdr_sampler, input.texture_coords).rgb, 0.0);
 
-    hdr *= exp2(material.exposure.x);
+    hdr *= exposure * exp2(material.exposure.x);
 
     float3 shown;
     if (material.curve.x < 0.5)
@@ -122,4 +119,16 @@ PixelOutput fs_main(PixelInput input)
     }
     result.output = float4(shown, 1.0);
     return result;
+}
+
+[shader("fragment")]
+PixelOutput fs_main(PixelInput input)
+{
+    return shown_light(input, 1.0);
+}
+
+[shader("fragment")]
+PixelOutput fs_measured(PixelInput input)
+{
+    return shown_light(input, measured_exposure[1]);
 }

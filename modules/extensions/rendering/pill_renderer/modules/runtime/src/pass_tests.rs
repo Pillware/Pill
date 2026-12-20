@@ -8,14 +8,14 @@ use pill_renderer_api::error::Result;
 use pill_renderer_api::gpu::*;
 use pill_renderer_api::pass::*;
 use pill_renderer_api::pipeline::{clear_pipeline, file_edited, set_pipeline, Pipeline};
-use pill_renderer_api::{PillRenderer, SurfaceId};
+use pill_renderer_api::{PillRenderer, RenderViewport, SurfaceId};
 use pill_rendering_core::passes::{OpaqueInputs, OpaqueOutputs, OpaquePass};
 use pill_rendering_core::queries::SceneQuery;
 
 // Current crate
-use crate::windowless_tests::{build_scene, Stage, SIZE};
+use crate::windowless_tests::{build_scene, level_of, Stage, SIZE};
 
-const INVERT: AssetFile = AssetFile::engine("shaders/tests/invert_compute.wgsl");
+const INVERT: ComputeFile = engine_compute("shaders/tests/invert_compute.wgsl", "cs_main");
 const TINT: ShaderFile = engine_shader(
     "shaders/post_processing/fullscreen_vertex.hlsl",
     "shaders/tests/tint_fragment.wgsl",
@@ -242,11 +242,7 @@ fn a_pass_samples_the_depth_buffer() {
     let scene = pipeline.query(SceneQuery::default());
     let (surface, depth) = (pipeline.surface(), pipeline.depth());
     pipeline.pass(OpaquePass {
-        inputs: OpaqueInputs {
-            scene,
-            sun_shadow: None,
-            lamps: None,
-        },
+        inputs: OpaqueInputs::new(scene),
         outputs: OpaqueOutputs {
             color: surface,
             depth,
@@ -397,4 +393,137 @@ fn a_pass_loads_its_own_texture_and_model_and_a_save_reloads_them() {
     assert!(red == unsaved, "read once");
     assert_eq!(blue.pixel(0, 0), [0, 0, 255, 255]);
     std::fs::remove_dir_all(&root).expect("the folder is there");
+}
+
+const INDIRECT_STEPS: [ComputeFile; 2] = [
+    engine_compute("shaders/tests/indirect_compute.hlsl", "cs_arguments"),
+    engine_compute("shaders/tests/indirect_compute.hlsl", "cs_double"),
+];
+
+/// Adds a tint to the left half as often as two compute steps say.
+struct IndirectPass {
+    output: Target,
+    tint: f32,
+    instances: u32,
+}
+
+struct IndirectGpu {
+    steps: [(PipelineId, BindGroupId); 2],
+    arguments: BufferId,
+    indices: BufferId,
+    tint: PipelineId,
+    values: BindGroupId,
+    textures: BindGroupId,
+}
+
+impl Pass for IndirectPass {
+    type Gpu = IndirectGpu;
+
+    fn io(&self, io: &mut PassIo) {
+        io.write(self.output);
+    }
+
+    fn init(&self, ctx: &mut InitContext<'_>) -> Result<IndirectGpu> {
+        let draw = ctx.gpu.create_buffer("draw", 16, BufferUsage::Uniform)?;
+        let draw_values = [3, self.instances].map(u32::to_ne_bytes).concat();
+        ctx.gpu.write_buffer(draw, 0, &draw_values);
+        let arguments = ctx
+            .gpu
+            .create_buffer("arguments", 20, BufferUsage::Storage)?;
+        let indices = ctx.gpu.create_buffer("indices", 12, BufferUsage::Index)?;
+        let triangle = [0, 1, 2].map(u32::to_ne_bytes).concat();
+        ctx.gpu.write_buffer(indices, 0, &triangle);
+        let bindings = [Binding::Buffer(draw), Binding::Buffer(arguments)];
+        let mut step = |file: &ComputeFile, bindings: &[Binding]| -> Result<_> {
+            let pipeline = ctx.gpu.create_compute_pipeline(file)?;
+            let group = ctx.gpu.create_bind_group(pipeline, 0, bindings)?;
+            Ok((pipeline, group))
+        };
+        let steps = [
+            step(&INDIRECT_STEPS[0], &bindings)?,
+            step(&INDIRECT_STEPS[1], &bindings[1..])?,
+        ];
+        let format = ctx.format(self.output)?;
+        let tint = ctx.gpu.create_render_pipeline(&RenderPipelineDescriptor {
+            blend: Blend::Premultiplied,
+            ..RenderPipelineDescriptor::fullscreen(TINT, format)
+        })?;
+        let white = ctx.gpu.create_texture(&TextureDescriptor {
+            label: "white",
+            size: (1, 1),
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::Image,
+        })?;
+        ctx.gpu.write_texture(white, &[255; 4]);
+        let sampler = ctx.gpu.create_sampler(SamplerDescriptor::default())?;
+        Ok(IndirectGpu {
+            steps,
+            arguments,
+            indices,
+            tint,
+            values: ctx.values(tint, &[[self.tint, self.tint, self.tint, 0.0]])?,
+            textures: ctx.textures(tint, &[(white, sampler)])?,
+        })
+    }
+
+    fn draw(&mut self, gpu: &mut IndirectGpu, frame: &mut FrameContext<'_>) -> Result<()> {
+        let mut pass = frame.gpu.begin_compute_pass("arguments")?;
+        for (pipeline, group) in gpu.steps {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        drop(pass);
+        let (width, height) = frame.view().size;
+        frame.takes_first_use(self.output)?;
+        let cleared = ColorAttachment {
+            texture: frame.texture(self.output)?,
+            clear: Some([0.0, 0.0, 0.0, 1.0]),
+        };
+        let mut pass = frame.gpu.begin_render_pass(&RenderPassDescriptor {
+            label: "indirect",
+            color: &[cleared],
+            depth: None,
+            viewport: None,
+            scissor: None,
+        })?;
+        pass.set_pipeline(gpu.tint);
+        pass.set_bind_group(2, gpu.values);
+        pass.set_bind_group(3, gpu.textures);
+        pass.set_index_buffer(gpu.indices);
+        pass.set_viewport(RenderViewport {
+            x: 0,
+            y: 0,
+            width: width / 2,
+            height,
+        });
+        pass.draw_indexed_indirect(gpu.arguments, 0);
+        Ok(())
+    }
+}
+
+#[test]
+fn an_indirect_draw_adds_light_as_often_as_compute_steps_wrote() {
+    let Some(mut stage) = stage() else {
+        return;
+    };
+    let mut pipeline = Pipeline::new("indirect");
+    let sum = pipeline.target("sum", TextureFormat::Rgba8Unorm);
+    pipeline.pass(IndirectPass {
+        output: sum,
+        tint: 0.1,
+        instances: 3,
+    });
+    pipeline.pass(InvertPass {
+        input: sum,
+        output: pipeline.surface(),
+        tint: [1.0; 4],
+    });
+
+    let picture = stage.picture_of("indirect", pipeline);
+
+    let left = picture.pixel(SIZE.0 / 2 - 1, 10)[0];
+    let right = picture.pixel(SIZE.0 / 2, 10)[0];
+    assert!(left.abs_diff(level_of(1.0 - 0.6)) <= 2, "{left}");
+    assert_eq!(right, 255);
 }

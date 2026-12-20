@@ -32,6 +32,7 @@ mod post_process_profile;
 mod render_pass;
 mod rendering_pipeline;
 mod shader;
+mod skin;
 mod texture;
 
 // External crates
@@ -47,8 +48,9 @@ pub use image_decode::{decode_image, decode_rgba8, DecodedImage};
 pub use material::{
     identity_material_parameters, new_material_parameters, Material, MaterialBuilder,
     MaterialDocument, MaterialTexture, CUTOUT_SHADER_GUID, DEFAULT_MATERIAL_PATH,
+    TRANSLUCENT_SHADER_GUID,
 };
-pub use mesh::{Mesh, MeshImportSettings, MeshVertex};
+pub use mesh::{Mesh, MeshImportSettings, MeshVertex, PackedVertex};
 pub use post_process_profile::{
     PostProcessProfile, PostProcessProfileDocument, ProfileMaterial, ProfileMaterialDocument,
 };
@@ -62,6 +64,12 @@ pub use shader::{
     Shader, ShaderBuilder, ShaderImportSettings, ShaderParameterSlot, ShaderParameterType,
     ShaderTextureKind, ShaderTextureSlot,
 };
+pub use skin::{
+    AnimationClip, ClipChannel, ClipInterpolation, ClipProperty, Joints, MeshSkin, NodePlace,
+    Skeleton, SkeletonNode,
+};
+#[cfg(feature = "gltf")]
+pub(crate) use texture::average_color_of;
 pub use texture::{
     cube_face_direction, equirect_direction, equirect_footprint, equirect_footprint_at,
     equirect_uv, expected_byte_count, half_float_bytes, load_shipped_texture,

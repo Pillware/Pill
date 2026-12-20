@@ -27,6 +27,8 @@ struct FogParams
 {
     float3 color;
     float  density;
+    // How wet the scene is: 0 dry, 1 in heavy rain.
+    float  wetness;
 };
 
 [[vk::binding(2, 0)]]

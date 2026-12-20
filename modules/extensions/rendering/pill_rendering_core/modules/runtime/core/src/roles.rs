@@ -61,6 +61,12 @@ pub const SUN_SHADOW_SAMPLER_BINDING: u32 = 16;
 /// the indices of the lights that reach them.
 pub const CLUSTERED_LIGHT_BINDINGS: [u32; 4] = [17, 18, 19, 20];
 
+/// The bindings of the shadow maps of those lights: how to read each, and the texture they are
+/// tiles of. Its sampler is the sun shadow's.
+pub const LAMP_SHADOW_VALUES_BINDING: u32 = 21;
+/// See [`LAMP_SHADOW_VALUES_BINDING`].
+pub const LAMP_SHADOW_ATLAS_BINDING: u32 = 22;
+
 /// The roles this contract binds in the camera group, each with the two
 /// bindings it occupies, in binding order.
 ///
@@ -229,6 +235,8 @@ mod tests {
             SUN_SHADOW_PARAMETERS_BINDING,
             SUN_SHADOW_MAP_BINDING,
             SUN_SHADOW_SAMPLER_BINDING,
+            LAMP_SHADOW_VALUES_BINDING,
+            LAMP_SHADOW_ATLAS_BINDING,
         ]);
         claimed_bindings.extend(CLUSTERED_LIGHT_BINDINGS);
         let mut sorted_bindings = claimed_bindings.clone();
