@@ -35,6 +35,7 @@ use std::ffi::CStr;
 // External crates
 use ash::vk;
 use pill_renderer_api::{LightBlock, RayTracingSettings};
+use pill_rendering_core::camera::CameraParameters;
 
 // Current crate
 use crate::providers::ray_tracing::{
@@ -773,26 +774,14 @@ pub(crate) struct TraceViewBlock {
     pub(crate) reserved: [u32; 2],
 }
 
-/// The reference the traced passes use for a surface with no previous frame:
-/// identity matrices, so a motion computed from it is finite but never used
-/// where the instance has no history.
-impl Default for TraceViewBlock {
-    fn default() -> Self {
+impl TraceViewBlock {
+    /// No stage reads last frame's camera, so it is this frame's.
+    pub(crate) fn new(camera: &CameraParameters, size: (u32, u32)) -> Self {
         Self {
-            inverse_view_projection: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-            previous_view_projection: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-            previous_camera_position: [0.0; 4],
-            surface_size: [0, 0],
+            inverse_view_projection: camera.inverse_view_projection_matrix.to_cols_array_2d(),
+            previous_view_projection: camera.view_projection_matrix.to_cols_array_2d(),
+            previous_camera_position: camera.camera_position.to_array(),
+            surface_size: [size.0, size.1],
             reserved: [0; 2],
         }
     }
@@ -962,7 +951,6 @@ mod tests {
             128
         );
         assert_eq!(mem::offset_of!(TraceViewBlock, surface_size), 144);
-        assert_eq!(TraceViewBlock::default().surface_size, [0, 0]);
     }
 
     /// Casting lights take turns when the frame budget is smaller than their

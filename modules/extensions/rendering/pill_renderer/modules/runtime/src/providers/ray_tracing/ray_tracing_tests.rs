@@ -50,7 +50,7 @@ use wgpu::{
 };
 
 // Current crate
-use crate::providers::ray_tracing::shadow_pass::ShadowPushConstants;
+use crate::providers::ray_tracing::signal::TracePushConstants;
 
 // =============================================================================
 // Constants
@@ -238,14 +238,14 @@ fn open_tracing_device() -> Option<(wgpu::Device, wgpu::Queue)> {
 /// starts five units in front of the triangles and travels along `+Z`. The
 /// proof is about the pipeline, not about the renderer's camera maths, so it
 /// does not borrow that maths here.
-fn push_constant_block() -> ShadowPushConstants {
+fn push_constant_block() -> TracePushConstants {
     let inverse_view_projection = [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, 10.0, 0.0],
         [0.0, 0.0, -5.0, 1.0],
     ];
-    ShadowPushConstants {
+    TracePushConstants {
         inverse_view_projection,
         width: MASK_WIDTH_PIXELS,
         height: MASK_HEIGHT_PIXELS,
@@ -484,7 +484,7 @@ fn safe_pipeline_traces_a_mask() {
     // be built before anything traces against it.
     let push_constants = push_constant_block();
     assert_eq!(
-        std::mem::size_of::<ShadowPushConstants>(),
+        std::mem::size_of::<TracePushConstants>(),
         IMMEDIATE_SIZE_BYTES as usize,
         "the block the layout declares is the block the shader reads"
     );

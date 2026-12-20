@@ -55,6 +55,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 // against, so the two sides cannot drift; see `pill_asset_format`.
 pub use pill_asset_format::{ASSET_PACK_MAGIC, ASSET_PACK_VERSION};
 
+use pill_asset_format::ENGINE_ENTRY_PREFIX;
+
 // Current crate
 use crate::asset::{AssetLoadError, AssetLoadResult};
 
@@ -169,7 +171,8 @@ impl AssetPack {
 
     /// The relative path of every file in the pack, in no particular order.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
-        self.entry_ranges.keys().map(String::as_str)
+        let names = self.entry_ranges.keys().map(String::as_str);
+        names.filter(|name| !name.starts_with(ENGINE_ENTRY_PREFIX))
     }
 
     /// Number of files in the pack.
@@ -551,20 +554,42 @@ pub fn is_module_asset(path: &Path) -> bool {
 /// [`AssetLoadError::PathNotFound`] when no mount has the path, or
 /// [`AssetLoadError::Read`] when the file was found but could not be read.
 pub fn read(path: &Path) -> AssetLoadResult<Vec<u8>> {
+    read_in(None, path)
+}
+
+/// Whose folder a file is read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AssetScope {
+    Engine,
+    Game,
+}
+
+/// Reads a file of the engine's modules or of the project, also when both have one at this path.
+pub fn read_from(scope: AssetScope, path: &Path) -> AssetLoadResult<Vec<u8>> {
+    read_in(Some(scope), path)
+}
+
+/// Reads from one folder alone, or from the first that has the file for `None`.
+pub(crate) fn read_in(scope: Option<AssetScope>, path: &Path) -> AssetLoadResult<Vec<u8>> {
     // Step 1: Look in the packs first. A shipped game reads what it was built
     // with.
     if let Some(key) = pack_key(path) {
+        let hidden = format!("{ENGINE_ENTRY_PREFIX}{key}");
         let packs = mounts()
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .packs
             .clone();
-        if let Some(bytes) = packs.iter().find_map(|pack| pack.get(&key)) {
+        let packed = packs.iter().find_map(|pack| match scope {
+            Some(AssetScope::Engine) => pack.get(&hidden).or_else(|| pack.get(&key)),
+            _ => pack.get(&key),
+        });
+        if let Some(bytes) = packed {
             return Ok(bytes.to_vec());
         }
     }
     // Step 2: Fall back to the filesystem in the order `resolve_file` lists.
-    let file = resolve_file(path).ok_or_else(|| AssetLoadError::PathNotFound {
+    let file = resolve_in(scope, path).ok_or_else(|| AssetLoadError::PathNotFound {
         path: path.to_owned(),
     })?;
     std::fs::read(&file).map_err(|source| AssetLoadError::Read { path: file, source })
@@ -600,20 +625,28 @@ pub(crate) fn pack_key(path: &Path) -> Option<String> {
 /// shipped build reads what it was built with. An absolute path, a mounted
 /// directory and the module roots keep working.
 fn resolve_file(path: &Path) -> Option<PathBuf> {
+    resolve_in(None, path)
+}
+
+/// [`resolve_file`] in one folder alone, or in all of them for `None`.
+fn resolve_in(scope: Option<AssetScope>, path: &Path) -> Option<PathBuf> {
     if path.is_absolute() {
         return path.is_file().then(|| path.to_owned());
     }
     // Step 1: Collect the candidate paths in lookup order.
     let mut candidates = Vec::new();
-    if let Some(directory) = mounted_directory() {
+    let in_game = scope != Some(AssetScope::Engine);
+    if let Some(directory) = mounted_directory().filter(|_| in_game) {
         candidates.push(directory.join(path));
     }
     // The module roots come next, in declaration order. A default that an
     // extension ships lives beside the module, not in the project.
-    for root in module_roots() {
-        candidates.push(root.directory.join(path));
+    if scope != Some(AssetScope::Game) {
+        for root in module_roots() {
+            candidates.push(root.directory.join(path));
+        }
     }
-    if !packs_only() {
+    if in_game && !packs_only() {
         candidates.push(path.to_owned());
         candidates.push(Path::new("res").join(path));
         if let Some(project_path) = std::env::var_os("PROJECT_PATH") {
@@ -950,6 +983,43 @@ mod tests {
 
         clear_module_roots();
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn an_engine_and_a_game_file_at_one_path_are_both_read() {
+        let _lock = module_roots_test_lock();
+        clear_module_roots();
+        let engine = scratch("scope-engine");
+        std::fs::write(engine.join("scope_test.txt"), b"engine").unwrap();
+        declare_module_root("pill_test_module", &engine, &[]);
+        let entries: [(&str, &[u8]); 3] = [
+            ("scope_test.txt", b"game"),
+            ("engine:scope_test.txt", b"packed engine"),
+            ("engine_only.txt", b"engine alone"),
+        ];
+        let path = Path::new("scope_test.txt");
+
+        assert_eq!(read_from(AssetScope::Engine, path).unwrap(), b"engine");
+        assert!(
+            read_from(AssetScope::Game, path).is_err(),
+            "no such game file"
+        );
+        let pack = AssetPack::parse(pack_of(&entries)).expect("a pack");
+        assert_eq!(pack.paths().count(), 2, "the hidden name is not listed");
+        mount_pack(pack);
+        assert_eq!(read_from(AssetScope::Game, path).unwrap(), b"game");
+        assert_eq!(
+            read_from(AssetScope::Engine, path).unwrap(),
+            b"packed engine"
+        );
+        let engine_only = Path::new("engine_only.txt");
+        assert_eq!(
+            read_from(AssetScope::Engine, engine_only).unwrap(),
+            b"engine alone"
+        );
+
+        clear_module_roots();
+        std::fs::remove_dir_all(&engine).unwrap();
     }
 
     /// A declaration names the module and the file it cannot find.

@@ -47,7 +47,7 @@ use crate::error::{
 /// renderer, so holding it here would make this type look like the device's
 /// owner as well as the surface's.
 pub struct Surface {
-    surface: wgpu::Surface<'static>,
+    backing: Backing,
     surface_configuration: wgpu::SurfaceConfiguration,
     /// The render format: what the pipelines render to and what each frame is
     /// drawn through. It is the configured format's sRGB variant, or the
@@ -69,36 +69,87 @@ pub type CreatedSurface = (
     crate::providers::ProviderHost,
 );
 
-/// The instance and a window's surface, made on the window's thread.
+/// The instance and a window's surface, made on the window's thread. Without a
+/// window the renderer draws into a texture.
 pub(crate) struct SurfaceSeed {
     instance: wgpu::Instance,
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
+}
+
+/// Where a surface's frames go. The texture exists once the surface is configured.
+enum Backing {
+    Window(wgpu::Surface<'static>),
+    Texture(Option<wgpu::Texture>),
+}
+
+/// One frame's image. A frame drawn into a texture has no swapchain image to present.
+pub struct FrameImage {
+    pub texture: wgpu::Texture,
+    swapchain_image: Option<wgpu::SurfaceTexture>,
+}
+
+/// What asking a [`Backing`] for its next image came back with.
+enum NextImage {
+    Ready(FrameImage),
+    Occluded,
+    LostOrOutdated,
+    Refused(String),
+}
+
+impl FrameImage {
+    /// Hands the image to the window, when there is one.
+    pub fn present(self, queue: &wgpu::Queue) {
+        if let Some(swapchain_image) = self.swapchain_image {
+            queue.present(swapchain_image);
+        }
+    }
+}
+
+impl Backing {
+    fn capabilities(&self, adapter: &wgpu::Adapter) -> wgpu::SurfaceCapabilities {
+        match self {
+            Self::Window(surface) => surface.get_capabilities(adapter),
+            Self::Texture(_) => wgpu::SurfaceCapabilities {
+                formats: vec![wgpu::TextureFormat::Rgba8UnormSrgb],
+                present_modes: vec![wgpu::PresentMode::Fifo],
+                alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+                usages: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                ..wgpu::SurfaceCapabilities::default()
+            },
+        }
+    }
+
+    fn next_image(&self) -> NextImage {
+        let surface = match self {
+            Self::Window(surface) => surface,
+            Self::Texture(None) => return NextImage::LostOrOutdated,
+            Self::Texture(Some(texture)) => {
+                return NextImage::Ready(FrameImage {
+                    texture: texture.clone(),
+                    swapchain_image: None,
+                })
+            }
+        };
+        match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(image)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(image) => NextImage::Ready(FrameImage {
+                texture: image.texture.clone(),
+                swapchain_image: Some(image),
+            }),
+            wgpu::CurrentSurfaceTexture::Occluded => NextImage::Occluded,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                NextImage::LostOrOutdated
+            }
+            status => NextImage::Refused(format!("{status:?}")),
+        }
+    }
 }
 
 impl Surface {
     /// The instance and the window's surface, made on the window's thread. `window` must name a
     /// live window that outlives the returned surface: nothing here keeps it alive.
     pub(crate) unsafe fn seed(window: RawWindowData) -> Result<SurfaceSeed> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            // Vulkan, DX12, Metal or WebGPU, never OpenGL unless `WGPU_BACKEND`
-            // asks for it. On Windows, wgpu's GL backend leaves a hidden helper
-            // window behind, and that window's message handler is code in this
-            // DLL. Once the host unloads the renderer (on a reload or at
-            // shutdown), the next message to that window runs freed code and
-            // kills the process with 0xC000041D or 0xC0000005. Every machine
-            // this renders on has one of the primary backends, so GL only ever
-            // added that risk.
-            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
-            // Debug labels are on in a debug build. The backend's validation
-            // layer stays off unless `WGPU_VALIDATION=1` asks for it: that layer
-            // ships with the Vulkan SDK, so asking for it without the SDK warns
-            // on every start. wgpu's own API validation runs either way.
-            flags: wgpu::InstanceFlags::from_build_config()
-                .difference(wgpu::InstanceFlags::VALIDATION)
-                .with_env(),
-            backend_options: wgpu::BackendOptions::default(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        let instance = wgpu::Instance::new(instance_descriptor());
         let (raw_window_handle, raw_display_handle) = window.to_raw()?;
         // SAFETY: the handles name a live window that outlives the surface,
         // which is this function's own contract with its caller.
@@ -111,12 +162,65 @@ impl Surface {
         .map_err(|error| RendererError::SurfaceCreation {
             detail: error.to_string(),
         })?;
-        Ok(SurfaceSeed { instance, surface })
+        Ok(SurfaceSeed {
+            instance,
+            surface: Some(surface),
+        })
+    }
+
+    /// A seed for a renderer with no window.
+    #[cfg(test)]
+    pub(crate) fn seed_without_window() -> SurfaceSeed {
+        SurfaceSeed {
+            instance: wgpu::Instance::new(instance_descriptor()),
+            surface: None,
+        }
+    }
+
+    /// Another surface with no window, drawing in `render_format`.
+    #[cfg(test)]
+    pub(crate) fn additional_without_window(
+        device: &wgpu::Device,
+        adapter: &wgpu::Adapter,
+        (width, height): (u32, u32),
+        render_format: wgpu::TextureFormat,
+    ) -> Result<Self> {
+        let mut surface = Self {
+            backing: Backing::Texture(None),
+            surface_configuration: wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                format: render_format,
+                color_space: wgpu::SurfaceColorSpace::Auto,
+                width,
+                height,
+                desired_maximum_frame_latency: crate::renderer::FRAMES_IN_FLIGHT as u32,
+                present_mode: wgpu::PresentMode::Fifo,
+                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                view_formats: vec![render_format],
+            },
+            render_format,
+            gpu_backend: adapter.get_info().backend,
+        };
+        surface.reconfigure(device)?;
+        Ok(surface)
+    }
+
+    /// The texture a surface without a window draws into.
+    #[cfg(test)]
+    pub(crate) fn drawn_texture(&self) -> Option<&wgpu::Texture> {
+        match &self.backing {
+            Backing::Texture(texture) => texture.as_ref(),
+            Backing::Window(_) => None,
+        }
     }
 
     /// The adapter, device and surface configuration, built from `seed` on any thread. The
     /// window's thread applies the configuration later in [`Self::apply_first_configuration`].
-    pub(crate) async fn create_from(seed: SurfaceSeed, width: u32, height: u32) -> Result<CreatedSurface> {
+    pub(crate) async fn create_from(
+        seed: SurfaceSeed,
+        width: u32,
+        height: u32,
+    ) -> Result<CreatedSurface> {
         let SurfaceSeed { instance, surface } = seed;
         // Step 1: Clamp the requested size. A zero-sized window still needs a configurable
         // surface; the first resize replaces the clamped size.
@@ -127,7 +231,7 @@ impl Surface {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::default(),
-                compatible_surface: Some(&surface),
+                compatible_surface: surface.as_ref(),
                 force_fallback_adapter: false,
                 apply_limit_buckets: false,
             })
@@ -221,7 +325,8 @@ impl Surface {
         crate::error::latch_device_loss(&device);
         // Step 4: Choose the format and the alpha mode, then configure the
         // surface.
-        let surface_capabilities = surface.get_capabilities(&adapter);
+        let backing = surface.map_or(Backing::Texture(None), Backing::Window);
+        let surface_capabilities = backing.capabilities(&adapter);
         let color_format = pick_color_format(&surface_capabilities.formats).ok_or_else(|| {
             RendererError::Backend {
                 detail: "the surface offers no texture format to render into".to_owned(),
@@ -245,6 +350,9 @@ impl Surface {
         // falls back to `Fifo` when the driver refuses the mode.
         let present_mode = wgpu::PresentMode::Fifo;
         let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if matches!(backing, Backing::Texture(_)) {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         if crate::gpu::screenshot::requested_path().is_some() {
             if crate::gpu::screenshot::is_supported(color_format) {
                 usage |= wgpu::TextureUsages::COPY_SRC & surface_capabilities.usages;
@@ -266,7 +374,7 @@ impl Surface {
         };
         Ok((
             Self {
-                surface,
+                backing,
                 surface_configuration,
                 render_format,
                 gpu_backend,
@@ -282,7 +390,7 @@ impl Surface {
     /// Configures the surface the first time, falling back through the alpha modes the driver
     /// refuses. Runs on the window's thread.
     pub(crate) async fn apply_first_configuration(&mut self, device: &wgpu::Device) -> Result<()> {
-        configure_first(&self.surface, device, &mut self.surface_configuration).await?;
+        configure_first(&mut self.backing, device, &mut self.surface_configuration).await?;
         info!(target: telemetry_target::RENDERING, present_mode = ?self.surface_configuration.present_mode, "present mode chosen");
         Ok(())
     }
@@ -360,6 +468,7 @@ impl Surface {
         })?;
         let present_mode =
             preferred_present_mode(present_preference, &surface_capabilities.present_modes);
+        let mut backing = Backing::Window(surface);
         let mut surface_configuration = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: color_format,
@@ -373,7 +482,7 @@ impl Surface {
         };
         // Step 3: Configure the surface. A preferred mode the driver refuses
         // falls back to vsync rather than failing the surface.
-        if let Err(error) = configure(&surface, device, &mut surface_configuration) {
+        if let Err(error) = configure(&mut backing, device, &mut surface_configuration) {
             if surface_configuration.present_mode == wgpu::PresentMode::Fifo {
                 return Err(error);
             }
@@ -383,10 +492,10 @@ impl Surface {
                 surface_configuration.present_mode
             );
             surface_configuration.present_mode = wgpu::PresentMode::Fifo;
-            configure(&surface, device, &mut surface_configuration)?;
+            configure(&mut backing, device, &mut surface_configuration)?;
         }
         Ok(Self {
-            surface,
+            backing,
             surface_configuration,
             render_format,
             gpu_backend: adapter.get_info().backend,
@@ -442,7 +551,7 @@ impl Surface {
         let mut candidate_configuration = self.surface_configuration.clone();
         candidate_configuration.width = width;
         candidate_configuration.height = height;
-        configure(&self.surface, device, &mut candidate_configuration)?;
+        configure(&mut self.backing, device, &mut candidate_configuration)?;
         self.surface_configuration = candidate_configuration;
         Ok(())
     }
@@ -456,34 +565,21 @@ impl Surface {
     /// Returns [`RendererError::Backend`] when the swapchain is still lost or
     /// outdated after one reconfiguration, and again with wgpu's status for any
     /// other acquisition failure.
-    pub fn acquire(&mut self, device: &wgpu::Device) -> Result<Option<wgpu::SurfaceTexture>> {
-        match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(Some(frame)),
-            wgpu::CurrentSurfaceTexture::Occluded => Ok(None),
-            // A lost or outdated swapchain is recovered by reconfiguring and
-            // retrying once. A second failure is reported instead of waiting for
-            // a later resize event, which would leave the renderer dead until
-            // one arrives.
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                self.reconfigure(device)?;
-                match self.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(frame)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(Some(frame)),
-                    wgpu::CurrentSurfaceTexture::Occluded => Ok(None),
-                    wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                        Err(RendererError::Backend {
-                            detail: "the swapchain stayed lost or outdated after reconfiguring"
-                                .to_owned(),
-                        })
-                    }
-                    surface_status => Err(RendererError::Backend {
-                        detail: format!("no surface texture: {surface_status:?}"),
-                    }),
-                }
-            }
-            surface_status => Err(RendererError::Backend {
-                detail: format!("no surface texture: {surface_status:?}"),
+    pub fn acquire(&mut self, device: &wgpu::Device) -> Result<Option<FrameImage>> {
+        let mut next_image = self.backing.next_image();
+        // Retried once: waiting for a later resize would leave the window blank until then.
+        if matches!(next_image, NextImage::LostOrOutdated) {
+            self.reconfigure(device)?;
+            next_image = self.backing.next_image();
+        }
+        match next_image {
+            NextImage::Ready(image) => Ok(Some(image)),
+            NextImage::Occluded => Ok(None),
+            NextImage::LostOrOutdated => Err(RendererError::Backend {
+                detail: "the swapchain stayed lost or outdated after reconfiguring".to_owned(),
+            }),
+            NextImage::Refused(status) => Err(RendererError::Backend {
+                detail: format!("no surface texture: {status}"),
             }),
         }
     }
@@ -503,7 +599,7 @@ impl Surface {
         present_preference: pill_renderer_api::PresentPreference,
     ) {
         // Step 1: Choose the mode the surface lists, or vsync.
-        let available_present_modes = self.surface.get_capabilities(adapter).present_modes;
+        let available_present_modes = self.backing.capabilities(adapter).present_modes;
         let present_mode = preferred_present_mode(present_preference, &available_present_modes);
         if present_mode == self.surface_configuration.present_mode {
             return;
@@ -526,7 +622,7 @@ impl Surface {
         // configuration when the driver refuses the mode.
         let mut candidate_configuration = self.surface_configuration.clone();
         candidate_configuration.present_mode = present_mode;
-        match configure(&self.surface, device, &mut candidate_configuration) {
+        match configure(&mut self.backing, device, &mut candidate_configuration) {
             Ok(()) => {
                 self.surface_configuration = candidate_configuration;
                 info!(target: telemetry_target::RENDERING, present_mode = ?present_mode, "present mode chosen");
@@ -558,13 +654,28 @@ impl Surface {
     /// Returns [`RendererError::Backend`] when every candidate alpha mode was
     /// refused, as [`configure`] reports it.
     fn reconfigure(&mut self, device: &wgpu::Device) -> Result<()> {
-        configure(&self.surface, device, &mut self.surface_configuration)
+        configure(&mut self.backing, device, &mut self.surface_configuration)
     }
 }
 
 // =============================================================================
 // Free Functions
 // =============================================================================
+
+/// Leaves OpenGL out unless `WGPU_BACKEND` asks for it: on Windows its hidden window calls
+/// into this DLL after a reload unloaded it, which kills the process.
+fn instance_descriptor() -> wgpu::InstanceDescriptor {
+    // Off by default, because the layer ships with the Vulkan SDK and warns without it.
+    let flags = wgpu::InstanceFlags::from_build_config()
+        .difference(wgpu::InstanceFlags::VALIDATION)
+        .with_env();
+    wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
+        flags,
+        backend_options: wgpu::BackendOptions::default(),
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    }
+}
 
 /// The present mode to give a surface that asks for `present_preference`: that
 /// mode when the surface lists it, and vsync otherwise.
@@ -656,7 +767,7 @@ fn alpha_mode_candidates(
 /// Returns [`RendererError::Backend`] when the driver refused the
 /// configuration in every candidate alpha mode, with each refusal in the text.
 async fn configure_first(
-    surface: &wgpu::Surface<'static>,
+    backing: &mut Backing,
     device: &wgpu::Device,
     surface_configuration: &mut wgpu::SurfaceConfiguration,
 ) -> Result<()> {
@@ -664,7 +775,7 @@ async fn configure_first(
     for alpha_mode in alpha_mode_candidates(surface_configuration.alpha_mode) {
         surface_configuration.alpha_mode = alpha_mode;
         let (probe_outcome, captured_errors) = capture_gpu_work_errors(device, || {
-            configure_and_probe(surface, device, surface_configuration)
+            configure_and_probe(backing, device, surface_configuration)
         })
         .await;
         match configuration_attempt_failure(probe_outcome, captured_errors) {
@@ -696,7 +807,7 @@ async fn configure_first(
 /// Returns [`RendererError::Backend`] when the driver refused the
 /// configuration in every alpha mode it tried, with each refusal in the text.
 fn configure(
-    surface: &wgpu::Surface<'static>,
+    backing: &mut Backing,
     device: &wgpu::Device,
     surface_configuration: &mut wgpu::SurfaceConfiguration,
 ) -> Result<()> {
@@ -704,7 +815,7 @@ fn configure(
     for alpha_mode in alpha_mode_candidates(surface_configuration.alpha_mode) {
         surface_configuration.alpha_mode = alpha_mode;
         let (probe_outcome, captured_errors) = capture_gpu_work_errors_now(device, || {
-            configure_and_probe(surface, device, surface_configuration)
+            configure_and_probe(backing, device, surface_configuration)
         });
         match configuration_attempt_failure(probe_outcome, captured_errors) {
             None => return Ok(()),
@@ -729,16 +840,36 @@ fn configure(
 ///
 /// Returns the swapchain status as text when no frame could be acquired.
 fn configure_and_probe(
-    surface: &wgpu::Surface<'static>,
+    backing: &mut Backing,
     device: &wgpu::Device,
     surface_configuration: &wgpu::SurfaceConfiguration,
-) -> std::result::Result<Option<wgpu::SurfaceTexture>, String> {
-    surface.configure(device, surface_configuration);
-    match surface.get_current_texture() {
-        wgpu::CurrentSurfaceTexture::Success(frame)
-        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(Some(frame)),
-        wgpu::CurrentSurfaceTexture::Occluded => Ok(None),
-        other => Err(format!("{other:?}")),
+) -> std::result::Result<Option<FrameImage>, String> {
+    match backing {
+        Backing::Window(surface) => surface.configure(device, surface_configuration),
+        Backing::Texture(texture) => {
+            let frame_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("frame without a window"),
+                size: wgpu::Extent3d {
+                    width: surface_configuration.width,
+                    height: surface_configuration.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: surface_configuration.format,
+                usage: surface_configuration.usage,
+                view_formats: &surface_configuration.view_formats,
+                texture_binding_view_dimension: None,
+            });
+            *texture = Some(frame_texture);
+        }
+    }
+    match backing.next_image() {
+        NextImage::Ready(image) => Ok(Some(image)),
+        NextImage::Occluded => Ok(None),
+        NextImage::LostOrOutdated => Err("lost or outdated".to_owned()),
+        NextImage::Refused(status) => Err(status),
     }
 }
 
@@ -747,7 +878,7 @@ fn configure_and_probe(
 /// A captured error is reported first; the probe's own failure is used when
 /// nothing was captured.
 fn configuration_attempt_failure(
-    probe_outcome: std::result::Result<Option<wgpu::SurfaceTexture>, String>,
+    probe_outcome: std::result::Result<Option<FrameImage>, String>,
     captured_errors: CapturedGpuErrors,
 ) -> Option<String> {
     let reported_error = captured_errors

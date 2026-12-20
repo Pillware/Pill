@@ -26,6 +26,20 @@ pub(crate) mod change_log;
 /// repeats.
 pub(crate) mod layout_entries;
 
+pub(crate) mod formats;
+
+#[cfg(ray_tracing_enabled)]
+pub(crate) mod half_floats;
+
+pub(crate) mod mesh_runs;
+
+pub(crate) mod pass_objects;
+
+pub(crate) mod pass_pipelines;
+
+/// Pictures made on the CPU, drawn into a target.
+pub(crate) mod pixel_pictures;
+
 /// The query sets and readbacks behind GPU profiling measurements.
 pub mod profiler;
 

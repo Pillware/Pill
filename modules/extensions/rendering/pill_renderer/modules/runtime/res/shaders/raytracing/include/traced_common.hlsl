@@ -25,7 +25,7 @@ struct HitPayload
 };
 
 // One instance's slice of the pools, and the material the hit shades with.
-// The layout is the one `TracedInstance` declares in `reflection_pass.rs`.
+// The layout is the one `TracedInstance` declares in `acceleration.rs`.
 struct TracedInstance
 {
     uint vertex_offset;

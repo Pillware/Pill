@@ -5,7 +5,6 @@
 //!
 //! - Carry one draw's shader, material and mesh handles and its run of the
 //!   bound instance buffer ([`QueuedDraw`]).
-//! - Cut a queue down to what one view sees ([`visible_queue`]).
 //! - Pack a draw's rendering order and the slot identity of its handles into
 //!   one `u64` to sort by ([`compose_render_queue_key`]). That is
 //!   `pill_rendering_core`'s key, with this renderer's handles turned into the
@@ -24,14 +23,8 @@
 // Standard library
 use std::ops::Range;
 
-// External crates
-use pill_rendering_core::scene::visibility::{find_visible_runs, ViewFrustum};
-use pill_rendering_core::scene::SceneData;
-
 // Current crate
-use crate::resources::{
-    RendererMaterialHandle, RendererMeshHandle, RendererResourceStorage, RendererShaderHandle,
-};
+use crate::resources::{RendererMaterialHandle, RendererMeshHandle, RendererShaderHandle};
 
 // =============================================================================
 // Render Queue Item
@@ -54,32 +47,6 @@ pub struct QueuedDraw {
 // =============================================================================
 // Free Functions
 // =============================================================================
-
-/// Cuts each item of the scene's queue down to the runs of slots the view sees.
-/// A shader with its own vertex stage keeps all of them: it may move vertices.
-pub(crate) fn visible_queue(
-    render_queue: &[QueuedDraw],
-    scene: &SceneData,
-    frustum: &ViewFrustum,
-    storage: &RendererResourceStorage,
-) -> Vec<QueuedDraw> {
-    let _zone = pill_core::profile_scope!("renderer: cull");
-    let mut visible = Vec::with_capacity(render_queue.len());
-    let mut runs = Vec::new();
-    for item in render_queue {
-        let shader = storage.shaders.get(item.shader);
-        if shader.is_some_and(|shader| shader.has_custom_vertex_stage) {
-            visible.push(item.clone());
-            continue;
-        }
-        find_visible_runs(scene.bounds(), frustum, item.instances.clone(), &mut runs);
-        visible.extend(runs.drain(..).map(|instances| QueuedDraw {
-            instances,
-            ..item.clone()
-        }));
-    }
-    visible
-}
 
 /// Packs the rendering order of a draw and the resources it binds into one
 /// `u64` that sorts in the order the queue needs.

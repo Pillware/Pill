@@ -76,7 +76,7 @@ pub struct RendererCamera {
     /// The layout the bind group was built from, kept beside it.
     pub bind_group_layout: wgpu::BindGroupLayout,
     /// The bind group every shader that reads the camera binds: at group 1 in
-    /// the rendering chain's pipelines and the mesh drawer, at group 0 in the overlay's.
+    /// the passes' pipelines, at group 0 in the overlay's.
     pub bind_group: wgpu::BindGroup,
     /// The shadow block the shaders read: whether the ray tracing shadow pass
     /// ran for this surface, and the mask's size.
@@ -324,7 +324,9 @@ impl RendererCamera {
         mask_size: (u32, u32),
     ) {
         let wanted_binding_size = mask.map(|_| mask_size);
-        if wanted_binding_size == self.shadow_binding_size {
+        if wanted_binding_size == self.shadow_binding_size
+            && mask == self.shadow_mask_buffer.as_ref()
+        {
             return;
         }
         let role_fill = roles::RoleFill::from_size(wanted_binding_size);
@@ -357,7 +359,9 @@ impl RendererCamera {
         reflection_size: (u32, u32),
     ) {
         let wanted_binding_size = colour.map(|_| reflection_size);
-        if wanted_binding_size == self.reflection_binding_size {
+        if wanted_binding_size == self.reflection_binding_size
+            && colour == self.reflection_colour_buffer.as_ref()
+        {
             return;
         }
         let role_fill = roles::RoleFill::from_size(wanted_binding_size);
@@ -390,7 +394,9 @@ impl RendererCamera {
         occlusion_size: (u32, u32),
     ) {
         let wanted_binding_size = values.map(|_| occlusion_size);
-        if wanted_binding_size == self.occlusion_binding_size {
+        if wanted_binding_size == self.occlusion_binding_size
+            && values == self.occlusion_buffer.as_ref()
+        {
             return;
         }
         let role_fill = roles::RoleFill::from_size(wanted_binding_size);
@@ -423,7 +429,9 @@ impl RendererCamera {
         indirect_size: (u32, u32),
     ) {
         let wanted_binding_size = values.map(|_| indirect_size);
-        if wanted_binding_size == self.indirect_diffuse_binding_size {
+        if wanted_binding_size == self.indirect_diffuse_binding_size
+            && values == self.indirect_diffuse_buffer.as_ref()
+        {
             return;
         }
         let role_fill = roles::RoleFill::from_size(wanted_binding_size);

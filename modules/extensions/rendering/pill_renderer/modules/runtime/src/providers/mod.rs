@@ -73,12 +73,6 @@ struct HostedProvider {
 pub(crate) struct ProviderHost {
     device_requirements: DeviceRequirements,
     providers: Vec<HostedProvider>,
-    /// The finished commands the providers recorded for the frame in progress.
-    ///
-    /// A provider's work is recorded into its own encoder - wgpu refuses to mix
-    /// raw and its own recording in one - and handed here, so the frame
-    /// submits it at one point instead of each pass reaching the queue itself.
-    pending_command_buffers: Vec<wgpu::CommandBuffer>,
 }
 
 // =============================================================================
@@ -128,30 +122,7 @@ impl ProviderHost {
         Self {
             device_requirements,
             providers,
-            pending_command_buffers: Vec::new(),
         }
-    }
-
-    /// Hands the host the commands a provider recorded for this frame.
-    ///
-    /// Only the providers this build carries record anything: a build without one
-    /// submits an empty list and the frame draws exactly what it drew before.
-    #[cfg(ray_tracing_enabled)]
-    pub(crate) fn record_provider_commands(&mut self, encoder: wgpu::CommandEncoder) {
-        self.pending_command_buffers.push(encoder.finish());
-    }
-
-    /// Submits what the providers recorded, in the order they recorded it.
-    ///
-    /// The renderer calls this once per surface frame, before the frame's own
-    /// commands: one queue keeps the order the passes need, and one submission
-    /// point is what makes a provider's dispatch part of the frame rather than a
-    /// submit racing it from the middle of the surface's recording.
-    pub(crate) fn submit_recorded_commands(&mut self, queue: &wgpu::Queue) {
-        if self.pending_command_buffers.is_empty() {
-            return;
-        }
-        queue.submit(self.pending_command_buffers.drain(..));
     }
 
     /// What the providers that can run ask of the device.
