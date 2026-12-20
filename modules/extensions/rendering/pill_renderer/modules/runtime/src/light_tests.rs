@@ -5,7 +5,6 @@
 use glam::{Quat, Vec3};
 use pill_engine::Handle;
 use pill_renderer_api::error::Result;
-use pill_renderer_api::gpu::{BufferUsage, TextureFormat};
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo};
 use pill_renderer_api::pipeline::{set_pipeline, Pipeline};
 use pill_renderer_api::SurfaceId;
@@ -47,17 +46,19 @@ enum Lamps {
 fn meshes_pipeline_with(sun_shadow: Option<SunShadowSettings>, lit_by: Lamps) -> Pipeline {
     let mut pipeline = Pipeline::new("meshes");
     let scene = pipeline.query(SceneQuery::default());
-    let outputs = SunShadowOutputs {
-        map: pipeline.fixed_target("map", TextureFormat::Depth16Unorm, (1024, 1024)),
-        values: pipeline.fixed_buffer("values", SUN_SHADOW_VALUES_SIZE, BufferUsage::Uniform),
-    };
-    if let Some(settings) = sun_shadow {
+    let sun_shadow = sun_shadow.map(|settings| {
+        let settings = SunShadowSettings {
+            map_size: 1024,
+            ..settings
+        };
+        let outputs = SunShadowOutputs::add(&mut pipeline, &settings);
         pipeline.pass(SunShadowPass {
             inputs: SunShadowInputs { scene },
             outputs,
             settings,
         });
-    }
+        outputs
+    });
     let lamps = pipeline.query(LampQuery::default());
     let clusters = ClusterLightsOutputs::add(&mut pipeline);
     if lit_by != Lamps::Off {
@@ -74,7 +75,7 @@ fn meshes_pipeline_with(sun_shadow: Option<SunShadowSettings>, lit_by: Lamps) ->
     pipeline.pass(OpaquePass {
         inputs: OpaqueInputs {
             scene,
-            sun_shadow: sun_shadow.map(|_| outputs),
+            sun_shadow,
             lamps: (lit_by != Lamps::Off).then_some(clusters),
         },
         outputs: OpaqueOutputs { color, depth },

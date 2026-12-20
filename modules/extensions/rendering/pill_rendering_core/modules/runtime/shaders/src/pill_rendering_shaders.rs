@@ -65,6 +65,7 @@ const REQUIRED_RESOURCE_FILES: &[&str] = &[
     "shaders/post_processing/bloom_composite_fragment.hlsl.meta",
     "shaders/post_processing/bloom_prefilter_fragment.hlsl",
     "shaders/post_processing/bloom_prefilter_fragment.hlsl.meta",
+    "shaders/post_processing/fxaa_fragment.hlsl",
     "shaders/post_processing/fullscreen_vertex.hlsl",
     "shaders/post_processing/lens_fragment.hlsl",
     "shaders/post_processing/lens_fragment.hlsl.meta",

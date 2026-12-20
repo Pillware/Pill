@@ -11,4 +11,24 @@ asset:
     # How fast a compressed highlight fades to white.
     highlight_desaturation:
       Scalar: 0.15
+    # In stops: each one doubles the light.
+    exposure:
+      Scalar: 0.0
+    # 0 = PBR Neutral, 1 = Reinhard, 2 = Lottes.
+    curve:
+      Scalar: 0.0
+    # Reinhard: the light that shows as white.
+    white_point:
+      Scalar: 4.0
+    # Lottes: middle_in shows as middle_out, and brightest as white.
+    contrast:
+      Scalar: 1.6
+    shoulder:
+      Scalar: 0.977
+    brightest:
+      Scalar: 8.0
+    middle_in:
+      Scalar: 0.18
+    middle_out:
+      Scalar: 0.267
   rendering_order: 255
