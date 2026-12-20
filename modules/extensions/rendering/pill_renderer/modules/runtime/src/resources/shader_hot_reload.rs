@@ -30,11 +30,14 @@
 //! build has no sources to watch and no host to deliver edits.
 
 // Standard library
+use std::path::Path;
 use std::slice;
 
 // External crates
 use pill_core::telemetry::telemetry_target;
 use pill_engine::{AssetManager, World};
+use pill_renderer_api::gpu::{AssetFile, AssetScope};
+use pill_renderer_api::pipeline::file_edited;
 
 // Current crate
 use crate::assets::Shader;
@@ -137,8 +140,15 @@ pub unsafe extern "C" fn pill_render_data_shader_changed(
     let Some(assets) = world.get_resource_mut::<AssetManager>() else {
         return SHADER_CHANGE_REFUSED;
     };
-    // Step 3: Write the text into the assets built from it.
+    // Step 3: Write the text into the assets built from it, and have the passes that read the
+    // file built again.
     let changed_shader_asset_names = apply_shader_source(assets, path, wgsl, all_shader_sources());
+    let source = Path::new(path).with_extension("hlsl");
+    let edited = AssetFile {
+        scope: AssetScope::Engine,
+        path: source.to_string_lossy().into_owned().into(),
+    };
+    file_edited(world, edited);
     pill_core::info!(
         target: telemetry_target::HOT_RELOAD,
         path,
@@ -177,6 +187,7 @@ unsafe fn read_utf8_text<'a>(pointer: *const u8, length: usize) -> Option<&'a st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pill_renderer_api::pipeline::edited_files;
 
     /// A record for one vertex and one fragment file, stored as `test.shader`.
     const TEST_SHADER_RECORD: ShaderSourceRecord = ShaderSourceRecord {
@@ -312,6 +323,10 @@ mod tests {
         let stored_shader = assets.get(shader_handle).expect("still live");
         assert_eq!(stored_shader.fragment_wgsl, edited_wgsl);
         assert_eq!(stored_shader.vertex_wgsl, "vertex one");
+        let [edited] = edited_files(&world) else {
+            panic!("the passes that read the file are not told");
+        };
+        assert_eq!(edited.path, path.replace(".wgsl", ".hlsl"));
     }
 
     #[test]

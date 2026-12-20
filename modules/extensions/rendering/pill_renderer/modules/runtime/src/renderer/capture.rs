@@ -1,1149 +1,584 @@
-//! Builds a full per-surface render graph capture for a requested frame.
-//!
 //! # Responsibilities
-//!
-//! - Turn the renderer's live per-surface state, resolved graph, pass plans,
-//!   shader metadata and profiler readbacks into owned [`SurfaceCapture`]
-//!   records.
-//! - Keep every graph-resource binding aligned with the node's declared reads
-//!   and writes, and keep dropped nodes out of the pass list.
-//!
-//! # Design
-//!
-//! This module runs only while a capture request is active. An ordinary frame
-//! never calls it, so its allocations and string building stay off the frame
-//! path. The data it reads is the renderer's existing metadata: graph
-//! declarations, `ResolvedPass` settings, renderer shader slots, `PassPlan`
-//! draw ranges, surface-target allocations and the profiler's asynchronous
-//! readbacks.
+//! - Writes the last frame as JSON: the passes of each surface, what they read, wrote and recorded.
 
 // Standard library
-use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
 
 // External crates
-use pill_renderer_api::{PassKind, SurfaceId, DEPTH_INPUT};
+use pill_renderer_api::gpu::{BufferId, TextureId};
+use pill_renderer_api::pass::View;
+use pill_renderer_api::pipeline::HeldResource;
+use pill_renderer_api::GBUFFER_DEPTH;
 
 // Current crate
+use super::gpu_interface::{Part, PassDetail, RecordedPass};
 use super::*;
-use crate::render_graph::{
-    AttachmentCapture, BindingCapture, CapturedPass, CapturedResource, ChainPassCapture,
-    CostCapture, DrawRangeCapture, FrameContext, PipelineCapture, PipelineStatisticsCapture,
-    ResourceHistoryCapture, ShaderCapture, ShaderStageCapture, SurfaceCapture, WorkCapture,
-};
-use crate::resources::manager::GpuObjectColumn;
-use crate::resources::{RendererShader, RendererShaderHandle};
+use crate::gpu::pass_objects::{SURFACE_COLOR, SURFACE_DEPTH};
+use crate::light_pipeline::TracedRoles;
 
-/// Builds one surface's complete capture after its graph nodes executed.
-pub(super) fn build_surface_capture(
-    state: &SharedGpuState,
-    shader_handles: &GpuObjectColumn<RendererShaderHandle>,
-    target: &SurfaceTarget,
-    draw: &SurfaceDraw<'_>,
-    plans: &SurfacePlans<'_>,
-    execution: &SurfaceGraphExecution,
-    costs: &BTreeMap<String, f64>,
-) -> SurfaceCapture {
-    let resolution = &execution.resolution;
-    let is_editor_view = draw
-        .frame
-        .editor_views
-        .contains(&SurfaceId(draw.surface_id));
-    let size = (draw.size.0.max(1), draw.size.1.max(1));
-    let camera_position = state
-        .renderer_resource_storage
-        .cameras
-        .get(draw.camera_handle)
-        .map(|camera| {
-            let position = camera.parameters_data.camera_position;
-            [position.x, position.y, position.z]
-        })
-        .unwrap_or([0.0, 0.0, 0.0]);
-    let provider_runs = state
-        .provider_host
-        .provider_runs(crate::providers::ray_tracing::PROVIDER_NAME);
-    let provider_reason = state
-        .provider_host
-        .startup_decision(crate::providers::ray_tracing::PROVIDER_NAME)
-        .and_then(|decision| decision.reason())
-        .map(str::to_owned);
-    let ray_tracing_on = execution.roles.any();
-    let ray_tracing_reason = if ray_tracing_on {
-        None
-    } else if !provider_runs {
-        Some(
-            provider_reason
-                .clone()
-                .unwrap_or_else(|| "the ray tracing provider did not run".to_string()),
-        )
-    } else {
-        Some("no traced role was requested this frame".to_string())
-    };
-    let gbuffer_debug_view = draw
-        .frame
-        .gbuffer_debug_view
-        .filter(|_| is_editor_view)
-        .map(|view| view.name().to_string());
-    let frame_context = FrameContext {
-        frame_sequence: draw.frame.sequence,
-        surface_id: draw.surface_id,
-        surface_kind: if is_editor_view { "editor" } else { "game" }.to_string(),
-        width: size.0,
-        height: size.1,
-        camera_position,
-        camera_near: draw.camera_component.near,
-        camera_far: draw.camera_component.far,
-        camera_projection: if draw.camera_component.orthographic {
-            "orthographic"
-        } else {
-            "perspective"
+/// The memory per pixel a surface's targets and buffers should stay under.
+const BUDGET_BYTES_PER_PIXEL: u64 = 256;
+
+/// One surface's last frame. `context` is set when it was captured.
+pub(super) struct DrawnSurface {
+    pub(super) size: (u32, u32),
+    pub(super) passes: Vec<RecordedPass>,
+    pub(super) context: Option<String>,
+}
+
+impl Part {
+    pub(super) fn kind(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Picture => "chain",
+            Self::Appended => "appended",
+            Self::Over => "over",
         }
-        .to_string(),
-        role_shadow: execution.roles.shadow,
-        role_reflection: execution.roles.reflection,
-        role_indirect: execution.roles.indirect,
-        provider_gate_runs: provider_runs,
-        provider_gate_answer: if provider_runs { "on" } else { "off" }.to_string(),
-        provider_gate_reason: provider_reason,
-        ray_tracing_on,
-        ray_tracing_reason,
-        gbuffer_debug_view,
-        resolution_cache_hit: execution.cache_hit,
-        resolution_rebuilt: !execution.cache_hit,
-        resolution_changed_fields: execution.changed_fields.clone(),
-        timings_frame_sequence: state
-            .gpu_profiler
-            .as_ref()
-            .and_then(|profiler| profiler.latest_timing_frame_sequence()),
-    };
-    let mut capture = SurfaceCapture::new(frame_context);
-
-    let mut ran_nodes: Vec<&ResolvedNode> = resolution
-        .nodes
-        .iter()
-        .filter(|node| matches!(node.node_state, RenderGraphNodeState::Ran { .. }))
-        .collect();
-    ran_nodes.sort_by_key(|node| match node.node_state {
-        RenderGraphNodeState::Ran { execution_order } => execution_order,
-        RenderGraphNodeState::Dropped { .. } => usize::MAX,
-    });
-    for node in ran_nodes {
-        let Some(action) = execution.actions.get(&node.name).copied() else {
-            continue;
-        };
-        let execution_order = match node.node_state {
-            RenderGraphNodeState::Ran { execution_order } => execution_order,
-            RenderGraphNodeState::Dropped { .. } => continue,
-        };
-        capture.passes.push(build_pass_capture(
-            state,
-            shader_handles,
-            target,
-            draw,
-            plans,
-            resolution,
-            node,
-            action,
-            execution_order,
-            costs.get(&node.name).copied().unwrap_or(0.0),
-        ));
     }
-    capture.resources = build_resource_captures(target, resolution);
-    capture
-}
 
-#[allow(clippy::too_many_arguments)]
-fn build_pass_capture(
-    state: &SharedGpuState,
-    shader_handles: &GpuObjectColumn<RendererShaderHandle>,
-    target: &SurfaceTarget,
-    draw: &SurfaceDraw<'_>,
-    plans: &SurfacePlans<'_>,
-    resolution: &RenderGraphResolution,
-    node: &ResolvedNode,
-    action: RenderGraphAction,
-    execution_order: usize,
-    cpu_record_ms: f64,
-) -> CapturedPass {
-    let size = (draw.size.0.max(1), draw.size.1.max(1));
-    let plan = match action {
-        RenderGraphAction::RenderingChainPass(index) => plans.rendering_chain_passes.get(index),
-        RenderGraphAction::AppendedPass(index) => plans.appended_passes.get(index),
-        _ => None,
-    };
-    let resolved = match action {
-        RenderGraphAction::RenderingChainPass(index) => draw.frame.passes.get(index),
-        RenderGraphAction::AppendedPass(index) => appended_resolved_pass(draw.frame, index, draw),
-        _ => None,
-    };
-    let chain_pass = match action {
-        RenderGraphAction::RenderingChainPass(index) | RenderGraphAction::AppendedPass(index) => {
-            Some(ChainPassCapture {
-                index,
-                label: plan
-                    .map(|plan| plan.label())
-                    .or_else(|| resolved.map(|pass| pass.name.as_str()))
-                    .unwrap_or(&node.name)
-                    .to_string(),
-                pass_kind: resolved
-                    .map(|pass| pass_kind_name(pass.settings.kind))
-                    .or_else(|| {
-                        plan.map(|plan| match plan {
-                            PassPlan::Geometry { .. } => "geometry",
-                            PassPlan::Fullscreen { .. } => "fullscreen",
-                        })
-                    })
-                    .unwrap_or("unknown")
-                    .to_string(),
-            })
+    /// Two pipelines may use one name, so a game's and a project's carry their part's.
+    pub(crate) fn pass_name(self, name: &str) -> String {
+        match self {
+            Self::Light | Self::Over => name.to_owned(),
+            Self::Picture | Self::Appended => format!("{}.{name}", self.kind()),
         }
-        _ => None,
-    };
-    let renderer_shader = renderer_shader_for(state, shader_handles, resolved);
-    let (shader, pipeline) =
-        build_shader_and_pipeline(resolution, action, plan, resolved, renderer_shader);
-    let attachments = build_attachments(resolution, node, action, plan, draw, target);
-    let bindings = build_bindings(resolution, node, action, resolved, renderer_shader);
-    let work = build_work(action, plan, draw, size, draw.frame.ray_tracing_settings);
-    let (gpu_ms, pipeline_statistics) = gpu_cost(state, plan, action);
-    let gpu_frame_sequence = state
-        .gpu_profiler
-        .as_ref()
-        .and_then(|profiler| profiler.latest_timing_frame_sequence());
-    CapturedPass {
-        node: node.name.clone(),
-        kind: node.kind.as_str().to_string(),
-        execution_order,
-        chain_pass,
-        shader,
-        pipeline,
-        attachments,
-        bindings,
-        work,
-        cost: CostCapture {
-            cpu_record_ms,
-            gpu_ms,
-            pipeline_statistics,
-            gpu_frame_sequence,
-        },
-    }
-}
-
-fn appended_resolved_pass<'a>(
-    frame: &'a RenderFrame,
-    index: usize,
-    draw: &SurfaceDraw<'_>,
-) -> Option<&'a ResolvedPass> {
-    let is_editor_view = frame.editor_views.contains(&SurfaceId(draw.surface_id));
-    frame
-        .append_passes
-        .iter()
-        .filter(|append| match append.surfaces {
-            PassSurfaces::Every => true,
-            PassSurfaces::EditorViews => is_editor_view,
-        })
-        .nth(index)
-        .map(|append| &append.pass)
-}
-
-fn renderer_shader_for<'a>(
-    state: &'a SharedGpuState,
-    shader_handles: &GpuObjectColumn<RendererShaderHandle>,
-    resolved: Option<&ResolvedPass>,
-) -> Option<&'a RendererShader> {
-    let key = resolved?.shader?;
-    let handle = shader_handles.object_handle(key.0)?;
-    state.renderer_resource_storage.shaders.get(handle)
-}
-
-fn pass_kind_name(kind: PassKind) -> &'static str {
-    match kind {
-        PassKind::Geometry => "geometry",
-        PassKind::Fullscreen => "fullscreen",
-        PassKind::Sky => "sky",
-    }
-}
-
-fn build_shader_and_pipeline(
-    resolution: &RenderGraphResolution,
-    action: RenderGraphAction,
-    plan: Option<&PassPlan<'_>>,
-    resolved: Option<&ResolvedPass>,
-    renderer_shader: Option<&RendererShader>,
-) -> (ShaderCapture, PipelineCapture) {
-    if let Some(plan) = plan {
-        let shader_name = renderer_shader
-            .map(|shader| shader.name.clone())
-            .or_else(|| resolved.map(|pass| pass.name.clone()))
-            .unwrap_or_else(|| "builtin.default".to_string());
-        let shader = ShaderCapture {
-            asset_path: shader_name.clone(),
-            stages: vec![
-                ShaderStageCapture {
-                    stage: "vertex".to_string(),
-                    file: format!("{shader_name}.vertex.wgsl"),
-                    entry_point: "vs_main".to_string(),
-                },
-                ShaderStageCapture {
-                    stage: "fragment".to_string(),
-                    file: format!("{shader_name}.fragment.wgsl"),
-                    entry_point: "fs_main".to_string(),
-                },
-            ],
-        };
-        let pass_kind = resolved
-            .map(|pass| pass.settings.kind)
-            .or(match plan {
-                PassPlan::Geometry { .. } => Some(PassKind::Geometry),
-                PassPlan::Fullscreen { .. } => Some(PassKind::Fullscreen),
-            })
-            .unwrap_or_default();
-        let color_formats: Vec<String> = plan
-            .outputs()
-            .iter()
-            .map(|output| match output {
-                PassOutput::Surface => GRAPH_SURFACE.to_string(),
-                PassOutput::Offscreen(name) => format!("offscreen.{name}"),
-            })
-            .map(|resource_name| {
-                resource_format(resolution, &resource_name).unwrap_or_else(|| "unknown".to_string())
-            })
-            .collect();
-        let depth_format = match pass_kind {
-            PassKind::Geometry | PassKind::Sky => Some(
-                resource_format(resolution, GRAPH_DEPTH)
-                    .unwrap_or_else(|| "depth32float".to_string()),
-            ),
-            PassKind::Fullscreen => None,
-        };
-        let pipeline = PipelineCapture {
-            blend: resolved.is_some_and(|pass| pass.settings.blend),
-            depth_write: match pass_kind {
-                PassKind::Geometry => resolved.is_some_and(|pass| pass.settings.depth_write),
-                PassKind::Sky | PassKind::Fullscreen => false,
-            },
-            depth_compare: match pass_kind {
-                PassKind::Geometry | PassKind::Sky => "less_equal".to_string(),
-                PassKind::Fullscreen => "always".to_string(),
-            },
-            cull_mode: match resolved.map(|pass| pass.settings.cull) {
-                Some(pill_renderer_api::CullMode::Front) => "front",
-                Some(pill_renderer_api::CullMode::Back) => "back",
-                Some(pill_renderer_api::CullMode::None) => "none",
-                None => "back",
-            }
-            .to_string(),
-            topology: "triangle_list".to_string(),
-            color_formats,
-            depth_format,
-            sample_count: 1,
-        };
-        return (shader, pipeline);
     }
 
-    let (asset_path, stages, blend, depth_write, depth_format, color_formats) = match action {
-        RenderGraphAction::GBufferPrepass => (
-            "internal:gbuffer_prepass",
-            vec![
-                ShaderStageCapture {
-                    stage: "vertex".to_string(),
-                    file: "res/shaders/common_shaders/default_vertex.wgsl".to_string(),
-                    entry_point: "vs_main".to_string(),
-                },
-                ShaderStageCapture {
-                    stage: "fragment".to_string(),
-                    file: "res/shaders/gbuffer/engine_fragment.wgsl".to_string(),
-                    entry_point: "fs_main".to_string(),
-                },
-            ],
-            false,
-            true,
-            Some(
-                resource_format(resolution, GRAPH_DEPTH)
-                    .unwrap_or_else(|| "depth32float".to_string()),
-            ),
-            vec![resource_format(resolution, GRAPH_GBUFFER_NORMALS)
-                .unwrap_or_else(|| "rgba16float".to_string())],
-        ),
-        RenderGraphAction::GBufferPack => (
-            "internal:gbuffer_pack",
-            vec![ShaderStageCapture {
-                stage: "compute".to_string(),
-                file: "res/shaders/gbuffer/pack_compute.wgsl".to_string(),
-                entry_point: "main".to_string(),
-            }],
-            false,
-            false,
-            None,
-            Vec::new(),
-        ),
-        RenderGraphAction::GBufferDebugView => (
-            "internal:gbuffer_debug",
-            vec![ShaderStageCapture {
-                stage: "fragment".to_string(),
-                file: "res/shaders/gbuffer/debug_float_fragment.wgsl".to_string(),
-                entry_point: "fs_main".to_string(),
-            }],
-            false,
-            false,
-            None,
-            vec!["surface".to_string()],
-        ),
-        RenderGraphAction::TemporalAccumulation => (
-            "internal:temporal_accumulate",
-            vec![ShaderStageCapture {
-                stage: "compute".to_string(),
-                file: "res/shaders/raytracing/temporal_compute.wgsl".to_string(),
-                entry_point: "main".to_string(),
-            }],
-            false,
-            false,
-            None,
-            Vec::new(),
-        ),
-        RenderGraphAction::SpatialFilter => (
-            "internal:spatial_filter",
-            vec![ShaderStageCapture {
-                stage: "compute".to_string(),
-                file: "res/shaders/raytracing/temporal_compute.wgsl".to_string(),
-                entry_point: "main".to_string(),
-            }],
-            false,
-            false,
-            None,
-            Vec::new(),
-        ),
-        RenderGraphAction::ProviderShadows => (
-            "internal:ray_tracing_shadows",
-            traced_stages(
-                "shadow_raygen.spv",
-                "scene_miss.spv",
-                "scene_closesthit.spv",
-            ),
-            false,
-            false,
-            None,
-            Vec::new(),
-        ),
-        RenderGraphAction::ProviderReflections => (
-            "internal:ray_tracing_reflections",
-            traced_stages(
-                "reflection_raygen.spv",
-                "scene_miss.spv",
-                "scene_closesthit.spv",
-            ),
-            false,
-            false,
-            None,
-            Vec::new(),
-        ),
-        RenderGraphAction::ProviderIndirect => (
-            "internal:ray_tracing_indirect",
-            traced_stages(
-                "indirect_raygen.spv",
-                "scene_miss.spv",
-                "scene_closesthit.spv",
-            ),
-            false,
-            false,
-            None,
-            Vec::new(),
-        ),
-        RenderGraphAction::OverlayAndUi => (
-            "internal:overlay_and_ui",
-            vec![
-                ShaderStageCapture {
-                    stage: "vertex".to_string(),
-                    file: "res/shaders/overlay/debug_primitives.wgsl".to_string(),
-                    entry_point: "vs_main".to_string(),
-                },
-                ShaderStageCapture {
-                    stage: "fragment".to_string(),
-                    file: "res/shaders/ui/ui.wgsl".to_string(),
-                    entry_point: "fs_main".to_string(),
-                },
-            ],
-            true,
-            false,
-            Some(
-                resource_format(resolution, GRAPH_DEPTH)
-                    .unwrap_or_else(|| "depth32float".to_string()),
-            ),
-            vec!["surface".to_string()],
-        ),
-        RenderGraphAction::FrameWide => (
-            "internal:frame",
-            vec![ShaderStageCapture {
-                stage: "compute".to_string(),
-                file: "internal:frame".to_string(),
-                entry_point: "main".to_string(),
-            }],
-            false,
-            false,
-            None,
-            Vec::new(),
-        ),
-        RenderGraphAction::RenderingChainPass(_) | RenderGraphAction::AppendedPass(_) => (
-            "internal:pass",
-            vec![ShaderStageCapture {
-                stage: "fragment".to_string(),
-                file: "internal:pass".to_string(),
-                entry_point: "fs_main".to_string(),
-            }],
-            false,
-            false,
-            None,
-            Vec::new(),
-        ),
-    };
-    let pipeline = PipelineCapture {
-        blend,
-        depth_write,
-        depth_compare: if depth_format.is_some() {
-            "less_equal"
-        } else {
-            "always"
+    fn resource_name(self, name: &str) -> String {
+        match (name, self) {
+            ("surface", _) => name.to_owned(),
+            ("depth", _) => GBUFFER_DEPTH.to_owned(),
+            (_, Self::Light | Self::Over) => name.to_owned(),
+            (_, Self::Picture) => format!("offscreen.{name}"),
+            (_, Self::Appended) => format!("appended.{name}"),
         }
-        .to_string(),
-        cull_mode: "back".to_string(),
-        topology: "triangle_list".to_string(),
-        color_formats,
-        depth_format,
-        sample_count: 1,
-    };
-    (
-        ShaderCapture {
-            asset_path: asset_path.to_string(),
-            stages,
-        },
-        pipeline,
-    )
+    }
 }
 
-fn traced_stages(raygen: &str, miss: &str, closest_hit: &str) -> Vec<ShaderStageCapture> {
-    vec![
-        ShaderStageCapture {
-            stage: "raygen".to_string(),
-            file: format!("res/shaders/raytracing/{raygen}"),
-            entry_point: "main".to_string(),
-        },
-        ShaderStageCapture {
-            stage: "miss".to_string(),
-            file: format!("res/shaders/raytracing/{miss}"),
-            entry_point: "main".to_string(),
-        },
-        ShaderStageCapture {
-            stage: "closest_hit".to_string(),
-            file: format!("res/shaders/raytracing/{closest_hit}"),
-            entry_point: "main".to_string(),
-        },
-    ]
+/// A pass that had its turn, with the names the document uses.
+struct Node<'a> {
+    name: String,
+    reads: Vec<String>,
+    writes: Vec<String>,
+    recorded: &'a RecordedPass,
 }
 
-fn build_attachments(
-    resolution: &RenderGraphResolution,
-    node: &ResolvedNode,
-    action: RenderGraphAction,
-    plan: Option<&PassPlan<'_>>,
-    draw: &SurfaceDraw<'_>,
-    target: &SurfaceTarget,
-) -> Vec<AttachmentCapture> {
-    let mut attachments = Vec::new();
-    if let Some(plan) = plan {
-        let clear = plan.clears();
-        for output in plan.outputs() {
-            let (target_label, target_resource) = match output {
-                PassOutput::Surface => ("surface".to_string(), GRAPH_SURFACE.to_string()),
-                PassOutput::Offscreen(name) => ((*name).to_string(), format!("offscreen.{name}")),
+impl Node<'_> {
+    fn ran(&self) -> bool {
+        self.recorded.skipped.is_none()
+    }
+}
+
+/// What the surface's passes used, in the order they ran.
+struct FrameGraph<'a> {
+    nodes: Vec<Node<'a>>,
+    resources: Vec<(String, HeldResource)>,
+}
+
+impl<'a> FrameGraph<'a> {
+    fn new(pipelines: &FramePipelines, surface: SurfaceId, passes: &'a [RecordedPass]) -> Self {
+        let mut nodes = Vec::with_capacity(passes.len());
+        let mut resources = Vec::new();
+        pipelines.each_part(|part, pipeline| {
+            let name_all = |names: Vec<&str>| {
+                let names = names.into_iter().map(|name| part.resource_name(name));
+                names.collect::<Vec<_>>()
             };
-            if resolution
-                .resources
-                .iter()
-                .all(|resource| resource.resource.name != target_resource)
-            {
-                attachments.push(AttachmentCapture {
-                    target: target_label,
-                    load_op: if clear { "clear" } else { "load" }.to_string(),
-                    store_op: "store".to_string(),
-                    clear_value: clear.then_some(draw.frame.background),
+            let recorded = passes.iter().filter(|pass| pass.part == part);
+            for (pass, recorded) in pipeline.passes().into_iter().zip(recorded) {
+                nodes.push(Node {
+                    name: part.pass_name(pass.name),
+                    reads: name_all(pass.reads),
+                    writes: name_all(pass.writes),
+                    recorded,
                 });
-                continue;
             }
-            attachments.push(AttachmentCapture {
-                target: target_label,
-                load_op: if clear { "clear" } else { "load" }.to_string(),
-                store_op: "store".to_string(),
-                clear_value: clear.then_some(draw.frame.background),
-            });
-        }
-        let pass_kind = plan_outputs_kind(plan);
-        if matches!(pass_kind, PassKind::Geometry | PassKind::Sky) && !attachments.is_empty() {
-            attachments.push(AttachmentCapture {
-                target: "gbuffer.depth".to_string(),
-                load_op: if clear && !target.gbuffer_prepass_ran {
-                    "clear"
-                } else {
-                    "load"
-                }
-                .to_string(),
-                store_op: "store".to_string(),
-                clear_value: None,
-            });
-        }
-        return attachments;
-    }
-    for write in &node.write_resource_names {
-        let is_buffer = resolution
-            .resources
-            .iter()
-            .find(|resource| resource.resource.name == *write)
-            .is_some_and(|resource| resource.resource.kind == RenderGraphResourceKind::Buffer);
-        attachments.push(AttachmentCapture {
-            target: write.clone(),
-            load_op: if is_buffer { "none" } else { "load" }.to_string(),
-            store_op: "store".to_string(),
-            clear_value: None,
+            for resource in pipeline.resources(surface) {
+                resources.push((part.resource_name(resource.name), resource.held));
+            }
         });
-    }
-    if attachments.is_empty() {
-        attachments.push(AttachmentCapture {
-            target: node.name.clone(),
-            load_op: "none".to_string(),
-            store_op: "store".to_string(),
-            clear_value: None,
+        resources.sort_by(|(left, _), (right, _)| left.cmp(right));
+        resources.dedup_by(|(left, _), (right, _)| left == right);
+        resources.retain(|(name, _)| {
+            let uses = |node: &Node<'_>| node.reads.contains(name) || node.writes.contains(name);
+            nodes.iter().any(uses)
         });
+        Self { nodes, resources }
     }
-    let _ = action;
-    attachments
-}
 
-fn plan_outputs_kind(plan: &PassPlan<'_>) -> PassKind {
-    match plan {
-        PassPlan::Geometry { .. } => PassKind::Geometry,
-        PassPlan::Fullscreen { .. } => PassKind::Fullscreen,
+    fn ran(&self) -> impl Iterator<Item = &Node<'a>> + Clone {
+        self.nodes.iter().filter(|node| node.ran())
     }
-}
 
-fn build_bindings(
-    resolution: &RenderGraphResolution,
-    node: &ResolvedNode,
-    action: RenderGraphAction,
-    resolved: Option<&ResolvedPass>,
-    renderer_shader: Option<&RendererShader>,
-) -> Vec<BindingCapture> {
-    let mut bindings = Vec::new();
-    let is_render_pass = matches!(
-        action,
-        RenderGraphAction::RenderingChainPass(_) | RenderGraphAction::AppendedPass(_)
-    );
-    let is_traced = matches!(
-        action,
-        RenderGraphAction::ProviderShadows
-            | RenderGraphAction::ProviderReflections
-            | RenderGraphAction::ProviderIndirect
-    );
-    let visibility = if is_render_pass {
-        "vertex_fragment"
-    } else if is_traced {
-        "raygen|closest_hit"
-    } else if matches!(
-        action,
-        RenderGraphAction::OverlayAndUi | RenderGraphAction::GBufferDebugView
-    ) {
-        "vertex_fragment"
-    } else {
-        "compute"
-    };
-    if is_render_pass {
-        bindings.push(binding(
-            0,
-            0,
-            "uniform",
-            visibility,
-            None,
-            "engine parameters",
-        ));
-        bindings.push(binding(
-            1,
-            0,
-            "uniform",
-            visibility,
-            None,
-            "camera parameters",
-        ));
-        if resolved.is_some_and(|pass| !pass.parameters.is_empty()) {
-            bindings.push(binding(
-                2,
-                0,
-                "uniform",
-                visibility,
-                resolved.map(|pass| pass.parameters.len() as u64 * 16),
-                "pass parameters",
-            ));
-        }
-        if let (Some(renderer_shader), Some(resolved)) = (renderer_shader, resolved) {
-            for (slot_name, input) in &resolved.inputs {
-                let graph_resource = graph_resource_name_for_input(input);
-                let (binding_index, sampler_binding) = renderer_shader
-                    .texture_slots
-                    .get(slot_name)
-                    .map(|slot| (slot.texture_binding, Some(slot.sampler_binding)))
-                    .unwrap_or((0, None));
-                let is_declared = node.read_resource_names.contains(&graph_resource)
-                    || node.write_resource_names.contains(&graph_resource)
-                    || graph_resource == GRAPH_SURFACE;
-                bindings.push(BindingCapture {
-                    group: 3,
-                    binding: binding_index,
-                    kind: "sampled_texture".to_string(),
-                    visibility: "fragment".to_string(),
-                    size: resource_bytes(resolution, &graph_resource),
-                    binds: if is_declared {
-                        graph_resource.clone()
-                    } else {
-                        format!("texture:{input}")
-                    },
-                    graph_resource: is_declared.then_some(graph_resource),
-                    descriptor_layout: None,
-                });
-                if let Some(sampler_binding) = sampler_binding {
-                    bindings.push(binding(
-                        3,
-                        sampler_binding,
-                        "sampler",
-                        "fragment",
-                        None,
-                        "pass sampler",
-                    ));
+    /// Who waits for whom: a reader for the last writer before it, and a writer for the one
+    /// before it.
+    fn edges_json(&self) -> String {
+        let ran: Vec<&Node<'_>> = self.ran().collect();
+        let mut edges = Vec::new();
+        for (index, node) in ran.iter().enumerate() {
+            let uses = [(&node.reads, "read"), (&node.writes, "write_order")];
+            for (names, kind) in uses {
+                for name in names {
+                    let mut earlier = ran[..index].iter().rev();
+                    if let Some(writer) = earlier.find(|earlier| earlier.writes.contains(name)) {
+                        edges.push(object([
+                            ("from", text(&writer.name)),
+                            ("to", text(&node.name)),
+                            ("resource", text(name)),
+                            ("kind", text(kind)),
+                        ]));
+                    }
                 }
             }
-            for texture in resolved.textures.values() {
-                bindings.push(binding(
-                    3,
-                    0,
-                    "sampled_texture",
-                    "fragment",
-                    None,
-                    format!("texture asset {}", texture.0),
-                ));
-            }
         }
-    } else if is_traced {
-        for (binding_index, kind, binds) in [
+        array(edges)
+    }
+
+    fn nodes_json(&self) -> String {
+        let mut execution_order = 0..;
+        array(self.nodes.iter().enumerate().map(|(order, node)| {
+            let skipped = node.recorded.skipped.as_deref();
+            let execution_order = node.ran().then(|| execution_order.next()).flatten();
+            object([
+                ("name", text(&node.name)),
+                ("kind", text(node.recorded.part.kind())),
+                ("order", order.to_string()),
+                ("reads", texts(&node.reads)),
+                ("writes", texts(&node.writes)),
+                ("state", text(if node.ran() { "ran" } else { "dropped" })),
+                ("reason", optional(skipped.map(text))),
+                ("execution_order", optional(execution_order)),
+                ("once_per_frame", false.to_string()),
+            ])
+        }))
+    }
+}
+
+impl Renderer {
+    /// The document of the last frame, or `None` when nothing was drawn.
+    pub(super) fn frame_json(&self) -> Option<String> {
+        if self.drawn_surfaces.is_empty() {
+            return None;
+        }
+        let surfaces = self.drawn_surfaces.iter();
+        let surfaces = surfaces.map(|(id, drawn)| self.surface_json(SurfaceId(*id), drawn));
+        Some(object([
+            ("schema_version", "1".to_owned()),
             (
-                0u32,
-                "acceleration_structure",
-                "engine acceleration structures",
+                "timings",
+                object([("frame_sequence", optional(self.timed_frame()))]),
             ),
-            (7, "uniform", "engine frame block"),
-            (9, "uniform", "engine view block"),
-        ] {
-            bindings.push(BindingCapture {
-                group: 0,
-                binding: binding_index,
-                kind: kind.to_string(),
-                visibility: visibility.to_string(),
-                size: None,
-                binds: binds.to_string(),
-                graph_resource: None,
-                descriptor_layout: Some(
-                    "vk::DescriptorSetLayout (raw Vulkan traced pass)".to_string(),
-                ),
-            });
-        }
+            ("surfaces", array(surfaces)),
+        ]))
     }
 
-    let mut graph_resources: BTreeSet<String> = BTreeSet::new();
-    for resource in node
-        .read_resource_names
-        .iter()
-        .chain(node.write_resource_names.iter())
-    {
-        if bindings
-            .iter()
-            .any(|binding| binding.graph_resource.as_deref() == Some(resource.as_str()))
-        {
-            continue;
+    /// The frame the GPU times belong to; they arrive a few frames late.
+    fn timed_frame(&self) -> Option<u64> {
+        let profiler = self.state.gpu_profiler.as_ref()?;
+        profiler.latest_timing_frame_sequence()
+    }
+
+    fn surface_json(&self, surface: SurfaceId, drawn: &DrawnSurface) -> String {
+        let graph = FrameGraph::new(&self.pipelines, surface, &drawn.passes);
+        let pixels = u64::from(drawn.size.0.max(1)) * u64::from(drawn.size.1.max(1));
+        let mut byte_count = 0;
+        let mut resources = Vec::with_capacity(graph.resources.len());
+        for (name, held) in &graph.resources {
+            let allocation = self.allocation(surface, *held);
+            byte_count += allocation.bytes;
+            resources.push(resource_json(&graph, name, *held, &allocation, pixels));
         }
-        if !graph_resources.insert(resource.clone()) {
-            continue;
-        }
-        let is_buffer = resolution
-            .resources
-            .iter()
-            .find(|entry| entry.resource.name == *resource)
-            .is_some_and(|entry| entry.resource.kind == RenderGraphResourceKind::Buffer);
-        let kind = if is_buffer {
-            "storage"
-        } else {
-            "sampled_texture"
-        };
-        let (group, binding_index) = if is_render_pass {
-            (3, 8 + bindings.len() as u32)
-        } else if is_traced {
-            (0, 1 + bindings.len() as u32)
-        } else {
-            (0, bindings.len() as u32)
-        };
-        bindings.push(BindingCapture {
-            group,
-            binding: binding_index,
-            kind: kind.to_string(),
-            visibility: visibility.to_string(),
-            size: resource_bytes(resolution, resource),
-            binds: resource.clone(),
-            graph_resource: Some(resource.clone()),
-            descriptor_layout: is_traced
-                .then(|| "vk::DescriptorSetLayout (raw Vulkan traced pass)".to_string()),
+        let passes = graph.ran().enumerate().filter_map(|(order, node)| {
+            let detail = node.recorded.detail.as_ref()?;
+            Some(self.pass_json(&graph, node, detail, order))
         });
+        let bytes_per_pixel = byte_count.div_ceil(pixels);
+        let is_within_budget = bytes_per_pixel <= BUDGET_BYTES_PER_PIXEL;
+        object([
+            ("surface_id", surface.0.to_string()),
+            ("budget_bytes_per_pixel", BUDGET_BYTES_PER_PIXEL.to_string()),
+            ("bytes_per_pixel", bytes_per_pixel.to_string()),
+            ("within_budget", is_within_budget.to_string()),
+            ("captured", drawn.context.is_some().to_string()),
+            ("frame_context", optional(drawn.context.as_ref())),
+            ("nodes", graph.nodes_json()),
+            ("resources", array(resources)),
+            ("edges", graph.edges_json()),
+            ("once_per_frame", array(Vec::<String>::new())),
+            ("passes", array(passes)),
+        ])
     }
-    if bindings.is_empty() {
-        bindings.push(binding(
-            0,
-            0,
-            "uniform",
-            visibility,
-            None,
-            "engine parameters",
-        ));
-    }
-    bindings
-}
 
-fn binding(
-    group: u32,
-    binding: u32,
-    kind: &str,
-    visibility: &str,
-    size: Option<u64>,
-    binds: impl Into<String>,
-) -> BindingCapture {
-    BindingCapture {
-        group,
-        binding,
-        kind: kind.to_string(),
-        visibility: visibility.to_string(),
-        size,
-        binds: binds.into(),
-        graph_resource: None,
-        descriptor_layout: None,
-    }
-}
-
-fn graph_resource_name_for_input(input: &str) -> String {
-    if input == DEPTH_INPUT {
-        GRAPH_DEPTH.to_string()
-    } else if input.starts_with(pill_renderer_api::GBUFFER_PREFIX) {
-        input.to_string()
-    } else {
-        format!("offscreen.{input}")
-    }
-}
-
-fn resource_format(resolution: &RenderGraphResolution, name: &str) -> Option<String> {
-    resolution
-        .resources
-        .iter()
-        .find(|resource| resource.resource.name == name)
-        .map(|resource| resource.resource.format.clone())
-}
-
-fn resource_bytes(resolution: &RenderGraphResolution, name: &str) -> Option<u64> {
-    resolution
-        .resources
-        .iter()
-        .find(|resource| resource.resource.name == name)
-        .map(|resource| resource.resource.bytes)
-}
-
-fn build_work(
-    action: RenderGraphAction,
-    plan: Option<&PassPlan<'_>>,
-    draw: &SurfaceDraw<'_>,
-    size: (u32, u32),
-    settings: pill_renderer_api::RayTracingSettings,
-) -> WorkCapture {
-    if let Some(plan) = plan {
-        let draws = plan.draw_count() as u64;
-        let (ranges, instances, materials) = match plan {
-            PassPlan::Geometry { ranges, .. } => {
-                let captured_ranges: Vec<DrawRangeCapture> = ranges
-                    .iter()
-                    .map(|range| DrawRangeCapture {
-                        start: range.queue_range.start,
-                        end: range.queue_range.end,
-                        uses_own_pipeline: range.uses_own_pipeline,
-                    })
-                    .collect();
-                let material_keys: BTreeSet<String> = ranges
-                    .iter()
-                    .flat_map(|range| range.items(draw.render_queue))
-                    .map(|item| format!("{:?}", item.material))
-                    .collect();
-                (
-                    captured_ranges,
-                    Some(draws),
-                    Some(material_keys.len() as u64),
-                )
-            }
-            PassPlan::Fullscreen { .. } => (Vec::new(), Some(1), Some(1)),
-        };
-        return WorkCapture {
-            draws: Some(draws),
-            instances,
-            materials,
-            draw_ranges: ranges,
-            dispatch: None,
-            trace_size: None,
-            rays_per_pixel: None,
-        };
-    }
-    match action {
-        RenderGraphAction::GBufferPrepass => {
-            let total = draw
-                .render_queue
-                .iter()
-                .map(|item| item.instances.len() as u64)
-                .sum();
-            let ranges = if total == 0 {
-                Vec::new()
-            } else {
-                vec![DrawRangeCapture {
-                    start: 0,
-                    end: draw.render_queue.len() as u32,
-                    uses_own_pipeline: true,
-                }]
+    fn pass_json(
+        &self,
+        graph: &FrameGraph<'_>,
+        node: &Node<'_>,
+        detail: &PassDetail,
+        order: usize,
+    ) -> String {
+        let recorded = node.recorded;
+        // A pass that records its own commands says nothing about its shaders or bindings.
+        let shader = detail.shaders.first();
+        let shader_name = shader.map_or(recorded.name.as_str(), |shader| &shader.name);
+        let stage =
+            |stage: &str, file: &str| object([("stage", text(stage)), ("file", text(file))]);
+        let stages = detail.shaders.iter().flat_map(|shader| &shader.stages);
+        let mut stages: Vec<String> = stages.map(|(name, file)| stage(name, file)).collect();
+        if stages.is_empty() {
+            stages.push(stage("built_in", &recorded.name));
+        }
+        let mut bound: Vec<(&str, Option<&str>)> = Vec::new();
+        if !detail.attachments.is_empty() {
+            bound.extend([("engine parameters", None), ("camera parameters", None)]);
+        }
+        bound.extend(node.reads.iter().map(|name| (&**name, Some(&**name))));
+        if bound.is_empty() {
+            bound.push(("frame data", None));
+        }
+        let bindings = bound.into_iter().map(|(binds, resource)| {
+            object([
+                ("binds", text(binds)),
+                ("graph_resource", optional(resource.map(text))),
+            ])
+        });
+        let attachments = node.writes.iter().map(|name| {
+            let held = graph.resources.iter().find(|(held, _)| held == name);
+            let attached = detail.attachments.iter().find(|attached| {
+                held.is_some_and(|(_, held)| *held == HeldResource::Texture(attached.texture))
+            });
+            let load = match attached {
+                Some(attached) if attached.is_cleared => "clear",
+                Some(_) => "load",
+                None => "none",
             };
-            WorkCapture {
-                draws: Some(ranges.len() as u64),
-                instances: Some(total),
-                materials: None,
-                draw_ranges: ranges,
-                dispatch: None,
-                trace_size: None,
-                rays_per_pixel: None,
+            object([
+                ("target", text(name)),
+                ("load_op", text(load)),
+                ("store_op", text("store")),
+            ])
+        });
+        let profiler = self.state.gpu_profiler.as_ref();
+        let gpu_times = profiler.map_or(&[][..], |profiler| profiler.latest_section_timings());
+        let own_times = gpu_times
+            .iter()
+            .filter(|(label, _)| *label == recorded.name);
+        let gpu_time = own_times
+            .map(|(_, time)| *time)
+            .reduce(|sum, time| sum + time);
+        object([
+            ("node", text(&node.name)),
+            ("kind", text(recorded.part.kind())),
+            ("execution_order", order.to_string()),
+            (
+                "shader",
+                object([("asset_path", text(shader_name)), ("stages", array(stages))]),
+            ),
+            ("attachments", array(attachments)),
+            ("bindings", array(bindings)),
+            (
+                "work",
+                object([
+                    ("draws", recorded.draws.to_string()),
+                    ("instances", recorded.instances.to_string()),
+                    ("dispatches", detail.dispatches.to_string()),
+                ]),
+            ),
+            (
+                "cost",
+                object([
+                    (
+                        "cpu_record_ms",
+                        format!("{:.4}", detail.record_time.as_secs_f64() * 1000.0),
+                    ),
+                    ("gpu_ms", optional(gpu_time.map(number))),
+                    ("gpu_frame_sequence", optional(self.timed_frame())),
+                ]),
+            ),
+        ])
+    }
+
+    /// What the GPU holds for a target or buffer. The window's own picture is only known by its
+    /// size and format.
+    fn allocation(&self, surface: SurfaceId, held: HeldResource) -> Allocation {
+        let target = self.surface_targets.get(&surface.0);
+        let texture = |id: TextureId| match id {
+            SURFACE_DEPTH => target.map(|target| &target.depth_texture.texture),
+            id => self.objects.texture(id).map(|held| &held.texture),
+        };
+        let buffer = |id: BufferId| {
+            let storage = &self.state.renderer_resource_storage;
+            self.objects.buffer(storage, id).ok()
+        };
+        match held {
+            HeldResource::Texture(SURFACE_COLOR) => target
+                .map(|target| {
+                    let (size, format) = (target.surface.size(), target.surface.render_format());
+                    Allocation::of_texture(size, format, wgpu::TextureUsages::RENDER_ATTACHMENT)
+                })
+                .unwrap_or_default(),
+            HeldResource::Texture(id) => texture(id)
+                .map(|texture| {
+                    let size = (texture.width(), texture.height());
+                    Allocation::of_texture(size, texture.format(), texture.usage())
+                })
+                .unwrap_or_default(),
+            HeldResource::Buffer { current, last, .. } => {
+                let held = if current == last { 1 } else { 2 };
+                buffer(current)
+                    .map(|buffer| Allocation {
+                        size: target.map_or((1, 1), |target| target.surface.size()),
+                        format: None,
+                        bytes: buffer.size() * held,
+                        usage: format!("{:?}", buffer.usage()),
+                    })
+                    .unwrap_or_default()
             }
         }
-        RenderGraphAction::GBufferPack
-        | RenderGraphAction::TemporalAccumulation
-        | RenderGraphAction::SpatialFilter => WorkCapture {
-            draws: None,
-            instances: None,
-            materials: None,
-            draw_ranges: Vec::new(),
-            dispatch: Some([size.0.div_ceil(8).max(1), size.1.div_ceil(8).max(1), 1]),
-            trace_size: None,
-            rays_per_pixel: None,
-        },
-        RenderGraphAction::ProviderShadows => WorkCapture {
-            draws: None,
-            instances: None,
-            materials: None,
-            draw_ranges: Vec::new(),
-            dispatch: None,
-            trace_size: Some([size.0, size.1]),
-            rays_per_pixel: Some(settings.shadow_rays_per_light),
-        },
-        RenderGraphAction::ProviderReflections => WorkCapture {
-            draws: None,
-            instances: None,
-            materials: None,
-            draw_ranges: Vec::new(),
-            dispatch: None,
-            trace_size: Some([size.0, size.1]),
-            rays_per_pixel: Some(settings.reflection_rays_per_pixel),
-        },
-        RenderGraphAction::ProviderIndirect => WorkCapture {
-            draws: None,
-            instances: None,
-            materials: None,
-            draw_ranges: Vec::new(),
-            dispatch: None,
-            trace_size: Some([size.0, size.1]),
-            rays_per_pixel: Some(settings.indirect_rays_per_pixel),
-        },
-        RenderGraphAction::GBufferDebugView | RenderGraphAction::OverlayAndUi => WorkCapture {
-            draws: Some(1),
-            instances: Some(1),
-            materials: None,
-            draw_ranges: Vec::new(),
-            dispatch: None,
-            trace_size: None,
-            rays_per_pixel: None,
-        },
-        RenderGraphAction::FrameWide
-        | RenderGraphAction::RenderingChainPass(_)
-        | RenderGraphAction::AppendedPass(_) => WorkCapture::default(),
+    }
+
+    /// What the frame was drawn with, for the document of a captured frame.
+    pub(super) fn frame_context(&self, frame: &RenderFrame, view: &View) -> String {
+        const PROVIDER: &str = crate::providers::ray_tracing::PROVIDER_NAME;
+        let host = &self.state.provider_host;
+        let runs = host.provider_runs(PROVIDER);
+        let decision = host.startup_decision(PROVIDER);
+        let gate_reason = decision.and_then(|decision| decision.reason());
+        let roles = TracedRoles::wanted(host, frame);
+        let off_reason = if roles.any() {
+            None
+        } else if runs {
+            Some("no traced light was asked for")
+        } else {
+            gate_reason.or(Some("the ray tracing provider did not run"))
+        };
+        let is_editor_view = frame.editor_views.contains(&view.surface);
+        let debug_view = frame.gbuffer_debug_view.filter(|_| is_editor_view);
+        let camera = &view.camera;
+        let is_flat = camera.orthographic;
+        object([
+            ("frame_sequence", frame.sequence.to_string()),
+            ("surface_id", view.surface.0.to_string()),
+            (
+                "surface_kind",
+                text(if is_editor_view { "editor" } else { "game" }),
+            ),
+            ("size", array([view.size.0, view.size.1])),
+            (
+                "camera",
+                object([
+                    ("position", array(view.transform.translation.map(number))),
+                    ("near", number(camera.near)),
+                    ("far", number(camera.far)),
+                    (
+                        "projection",
+                        text(if is_flat {
+                            "orthographic"
+                        } else {
+                            "perspective"
+                        }),
+                    ),
+                ]),
+            ),
+            (
+                "role_toggles",
+                object([
+                    ("shadow", roles.shadow.to_string()),
+                    ("reflection", roles.reflection.to_string()),
+                    ("indirect", roles.indirect.to_string()),
+                ]),
+            ),
+            (
+                "provider_gate",
+                object([
+                    ("runs", runs.to_string()),
+                    ("answer", text(if runs { "on" } else { "off" })),
+                    ("reason", optional(gate_reason.map(text))),
+                ]),
+            ),
+            (
+                "ray_tracing",
+                object([
+                    ("on", roles.any().to_string()),
+                    ("reason", optional(off_reason.map(text))),
+                ]),
+            ),
+            (
+                "gbuffer_debug_view",
+                optional(debug_view.map(|view| text(view.name()))),
+            ),
+        ])
+    }
+
+    /// Counts a captured frame, and writes the last one asked for to the file the environment
+    /// named.
+    pub(super) fn finish_capture(&mut self) {
+        let remaining = &mut self.state.render_graph_capture_frames_remaining;
+        *remaining = remaining.saturating_sub(1);
+        if *remaining > 0 {
+            return;
+        }
+        let path = self.state.render_graph_capture_output_path.as_deref();
+        let (Some(path), Some(json)) = (path, self.frame_json()) else {
+            return;
+        };
+        match std::fs::write(path, json.as_bytes()) {
+            Ok(()) => info!(
+                target: telemetry_target::RENDERING,
+                path,
+                bytes = json.len(),
+                "render graph capture written"
+            ),
+            Err(error) => pill_core::warn!(
+                target: telemetry_target::RENDERING,
+                path,
+                error = %error,
+                "render graph capture unwritten"
+            ),
+        }
     }
 }
 
-fn gpu_cost(
-    state: &SharedGpuState,
-    plan: Option<&PassPlan<'_>>,
-    action: RenderGraphAction,
-) -> (Option<f32>, Option<PipelineStatisticsCapture>) {
-    let Some(profiler) = state.gpu_profiler.as_ref() else {
-        return (None, None);
-    };
-    let label = plan.map(|plan| plan.label()).unwrap_or("");
-    let gpu_ms = profiler
-        .latest_section_timings()
-        .iter()
-        .find(|(name, _)| name == label)
-        .map(|(_, milliseconds)| *milliseconds);
-    let statistics = if matches!(action, RenderGraphAction::RenderingChainPass(_)) {
-        profiler
-            .latest_statistics()
-            .first()
-            .map(|statistics| PipelineStatisticsCapture {
-                vertex_invocations: statistics.vertex_invocations,
-                clipper_invocations: statistics.clipper_invocations,
-                clipper_primitives_out: statistics.clipper_primitives_out,
-                fragment_invocations: statistics.fragment_invocations,
-            })
-    } else {
-        None
-    };
-    (gpu_ms, statistics)
+struct Allocation {
+    size: (u32, u32),
+    format: Option<wgpu::TextureFormat>,
+    bytes: u64,
+    usage: String,
 }
 
-fn build_resource_captures(
-    target: &SurfaceTarget,
-    resolution: &RenderGraphResolution,
-) -> Vec<CapturedResource> {
-    let mut resources: Vec<CapturedResource> = resolution
-        .resources
-        .iter()
-        .map(|resource| {
-            let declaration = &resource.resource;
-            let name = declaration.name.clone();
-            let is_external = declaration.external;
-            let is_history = declaration.keeps_previous_frame
-                || matches!(
-                    name.as_str(),
-                    "traced.gbuffer.previous"
-                        | "traced.history_lengths"
-                        | "traced.shadow_history"
-                        | "traced.reflection_history"
-                        | "traced.indirect_history"
-                );
-            let (label, usage, this_frame) = match name.as_str() {
-                GRAPH_SURFACE => (
-                    "swapchain image".to_string(),
-                    "RENDER_ATTACHMENT".to_string(),
-                    "external".to_string(),
-                ),
-                GRAPH_DEPTH => (
-                    "depth_texture".to_string(),
-                    "RENDER_ATTACHMENT|TEXTURE_BINDING".to_string(),
-                    "reused".to_string(),
-                ),
-                GRAPH_GBUFFER_NORMALS => (
-                    "gbuffer.normals".to_string(),
-                    "RENDER_ATTACHMENT|TEXTURE_BINDING".to_string(),
-                    if target.gbuffer_channels_created_this_frame {
-                        "created"
-                    } else {
-                        "reused"
-                    }
-                    .to_string(),
-                ),
-                GRAPH_GBUFFER_MOTION => (
-                    "gbuffer.motion".to_string(),
-                    "RENDER_ATTACHMENT|TEXTURE_BINDING".to_string(),
-                    if target.gbuffer_channels_created_this_frame {
-                        "created"
-                    } else {
-                        "reused"
-                    }
-                    .to_string(),
-                ),
-                GRAPH_GBUFFER_INSTANCE => (
-                    "gbuffer.instance".to_string(),
-                    "RENDER_ATTACHMENT|TEXTURE_BINDING".to_string(),
-                    if target.gbuffer_channels_created_this_frame {
-                        "created"
-                    } else {
-                        "reused"
-                    }
-                    .to_string(),
-                ),
-                GRAPH_GBUFFER_GEOMETRY => (
-                    "gbuffer_geometry".to_string(),
-                    "STORAGE_BUFFER|COPY_SRC|COPY_DST".to_string(),
-                    "reused".to_string(),
-                ),
-                GRAPH_GBUFFER_SURFACE => (
-                    "gbuffer_surface".to_string(),
-                    "STORAGE_BUFFER|COPY_SRC|COPY_DST".to_string(),
-                    "reused".to_string(),
-                ),
-                GRAPH_GBUFFER_PREVIOUS => (
-                    "gbuffer_previous".to_string(),
-                    "STORAGE_BUFFER|COPY_SRC|COPY_DST".to_string(),
-                    "reused".to_string(),
-                ),
-                GRAPH_SHADOW_MASK => (
-                    "shadow_mask".to_string(),
-                    "STORAGE_BUFFER|COPY_SRC|COPY_DST".to_string(),
-                    "reused".to_string(),
-                ),
-                GRAPH_REFLECTION_COLOUR => (
-                    "reflection_colour".to_string(),
-                    "STORAGE_BUFFER|COPY_SRC|COPY_DST".to_string(),
-                    "reused".to_string(),
-                ),
-                GRAPH_INDIRECT_DIFFUSE => (
-                    "indirect_diffuse".to_string(),
-                    "STORAGE_BUFFER|COPY_SRC|COPY_DST".to_string(),
-                    "reused".to_string(),
-                ),
-                GRAPH_TEMPORAL_PARAMS => (
-                    "temporal_params".to_string(),
-                    "UNIFORM|COPY_DST".to_string(),
-                    "reused".to_string(),
-                ),
-                _ if name.starts_with("offscreen.") => (
-                    name.clone(),
-                    "RENDER_ATTACHMENT|TEXTURE_BINDING".to_string(),
-                    "reused".to_string(),
-                ),
-                _ if is_external => (
-                    format!("{name} role binding"),
-                    "STORAGE_BUFFER".to_string(),
-                    "external".to_string(),
-                ),
-                _ => (
-                    name.clone(),
-                    if declaration.kind == RenderGraphResourceKind::Texture {
-                        "TEXTURE_BINDING".to_string()
-                    } else {
-                        "STORAGE_BUFFER".to_string()
-                    },
-                    if is_external {
-                        "external".to_string()
-                    } else {
-                        "reused".to_string()
-                    },
-                ),
-            };
-            let history = is_history.then(|| ResourceHistoryCapture {
-                valid: target.temporal_size.is_some()
-                    && !target.history_start_pending
-                    && !target.history_resize_pending,
-                last_reset_reason: target.last_history_reset_reason.clone(),
-            });
-            CapturedResource {
-                name,
-                label,
-                usage,
-                bytes: declaration.bytes,
-                mip_levels: 1,
-                layers: 1,
-                this_frame,
-                history,
+impl Default for Allocation {
+    fn default() -> Self {
+        Self {
+            size: (1, 1),
+            format: None,
+            bytes: 0,
+            usage: String::new(),
+        }
+    }
+}
+
+impl Allocation {
+    fn of_texture(
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        usage: wgpu::TextureUsages,
+    ) -> Self {
+        let bytes_per_texel = format.block_copy_size(None).unwrap_or(4);
+        Self {
+            size,
+            format: Some(format),
+            bytes: u64::from(size.0) * u64::from(size.1) * u64::from(bytes_per_texel),
+            usage: format!("{usage:?}"),
+        }
+    }
+}
+
+fn resource_json(
+    graph: &FrameGraph<'_>,
+    name: &str,
+    held: HeldResource,
+    allocation: &Allocation,
+    pixels: u64,
+) -> String {
+    let is_among = |names: &[String]| names.iter().any(|used| used == name);
+    let users = |is_user: &dyn Fn(&Node<'_>) -> bool| {
+        let users = graph.ran().filter(|node| is_user(node));
+        users.map(|node| node.name.clone()).collect::<Vec<_>>()
+    };
+    let writers = users(&|node| is_among(&node.writes));
+    let readers = users(&|node| is_among(&node.reads));
+    let uses = |node: &Node<'_>| is_among(&node.reads) || is_among(&node.writes);
+    let mut used_at = graph.ran().enumerate().filter(|(_, node)| uses(node));
+    let first_use = used_at.next().map(|(order, _)| order);
+    let last_use = used_at.last().map(|(order, _)| order).or(first_use);
+    let is_external = matches!(held, HeldResource::Texture(SURFACE_COLOR | SURFACE_DEPTH));
+    let is_written = !writers.is_empty();
+    let keeps_last = matches!(held, HeldResource::Buffer { current, last, .. } if current != last);
+    let kind = match held {
+        HeldResource::Texture(_) => "texture",
+        HeldResource::Buffer { .. } => "buffer",
+    };
+    let format = allocation.format.map(|format| format!("{format:?}"));
+    let format = format
+        .unwrap_or_else(|| "storage".to_owned())
+        .to_lowercase();
+    object([
+        ("name", text(name)),
+        ("kind", text(kind)),
+        ("format", text(&format)),
+        ("width", allocation.size.0.to_string()),
+        ("height", allocation.size.1.to_string()),
+        ("bytes", allocation.bytes.to_string()),
+        (
+            "bytes_per_pixel",
+            allocation.bytes.div_ceil(pixels).to_string(),
+        ),
+        ("producer", optional(writers.first().map(|name| text(name)))),
+        ("writers", texts(&writers)),
+        ("readers", texts(&readers)),
+        ("first_use", optional(first_use)),
+        ("last_use", optional(last_use)),
+        ("previous_frame", keeps_last.to_string()),
+        (
+            "allocation",
+            object([
+                ("label", text(name)),
+                ("usage", text(&allocation.usage)),
+                ("bytes", allocation.bytes.to_string()),
+                ("mip_levels", "1".to_owned()),
+                ("layers", "1".to_owned()),
+            ]),
+        ),
+        (
+            "this_frame",
+            text(match (is_external, is_written) {
+                (true, _) => "external",
+                (false, true) => "written",
+                (false, false) => "kept",
+            }),
+        ),
+        (
+            "history",
+            optional(keeps_last.then(|| object([("bytes", (allocation.bytes / 2).to_string())]))),
+        ),
+    ])
+}
+
+/// `{"key":value,…}` of values that are JSON already.
+fn object<const N: usize>(fields: [(&str, String); N]) -> String {
+    let fields = fields.map(|(key, value)| format!("\"{key}\":{value}"));
+    format!("{{{}}}", fields.join(","))
+}
+
+fn array(items: impl IntoIterator<Item = impl Display>) -> String {
+    let items: Vec<String> = items.into_iter().map(|item| item.to_string()).collect();
+    format!("[{}]", items.join(","))
+}
+
+fn texts(names: &[String]) -> String {
+    array(names.iter().map(|name| text(name)))
+}
+
+fn optional(value: Option<impl Display>) -> String {
+    value.map_or_else(|| "null".to_owned(), |value| value.to_string())
+}
+
+/// JSON has no infinity, which an unbounded far plane is.
+fn number(value: f32) -> String {
+    optional(value.is_finite().then_some(value))
+}
+
+fn text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' | '\\' => out.extend(['\\', character]),
+            character if character.is_control() => {
+                out.push_str(&format!("\\u{:04x}", character as u32));
             }
-        })
-        .collect();
-    resources.sort_by(|left, right| left.name.cmp(&right.name));
-    resources
+            character => out.push(character),
+        }
+    }
+    out.push('"');
+    out
 }

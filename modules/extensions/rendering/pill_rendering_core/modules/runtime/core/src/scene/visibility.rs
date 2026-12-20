@@ -17,9 +17,11 @@ use std::ops::Range;
 // External crates
 use glam::{Mat4, Vec3, Vec4};
 use pill_core::rayon::prelude::*;
+use pill_renderer_api::pass::View;
 
 // Current crate
 use super::Aabb;
+use crate::camera::CameraParameters;
 
 // =============================================================================
 // Constants
@@ -55,6 +57,14 @@ impl ViewFrustum {
         Self {
             planes: [w + x, w - x, w + y, w - y, z, w - z],
         }
+    }
+
+    /// What a surface's camera sees through its viewport.
+    pub fn of_view(view: &View) -> Self {
+        let mut parameters = CameraParameters::new();
+        let aspect_ratio = view.viewport.width as f32 / view.viewport.height as f32;
+        parameters.update_from_components(&view.camera, &view.transform, aspect_ratio);
+        Self::from_view_projection(&parameters.view_projection_matrix)
     }
 
     /// Whether any part of the box can be inside the frustum. An empty box's

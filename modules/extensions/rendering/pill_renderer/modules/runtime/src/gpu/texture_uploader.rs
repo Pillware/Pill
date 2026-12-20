@@ -232,6 +232,6 @@ impl TextureUploader {
 }
 
 /// A row of `width` texels padded to the alignment a buffer-to-texture copy requires.
-fn padded_row_bytes(width: u32, bytes_per_texel: u32) -> u32 {
+pub(crate) fn padded_row_bytes(width: u32, bytes_per_texel: u32) -> u32 {
     wgpu::util::align_to(width * bytes_per_texel, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
 }
