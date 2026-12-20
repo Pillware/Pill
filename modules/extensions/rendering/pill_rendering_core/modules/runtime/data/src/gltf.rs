@@ -11,9 +11,8 @@ use pill_engine::Handle;
 // Current crate
 use crate::{Material, Mesh, MeshVertex, Shader, TexelSource, Texture, TextureType};
 
-/// How a glTF scene becomes assets: the prefix of their names, the longest texture edge (0 = as
-/// stored), whether normal maps hold green down the image, where glTF has it up, and the shader of
-/// materials with holes or two sides ([`crate::CUTOUT_SHADER_GUID`]). Without it they are solid.
+/// How a glTF scene becomes assets. A `max_texture_edge` of 0 keeps textures as stored, and without
+/// `cutout_shader` ([`crate::CUTOUT_SHADER_GUID`]) materials with holes or two sides are solid.
 #[derive(Clone, Debug, Default)]
 pub struct GltfImport {
     pub name_prefix: String,
@@ -88,7 +87,6 @@ impl GltfImport {
             .scalar_parameter("pbr_metallic", material.metallic)
             .color_parameter("pbr_emissive", material.emissive_factor);
         let cutoff = match material.alpha_mode {
-            // The shader reads the texture's alpha alone.
             AlphaMode::Mask(cutoff) => cutoff / alpha.max(f32::EPSILON),
             AlphaMode::Opaque | AlphaMode::Blend => 0.0,
         };

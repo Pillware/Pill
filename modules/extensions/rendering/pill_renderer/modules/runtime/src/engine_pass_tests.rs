@@ -36,6 +36,7 @@ fn lit_pipeline() -> Pipeline {
         inputs: OpaqueInputs {
             scene,
             sun_shadow: None,
+            lamps: None,
         },
         outputs: OpaqueOutputs { color, depth },
     });

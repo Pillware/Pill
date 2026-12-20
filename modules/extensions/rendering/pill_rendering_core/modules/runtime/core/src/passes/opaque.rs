@@ -4,15 +4,17 @@
 // External crates
 use pill_renderer_api::error::Result;
 use pill_renderer_api::gpu::{
-    engine_shader, PipelineId, PreparedLight, RenderPipelineDescriptor, ShaderFile, SunShadowMap,
+    engine_shader, ClusteredLights, PipelineId, PreparedLight, RenderPipelineDescriptor,
+    ShaderFile, SunShadowMap,
 };
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo, QueryHandle, Target};
 use pill_renderer_api::CullMode;
 
 // Current crate
-use super::SunShadowOutputs;
+use super::{ClusterLightsOutputs, SunShadowOutputs};
 use crate::queries::SceneQuery;
 
+/// Draws a solid material.
 pub(super) const SHADER: ShaderFile = engine_shader(
     "shaders/common_shaders/default_vertex.hlsl",
     "shaders/pbr_pipeline/pbr_fragment.hlsl",
@@ -27,6 +29,7 @@ pub(super) const CUTOUT_SHADER: ShaderFile = engine_shader(
 pub struct OpaqueInputs {
     pub scene: QueryHandle<SceneQuery>,
     pub sun_shadow: Option<SunShadowOutputs>,
+    pub lamps: Option<ClusterLightsOutputs>,
 }
 
 /// What the pass writes.
@@ -56,6 +59,11 @@ impl Pass for OpaquePass {
             io.read(sun_shadow.map);
             io.read(sun_shadow.values);
         }
+        if let Some(lamps) = self.inputs.lamps {
+            for buffer in [lamps.grid, lamps.lamps, lamps.cells, lamps.indices] {
+                io.read(buffer);
+            }
+        }
         io.write(self.outputs.color);
         io.write(self.outputs.depth);
     }
@@ -78,16 +86,8 @@ impl Pass for OpaquePass {
         let instances = frame.query_gpu(self.inputs.scene)?.id;
         let pipelines = [(&SHADER, gpu.solid), (&CUTOUT_SHADER, gpu.cutout)]
             .map(|(shader, pipeline)| (frame.gpu.shader_key(shader), pipeline));
-        if let Some(sun_shadow) = self.inputs.sun_shadow {
-            let sun_shadow = SunShadowMap {
-                values: frame.buffer(sun_shadow.values)?,
-                map: frame.texture(sun_shadow.map)?,
-            };
-            frame.gpu.light_meshes(&PreparedLight {
-                sun_shadow: Some(sun_shadow),
-                ..Default::default()
-            })?;
-        }
+        let light = self.prepared_light(frame)?;
+        frame.gpu.light_meshes(&light)?;
 
         let mut pass = frame.begin_render_pass("opaque", self.outputs.color, self.outputs.depth)?;
         pass.set_vertex_buffer(1, instances);
@@ -108,5 +108,27 @@ impl Pass for OpaquePass {
             pass.draw_mesh(&draw.mesh, draw.instances.clone());
         }
         Ok(())
+    }
+}
+
+impl OpaquePass {
+    /// What the passes before this one prepared for its shaders.
+    fn prepared_light(&self, frame: &FrameContext<'_>) -> Result<PreparedLight> {
+        let mut light = PreparedLight::default();
+        if let Some(sun_shadow) = self.inputs.sun_shadow {
+            light.sun_shadow = Some(SunShadowMap {
+                values: frame.buffer(sun_shadow.values)?,
+                map: frame.texture(sun_shadow.map)?,
+            });
+        }
+        if let Some(lamps) = self.inputs.lamps {
+            light.clusters = Some(ClusteredLights {
+                grid: frame.buffer(lamps.grid)?,
+                lights: frame.buffer(lamps.lamps)?,
+                cells: frame.buffer(lamps.cells)?,
+                indices: frame.buffer(lamps.indices)?,
+            });
+        }
+        Ok(light)
     }
 }

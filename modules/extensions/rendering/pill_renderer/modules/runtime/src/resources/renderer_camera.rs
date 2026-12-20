@@ -11,8 +11,6 @@
 //!   frame, and report an unusable projection input once per change.
 //! - Point the shadow, reflection and indirect bindings at the buffers a pass
 //!   wrote, or at a stand-in when the pass did not run.
-//! - Build the bind group with the sun's shadow map and the clustered lights in
-//!   it ([`RendererCamera::bind_prepared_light`]).
 //!
 //! # Design
 //!
@@ -58,10 +56,6 @@ use pill_rendering_core::roles;
 
 pill_core::define_slot_key!(RendererCameraHandle);
 
-// =============================================================================
-// PreparedLightBindings
-// =============================================================================
-
 /// What the sun-shadow and clustered-light bindings point at.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PreparedLightBindings {
@@ -76,14 +70,12 @@ impl PreparedLightBindings {
     /// one element of what the shaders declare.
     fn stand_in(device: &wgpu::Device) -> Self {
         const ELEMENT_BYTES: u64 = 256;
-        let zeros = |usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("prepared light stand-in"),
-                size: ELEMENT_BYTES,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
+        let zeros = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("prepared light stand-in"),
+            size: ELEMENT_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let (_, sun_map) = create_texture_with_view(
             device,
             "sun shadow stand-in",
@@ -91,11 +83,10 @@ impl PreparedLightBindings {
             wgpu::TextureFormat::Depth16Unorm,
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         );
-        let cluster = zeros(wgpu::BufferUsages::STORAGE);
         Self {
-            sun_values: zeros(wgpu::BufferUsages::UNIFORM),
+            sun_values: zeros.clone(),
             sun_map,
-            clusters: [(); 4].map(|()| cluster.clone()),
+            clusters: [(); 4].map(|()| zeros.clone()),
         }
     }
 }
@@ -192,7 +183,6 @@ pub struct RendererCamera {
     environment_sampler: wgpu::Sampler,
     prepared_light_stand_in: PreparedLightBindings,
     shadow_sampler: wgpu::Sampler,
-    /// `bind_group` with prepared light in it, and that light.
     lit_bind_group: Option<(PreparedLightBindings, wgpu::BindGroup)>,
     /// Whether the last update already found unusable projection values and
     /// warned about them. It keeps that warning to once per change instead of
@@ -554,9 +544,8 @@ impl RendererCamera {
         &self.prepared_light_stand_in
     }
 
-    /// The bind group with `light` in it, built again only when it or another binding changed.
-    /// [`Self::bind_group`] stays without it, because the pass that draws the shadow map binds
-    /// that one and may not read what it draws into.
+    /// The bind group with `light` in it. [`Self::bind_group`] stays without it, because the pass
+    /// that draws the shadow map binds that one and may not read what it draws into.
     pub(crate) fn bind_prepared_light(
         &mut self,
         device: &wgpu::Device,

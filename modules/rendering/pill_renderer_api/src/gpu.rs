@@ -186,9 +186,8 @@ pub struct DepthBias {
     pub slope: f32,
 }
 
-/// Everything a render pipeline is compiled from. Equal descriptors share one pipeline.
-/// `depth_bindings` names the textures and samplers of group 3 that read a depth buffer.
-/// `depth_format` is `None` for the surface's own depth buffer.
+/// What a render pipeline is compiled from. `depth_bindings` names the textures and samplers of
+/// group 3 that read depth, and `depth_format` is `None` for the surface's own depth buffer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderPipelineDescriptor {
     pub shader: ShaderSource,
@@ -294,8 +293,8 @@ pub struct SunShadowMap {
     pub map: TextureId,
 }
 
-/// The point and spot lights, sorted into the cells of a grid over the view. Storage buffers: the
-/// grid's size, every light, each cell's part of `indices`, and the lights it names.
+/// The point and spot lights, sorted into the cells of a grid over the view. `grid` is a uniform
+/// buffer with its size, the others are storage buffers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClusteredLights {
     pub grid: BufferId,

@@ -862,7 +862,10 @@ impl SharedGpuState {
         // `RendererError` could explain it.
         let cluster_entry = |place: usize| {
             let binding = roles::CLUSTERED_LIGHT_BINDINGS[place];
-            storage_buffer_entry(binding, wgpu::ShaderStages::FRAGMENT, true)
+            match place {
+                0 => uniform_buffer_entry(binding, wgpu::ShaderStages::FRAGMENT),
+                _ => storage_buffer_entry(binding, wgpu::ShaderStages::FRAGMENT, true),
+            }
         };
         let camera_bind_group_layout = try_run_gpu_work_capturing_errors(&device, || {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

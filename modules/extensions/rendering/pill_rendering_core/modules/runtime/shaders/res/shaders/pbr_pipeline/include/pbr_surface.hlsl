@@ -172,6 +172,7 @@ float shadow_visibility(float4 sv_position, uint channel)
     return shadow_bilinear(sv_position.xy - 0.5, channel);
 }
 
+#include "clustered_lights.hlsl"
 #include "sun_shadow.hlsl"
 
 // Ray traced reflection state of the surface being shaded.
@@ -367,7 +368,8 @@ float3 accumulate_light(
 // Shades one surface with the scene's declared lights and fog.
 //
 // Every directional light the frame carries is accumulated, each multiplied by
-// its own visibility channel in the traced shadow mask. Ambient is the block's
+// its own visibility channel in the traced shadow mask, then every point and
+// spot light near the pixel. Ambient is the block's
 // flat term, plus the light of the sky when the scene stands in one. The result
 // is already fogged, so an entry point returns it as is.
 float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
@@ -408,6 +410,20 @@ float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
             );
         }
         direct += contribution;
+    }
+    uint2 near = lamps_near(input.sv_position, input.world_position);
+    for (uint place = near.x; place < near.x + near.y; ++place)
+    {
+        Lamp lamp = lamp_at(place);
+        float3 to_lamp = lamp.position - input.world_position;
+        float falloff = lamp_falloff(lamp, to_lamp);
+        if (falloff > 0.0)
+        {
+            direct += accumulate_light(
+                N, V, F0, surface.albedo, surface.roughness, surface.metallic,
+                -to_lamp, lamp.light, falloff
+            );
+        }
     }
 
     // Ambient: the scene's declared fill. The sky's average is already part of it, so it is

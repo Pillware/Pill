@@ -47,7 +47,7 @@ use pill_editor_core::editor_icons::{self, Icon};
 use pill_engine::{gizmo_override, pill_module, Engine};
 use pill_renderer_api::gizmos::transform_point;
 use pill_renderer_api::{GizmoContext, GizmoDraw};
-use pill_rendering::DirectionalLightComponent;
+use pill_rendering::{DirectionalLightComponent, PointLightComponent, SpotLightComponent};
 
 // The build script scans this crate and writes one entry per function into
 // `function_inventory.rs`. The `include!` below is what makes every function
@@ -95,14 +95,22 @@ pub const MESH_RENDERER_TYPE: &str = "pill_rendering::MeshRendererComponent";
 /// The stored type name of a directional light.
 pub const DIRECTIONAL_LIGHT_TYPE: &str = "pill_rendering::DirectionalLightComponent";
 
+/// The stored type name of a point light.
+pub const POINT_LIGHT_TYPE: &str = "pill_rendering::PointLightComponent";
+
+/// The stored type name of a spot light.
+pub const SPOT_LIGHT_TYPE: &str = "pill_rendering::SpotLightComponent";
+
 /// Every type this extension declares an icon for, in declaration order.
 ///
 /// [`editor_icons::IconRegistry`] gives the viewport mark to the first badge an
 /// entity carries, so the order here is the badge priority: the camera first,
 /// then the light.
-pub const DECLARED_ICONS: [(&str, Icon, bool); 9] = [
+pub const DECLARED_ICONS: [(&str, Icon, bool); 11] = [
     (CAMERA_TYPE, Icon::MonitorPlay, true),
     (DIRECTIONAL_LIGHT_TYPE, Icon::Sun, true),
+    (POINT_LIGHT_TYPE, Icon::Power, true),
+    (SPOT_LIGHT_TYPE, Icon::Power, true),
     (MESH_RENDERER_TYPE, Icon::Cube, false),
     ("pill_rendering::Mesh", Icon::Cube, false),
     ("pill_rendering::Material", Icon::Sphere, false),
@@ -223,6 +231,70 @@ fn light_figure(
     );
 }
 
+/// Draws how far a selected point light reaches.
+#[gizmo_override(
+    type = PointLightComponent,
+    mode = Replace,
+    when = Selected,
+    order = 500
+)]
+fn point_light_figure(
+    light: &PointLightComponent,
+    gizmo_context: &GizmoContext<'_>,
+    draw: &mut GizmoDraw,
+) {
+    let [red, green, blue] = light.color;
+    draw.sphere(
+        gizmo_context.translation(),
+        light.range.max(0.0),
+        [red, green, blue, RING_ALPHA],
+    );
+}
+
+/// Draws the cone of a selected spot light, up to where its light ends.
+#[gizmo_override(
+    type = SpotLightComponent,
+    mode = Replace,
+    when = Selected,
+    order = 500
+)]
+fn spot_light_figure(
+    light: &SpotLightComponent,
+    gizmo_context: &GizmoContext<'_>,
+    draw: &mut GizmoDraw,
+) {
+    draw_cone_figure(
+        gizmo_context.translation(),
+        light_direction(&gizmo_context.to_world()),
+        light,
+        draw,
+    );
+}
+
+/// Draws the circle where the edge of a spot light's cone meets its range, and
+/// four lines to it from the light at `tip`.
+pub fn draw_cone_figure(
+    tip: [f32; 3],
+    direction: [f32; 3],
+    light: &SpotLightComponent,
+    draw: &mut GizmoDraw,
+) {
+    let [red, green, blue] = light.color;
+    let (sine, cosine) = light.outer_angle.clamp(0.0, 89.9).to_radians().sin_cos();
+    let (reach, radius) = (light.range * cosine, light.range * sine);
+    let (axis_u, axis_v) = plane_basis(direction);
+    let place = |along: f32, aside_u: f32, aside_v: f32| -> [f32; 3] {
+        std::array::from_fn(|axis| {
+            tip[axis] + direction[axis] * along + axis_u[axis] * aside_u + axis_v[axis] * aside_v
+        })
+    };
+    let color = [red, green, blue, 1.0];
+    draw.circle(place(reach, 0.0, 0.0), direction, radius, color);
+    for (aside_u, aside_v) in [(radius, 0.0), (-radius, 0.0), (0.0, radius), (0.0, -radius)] {
+        draw.line(tip, place(reach, aside_u, aside_v), color);
+    }
+}
+
 /// Declares this extension's icons, replacing whatever the previous generation
 /// declared for the same names.
 pub fn declare_icons(engine: &mut Engine) {
@@ -256,7 +328,11 @@ pub fn register(engine: &mut Engine) -> u32 {
     pill_renderer_api::gizmos::override_gizmos(
         engine.world_mut(),
         env!("CARGO_PKG_NAME"),
-        &[light_figure_override()],
+        &[
+            light_figure_override(),
+            point_light_figure_override(),
+            spot_light_figure_override(),
+        ],
     );
     0
 }
