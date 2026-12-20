@@ -1,5 +1,5 @@
 //! # Responsibilities
-//! - Spreads light as a lens does: the bright part, blurred at half size and added back.
+//! - Spreads light as a lens does: the bright part, blurred at half size and mixed back in.
 
 // External crates
 use pill_renderer_api::error::Result;
@@ -32,7 +32,7 @@ pub struct BloomOutputs {
 }
 
 /// `threshold` is the brightness a pixel has to exceed to bloom and `knee` how softly it ramps
-/// in above that. `strength` is how much of the blurred light is added.
+/// in above that. `strength` is the share of the light that spreads, from 0 to 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BloomSettings {
     pub threshold: f32,
@@ -43,9 +43,9 @@ pub struct BloomSettings {
 impl Default for BloomSettings {
     fn default() -> Self {
         Self {
-            threshold: 1.0,
-            knee: 0.6,
-            strength: 0.6,
+            threshold: 0.0,
+            knee: 0.0,
+            strength: 0.04,
         }
     }
 }

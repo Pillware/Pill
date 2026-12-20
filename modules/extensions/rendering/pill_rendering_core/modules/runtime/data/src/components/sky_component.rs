@@ -19,13 +19,19 @@
 //! panorama in its `sky` slot and the `sky_tint`, `sky_exposure` and
 //! `sky_rotation` parameters that shader reads. `pill_rendering_shaders`
 //! ships `materials/pill.pbr.material.sky` as a sky to start from, and
-//! `sky::sky_material` builds the same value in code.
+//! [`sky_material`] builds the same value in code.
 
 // External crates
 use pill_engine::{component, Handle, World};
 
 // Current crate
-use crate::Material;
+use crate::{Material, Shader, Texture};
+
+/// The asset name of the sky shader that draws an equirectangular panorama.
+pub const EQUIRECT_SHADER_PATH: &str = "shaders/sky/sky_equirect_fragment.hlsl";
+
+/// The texture slot both sky shaders read the sky from.
+pub const SKY_SLOT: &str = "sky";
 
 // =============================================================================
 // SkyComponent
@@ -62,10 +68,29 @@ impl Default for SkyComponent {
 
 impl SkyComponent {
     /// A sky drawn with `material`: the sky material a project authored as a
-    /// `.material` file, or built with `sky::sky_material`.
+    /// `.material` file, or built with [`sky_material`].
     pub fn new(material: Handle<Material>) -> Self {
         Self { material }
     }
+}
+
+/// The material of a sky: `texture` drawn by one of the two sky shaders, `exposure` times as
+/// bright, multiplied by the linear `tint`, turned about the vertical axis.
+pub fn sky_material(
+    name: impl Into<String>,
+    shader: Handle<Shader>,
+    texture: Handle<Texture>,
+    exposure: f32,
+    tint: [f32; 3],
+    rotation_degrees: f32,
+) -> Material {
+    Material::builder(name)
+        .shader(&shader)
+        .texture(SKY_SLOT, &texture)
+        .color_parameter("sky_tint", tint)
+        .scalar_parameter("sky_exposure", exposure)
+        .scalar_parameter("sky_rotation", rotation_degrees)
+        .build()
 }
 
 // =============================================================================

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 // External crates
 use pill_core::jobs::{self, JobSet};
 use pill_core::telemetry::telemetry_target;
+use pill_rendering_core::environment::EnvironmentMaps;
 
 // Current crate
 use crate::{
@@ -18,7 +19,10 @@ use crate::{
         staging_pool::{StagingLease, StagingPool},
         texture_uploader::TextureUploader,
     },
-    resources::{texel_buffer::TexelBuffer, RendererMesh, RendererTexture},
+    resources::{
+        environment_textures::EnvironmentTextures, texel_buffer::TexelBuffer, RendererMesh,
+        RendererTexture,
+    },
 };
 
 /// How many uploaded bytes one frame takes in and submits; the first upload always goes.
@@ -36,6 +40,7 @@ struct TextureJob {
     version: u64,
     texture: Texture,
     staging: StagingLease,
+    traces_rays: bool,
 }
 
 /// A mesh asset to upload. Its vertices and indices are shared, not copied.
@@ -61,10 +66,11 @@ pub(crate) struct UploadedTexture {
     pub(crate) objects: Result<TextureObjects, String>,
 }
 
-/// A texture object, the texel buffer an equirect image also gets, and the copy that fills it.
+/// A texture object, what an equirect image also gets, and the copies that fill them.
 pub(crate) struct TextureObjects {
     pub(crate) texture: RendererTexture,
     pub(crate) texel_buffer: Option<TexelBuffer>,
+    pub(crate) environment: Option<EnvironmentTextures>,
     /// Has to be submitted before any submit that samples `texture`.
     pub(crate) commands: wgpu::CommandBuffer,
     /// The staging `commands` copies from; dropped after their submit, it returns to the pool.
@@ -139,7 +145,13 @@ impl Uploads {
 
     /// Starts uploading `texture` on the engine's pool with staging lent from the pool; `false`
     /// sends nothing while no staging fits ([`StagingPool::acquire`]), so the texture waits.
-    pub(crate) fn try_send_texture(&mut self, key: u64, version: u64, texture: &Texture) -> bool {
+    pub(crate) fn try_send_texture(
+        &mut self,
+        key: u64,
+        version: u64,
+        texture: &Texture,
+        traces_rays: bool,
+    ) -> bool {
         let staging_bytes = TextureUploader::staging_bytes(
             (texture.width, texture.height),
             texture.texture_type.layer_count(),
@@ -153,6 +165,7 @@ impl Uploads {
             version,
             texture: texture.clone(),
             staging,
+            traces_rays,
         }));
         true
     }
@@ -287,7 +300,7 @@ impl JobLabel {
 }
 
 /// Decodes `job`'s texels and records the copy and mip draws into a command buffer of its own;
-/// an equirect image also gets the texel buffer the sky pass and traced reflections read.
+/// an equirect image also gets its light's textures, and the texel buffer traced rays read.
 fn upload_texture(
     device: &wgpu::Device,
     uploader: &TextureUploader,
@@ -299,8 +312,13 @@ fn upload_texture(
         version,
         mut texture,
         mut staging,
+        traces_rays,
     } = job;
     let objects = decode_texels(&mut texture).and_then(|()| {
+        let is_panorama = texture.texture_type == TextureType::Equirect;
+        let environment_maps = is_panorama
+            .then(|| EnvironmentMaps::from_panorama(&texture))
+            .flatten();
         let _gpu_work = gpu_work
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -319,15 +337,18 @@ fn upload_texture(
             Some(staging.buffer(device)),
         )
         .map_err(|error| error.to_string())?;
+        let environment = environment_maps
+            .map(|maps| EnvironmentTextures::new(device, &mut encoder, &texture, &maps));
         // A refused copy or mip draw shows when the encoder is finished, and fails this texture.
         let commands = try_run_gpu_work_capturing_errors(device, || encoder.finish())
             .map_err(|detail| format!("its copy to the GPU was refused: {detail}"))?;
-        let texel_buffer = (texture.texture_type == TextureType::Equirect)
+        let texel_buffer = (is_panorama && traces_rays)
             .then(|| TexelBuffer::new(device, &texture.name, &texture))
             .flatten();
         Ok(TextureObjects {
             texture: texture_object,
             texel_buffer,
+            environment,
             commands,
             staging,
         })
@@ -416,11 +437,12 @@ mod tests {
             return;
         };
         let mut uploads = Uploads::new(&device);
-        assert!(uploads.try_send_texture(1, 1, &panicking_texture()));
+        assert!(uploads.try_send_texture(1, 1, &panicking_texture(), false));
         assert!(uploads.try_send_texture(
             2,
             1,
             &Texture::from_rgba("white", TextureType::Color, vec![255; 4], 1, 1).unwrap(),
+            false,
         ));
 
         let results = take_all(&mut uploads, 2);
@@ -444,7 +466,7 @@ mod tests {
         let texture =
             Texture::from_rgba("large", TextureType::Color, vec![200; 64 * 64 * 4], 64, 64)
                 .unwrap();
-        assert!(uploads.try_send_texture(1, 1, &texture));
+        assert!(uploads.try_send_texture(1, 1, &texture, false));
 
         let uploaded = take_all(&mut uploads, 1).remove(0);
         let objects = uploaded.objects.expect("the texture uploads");
@@ -469,7 +491,7 @@ mod tests {
             let texture =
                 Texture::from_rgba("big", TextureType::Color, texels, side as u32, side as u32)
                     .unwrap();
-            assert!(uploads.try_send_texture(key, 1, &texture));
+            assert!(uploads.try_send_texture(key, 1, &texture, false));
         }
         let started = std::time::Instant::now();
         while !uploads.jobs.is_empty() {

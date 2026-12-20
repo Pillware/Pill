@@ -18,7 +18,7 @@ pill_core = { path = "../../../../../modules/engine/pill_core" }
 pill_project_ui = { path = "../../../../../modules/ui/pill_project_ui" }
 # Renderer data only (components, assets, pipelines); the GPU renderer is the host's.
 # `default-features = false` keeps its module exports out of this project's DLL.
-pill_rendering = { path = "../../../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/data", default-features = false }
+pill_rendering = { path = "../../../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/data", default-features = false, features = ["gltf"] }
 serde = { version = "1", features = ["derive"] }
 # glTF + KTX2 → CPU meshes and RGBA8 textures.
 pill_assets = { path = "../../../../../modules/assets/pill_assets", features = ["gltf_scene", "ktx2"] }

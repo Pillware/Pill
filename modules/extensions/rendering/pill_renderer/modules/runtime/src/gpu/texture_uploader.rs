@@ -111,74 +111,11 @@ impl TextureUploader {
         encoder: &mut wgpu::CommandEncoder,
         texture: &wgpu::Texture,
         texels: &[u8],
-        (width, height): (u32, u32),
-        layer_count: u32,
-        bytes_per_texel: u32,
         staging: Option<&wgpu::Buffer>,
     ) {
-        // Step 1: Copy the rows into staging memory, each padded to the row
-        // alignment a buffer-to-texture copy requires.
-        let row_bytes = (width * bytes_per_texel) as usize;
-        let padded_row_bytes = padded_row_bytes(width, bytes_per_texel) as usize;
-        let staging_bytes = Self::staging_bytes((width, height), layer_count, bytes_per_texel);
-        let Some(staging_size) = wgpu::BufferSize::new(staging_bytes) else {
-            return;
-        };
-        let copy_rows = |mapped: &mut wgpu::BufferViewMut| {
-            if padded_row_bytes == row_bytes {
-                mapped.copy_from_slice(texels);
-            } else {
-                for (row_index, source_row) in texels.chunks_exact(row_bytes).enumerate() {
-                    let row_start = row_index * padded_row_bytes;
-                    mapped
-                        .slice(row_start..row_start + row_bytes)
-                        .copy_from_slice(source_row);
-                }
-            }
-        };
-        // A buffer of its own is freed once the copy that reads it has run on the GPU.
-        let own_buffer;
-        let staging_buffer = match staging {
-            Some(staging) => staging,
-            None => {
-                own_buffer = crate::gpu::staging_pool::mapped_staging_buffer(
-                    device,
-                    staging_size.get(),
-                    "texture upload staging",
-                );
-                &own_buffer
-            }
-        };
-        copy_rows(
-            &mut staging_buffer
-                .slice(..staging_size.get())
-                .get_mapped_range_mut()
-                .expect("a staging buffer is mapped until the upload unmaps it"),
-        );
-        staging_buffer.unmap();
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: staging_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_row_bytes as u32),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: layer_count,
-            },
-        );
+        record_level_copy(device, encoder, texture, 0, texels, staging);
 
-        // Step 2: Draw each level below 0 from the one above it.
+        // Each other level is drawn from the one above it.
         let pipeline = match texture.format() {
             wgpu::TextureFormat::Rgba8UnormSrgb => &self.srgb_pipeline,
             _ => &self.linear_pipeline,
@@ -229,6 +166,84 @@ impl TextureUploader {
             render_pass.draw(0..3, 0..1);
         }
     }
+}
+
+/// Records into `encoder` the copy of `texels` into one level of `texture` through `staging`,
+/// or through a new mapped buffer. Rows are padded to the alignment such a copy requires.
+pub(crate) fn record_level_copy(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    level: u32,
+    texels: &[u8],
+    staging: Option<&wgpu::Buffer>,
+) {
+    let size = texture
+        .size()
+        .mip_level_size(level, wgpu::TextureDimension::D2);
+    let bytes_per_texel = texture
+        .format()
+        .block_copy_size(None)
+        .expect("an uploaded texture has a colour format");
+    let row_bytes = (size.width * bytes_per_texel) as usize;
+    let padded_row_bytes = padded_row_bytes(size.width, bytes_per_texel) as usize;
+    let staging_bytes = TextureUploader::staging_bytes(
+        (size.width, size.height),
+        size.depth_or_array_layers,
+        bytes_per_texel,
+    );
+    let Some(staging_size) = wgpu::BufferSize::new(staging_bytes) else {
+        return;
+    };
+    let copy_rows = |mapped: &mut wgpu::BufferViewMut| {
+        if padded_row_bytes == row_bytes {
+            mapped.copy_from_slice(texels);
+        } else {
+            for (row_index, source_row) in texels.chunks_exact(row_bytes).enumerate() {
+                let row_start = row_index * padded_row_bytes;
+                mapped
+                    .slice(row_start..row_start + row_bytes)
+                    .copy_from_slice(source_row);
+            }
+        }
+    };
+    // A buffer of its own is freed once the copy that reads it has run on the GPU.
+    let own_buffer;
+    let staging_buffer = match staging {
+        Some(staging) => staging,
+        None => {
+            own_buffer = crate::gpu::staging_pool::mapped_staging_buffer(
+                device,
+                staging_size.get(),
+                "texture upload staging",
+            );
+            &own_buffer
+        }
+    };
+    copy_rows(
+        &mut staging_buffer
+            .slice(..staging_size.get())
+            .get_mapped_range_mut()
+            .expect("a staging buffer is mapped until the upload unmaps it"),
+    );
+    staging_buffer.unmap();
+    encoder.copy_buffer_to_texture(
+        wgpu::TexelCopyBufferInfo {
+            buffer: staging_buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row_bytes as u32),
+                rows_per_image: Some(size.height),
+            },
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: level,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        size,
+    );
 }
 
 /// A row of `width` texels padded to the alignment a buffer-to-texture copy requires.

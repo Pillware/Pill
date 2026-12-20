@@ -142,38 +142,32 @@ mod tests {
 
     use pill_rendering::{Material, MaterialParameter};
 
-    /// The tonemap material carries the curve's art-facing values as their own
-    /// named slots. The two constants the curve needs are not there: the
-    /// fragment stage solves them from these five.
+    /// A scene that names no profile gets the Khronos neutral curve, a bloom that only spreads
+    /// light, and no lens effects.
     #[test]
-    fn the_tonemap_material_carries_the_values_its_shader_turns_into_a_curve() {
+    fn the_shipped_values_are_physically_neutral() {
         let mut assets = AssetManager::new();
         crate::declare_crate_roots();
         install(&mut assets).expect("a free name");
-        let tonemap = assets
-            .get_by_name::<Material>(TONEMAP_MATERIAL)
-            .expect("the tonemap material");
-
-        for slot in [
-            "contrast",
-            "shoulder",
-            "hdr_max",
-            "mid_grey_in",
-            "mid_grey_out",
-        ] {
-            assert!(
-                matches!(
-                    tonemap.parameters.get(slot),
-                    Some(MaterialParameter::Scalar(_))
-                ),
-                "`{slot}` is {:?}",
-                tonemap.parameters.get(slot)
+        let expected = [
+            (BLOOM_PREFILTER_MATERIAL, "threshold", 0.0),
+            (BLOOM_PREFILTER_MATERIAL, "knee", 0.0),
+            (BLOOM_COMPOSITE_MATERIAL, "strength", 0.04),
+            (TONEMAP_MATERIAL, "highlight_start", 0.8),
+            (TONEMAP_MATERIAL, "highlight_desaturation", 0.15),
+            (LENS_MATERIAL, "barrel_k1", 0.0),
+            (LENS_MATERIAL, "vignette_strength", 0.0),
+            (LENS_MATERIAL, "chromatic_aberration", 0.0),
+            (LENS_MATERIAL, "grade_mix", 0.0),
+            (LENS_MATERIAL, "grain_amplitude", 0.0),
+        ];
+        for (material, slot, value) in expected {
+            assert_eq!(
+                assets.get_by_name::<Material>(material).unwrap().parameters[slot],
+                MaterialParameter::Scalar(value),
+                "{material}: {slot}"
             );
         }
-        assert!(
-            !tonemap.parameters.contains_key("b") && !tonemap.parameters.contains_key("c"),
-            "the curve's constants are the shader's, not the material's"
-        );
     }
 
     /// 256 is the edge of the tile the lens pass generates.

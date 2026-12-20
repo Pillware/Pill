@@ -567,6 +567,7 @@ impl RenderingResourcesManager {
             let TextureObjects {
                 texture: texture_object,
                 texel_buffer,
+                environment,
                 commands,
                 staging,
             } = match uploaded.objects {
@@ -594,6 +595,10 @@ impl RenderingResourcesManager {
             if let Some(texel_buffer) = texel_buffer {
                 storage.texel_buffers.insert(uploaded.key, texel_buffer);
             }
+            storage.environments.remove(&uploaded.key);
+            if let Some(environment) = environment {
+                storage.environments.insert(uploaded.key, environment);
+            }
             self.uploads.textures += 1;
             self.uploads.bytes += uploaded.bytes;
         }
@@ -615,10 +620,13 @@ impl RenderingResourcesManager {
             {
                 continue;
             }
-            if !self
-                .upload_jobs
-                .try_send_texture(key, content_version, texture)
-            {
+            let sent = self.upload_jobs.try_send_texture(
+                key,
+                content_version,
+                texture,
+                state.traces_rays(),
+            );
+            if !sent {
                 refused = true;
                 continue;
             }
@@ -637,10 +645,9 @@ impl RenderingResourcesManager {
                 state.renderer_resource_storage.textures.remove(gpu_handle);
                 self.changed_asset_keys.insert(removed_key);
             }
-            state
-                .renderer_resource_storage
-                .texel_buffers
-                .remove(&removed_key);
+            let storage = &mut state.renderer_resource_storage;
+            storage.texel_buffers.remove(&removed_key);
+            storage.environments.remove(&removed_key);
         }
         self.texture_jobs.retain_failures(&self.live_asset_keys);
         self.textures_refused = refused;

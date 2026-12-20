@@ -13,6 +13,7 @@ use pill_engine::AssetManager;
 use pill_renderer_api::{
     CameraComponent, PassSurfaces, RawWindowData, ResolvedPass, Role, SurfaceId, SurfaceOptions,
 };
+use pill_rendering_core::roles;
 // The sky's uniform block, which the lit shaders read beside the camera.
 use pill_rendering_shaders::layouts::SkyBlock;
 
@@ -26,9 +27,12 @@ use crate::{
     error::{try_run_gpu_work_capturing_errors, RendererError, Result},
     frame::RenderFrame,
     gpu::change_log::ChangeLog,
-    gpu::layout_entries::{storage_buffer_entry, uniform_buffer_entry},
+    gpu::layout_entries::{
+        float_texture_entry, sampler_entry, storage_buffer_entry, uniform_buffer_entry,
+    },
     gpu::pass_objects::PassObjects,
     gpu::pixel_pictures::PixelPictures,
+    gpu::screenshot::Screenshot,
     overlay::{self, Overlay},
     profiler::GpuProfiler,
     resources::{
@@ -742,6 +746,7 @@ pub struct SharedGpuState {
     render_graph_capture_frames_remaining: u32,
     /// Path a game-run capture writes to, from `PILL_RENDER_GRAPH_CAPTURE`.
     render_graph_capture_output_path: Option<String>,
+    screenshot: Option<Screenshot>,
     /// Layout every camera bind group is built from.
     pub(crate) camera_bind_group_layout: wgpu::BindGroupLayout,
     /// The instance the surfaces were created from; a surface attached later
@@ -874,11 +879,12 @@ impl SharedGpuState {
                     // The per-pixel reflected colours the reflection pass
                     // writes, four values per pixel.
                     storage_buffer_entry(4, wgpu::ShaderStages::FRAGMENT, true),
-                    // The panorama's texels, and the block saying how the sky
-                    // pass draws them: what a surface facing the sky is lit by,
-                    // and the light the sky pass draws behind it.
-                    storage_buffer_entry(5, wgpu::ShaderStages::FRAGMENT, true),
-                    uniform_buffer_entry(6, wgpu::ShaderStages::FRAGMENT),
+                    // How the sky pass draws the panorama; its light is the last
+                    // three entries.
+                    uniform_buffer_entry(
+                        roles::SKY_PARAMETERS_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                    ),
                     // The ray traced occlusion state of the surface: whether
                     // the pass ran and the size of the buffer that holds one
                     // value per pixel.
@@ -890,6 +896,21 @@ impl SharedGpuState {
                     // The radiance each pixel's hemisphere bounced back, one
                     // value per pixel.
                     storage_buffer_entry(10, wgpu::ShaderStages::FRAGMENT, true),
+                    float_texture_entry(
+                        roles::ENVIRONMENT_DIFFUSE_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                        true,
+                    ),
+                    float_texture_entry(
+                        roles::ENVIRONMENT_SPECULAR_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                        true,
+                    ),
+                    sampler_entry(
+                        roles::ENVIRONMENT_SAMPLER_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                        true,
+                    ),
                 ],
             })
         })
@@ -967,6 +988,7 @@ impl SharedGpuState {
             frames_since_gpu_report: 0,
             render_graph_capture_frames_remaining,
             render_graph_capture_output_path,
+            screenshot: Screenshot::from_environment(),
             camera_bind_group_layout,
             instance,
             adapter,
@@ -1090,17 +1112,17 @@ impl SharedGpuState {
         );
         // A frame with no sky, or one whose panorama is not on the GPU yet, binds the
         // stand-in, and the shaders keep the flat ambient term.
-        let panoramas = &self.renderer_resource_storage.texel_buffers;
+        let environments = &self.renderer_resource_storage.environments;
         let sky = frame.sky.and_then(|view| {
-            let panorama = panoramas.get(&view.texture.0)?;
+            let environment = environments.get(&view.texture.0)?;
             let block = SkyBlock::with_sky_panorama(
-                panorama.texel_size(),
+                environment.panorama_size,
                 view.exposure,
                 view.tint,
                 view.rotation_degrees,
                 view.irradiance,
             );
-            Some((view.texture.0, panorama.texel_buffer(), block))
+            Some((environment, block))
         });
         renderer_camera.bind_sky(&self.device, &self.queue, sky);
         if let Some(profiler) = &mut self.gpu_profiler {
@@ -1126,6 +1148,7 @@ impl SharedGpuState {
         &mut self,
         earlier: Vec<wgpu::CommandEncoder>,
         mut encoder: wgpu::CommandEncoder,
+        surface_id: u32,
         frame_image: crate::surface::FrameImage,
         viewport: RenderViewport,
     ) -> Result<Option<wgpu::SubmissionIndex>> {
@@ -1135,6 +1158,15 @@ impl SharedGpuState {
             profiler.resolve_pipeline_statistics_queries(&self.device, &mut encoder);
             profiler.resolve_occlusion_queries(&self.device, &mut encoder);
         }
+        let image = &frame_image.texture;
+        let copied_frame = self
+            .screenshot
+            .as_mut()
+            .filter(|_| {
+                surface_id == SurfaceId::PRIMARY.0
+                    && image.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            })
+            .and_then(|screenshot| screenshot.count_frame(&self.device, &mut encoder, image));
         // Step 2: Submit the frame's commands. This is the last step of the
         // frame that can fail while creating GPU objects. wgpu validates a
         // command buffer when it is submitted, and a validation failure would
@@ -1160,6 +1192,10 @@ impl SharedGpuState {
             detail: format!("frame submission: {detail}"),
         })?;
         drop(queue_submit_zone);
+        if let Some(copied_frame) = copied_frame {
+            self.screenshot = None;
+            copied_frame.save(&self.device, &self.queue);
+        }
         // Step 3: Hand the image to the surface, then close the profiler's
         // frame and log its numbers when this is a report frame.
         let present_zone = pill_core::profile_scope!("renderer: present");

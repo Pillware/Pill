@@ -31,31 +31,20 @@ struct PixelOutput
     [[vk::location(0)]] float4 output : SV_TARGET0;
 };
 
-static const float SKY_PI = 3.14159265359;
-
 // The world direction a pixel looks along, turned by the sky's rotation.
 //
 // The far-plane point under the pixel, taken back to world space, minus the
-// camera's position. The rotation turns the sky rather than the camera, so a
-// positive angle swings the sky to the left.
+// camera's position.
 float3 sky_direction(float2 clip_position)
 {
     float4 world = mul(camera.camera_inverse_view_projection, float4(clip_position, 1.0, 1.0));
     float3 direction = world.xyz / world.w - camera.camera_position;
-
-    float angle = radians(material.sky_rotation.x);
-    float cosine = cos(angle);
-    float sine = sin(angle);
-    direction = float3(
-        cosine * direction.x + sine * direction.z,
-        direction.y,
-        -sine * direction.x + cosine * direction.z
-    );
-    return normalize(direction);
+    return normalize(turn_sky(direction, material.sky_rotation.x));
 }
 
 // The sky's colour, tinted and exposed.
 float4 sky_shade(float3 sky)
 {
-    return float4(sky * material.sky_tint.xyz * material.sky_exposure.x, 1.0);
+    float3 light = sky * material.sky_tint.xyz * material.sky_exposure.x;
+    return float4(storable_light(light), 1.0);
 }

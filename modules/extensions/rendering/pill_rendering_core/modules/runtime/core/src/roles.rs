@@ -32,10 +32,6 @@ use pill_renderer_api::Role;
 /// its inverse.
 pub const CAMERA_VALUES_BINDING: u32 = 0;
 
-/// The binding the panorama's texels occupy, one `Rgba16Float` texel per
-/// `uint2`, so a lit shader can read the sky it faces without a sampler.
-pub const SKY_TEXELS_BINDING: u32 = 5;
-
 /// The binding the scene's sky block occupies: exposure, tint, the panorama's
 /// size, its rotation, and the average radiance the ambient term already
 /// carries.
@@ -43,6 +39,16 @@ pub const SKY_TEXELS_BINDING: u32 = 5;
 /// The sky is not a provider's role: no game fills it, and a scene without one
 /// still draws. It sits beside the roles because the numbers are the same ABI.
 pub const SKY_PARAMETERS_BINDING: u32 = 6;
+
+/// The binding the sky's diffuse light occupies, a panorama read along the normal.
+pub const ENVIRONMENT_DIFFUSE_BINDING: u32 = 11;
+
+/// The binding the sky's specular light occupies, a panorama read along the reflected
+/// direction at the level of the surface's roughness.
+pub const ENVIRONMENT_SPECULAR_BINDING: u32 = 12;
+
+/// The binding the sampler of both light panoramas occupies.
+pub const ENVIRONMENT_SAMPLER_BINDING: u32 = 13;
 
 /// The roles this contract binds in the camera group, each with the two
 /// bindings it occupies, in binding order.
@@ -204,8 +210,12 @@ mod tests {
             claimed_bindings.push(slot.parameters_binding);
             claimed_bindings.push(slot.value_binding);
         }
-        claimed_bindings.push(SKY_PARAMETERS_BINDING);
-        claimed_bindings.push(SKY_TEXELS_BINDING);
+        claimed_bindings.extend([
+            SKY_PARAMETERS_BINDING,
+            ENVIRONMENT_DIFFUSE_BINDING,
+            ENVIRONMENT_SPECULAR_BINDING,
+            ENVIRONMENT_SAMPLER_BINDING,
+        ]);
         let mut sorted_bindings = claimed_bindings.clone();
         sorted_bindings.sort_unstable();
         sorted_bindings.dedup();

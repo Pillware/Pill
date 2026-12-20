@@ -440,11 +440,7 @@ impl Texture {
             }
             _ => (rgba.to_vec(), width, height),
         };
-        let rgba_bytes = texels
-            .iter()
-            .flat_map(|channel_value| half::f16::from_f32(*channel_value).to_le_bytes())
-            .collect();
-        Self::from_rgba(name, texture_type, rgba_bytes, width, height)
+        Self::from_rgba(name, texture_type, half_float_bytes(&texels), width, height)
     }
 
     /// The average colour of the texture: the one value that stands for the
@@ -531,6 +527,12 @@ impl Texture {
         ]
     }
 
+    /// The linear radiance of one texel of the first layer. Panics when it is not loaded.
+    pub fn radiance_at(&self, column: u32, row: u32) -> [f32; 3] {
+        let texel_index = row as usize * self.width as usize + column as usize;
+        self.texel_radiance(texel_index, self.texture_type.bytes_per_texel())
+    }
+
     /// The linear radiance of the texel at `texel_index`: its channels decoded
     /// the way the import stored them, half floats for an environment image and
     /// bytes for a colour map.
@@ -605,11 +607,21 @@ impl Default for TextureImportSettings {
 // =============================================================================
 
 /// The number of bytes a texture of this type and size holds.
-fn expected_byte_count(texture_type: TextureType, width: u32, height: u32) -> usize {
+pub fn expected_byte_count(texture_type: TextureType, width: u32, height: u32) -> usize {
     width as usize
         * height as usize
         * texture_type.bytes_per_texel()
         * texture_type.layer_count() as usize
+}
+
+/// Packs channel values as the half floats an `Rgba16Float` image holds. A value past their
+/// range, such as a panorama's sun, becomes the largest one instead of infinity.
+pub fn half_float_bytes(values: &[f32]) -> Vec<u8> {
+    let largest = half::f16::MAX.to_f32();
+    values
+        .iter()
+        .flat_map(|value| half::f16::from_f32(value.min(largest)).to_le_bytes())
+        .collect()
 }
 
 /// Returns the equirectangular uv that a direction samples, in `[0, 1]`.
@@ -623,6 +635,17 @@ pub fn equirect_uv(direction: Vec3) -> (f32, f32) {
     let u = 0.5 + direction.x.atan2(-direction.z) / (2.0 * PI);
     let v = 0.5 - direction.y.clamp(-1.0, 1.0).asin() / PI;
     (u, v)
+}
+
+/// Returns the direction the panorama shows at `(u, v)`: the inverse of [`equirect_uv`].
+pub fn equirect_direction(u: f32, v: f32) -> Vec3 {
+    let longitude = (u - 0.5) * 2.0 * PI;
+    let latitude = (0.5 - v) * PI;
+    Vec3::new(
+        latitude.cos() * longitude.sin(),
+        latitude.sin(),
+        -latitude.cos() * longitude.cos(),
+    )
 }
 
 /// Where a direction lands on a panorama, as the four texels a bilinear read
@@ -653,7 +676,11 @@ pub struct EquirectFootprint {
 /// A size of zero is read as one texel, so a texture that never loaded still
 /// answers a sample.
 pub fn equirect_footprint(direction: Vec3, width: u32, height: u32) -> EquirectFootprint {
-    let (u, v) = equirect_uv(direction);
+    equirect_footprint_at(equirect_uv(direction), width, height)
+}
+
+/// [`equirect_footprint`] of a place on the panorama. `u` may run past 1, round the seam.
+pub fn equirect_footprint_at((u, v): (f32, f32), width: u32, height: u32) -> EquirectFootprint {
     let width = width.max(1);
     let height = height.max(1);
     // A texel's centre sits half a texel in from its edge, so the sample's
@@ -796,15 +823,7 @@ mod tests {
             for column in 0..width {
                 let u = (column as f32 + 0.5) / width as f32;
                 let v = (row as f32 + 0.5) / height as f32;
-                // The inverse of `equirect_uv`.
-                let longitude = (u - 0.5) * 2.0 * PI;
-                let latitude = (0.5 - v) * PI;
-                texels.extend_from_slice(&[
-                    latitude.cos() * longitude.sin(),
-                    latitude.sin(),
-                    -latitude.cos() * longitude.cos(),
-                    1.0,
-                ]);
+                texels.extend_from_slice(&equirect_direction(u, v).extend(1.0).to_array());
             }
         }
         texels
@@ -909,6 +928,14 @@ mod tests {
 
         let red = half::f16::from_le_bytes([texture.rgba[0], texture.rgba[1]]).to_f32();
         assert!((red - 8.0).abs() < 0.1, "red {red}");
+    }
+
+    #[test]
+    fn radiance_past_the_half_float_range_stays_finite() {
+        let texture =
+            Texture::from_rgba_f32("sun", TextureType::Equirect, &[1.0e6, 2.0, 0.0, 1.0], 1, 1)
+                .unwrap();
+        assert_eq!(texture.radiance_at(0, 0), [65504.0, 2.0, 0.0]);
     }
 
     /// A cubemap from a 2:1 panorama has six faces a quarter as wide, and
