@@ -2,18 +2,19 @@
 //! - Compiles the pipelines of passes as jobs, and shares them between equal descriptors.
 
 // Standard library
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
 // External crates
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use pill_core::jobs::JobSet;
 use pill_core::slot_map::SlotMap;
 use pill_core::telemetry::telemetry_target;
 use pill_core::warn;
 use pill_renderer_api::gpu::{
     AssetFile, Bindings, DepthBias, DepthUse, PipelineStatus, RenderPipelineDescriptor, ShaderFile,
-    ShaderSource, VertexInput,
+    ShaderSource, VertexInput, FRAGMENT_ENTRY,
 };
 
 // Current crate
@@ -38,6 +39,7 @@ pub(crate) struct RenderPipelineSource {
     pub(crate) name: String,
     pub(crate) vertex_wgsl: String,
     pub(crate) fragment_wgsl: String,
+    pub(crate) fragment_entry: &'static str,
     /// Groups 0 to 3; a group the shader does not use gets an empty layout.
     pub(crate) layouts: [Option<wgpu::BindGroupLayout>; 4],
     pub(crate) vertex_input: VertexInput,
@@ -112,7 +114,7 @@ impl RenderPipelineSource {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &fragment_module,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(self.fragment_entry),
                     targets: &color_targets,
                     compilation_options: Default::default(),
                 }),
@@ -211,12 +213,16 @@ type ShaderSlots = (
     IndexMap<String, ShaderTextureSlot>,
 );
 
+/// The bindings of groups 0 to 3 that a file declares and reads. A shader asset has none here.
+type BindingNumbers = [Vec<u32>; 4];
+
 /// A render shader's text, and the layouts of its groups 0 to 3.
 struct ShaderText {
     version: SourceVersion,
     vertex_wgsl: String,
     fragment_wgsl: String,
     layouts: [Option<wgpu::BindGroupLayout>; 4],
+    binding_numbers: BindingNumbers,
     slots: ShaderSlots,
 }
 
@@ -233,6 +239,7 @@ struct PassPipeline {
     was_ready: bool,
     version: SourceVersion,
     layouts: [Option<wgpu::BindGroupLayout>; 4],
+    binding_numbers: BindingNumbers,
     slots: ShaderSlots,
     state: State,
     users: u32,
@@ -282,18 +289,16 @@ impl PipelineContext<'_> {
         Ok(text)
     }
 
-    /// Two cooked files, with groups 2 and 3 laid out as they declare them.
+    /// Two cooked files, with groups 2 and 3 laid out as their entry points read them.
     fn read_files(&self, file: &ShaderFile, depth_bindings: &[u32]) -> Result<ShaderText> {
         let vertex_wgsl = read_wgsl(&file.vertex)?;
         let fragment_wgsl = read_wgsl(&file.fragment)?;
+        let vertex_bindings = bindings_read_from(&vertex_wgsl, "vs_main");
+        let fragment_bindings = bindings_read_from(&fragment_wgsl, file.fragment_entry);
+        let stages = [vertex_bindings.as_str(), fragment_bindings.as_str()];
         let own_layout = |group, depth_bindings| {
-            bind_group_layout(
-                self.device,
-                &[&vertex_wgsl, &fragment_wgsl],
-                group,
-                wgpu::ShaderStages::VERTEX_FRAGMENT,
-                depth_bindings,
-            )
+            let visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
+            bind_group_layout(self.device, &stages, group, visibility, depth_bindings)
         };
         let [engine, camera] = self.engine_and_camera_layouts();
         Ok(ShaderText {
@@ -304,6 +309,7 @@ impl PipelineContext<'_> {
                 own_layout(2, &[]),
                 own_layout(3, depth_bindings),
             ],
+            binding_numbers: binding_numbers(&stages),
             slots: Default::default(),
             vertex_wgsl,
             fragment_wgsl,
@@ -324,6 +330,7 @@ impl PipelineContext<'_> {
                 shader.parameters_bind_group_layout.clone(),
                 shader.textures_bind_group_layout.clone(),
             ],
+            binding_numbers: Default::default(),
             slots: (shader.parameter_slots.clone(), shader.texture_slots.clone()),
         })
     }
@@ -382,7 +389,7 @@ impl PassPipelines {
         let version = text
             .as_ref()
             .map_or(SourceVersion::Waiting, |text| text.version);
-        let handle = self.insert(shared, version, Default::default());
+        let handle = self.insert(shared, version, Default::default(), Default::default());
         if let Some(text) = text {
             self.compile_render(context, handle, text);
         }
@@ -404,7 +411,8 @@ impl PassPipelines {
         let layouts = [0, 1, 2, 3].map(|group| {
             bind_group_layout(device, &[&wgsl], group, wgpu::ShaderStages::COMPUTE, &[])
         });
-        let handle = self.insert(descriptor, version, layouts.clone());
+        let numbers = binding_numbers(&[&wgsl]);
+        let handle = self.insert(descriptor, version, layouts.clone(), numbers);
         let name = file.path.to_string();
         let job_device = device.clone();
         self.compiles.spawn("pass pipeline compile", move || {
@@ -539,6 +547,18 @@ impl PassPipelines {
             ))
     }
 
+    /// The number a bind group's binding at this place in its list has in the shader.
+    pub(crate) fn binding_number(
+        &self,
+        handle: PassPipelineHandle,
+        group: u32,
+        place: usize,
+    ) -> u32 {
+        let numbers = self.entries.get(handle).map(|entry| &entry.binding_numbers);
+        let number = numbers.and_then(|numbers| numbers.get(group as usize)?.get(place));
+        number.copied().unwrap_or(place as u32)
+    }
+
     /// One user fewer; the last one frees the pipeline.
     pub(crate) fn release(&mut self, handle: PassPipelineHandle) {
         if let Some(entry) = self.entries.get_mut(handle) {
@@ -588,6 +608,7 @@ impl PassPipelines {
         descriptor: Descriptor,
         version: SourceVersion,
         layouts: [Option<wgpu::BindGroupLayout>; 4],
+        binding_numbers: BindingNumbers,
     ) -> PassPipelineHandle {
         self.entries.insert(PassPipeline {
             descriptor,
@@ -595,6 +616,7 @@ impl PassPipelines {
             was_ready: false,
             version,
             layouts,
+            binding_numbers,
             slots: Default::default(),
             state: State::Compiling,
             users: 1,
@@ -621,13 +643,16 @@ impl PassPipelines {
         entry.version = text.version;
         entry.slots = text.slots;
         entry.layouts = text.layouts.clone();
+        entry.binding_numbers = text.binding_numbers;
+        let (name, fragment_entry) = match &descriptor.shader {
+            ShaderSource::File(file) => (file.fragment.path.to_string(), file.fragment_entry),
+            ShaderSource::Asset(key) => (format!("shader asset {}", key.0), FRAGMENT_ENTRY),
+        };
         let source = RenderPipelineSource {
-            name: match &descriptor.shader {
-                ShaderSource::File(file) => file.fragment.path.to_string(),
-                ShaderSource::Asset(key) => format!("shader asset {}", key.0),
-            },
+            name,
             vertex_wgsl: text.vertex_wgsl,
             fragment_wgsl: text.fragment_wgsl,
+            fragment_entry,
             layouts: text.layouts,
             vertex_input: descriptor.vertex_input,
             cull: descriptor.cull,
@@ -672,6 +697,71 @@ fn read_wgsl(file: &AssetFile) -> Result<String> {
     let bytes = pill_engine::asset_store::read_from(file.scope, &path)
         .context(format!("shader `{}`", file.path))?;
     String::from_utf8(bytes).context(format!("shader `{}`", file.path))
+}
+
+/// The `@group`/`@binding` lines of what an entry point reads, itself or in functions it calls.
+fn bindings_read_from(wgsl: &str, entry_point: &str) -> String {
+    let items: HashMap<&str, &str> = module_items(wgsl)
+        .into_iter()
+        .filter_map(|item| Some((item_name(item)?, item)))
+        .collect();
+    let mut names = IndexSet::from([entry_point]);
+    let mut bindings = String::new();
+    let mut place = 0;
+    while let Some(name) = names.get_index(place) {
+        place += 1;
+        let Some(item) = items.get(name) else {
+            continue;
+        };
+        if item.contains("@binding(") {
+            bindings.push_str(item);
+        }
+        names.extend(words(item));
+    }
+    bindings
+}
+
+/// A module's functions, structs and variables, one text each.
+fn module_items(wgsl: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+    for (at, character) in wgsl.char_indices() {
+        match character {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && matches!(character, '}' | ';') {
+            items.push(&wgsl[start..=at]);
+            start = at + 1;
+        }
+    }
+    items
+}
+
+/// The name of a function or of a variable with a binding.
+fn item_name(item: &str) -> Option<&str> {
+    let declaration = match item.split_once("@binding(") {
+        Some((_, variable)) => variable.split_once("var")?.1.split_once(':')?.0,
+        None => item.split_once("fn ")?.1.split_once('(')?.0,
+    };
+    words(declaration).last()
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|character: char| !character.is_alphanumeric() && character != '_')
+        .filter(|word| !word.is_empty())
+}
+
+/// The numbers of the bindings the stages declare in groups 0 to 3, in order.
+fn binding_numbers(stages: &[&str]) -> BindingNumbers {
+    [0, 1, 2, 3].map(|group| {
+        layout_entries(stages, group, wgpu::ShaderStages::empty(), &[])
+            .iter()
+            .map(|entry| entry.binding)
+            .collect()
+    })
 }
 
 /// The layout of one bind group, as the stages' `@group`/`@binding` lines declare it.
@@ -880,6 +970,28 @@ mod tests {
             ]
         );
         assert!(types(1, &[]).is_empty());
+    }
+
+    #[test]
+    fn an_entry_point_gets_the_bindings_it_reads_itself_or_in_calls() {
+        let wgsl = "
+            @binding(0) @group(3) var color_0 : texture_2d<f32>;
+            @binding(1) @group(3) var depth_0 : texture_depth_2d;
+            struct Params_0 { @align(16) scale_0 : f32, };
+            @binding(0) @group(2) var<uniform> params_0 : Params_0;
+            @binding(4) @group(3) var layers_0 : texture_2d<f32>;
+            fn scaled_0(value : f32) -> f32 { if (value > 0.0) { return value; } return params_0.scale_0; }
+            fn nearer_0() -> f32 { return scaled_0(textureLoad(depth_0, vec2(0), 0)); }
+            @fragment fn fs_near() -> @location(0) vec4<f32> { return vec4(nearer_0()); }
+            @fragment fn fs_both() -> @location(0) vec4<f32>
+            { return textureLoad(color_0, vec2(0), 0) + textureLoad(layers_0, vec2(0), 0); }";
+        let numbers = |entry| {
+            let [_, _, values, textures] = binding_numbers(&[&bindings_read_from(wgsl, entry)]);
+            (values, textures)
+        };
+        assert_eq!(numbers("fs_near"), (vec![0], vec![1]));
+        assert_eq!(numbers("fs_both"), (vec![], vec![0, 4]));
+        assert_eq!(numbers("fs_missing"), (vec![], vec![]));
     }
 
     #[test]

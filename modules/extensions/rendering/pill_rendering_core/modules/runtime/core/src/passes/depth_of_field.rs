@@ -4,8 +4,8 @@
 // External crates
 use pill_renderer_api::error::Result;
 use pill_renderer_api::gpu::{
-    engine_shader, BindGroupId, Binding, PipelineId, SamplerDescriptor, ShaderFile,
-    TextureDescriptor, TextureFormat, TextureId, TextureUsage,
+    AssetFile, BindGroupId, Binding, PipelineId, SamplerDescriptor, ShaderFile, TextureDescriptor,
+    TextureFormat, TextureId, TextureUsage,
 };
 use pill_renderer_api::pass::{DrawInto, FrameContext, InitContext, Pass, PassIo, Target};
 
@@ -13,21 +13,14 @@ use pill_renderer_api::pass::{DrawInto, FrameContext, InitContext, Pass, PassIo,
 use super::FrameValues;
 use crate::camera::distance_from_depth;
 
-const fn step_shader(fragment: &'static str) -> ShaderFile {
-    engine_shader("shaders/post_processing/fullscreen_vertex.hlsl", fragment)
+/// One step of the pass: an entry point of its shader file.
+const fn step_shader(entry: &'static str) -> ShaderFile {
+    ShaderFile {
+        vertex: AssetFile::engine("shaders/post_processing/fullscreen_vertex.hlsl"),
+        fragment: AssetFile::engine("shaders/post_processing/depth_of_field_fragment.hlsl"),
+        fragment_entry: entry,
+    }
 }
-
-const DISTANCE: ShaderFile =
-    step_shader("shaders/post_processing/depth_of_field_distance_fragment.hlsl");
-const QUARTER: ShaderFile =
-    step_shader("shaders/post_processing/depth_of_field_quarter_fragment.hlsl");
-const FAR: ShaderFile = step_shader("shaders/post_processing/depth_of_field_far_fragment.hlsl");
-const NEAR: ShaderFile = step_shader("shaders/post_processing/depth_of_field_near_fragment.hlsl");
-const NEAR_BLUR: ShaderFile =
-    step_shader("shaders/post_processing/depth_of_field_near_blur_fragment.hlsl");
-const LAYERS: ShaderFile =
-    step_shader("shaders/post_processing/depth_of_field_layers_fragment.hlsl");
-const FOCUSED: ShaderFile = step_shader("shaders/post_processing/depth_of_field_fragment.hlsl");
 
 /// The blurred layers hold light and how much of the picture they replace.
 const LAYER: TextureFormat = TextureFormat::Rgba16Float;
@@ -93,7 +86,7 @@ pub struct DepthOfFieldGpu {
     steps: Vec<Step>,
 }
 
-/// `DepthOfFieldParams` of `depth_of_field.hlsl`.
+/// `DepthOfFieldParams` of `depth_of_field_fragment.hlsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct DepthOfFieldValues {
@@ -137,39 +130,45 @@ impl Pass for DepthOfFieldPass {
         let color = Binding::Texture(ctx.texture(self.inputs.color)?);
         let depth = Binding::Texture(ctx.texture(self.inputs.depth)?);
         let read = Binding::Texture;
-        let steps: [(&str, ShaderFile, DrawInto, &[Binding]); 7] = [
-            ("focus distance", DISTANCE, distance.into(), &[depth]),
-            ("focus quarter", QUARTER, quarter.into(), &[color]),
+        // Textures and samplers are in the order the shader file declares them.
+        let steps: [(&str, &str, DrawInto, &[Binding]); 7] = [
+            ("focus distance", "fs_distance", distance.into(), &[depth]),
+            ("focus quarter", "fs_quarter", quarter.into(), &[color]),
             (
                 "focus far",
-                FAR,
+                "fs_far",
                 far.into(),
-                &[read(quarter), sampler, read(distance)],
+                &[sampler, read(distance), read(quarter)],
             ),
-            ("focus near", NEAR, near.into(), &[color, read(distance)]),
+            (
+                "focus near",
+                "fs_near",
+                near.into(),
+                &[color, read(distance)],
+            ),
             (
                 "focus near blur",
-                NEAR_BLUR,
+                "fs_near_blur",
                 near_blurred.into(),
-                &[read(near), sampler],
+                &[sampler, read(near)],
             ),
             (
                 "focus layers",
-                LAYERS,
+                "fs_layers",
                 layers.into(),
-                &[read(near_blurred), sampler, read(far)],
+                &[sampler, read(far), read(near_blurred)],
             ),
             (
                 "depth of field",
-                FOCUSED,
+                "fs_focused",
                 self.outputs.focused.into(),
                 &[color, sampler, read(layers)],
             ),
         ];
         let mut built = Vec::with_capacity(steps.len());
-        for (label, shader, output, textures) in steps {
-            let reads_values = shader != QUARTER && shader != FOCUSED;
-            let pipeline = ctx.fullscreen_pipeline(shader, output)?;
+        for (label, entry, output, textures) in steps {
+            let reads_values = !matches!(entry, "fs_quarter" | "fs_focused");
+            let pipeline = ctx.fullscreen_pipeline(step_shader(entry), output)?;
             built.push(Step {
                 label,
                 output,

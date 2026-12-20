@@ -401,9 +401,14 @@ impl Gpu for Renderer {
         group: u32,
         bindings: &[Binding],
     ) -> Result<BindGroupId> {
+        let handle =
+            PassObjects::pipeline_handle(pipeline).ok_or_else(|| RendererError::Other {
+                detail: "a shader asset's own pipeline takes its material's groups".to_owned(),
+            })?;
+        let pipelines = &self.objects.pipelines;
         let storage = &self.state.renderer_resource_storage;
         let mut entries = Vec::with_capacity(bindings.len());
-        for (index, binding) in bindings.iter().enumerate() {
+        for (place, binding) in bindings.iter().enumerate() {
             let resource = match binding {
                 Binding::Buffer(buffer) => {
                     self.objects.buffer(storage, *buffer)?.as_entire_binding()
@@ -418,15 +423,11 @@ impl Gpu for Renderer {
                 ),
             };
             entries.push(wgpu::BindGroupEntry {
-                binding: index as u32,
+                binding: pipelines.binding_number(handle, group, place),
                 resource,
             });
         }
-        let handle =
-            PassObjects::pipeline_handle(pipeline).ok_or_else(|| RendererError::Other {
-                detail: "a shader asset's own pipeline takes its material's groups".to_owned(),
-            })?;
-        let layout = self.objects.pipelines.layout(handle, group)?;
+        let layout = pipelines.layout(handle, group)?;
         let device = &self.state.device;
         let bind_group = created(device, &format!("bind group {group}"), || {
             device.create_bind_group(&wgpu::BindGroupDescriptor {

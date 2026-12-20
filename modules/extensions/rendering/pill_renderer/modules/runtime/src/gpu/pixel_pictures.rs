@@ -2,7 +2,7 @@
 //! - Draws a picture made on the CPU over a whole target, whatever its size and format.
 
 // External crates
-use pill_renderer_api::gpu::{DepthBias, DepthUse, VertexInput};
+use pill_renderer_api::gpu::{DepthBias, DepthUse, VertexInput, FRAGMENT_ENTRY};
 use pill_renderer_api::CullMode;
 use pill_rendering_shaders::FULLSCREEN_VERTEX;
 
@@ -98,6 +98,7 @@ fn picture_pipeline(
         name: "cpu picture".to_owned(),
         vertex_wgsl: FULLSCREEN_VERTEX.source.to_owned(),
         fragment_wgsl: PICTURE_FRAGMENT.to_owned(),
+        fragment_entry: FRAGMENT_ENTRY,
         layouts: [
             bind_group_layout(device, &[PICTURE_FRAGMENT], 0, stages, &[]),
             None,
