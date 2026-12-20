@@ -15,7 +15,7 @@
 use std::ops::Range;
 
 // External crates
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec4};
 use pill_core::rayon::prelude::*;
 use pill_renderer_api::pass::View;
 
@@ -67,22 +67,16 @@ impl ViewFrustum {
 
     /// What a surface's camera sees through its viewport.
     pub fn of_view(view: &View) -> Self {
-        let mut parameters = CameraParameters::new();
-        let aspect_ratio = view.viewport.width as f32 / view.viewport.height as f32;
-        parameters.update_from_components(&view.camera, &view.transform, aspect_ratio);
-        Self::from_view_projection(&parameters.view_projection_matrix)
+        Self::from_view_projection(&CameraParameters::of_view(view).view_projection_matrix)
     }
 
     /// Whether any part of the box can be inside the frustum. An empty box's
     /// center is NaN, which fails every plane.
     pub fn intersects(&self, bounds: &Aabb) -> bool {
-        let min = Vec3::from(bounds.min);
-        let max = Vec3::from(bounds.max);
-        let (center, extent) = ((min + max) * 0.5, (max - min) * 0.5);
-        self.planes.iter().all(|plane| {
-            let normal = plane.truncate();
-            normal.dot(center) + normal.abs().dot(extent) + plane.w >= 0.0
-        })
+        let planes = self.planes.iter();
+        planes
+            .map(|plane| bounds.farthest_along(*plane))
+            .all(|farthest| farthest >= 0.0)
     }
 }
 

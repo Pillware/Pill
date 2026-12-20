@@ -26,6 +26,9 @@ const MAX_CELLS: usize = 8192;
 /// How many lamps all cells together can name.
 const MAX_INDICES: usize = 1 << 20;
 
+/// The last part of the grid's depth, in which lamps fade out.
+const LAMP_FADE: f32 = 0.1;
+
 /// What the pass reads.
 pub struct ClusterLightsInputs {
     pub lamps: QueryHandle<LampQuery>,
@@ -200,7 +203,14 @@ impl Pass for ClusterLightsPass {
             slices: grid.slices() as u32,
             light_count: lamps.len() as u32,
         };
-        let lamps: Vec<GpuLamp> = lamps.iter().copied().map(GpuLamp::from).collect();
+        let lamps: Vec<GpuLamp> = lamps
+            .iter()
+            .zip(&seen)
+            .map(|(lamp, seen)| GpuLamp {
+                light: lamp.light * grid.brightness(seen),
+                ..GpuLamp::from(*lamp)
+            })
+            .collect();
         let writes = [
             (grid_buffer, bytemuck::bytes_of(&values)),
             (
@@ -374,6 +384,15 @@ impl Grid {
         slice.floor().clamp(0.0, (SLICES - 1) as f32) as usize
     }
 
+    /// How much of a lamp's light is left. It fades before the grid's end, where no cell names it.
+    fn brightness(&self, lamp: &SeenLamp) -> f32 {
+        if self.spheres.is_empty() {
+            return 1.0;
+        }
+        let nearest = -lamp.position.z - lamp.range;
+        ((1.0 - nearest / self.shape.distance) / LAMP_FADE).clamp(0.0, 1.0)
+    }
+
     /// The cells a lamp can reach, in order.
     fn reached(&self, lamp: &SeenLamp, mut reach: impl FnMut(usize)) {
         if self.spheres.is_empty() {
@@ -401,8 +420,8 @@ impl Grid {
                 }
                 for column in &columns {
                     let cell = column + (row + slice * self.rows) * self.columns;
-                    let cone = lamp.cone.as_ref();
-                    if cone.is_none_or(|cone| cone.touches(position, self.spheres[cell])) {
+                    // The last slice also has the pixels behind it, which its spheres do not hold.
+                    if slice + 1 == SLICES || lamp.touches(self.spheres[cell]) {
                         reach(cell);
                     }
                 }
@@ -416,6 +435,17 @@ struct SeenLamp {
     position: Vec3,
     range: f32,
     cone: Option<SeenCone>,
+}
+
+impl SeenLamp {
+    fn touches(&self, sphere: Vec4) -> bool {
+        let reach = self.range + sphere.w;
+        sphere.truncate().distance_squared(self.position) <= reach * reach
+            && self
+                .cone
+                .as_ref()
+                .is_none_or(|cone| cone.touches(self.position, sphere))
+    }
 }
 
 /// The cone of a spot light in view space: its axis, and the sine and cosine of half its angle.
@@ -621,6 +651,33 @@ mod tests {
             }
         }
         assert!(lit > 1000, "{lit}");
+    }
+
+    #[test]
+    fn spot_light_that_widens_past_the_last_slice_is_named_there() {
+        let grid = grid();
+        let spot = SeenLamp {
+            cone: Some(SeenCone {
+                axis: Vec3::NEG_Z,
+                sine: 0.5_f32.sqrt(),
+                cosine: 0.5_f32.sqrt(),
+            }),
+            ..lamp(Vec3::new(0.0, 0.0, -98.0), 40.0)
+        };
+        let mut lists = CellLists::default();
+        lists.fill(&grid, &[spot]);
+        for aside in [0.0, 10.0, 19.0] {
+            let point = Vec3::new(aside, 0.0, -118.0);
+            assert_eq!(named(&lists, cell_at(&grid, point)), [0], "{aside}");
+        }
+    }
+
+    #[test]
+    fn lamp_fades_before_the_grid_ends() {
+        let grid = grid();
+        let of = |depth: f32| grid.brightness(&lamp(Vec3::new(0.0, 0.0, -depth), 5.0));
+        assert_eq!((of(50.0), of(95.0), of(105.0)), (1.0, 1.0, 0.0));
+        assert!((of(100.0) - 0.5).abs() < 1e-3, "{}", of(100.0));
     }
 
     #[test]

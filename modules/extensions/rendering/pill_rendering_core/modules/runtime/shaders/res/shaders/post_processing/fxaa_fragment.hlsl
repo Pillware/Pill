@@ -1,14 +1,9 @@
-// Smooths the stairs along edges: FXAA 3.11 by Timothy Lottes (NVIDIA, 2011), the PC quality path
-// with preset 39, from https://gist.github.com/kosua20/0c506b81b3812ac900048059d2383126.
-//
-// It expects a picture encoded for the display. This one still holds linear light, so brightness
-// is the square root of its luminance, which is close to what the eye sees, and colours are
-// blended as light.
+// Smooths edges: FXAA 3.11 by Timothy Lottes (NVIDIA, 2011), the PC quality path with preset 39,
+// from https://gist.github.com/kosua20/0c506b81b3812ac900048059d2383126.
 
-// One `float4` per slot, the engine's packing: a scalar lives at `.x`.
+// Each value takes a `float4`, a scalar in x. `pixel` is one pixel in texture coordinates.
 struct FxaaParams
 {
-    // One pixel in texture coordinates.
     float4 pixel;
     float4 subpixel;
     float4 edge_threshold;
@@ -40,6 +35,7 @@ float3 color_at(float2 place)
     return picture.SampleLevel(picture_sampler, place, 0.0).rgb;
 }
 
+// The method wants a picture as the display shows it, but this one still holds linear light.
 float brightness(float3 color)
 {
     return sqrt(saturate(dot(color, float3(0.299, 0.587, 0.114))));

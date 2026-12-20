@@ -1209,7 +1209,9 @@ dependencies = [
  "pill_core",
  "pill_engine",
  "pill_project_ui",
+ "pill_renderer_api",
  "pill_rendering",
+ "pill_rendering_core",
  "serde",
 ]
 

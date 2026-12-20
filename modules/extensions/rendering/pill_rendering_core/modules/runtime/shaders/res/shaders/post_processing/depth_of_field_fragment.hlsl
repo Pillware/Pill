@@ -1,8 +1,5 @@
 // The picture with its blurred layers over it.
-struct PixelInput
-{
-    [[vk::location(0)]] float2 texture_coords : TEXCOORD0;
-};
+#include "depth_of_field.hlsl"
 
 [[vk::binding(0, 3)]]
 Texture2D<float4> color_texture;

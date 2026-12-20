@@ -20,14 +20,11 @@ struct CasterVaryings
 [shader("vertex")]
 CasterVaryings vs_main(VertexInput input)
 {
-    float4 position = float4(input.vertex_position, 1.0);
-    float3 world_position = float3(
-        dot(input.model_row_0, position),
-        dot(input.model_row_1, position),
-        dot(input.model_row_2, position)
+    float4 world_position = instance_to_world(
+        input.model_row_0, input.model_row_1, input.model_row_2, input.vertex_position
     );
     CasterVaryings output;
     output.texture_coords = input.vertex_texture_coords;
-    output.sv_position = mul(camera.camera_view_projection, float4(world_position, 1.0));
+    output.sv_position = mul(camera.camera_view_projection, world_position);
     return output;
 }

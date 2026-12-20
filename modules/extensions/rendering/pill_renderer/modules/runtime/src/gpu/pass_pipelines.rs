@@ -47,9 +47,11 @@ pub(crate) struct RenderPipelineSource {
     pub(crate) target_formats: Vec<wgpu::TextureFormat>,
     pub(crate) depth_format: wgpu::TextureFormat,
     pub(crate) depth_bias: DepthBias,
+    pub(crate) clamp_depth: bool,
 }
 
 impl RenderPipelineSource {
+    /// Builds the pipeline. It takes long enough to be run on a thread of its own.
     pub(crate) fn compile(&self, device: &wgpu::Device) -> Result<wgpu::RenderPipeline> {
         let vertex_module = shader_module(device, "pass_vertex_shader", &self.vertex_wgsl);
         let fragment_module = shader_module(device, "pass_fragment_shader", &self.fragment_wgsl);
@@ -120,6 +122,7 @@ impl RenderPipelineSource {
                         CullMode::Front => Some(wgpu::Face::Front),
                         CullMode::None => None,
                     },
+                    unclipped_depth: self.clamp_depth,
                     ..Default::default()
                 },
                 depth_stencil,
@@ -639,6 +642,7 @@ impl PassPipelines {
                 .depth_format
                 .map_or(context.depth_format, to_wgpu_format),
             depth_bias: descriptor.depth_bias,
+            clamp_depth: descriptor.clamp_depth,
         };
         let device = context.device.clone();
         let version = text.version;

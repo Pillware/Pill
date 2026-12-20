@@ -401,6 +401,7 @@ impl FilePass {
             },
             depth_format: None,
             depth_bias: DepthBias::default(),
+            clamp_depth: false,
             cull: if is_geometry {
                 settings.cull
             } else {

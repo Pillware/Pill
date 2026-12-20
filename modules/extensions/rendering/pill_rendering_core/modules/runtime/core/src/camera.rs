@@ -30,6 +30,7 @@
 
 // External crates
 use pill_core::math::{Matrix4f, Vector3f, Vector4f};
+use pill_renderer_api::pass::View;
 use pill_rendering::components::{CameraComponent, TransformComponent};
 
 // =============================================================================
@@ -74,6 +75,14 @@ impl CameraParameters {
             view_projection_matrix: Matrix4f::IDENTITY,
             inverse_view_projection_matrix: Matrix4f::IDENTITY,
         }
+    }
+
+    /// What a surface's camera sees through its viewport.
+    pub fn of_view(view: &View) -> Self {
+        let mut camera = Self::new();
+        let aspect_ratio = view.viewport.width as f32 / view.viewport.height as f32;
+        camera.update_from_components(&view.camera, &view.transform, aspect_ratio);
+        camera
     }
 
     /// Rebuilds the uniform values from the camera and transform components.

@@ -5,8 +5,8 @@
 use pill_renderer_api::error::Result;
 use pill_renderer_api::gpu::TextureFormat;
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo, Target};
-use pill_renderer_api::pipeline::{set_pipeline, Pipeline};
-use pill_renderer_api::SurfaceId;
+use pill_renderer_api::pipeline::Pipeline;
+use pill_rendering::color_space::{linear_to_srgb, srgb_to_linear};
 use pill_rendering::CameraComponent;
 use pill_rendering_core::passes::*;
 
@@ -59,10 +59,7 @@ fn picture_after(
         pixel,
     });
     add(&mut pipeline, input, surface);
-    set_pipeline(stage.world(), pipeline).expect("a valid pipeline");
-    let picture = stage.settled_picture(SurfaceId::PRIMARY);
-    picture.save(name);
-    picture
+    stage.picture_of(name, pipeline)
 }
 
 fn stage() -> Option<Stage> {
@@ -73,22 +70,11 @@ fn stage() -> Option<Stage> {
 }
 
 fn light_of(level: u8) -> f32 {
-    let shown = f32::from(level) / 255.0;
-    if shown <= 0.040_45 {
-        shown / 12.92
-    } else {
-        ((shown + 0.055) / 1.055).powf(2.4)
-    }
+    srgb_to_linear(f32::from(level) / 255.0)
 }
 
 fn level_of(light: f32) -> u8 {
-    let light = light.clamp(0.0, 1.0);
-    let shown = if light <= 0.003_130_8 {
-        light * 12.92
-    } else {
-        1.055 * light.powf(1.0 / 2.4) - 0.055
-    };
-    (shown * 255.0).round() as u8
+    (linear_to_srgb(light.clamp(0.0, 1.0)) * 255.0).round() as u8
 }
 
 /// Reds from left to right, with a green and blue that change from top to bottom. None is so dark

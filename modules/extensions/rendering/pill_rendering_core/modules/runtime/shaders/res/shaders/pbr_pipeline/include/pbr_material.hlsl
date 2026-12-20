@@ -1,19 +1,16 @@
 // What a PBR material binds. `PBR_CUTOUT` adds the values of a material with holes or two sides.
 
-// One `float4` per slot, in slot order, because that is what the Rust side
-// writes: 16 bytes per slot, a `Color` in xyz, a `Scalar` in x. Nothing may read
-// a component the packer leaves as padding - a `Color`'s `w` is written as 0.0,
-// which is why roughness and metallic are their own `Scalar` slots read from
-// `.x` rather than a fourth component of the colour slot.
+// Each value takes a `float4`: a colour fills xyz and a scalar x, and the rest is padding.
+// Below the cutoff in the base colour's alpha is a hole; `pbr_double_sided` is 1 for two sides.
 struct MaterialParams
 {
-    float4 pbr_base;      // xyz = base colour tint (Color slot)
-    float4 pbr_roughness; // x = roughness factor (Scalar slot)
-    float4 pbr_metallic;  // x = metallic factor (Scalar slot)
-    float4 pbr_emissive;  // xyz = emissive tint (Color slot)
+    float4 pbr_base;
+    float4 pbr_roughness;
+    float4 pbr_metallic;
+    float4 pbr_emissive;
 #ifdef PBR_CUTOUT
-    float4 pbr_alpha_cutoff; // x = the base colour's alpha below which there is a hole
-    float4 pbr_double_sided; // x = 1 when the back is drawn too
+    float4 pbr_alpha_cutoff;
+    float4 pbr_double_sided;
 #endif
 };
 

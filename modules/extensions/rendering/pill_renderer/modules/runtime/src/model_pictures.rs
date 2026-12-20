@@ -5,23 +5,24 @@
 use std::path::{Path, PathBuf};
 
 // External crates
-use glam::{Quat, Vec3};
+use glam::Vec3;
 use pill_assets::gltf_scene::{self, Scene};
 use pill_engine::{AssetManager, Entity, Handle};
 use pill_renderer_api::{pipeline::set_pipeline, PillRenderer, SurfaceId};
-use pill_rendering::gltf::{glowing_meshes, GltfImport};
+use pill_rendering::gltf::{self, GltfImport};
 use pill_rendering::{
     sky_material, AssetLoader, CameraComponent, DirectionalLightComponent, MeshRendererComponent,
-    PointLightComponent, SkyComponent, Texture, TextureType, TransformComponent,
-    CUTOUT_SHADER_GUID, EQUIRECT_SHADER_PATH,
+    SkyComponent, Texture, TextureType, TransformComponent, CUTOUT_SHADER_GUID,
+    EQUIRECT_SHADER_PATH,
 };
 use pill_rendering_core::{
+    camera::look_at_transform,
     default_pipeline::{engine_pipeline, PipelineOptions},
     passes::{DepthOfFieldSettings, FxaaSettings, MotionBlurSettings, SunShadowSettings},
 };
 
 // Current crate
-use crate::windowless_tests::{add, assets, spawn, Stage};
+use crate::windowless_tests::{add, assets, looking_at, spawn, Stage};
 
 const SIZE: (u32, u32) = (1280, 720);
 
@@ -88,10 +89,7 @@ impl Set {
         let (travel, intensity) = sun;
         let sun = world
             .create_entity()
-            .with(TransformComponent {
-                rotation: Quat::from_rotation_arc(Vec3::NEG_Z, travel.normalize()).to_array(),
-                ..Default::default()
-            })
+            .with(look_at_transform(Vec3::ZERO, travel))
             .with(DirectionalLightComponent {
                 color: [1.0, 0.95, 0.85],
                 intensity,
@@ -120,16 +118,14 @@ impl Set {
     }
 
     fn look_from(&mut self, eye: Vec3, target: Vec3) {
-        let view = glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y);
         let world = self.stage.world();
         let place = world.get_component_mut::<TransformComponent>(self.camera);
-        let place = place.expect("a placed camera");
-        place.translation = eye.to_array();
-        place.rotation = Quat::from_mat4(&view.inverse()).to_array();
+        *place.expect("a placed camera") = looking_at(eye, target);
     }
 
     fn save(&mut self, name: &str, options: PipelineOptions) {
-        set_pipeline(self.stage.world(), engine_pipeline(options)).expect("a valid pipeline");
+        let pipeline = engine_pipeline(options);
+        set_pipeline(self.stage.world(), pipeline).expect("a valid pipeline");
         // Hundreds of textures take longer than the frames `settled_picture` waits for.
         while !self.has_uploaded_everything() {
             self.stage.draw();
@@ -197,20 +193,15 @@ fn bistro() {
     };
     set.save("bistro_shadow", shadow);
 
-    let lamps = glowing_meshes(&set.scene).expect("readable textures");
-    for lamp in lamps {
-        let name = &set.scene.materials[lamp.material].name;
-        let is_small = name.contains("StringLights") || name.contains("Shopsign");
-        let (intensity, range) = if is_small { (6.0, 6.0) } else { (24.0, 12.0) };
-        let place = TransformComponent {
-            translation: lamp.position,
-            ..Default::default()
-        };
-        let light = PointLightComponent {
-            color: lamp.color,
-            intensity,
-            range,
-        };
+    // The sizes of the Bistro project's lamps.
+    let lamps = gltf::lamps(&set.scene, |material| {
+        if material.contains("StringLights") || material.contains("Shopsign") {
+            (6.0, 6.0)
+        } else {
+            (24.0, 12.0)
+        }
+    });
+    for (place, light) in lamps.expect("readable textures") {
         spawn(set.stage.world(), place, light);
     }
     set.save("bistro_lamps", shadow);

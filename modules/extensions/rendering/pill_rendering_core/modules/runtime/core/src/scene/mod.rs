@@ -118,6 +118,7 @@ pub struct SceneData {
     entries: Vec<Entry>,
     matrices: Vec<ModelRows>,
     last_matrices: Option<Vec<ModelRows>>,
+    syncs: u64,
     bounds: Vec<Aabb>,
     slot_entities: Vec<Entity>,
     parts: [PartSpace; 2],
@@ -140,6 +141,7 @@ impl SceneData {
             entries: Vec::new(),
             matrices: Vec::new(),
             last_matrices: None,
+            syncs: 0,
             bounds: Vec::new(),
             slot_entities: Vec::new(),
             parts: [PartSpace::default(), PartSpace::default()],
@@ -162,6 +164,11 @@ impl SceneData {
     /// drawable's is the one it has now.
     pub fn last_matrices(&self) -> Option<&[ModelRows]> {
         self.last_matrices.as_deref()
+    }
+
+    /// How many times the scene was synced since it was last empty.
+    pub fn syncs(&self) -> u64 {
+        self.syncs
     }
 
     /// Every slot's model matrix. Slots no drawable owns hold stale values.

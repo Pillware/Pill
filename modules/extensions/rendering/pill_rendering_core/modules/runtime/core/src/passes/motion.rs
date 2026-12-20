@@ -46,7 +46,7 @@ pub struct MotionPass {
     pub outputs: MotionOutputs,
 }
 
-/// What the pass holds on the GPU, and where the surface's camera was when it drew last.
+/// What the pass holds on the GPU, and the surface's camera at the scene's sync it drew last.
 pub struct MotionGpu {
     camera: PipelineId,
     moved_mesh: PipelineId,
@@ -54,7 +54,7 @@ pub struct MotionGpu {
     camera_groups: [BindGroupId; 2],
     moved_mesh_groups: [BindGroupId; 2],
     last_matrices: Option<InstanceBuffer>,
-    last_view_projection: Option<Mat4>,
+    last_camera: Option<(u64, Mat4)>,
 }
 
 /// `MotionParams` of `motion.hlsl`.
@@ -118,18 +118,19 @@ impl Pass for MotionPass {
             moved_mesh_groups: groups(moved_mesh)?,
             values,
             last_matrices: None,
-            last_view_projection: None,
+            last_camera: None,
         })
     }
 
     fn draw(&mut self, gpu: &mut MotionGpu, frame: &mut FrameContext<'_>) -> Result<()> {
         let view = frame.view();
-        let mut camera = CameraParameters::new();
-        let aspect_ratio = view.viewport.width as f32 / view.viewport.height as f32;
-        camera.update_from_components(&view.camera, &view.transform, aspect_ratio);
-        let view_projection = camera.view_projection_matrix;
-        let last_view_projection = gpu.last_view_projection.replace(view_projection);
-        let last_view_projection = last_view_projection.unwrap_or(view_projection);
+        let view_projection = CameraParameters::of_view(&view).view_projection_matrix;
+        let scene = frame.query(self.inputs.scene)?;
+        let sync = scene.scene().syncs();
+        // Meshes moved since the last sync. Without a camera from then too, nothing moves.
+        let last_camera = gpu.last_camera.replace((sync, view_projection));
+        let last_camera = last_camera.filter(|(last_sync, _)| last_sync + 1 == sync);
+        let last_view_projection = last_camera.map_or(view_projection, |(_, last)| last);
         let values = MotionValues::new(&view, view_projection, last_view_projection);
         gpu.values.write(frame.gpu, &values);
         let [values, textures] = gpu.camera_groups;
@@ -137,7 +138,8 @@ impl Pass for MotionPass {
         frame.draw_fullscreen("camera motion", motion, gpu.camera, values, textures)?;
 
         let scene = frame.query(self.inputs.scene)?;
-        let Some(last_matrices) = scene.scene().last_matrices() else {
+        let last_matrices = last_camera.and(scene.scene().last_matrices());
+        let Some(last_matrices) = last_matrices else {
             return Ok(());
         };
         let mut draws = scene.moving_draws(frame.gpu, &view);

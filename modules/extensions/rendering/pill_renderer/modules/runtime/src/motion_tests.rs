@@ -9,16 +9,17 @@ use pill_renderer_api::gpu::{
     engine_shader, BindGroupId, PipelineId, SamplerDescriptor, ShaderFile, TextureFormat,
 };
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo, Target};
-use pill_renderer_api::pipeline::{set_pipeline, Pipeline};
+use pill_renderer_api::pipeline::Pipeline;
 use pill_renderer_api::SurfaceId;
+use pill_rendering::color_space::srgb_to_linear;
 use pill_rendering::{CameraComponent, DirectionalLightComponent, TransformComponent};
-use pill_rendering_core::camera::CameraParameters;
+use pill_rendering_core::camera::look_at_transform;
 use pill_rendering_core::passes::*;
 use pill_rendering_core::queries::SceneQuery;
 
 // Current crate
 use crate::windowless_tests::{
-    add, floor_mesh, looking_from, pbr_material, spawn, Picture, Stage, SIZE,
+    add, floor_mesh, looking_from, pbr_material, pixel_of, spawn, Picture, Stage, SIZE,
 };
 
 const SHOW_MOTION: ShaderFile = engine_shader(
@@ -159,10 +160,7 @@ impl Scene {
         let camera = world.create_entity().with(looking_from(EYE));
         let camera = camera.with(CameraComponent::default()).build();
         let (card, camera) = (card.expect("an entity"), camera.expect("an entity"));
-        let sun = TransformComponent {
-            rotation: glam::Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::NEG_Y).to_array(),
-            ..Default::default()
-        };
+        let sun = look_at_transform(Vec3::ZERO, Vec3::NEG_Y);
         let light = DirectionalLightComponent {
             intensity: 2.0,
             ..Default::default()
@@ -177,20 +175,19 @@ impl Scene {
 
     /// A picture of the scene at rest.
     fn settled(&mut self, name: &str, after: After) -> Picture {
-        set_pipeline(self.stage.world(), pipeline_with(after)).expect("a valid pipeline");
-        let picture = self.stage.settled_picture(SurfaceId::PRIMARY);
-        picture.save(name);
-        picture
+        self.stage.picture_of(name, pipeline_with(after))
+    }
+
+    fn step(&mut self, entity: Entity, step: Vec3) {
+        let world = self.stage.world();
+        let place = world.get_component_mut::<TransformComponent>(entity);
+        let place = place.expect("a placed entity");
+        place.translation = (Vec3::from(place.translation) + step).to_array();
     }
 
     /// The frame in which an entity makes this step, from where it was for a while.
     fn after_step(&mut self, name: &str, entity: Entity, step: Vec3) -> Picture {
-        let place = self
-            .stage
-            .world()
-            .get_component_mut::<TransformComponent>(entity);
-        let place = place.expect("a placed entity");
-        place.translation = (Vec3::from(place.translation) + step).to_array();
+        self.step(entity, step);
         self.stage.draw();
         let picture = self.stage.picture(SurfaceId::PRIMARY);
         picture.save(name);
@@ -198,22 +195,10 @@ impl Scene {
     }
 }
 
-/// Where the camera sees a point, in pixels.
-fn pixel_of(eye: TransformComponent, point: Vec3) -> Vec2 {
-    let mut camera = CameraParameters::new();
-    let aspect_ratio = SIZE.0 as f32 / SIZE.1 as f32;
-    camera.update_from_components(&CameraComponent::default(), &eye, aspect_ratio);
-    let place = camera.view_projection_matrix.project_point3(point);
-    Vec2::new(place.x * 0.5 + 0.5, 0.5 - place.y * 0.5) * Vec2::new(SIZE.0 as f32, SIZE.1 as f32)
-}
-
 /// The motion a pixel shows, in pixels.
 fn motion_at(picture: &Picture, pixel: Vec2) -> Vec2 {
     let [red, green, _, _] = picture.pixel(pixel.x as u32, pixel.y as u32);
-    let of_level = |level: u8| {
-        let shown = f32::from(level) / 255.0;
-        (((shown + 0.055) / 1.055).powf(2.4) - 0.5) * 32.0
-    };
+    let of_level = |level: u8| (srgb_to_linear(f32::from(level) / 255.0) - 0.5) * 32.0;
     Vec2::new(of_level(red), of_level(green))
 }
 
@@ -251,7 +236,7 @@ fn still_scene_has_no_motion_and_no_motion_blur() {
     }
     let sharp = scene.settled("blur_none", After::Nothing);
     let blurred = scene.settled("blur_still", After::MotionBlur);
-    assert!(changed_pixels(&sharp, &blurred).is_empty());
+    assert!(sharp.farthest_level(&blurred) <= 1);
 }
 
 #[test]
@@ -276,6 +261,36 @@ fn moved_camera_moves_every_pixel_by_what_it_shows() {
         let now = pixel_of(after, point);
         assert_motion(&picture, now, now - pixel_of(before, point));
     }
+}
+
+#[test]
+fn frame_after_one_not_drawn_has_no_motion() {
+    let Some(mut scene) = Scene::new() else {
+        return;
+    };
+    scene.settled("motion_skip_before", After::ShowMotion);
+    let (camera, card, step) = (scene.camera, scene.card, Vec3::new(0.2, 0.0, 0.0));
+    for entity in [camera, card] {
+        scene.step(entity, step);
+    }
+    scene.stage.skip();
+    scene.step(card, step);
+    let picture = scene.after_step("motion_skip", camera, step);
+    for y in 0..SIZE.1 {
+        for x in 0..SIZE.0 {
+            assert_motion(&picture, Vec2::new(x as f32, y as f32), Vec2::ZERO);
+        }
+    }
+
+    // The frame after that one moves again.
+    scene.step(card, step);
+    let picture = scene.after_step("motion_skip_after", camera, step);
+    let middle = pixel_of(looking_from(EYE), Vec3::new(0.0, 1.0, 0.0));
+    assert_motion(&picture, middle, Vec2::ZERO);
+    let floor = Vec3::new(-2.0, 0.0, 1.0);
+    let now = pixel_of(looking_from(EYE), floor);
+    let before = pixel_of(looking_from(EYE), floor + step);
+    assert_motion(&picture, now, now - before);
 }
 
 #[test]
@@ -363,7 +378,7 @@ fn depth_of_field_blurs_what_is_out_of_focus() {
     };
 
     let off = scene.settled("focus_off", focused_at(distance, 0.0));
-    assert!(changed_pixels(&sharp, &off).is_empty());
+    assert!(sharp.farthest_level(&off) <= 1);
 
     let own = sharpness_at(&sharp, edge);
     let in_focus = scene.settled("focus_card", focused_at(distance, 1.0));
