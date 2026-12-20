@@ -13,13 +13,13 @@ DESCRIPTION
     milestone that ends the phase, so they stay comparable across runs.
 
     Inside the "module loads" phase, every module the host builds and loads
-    gets its own span, read from the host's own lines:
+    gets its own timing window, read from the host's own lines:
 
-        module build started | step=i steps=n module="X"   the span begins
+        module build started | step=i steps=n module="X"   the timing begins
         module DLL loaded successfully | module="X"         prepared and mapped
         loadable artifact loaded | module="X"               registered
           (or `watching for source changes | module="X"` for the project)
-        the next module's build start, or the project loop  the span ends
+        the next module's build start, or the project loop  the timing ends
 
     which gives per module: `prepare` (the build step's batch validation or
     cargo build, staging the hot copy, mapping the DLL and its imports),
@@ -90,32 +90,32 @@ MODULE_LOADS = Milestone(
     "Staging, loading, registering and watching every module, then the project.",
 )
 # The metric `record_milestones` gives the module-loads milestone; the module
-# spans hang under it in a report's tree.
+# timings hang under it in a report's tree.
 MODULE_LOADS_PHASE_IDENTIFIER = "phase.module_loads"
 
 MODULE_REGISTERED_PATTERN = re.compile(r"loadable artifact loaded|watching for source changes")
 
-# The lines the module spans and the host analytics are read from, beside the
+# The lines the module timings and the host analytics are read from, beside the
 # milestones a benchmark waits for. A missing one is drift, not a quiet no-op:
-# the next module's build start ends the previous module's span.
+# the next module's build start ends the previous module's timing window.
 STARTUP_LOG_TOKENS = [
     LogToken(
         "module_build_started",
         "a module's build step",
         MODULE_BUILD_STARTED_PATTERN,
-        "Each module's span begins and the previous one ends at this line.",
+        "Each module's timing begins and the previous one ends at this line.",
     ),
     LogToken(
         "module_dll_loaded",
         "a module's DLL loaded",
         MODULE_DLL_LOADED_TOKEN,
-        "Splits a module's span into what it prepared and what it registered.",
+        "Splits a module's timing into what it prepared and what it registered.",
     ),
     LogToken(
         "module_registered",
         "a module's registration",
         MODULE_REGISTERED_PATTERN,
-        "The end of a module's registration; the project's own span ends here instead of at its DLL.",
+        "The end of a module's registration; the project's own timing ends here instead of at its DLL.",
     ),
     LogToken(
         "startup_analytics",
@@ -127,7 +127,7 @@ STARTUP_LOG_TOKENS = [
 
 
 def startup_log_tokens(milestones: Sequence[Milestone]) -> list:
-    """The log tokens a startup benchmark reads: its milestones and the module-span lines."""
+    """The log tokens a startup benchmark reads: its milestones and the module-timing lines."""
     return [milestone_token(milestone) for milestone in milestones] + list(STARTUP_LOG_TOKENS)
 
 
@@ -216,7 +216,7 @@ def record_milestones(
 
 
 @dataclass
-class ModuleSpan:
+class ModuleTiming:
     """One module's share of the startup, in milliseconds since the launch."""
 
     module: str
@@ -226,15 +226,15 @@ class ModuleSpan:
     ended: float
 
 
-def module_spans(lines: Sequence[TimedLine]) -> List[ModuleSpan]:
-    """Every module's span, in the order the host built and loaded them."""
+def module_timings(lines: Sequence[TimedLine]) -> List[ModuleTiming]:
+    """Every module's timing, in the order the host built and loaded them."""
     starts = []
     for index, line in enumerate(lines):
         match = MODULE_BUILD_STARTED_PATTERN.search(line.text)
         if match:
             starts.append((index, match.group(3)))
-    spans: List[ModuleSpan] = []
-    # Each span runs from its build start to the next start or the loop line.
+    timings: List[ModuleTiming] = []
+    # Each window runs from its build start to the next start or the loop line.
     for position, (start_index, module) in enumerate(starts):
         next_start_index = starts[position + 1][0] if position + 1 < len(starts) else len(lines)
         window = lines[start_index:next_start_index]
@@ -265,13 +265,13 @@ def module_spans(lines: Sequence[TimedLine]) -> List[ModuleSpan]:
                 # loop) ends where its own lines end, not at whatever the
                 # process printed last.
                 ended = registered or dll_loaded or window[0].milliseconds
-        spans.append(ModuleSpan(module, window[0].milliseconds, dll_loaded, registered, ended))
-    return spans
+        timings.append(ModuleTiming(module, window[0].milliseconds, dll_loaded, registered, ended))
+    return timings
 
 
-def record_module_spans(
+def record_module_timings(
     recorder: MeasurementRecorder,
-    spans: Sequence[ModuleSpan],
+    timings: Sequence[ModuleTiming],
     parent_metric_identifier: Optional[str] = MODULE_LOADS_PHASE_IDENTIFIER,
 ) -> None:
     """Records each module's total, prepare, register and settle times, plus the breakdown.
@@ -282,13 +282,13 @@ def record_module_spans(
     """
     totals: List[str] = []
     # Four metrics per module, declared in load order.
-    for span in spans:
-        group = f"Module: {span.module}"
-        total_identifier = f"module.{span.module}.total"
+    for timing in timings:
+        group = f"Module: {timing.module}"
+        total_identifier = f"module.{timing.module}.total"
         recorder.add_sample(
             total_identifier,
-            span.ended - span.started,
-            label=f"{span.module}",
+            timing.ended - timing.started,
+            label=f"{timing.module}",
             unit="ms",
             better="lower",
             group="Module loads",
@@ -296,49 +296,49 @@ def record_module_spans(
         )
         totals.append(total_identifier)
         parts: List[str] = []
-        if span.dll_loaded is not None:
+        if timing.dll_loaded is not None:
             recorder.add_sample(
-                f"module.{span.module}.prepare",
-                span.dll_loaded - span.started,
-                label=f"{span.module}: build step, staging and DLL load",
+                f"module.{timing.module}.prepare",
+                timing.dll_loaded - timing.started,
+                label=f"{timing.module}: build step, staging and DLL load",
                 unit="ms",
                 better="lower",
                 group=group,
                 description=(
                     "From the module's build step to its DLL being mapped: the batch validation (or a cargo "
                     "build when it fails), staging the hot copy, and loading the DLL with its imports. The "
-                    "host's own `stage` and `load` figures cover only part of this span."
+                    "host's own `stage` and `load` figures cover only part of this window."
                 ),
             )
-            parts.append(f"module.{span.module}.prepare")
-            if span.registered is not None:
+            parts.append(f"module.{timing.module}.prepare")
+            if timing.registered is not None:
                 recorder.add_sample(
-                    f"module.{span.module}.register",
-                    span.registered - span.dll_loaded,
-                    label=f"{span.module}: registration",
+                    f"module.{timing.module}.register",
+                    timing.registered - timing.dll_loaded,
+                    label=f"{timing.module}: registration",
                     unit="ms",
                     better="lower",
                     group=group,
                     description="The module's components, systems, resources and register/init.",
                 )
                 recorder.add_sample(
-                    f"module.{span.module}.settle",
-                    span.ended - span.registered,
-                    label=f"{span.module}: watchers and patch arming",
+                    f"module.{timing.module}.settle",
+                    timing.ended - timing.registered,
+                    label=f"{timing.module}: watchers and patch arming",
                     unit="ms",
                     better="lower",
                     group=group,
                     description="What follows registration: the source watcher and the hot patch session.",
                 )
-                parts.extend((f"module.{span.module}.register", f"module.{span.module}.settle"))
+                parts.extend((f"module.{timing.module}.register", f"module.{timing.module}.settle"))
         if parts:
-            # The module's span split into its own parts, for a report's tree.
+            # The module's timing split into its own parts, for a report's tree.
             recorder.breakdown(
-                f"module.{span.module}.parts",
-                f"{span.module}'s parts",
+                f"module.{timing.module}.parts",
+                f"{timing.module}'s parts",
                 parts,
                 total_metric_identifier=total_identifier,
-                description="One module's span split into what it prepared, registered and settled.",
+                description="One module's timing split into what it prepared, registered and settled.",
             )
     if totals:
         recorder.breakdown(
@@ -346,7 +346,7 @@ def record_module_spans(
             "Modules in load order",
             totals,
             parent_metric_identifier=parent_metric_identifier,
-            description="Each module's span, in the order the host loaded them.",
+            description="Each module's timing, in the order the host loaded them.",
         )
 
 
@@ -389,12 +389,12 @@ def capture_startup_metrics(export_path: Path) -> Optional[Dict[str, Any]]:
     }
 
 
-def record_capture_module_spans(
+def record_capture_module_timings(
     recorder: MeasurementRecorder,
     modules: Dict[str, Dict[str, float]],
     parent_metric_identifier: Optional[str] = MODULE_LOADS_PHASE_IDENTIFIER,
 ) -> None:
-    """Records the module spans the host measured, under the log-timeline ids."""
+    """Records the module timings the host measured, under the log-timeline ids."""
     totals: List[str] = []
     for module, steps in modules.items():
         parts: List[str] = []
@@ -421,7 +421,7 @@ def record_capture_module_spans(
                 unit="ms",
                 better="lower",
                 group=group,
-                description="The host-measured span from the module's build step to its DLL being mapped.",
+                description="The host-measured window from the module's build step to its DLL being mapped.",
             )
             parts.append(f"module.{module}.prepare")
         if "register" in steps:
@@ -452,7 +452,7 @@ def record_capture_module_spans(
                 f"{module}'s parts",
                 parts,
                 total_metric_identifier=total_identifier,
-                description="One module's span split into what it prepared, registered and settled.",
+                description="One module's timing split into what it prepared, registered and settled.",
             )
     if totals:
         recorder.breakdown(
@@ -460,7 +460,7 @@ def record_capture_module_spans(
             "Modules in load order",
             totals,
             parent_metric_identifier=parent_metric_identifier,
-            description="Each module's span, in the order the host loaded them.",
+            description="Each module's timing, in the order the host loaded them.",
         )
 
 

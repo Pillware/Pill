@@ -41,7 +41,7 @@ DESCRIPTION
       startup phases            spawn, engine start, startup batch, module
                                 loads, renderer, GPU and surface, window, first
                                 frame - the editor startup benchmark's phases
-      module spans              each module's build step, registration and
+      module timings            each module's build step, registration and
                                 watchers, from the host's lines
       shader cook               the host cooking the project's shader sources
       host analytics            the host's own per-module table
@@ -119,11 +119,11 @@ from core.processes import BenchmarkFailure, TimedLine, TimedProcess  # noqa: E4
 from core.startup_timeline import (  # noqa: E402
     capture_startup_metrics,
     milestone_times,
-    module_spans,
-    record_capture_module_spans,
+    module_timings,
+    record_capture_module_timings,
     record_capture_startup_analytics,
     record_milestones,
-    record_module_spans,
+    record_module_timings,
     record_startup_analytics,
     startup_log_tokens,
 )
@@ -410,11 +410,11 @@ def run(context: runner.BenchmarkContext) -> None:
                 identifier, label = _host_build_identifier(report, position, used_identifiers)
                 record_and_describe(context.recorder, report, identifier, label, catalogue, report_directory, log=context.log)
             if capture:
-                record_capture_module_spans(recorder, capture["modules"])
+                record_capture_module_timings(recorder, capture["modules"])
             else:
-                record_module_spans(recorder, module_spans(lines))
+                record_module_timings(recorder, module_timings(lines))
             _record_launch_lines(recorder, lines, capture)
-            # The lines this launch's phases and spans are read from. A headless
+            # The lines this launch's phases and timings are read from. A headless
             # host presents no frame, so its first-frame line is only expected
             # of a posture that asks for one.
             expects_first_frame = is_editor or arguments.windowed

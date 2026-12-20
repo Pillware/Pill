@@ -90,6 +90,8 @@ STATIC_FILES = (
     "live.html",
     "live.js",
     "capture_model.mjs",
+    "timeline_layout.mjs",
+    "timeline_view.mjs",
     "render-graph.js",
     "render-graph.html",
     "render-graph-popout.js",
@@ -184,8 +186,8 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
 
     server_version = "PillMark/1"
     jobs: JobRegistry = JobRegistry()
-    # Whether a live relay forwards span records; set per request.
-    send_spans: bool = True
+    # Whether a live relay forwards scope records; set per request.
+    send_scopes: bool = True
 
     def log_message(self, format_string: str, *values: Any) -> None:  # noqa: A002 - the base signature
         """Keeps the console quiet: only failed requests are logged."""
@@ -308,9 +310,9 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
 
     def _relay_live(self, query: Dict[str, str]) -> None:
         """Relays a running app's capture stream or a capture file, as it grows."""
-        # `spans=0` asks for the numbers only: the scope stream is the heavy
+        # `scopes=0` asks for the numbers only: the scope stream is the heavy
         # part, and a chart of frame times does not need it.
-        self.send_spans = query.get("spans", "1") != "0"
+        self.send_scopes = query.get("scopes", "1") != "0"
         if query.get("source", "stream") == "file":
             path = Path(query.get("file", ""))
             if not path.is_absolute():
@@ -325,8 +327,8 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         self._relay_stream(port)
 
     def _wanted(self, line: str) -> bool:
-        """Whether a record goes to this client; only spans can be filtered out."""
-        return self.send_spans or '"kind":"span"' not in line
+        """Whether a record goes to this client; only scope records can be filtered out."""
+        return self.send_scopes or '"kind":"scope_batch"' not in line
 
     def _relay_lines(self, chunks: Iterable[Iterable[str]]) -> bool:
         """Sends each chunk's wanted lines in batches; false when the page left."""

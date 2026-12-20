@@ -1302,7 +1302,7 @@ def launch_host(capture_export=None):
 
 
 def verify_csharp_capture(capture_path: Path) -> bool:
-    """Checks the v2 capture file carries the managed metrics and their channel."""
+    """Checks the v3 capture file carries the managed metrics and their channel."""
     if not capture_path.exists():
         print("  [FAIL] Capture export file was not written.")
         return False
@@ -1317,7 +1317,7 @@ def verify_csharp_capture(capture_path: Path) -> bool:
         kind = record.get("kind")
         if kind == "header":
             header_seen = (
-                record.get("format") == "pill-capture" and record.get("version") == 2
+                record.get("format") == "pill-capture" and record.get("version") == 3
             )
         elif kind == "channel" and record.get("name") == "csharp.probe":
             channel_gathered = record.get("state") == "gathered"
@@ -1330,7 +1330,7 @@ def verify_csharp_capture(capture_path: Path) -> bool:
     histogram_id = metric_ids.get("csharp.probe.histogram")
     gauge_id = metric_ids.get("csharp.probe.gauge")
     if not header_seen:
-        print("  [FAIL] Capture export is not pill-capture version 2.")
+        print("  [FAIL] Capture export is not pill-capture version 3.")
         return False
     if not channel_gathered:
         print("  [FAIL] Capture never reported channel csharp.probe as gathered.")

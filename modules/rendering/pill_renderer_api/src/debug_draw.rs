@@ -529,7 +529,7 @@ impl DebugDraw {
         if !self.enabled {
             return self;
         }
-        // Step 1: find the two axes that span the plane the circle lies in.
+        // Step 1: find the two axes lying in the plane the circle lies in.
         let (plane_axis_u, plane_axis_v) = plane_axes(normal);
         let point = |index: usize| {
             let angle = index as f32 / CIRCLE_SEGMENT_COUNT as f32 * std::f32::consts::TAU;
@@ -769,7 +769,7 @@ fn age_timed_items<T>(timed_items: &mut Vec<TimedDrawing<T>>, delta_seconds: f32
     });
 }
 
-/// Returns two unit-length axes that span the plane whose normal is `normal`.
+/// Returns two unit-length axes lying in the plane whose normal is `normal`.
 /// A `normal` of zero length counts as the Y axis.
 fn plane_axes(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let normal_length = vector_length(normal);

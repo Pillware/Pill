@@ -112,6 +112,7 @@ extern "C" fn handle_interrupt_signal(_signal: libc::c_int) {
 // =============================================================================
 
 /// Sets the stop request the handler records.
+#[cfg(any(windows, all(unix, not(target_os = "espidf")), test))]
 fn record_interrupt() {
     INTERRUPT_REQUESTED.store(true, Ordering::SeqCst);
 }

@@ -1176,7 +1176,7 @@ fn literal_as_usize(literal: &syn::Lit, key: &str) -> syn::Result<usize> {
 
 /// What the managed side needs to know about one heap-owning field.
 enum HeapFieldKind {
-    /// A `Vec<E>` field; the element tag drives the generated span type.
+    /// A `Vec<E>` field; the element tag drives the generated `Span<T>` accessor.
     Vec {
         /// Element type tag (`f32`, `struct:<path>`, ...).
         element_tag: String,
@@ -1189,7 +1189,7 @@ enum HeapFieldKind {
         element_tag: String,
     },
     /// A `Vec<String>` field: elements are individually allocated, so managed
-    /// code reaches each one through its own accessor instead of a span.
+    /// code reaches each one through its own accessor instead of a `Span<T>`.
     VecString,
     /// A `String` field, exposed to C# as UTF-8 text.
     String,
@@ -1314,7 +1314,7 @@ fn emit_heap_field_accessor(
         /// Writes what one borrowed view of the field can offer: the element
         /// address and the count for a contiguous run, or a null address and
         /// just the count for a `Vec<String>`, whose elements are allocated one
-        /// by one and have no span. Returns 0, or 1 when a pointer is null. The
+        /// by one and have no contiguous `Span<T>`. Returns 0, or 1 when a pointer is null. The
         /// buffer stays owned by the component: the caller may read elements
         /// (and write them, for a `Vec`) until the container changes shape.
         ///
@@ -1771,7 +1771,7 @@ fn field_type_tag(field_type: &syn::Type, containers_allowed: bool) -> syn::Resu
                     if !containers_allowed {
                         return Err(heap_owned_rejection(field_type, &last_segment_name));
                     }
-                    // The element type decides the span C# iterates, so it
+                    // The element type decides the `Span<T>` C# iterates, so it
                     // must be one of the supported tags too.
                     let element = container_element_type(segment, &last_segment_name)
                         .map_err(|message| syn::Error::new_spanned(field_type, message))?;
@@ -1795,7 +1795,7 @@ fn field_type_tag(field_type: &syn::Type, containers_allowed: bool) -> syn::Resu
                     } else if element_tag == "string" {
                         if last_segment_name == "Vec" {
                             // The elements are individually allocated strings,
-                            // so there is no span over them. C# reaches each
+                            // so there is no `Span<T>` over them. C# reaches each
                             // one through its own accessor instead.
                             Ok(FieldTag {
                                 tag_text: "vec:string".to_string(),

@@ -766,7 +766,7 @@ impl RenderingRuntime {
         self.runtime.run_frame_from(Instant::now());
         // Step 2: Draw what the frame left, and hand back the answers the GPU
         // finished. The draw and the present run after the frame
-        // `run_frame_from` measured, so they are timed here: the span goes out
+        // `run_frame_from` measured, so they are timed here: the timing goes out
         // as `engine.present_time_ms`, which a profiling trace gathers in
         // every build, and the frame breakdown counts it as one section.
         let breakdown_enabled = self.runtime.engine().frame_breakdown_enabled();

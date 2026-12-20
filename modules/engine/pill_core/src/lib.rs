@@ -73,6 +73,8 @@ pub mod system_ticks;
 pub mod telemetry;
 /// Small general-purpose helpers shared by Pill crates.
 pub mod utils;
+/// The process-wide Rayon worker pool and its thread names.
+pub mod worker_pool;
 
 // =============================================================================
 // Flat Re-exports: engine types and shared crates

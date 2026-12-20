@@ -158,10 +158,10 @@ pub struct RenderMetrics {
     /// Triangles the rasterizer drew in the frame, or `0` for a renderer that
     /// does not count them.
     pub triangles: u32,
-    /// Pixels the rasterizer's pixel loop looked at. That is each row's span of
+    /// Pixels the rasterizer's pixel loop looked at. That is each row's run of
     /// a triangle, clipped to the viewport.
     pub pixels_visited: u32,
-    /// Pixels the pixel loop found inside a triangle. A loop whose spans are
+    /// Pixels the pixel loop found inside a triangle. A loop whose runs are
     /// exact reports the visited count here; a looser one shows its waste as
     /// the difference.
     pub pixels_covered: u32,

@@ -24,7 +24,7 @@
 //!
 //! The end-of-frame step runs after the `frame` scope has closed. It hands one
 //! summary to the sink; the capture producer reads that sink for the frame's
-//! `scopes` array.
+//! `scope_totals` rows and its dropped-scope count.
 
 // Standard library
 use std::cell::{Cell, RefCell};
@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use crate::platform::Instant;
 use crate::profiling::call_site::{CallSite, CallSiteRecord, Lane};
 use crate::profiling::scope_name::ScopeName;
+use crate::profiling::DEFAULT_SCOPE_COLOR;
 
 // =============================================================================
 // Level
@@ -134,6 +135,9 @@ pub struct NodeSummary {
 pub struct FrameSummary {
     /// How many scopes closed during the frame.
     pub scopes: u64,
+    /// Fine-lane scopes not recorded into a capture because this frame's
+    /// [`FINE_SCOPE_BUDGET`] was reached.
+    pub dropped_scopes: u64,
     /// The cost of recording them: scopes times the measured cost of one scope.
     pub overhead_ns: u64,
     /// Every node that recorded something, in the order it was created.
@@ -200,6 +204,7 @@ struct NodeRecord {
     name: u32,
     lane: Lane,
     root: RootKind,
+    color: u32,
 }
 
 #[derive(Default)]
@@ -217,7 +222,14 @@ fn nodes() -> MutexGuard<'static, NodeTable> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn intern_node(parent: u32, call_site: u32, name: u32, lane: Lane, root: RootKind) -> u32 {
+fn intern_node(
+    parent: u32,
+    call_site: u32,
+    name: u32,
+    lane: Lane,
+    root: RootKind,
+    color: u32,
+) -> u32 {
     let root_key = match root {
         RootKind::Frame => 0,
         RootKind::Other => 1,
@@ -225,6 +237,9 @@ fn intern_node(parent: u32, call_site: u32, name: u32, lane: Lane, root: RootKin
     let mut table = nodes();
     let key = (parent, call_site, name, root_key);
     if let Some(&node) = table.by_key.get(&key) {
+        if color != DEFAULT_SCOPE_COLOR {
+            set_node_color_locked(&mut table, node, color);
+        }
         return node;
     }
     let node = table.nodes.len() as u32 + 1;
@@ -234,13 +249,22 @@ fn intern_node(parent: u32, call_site: u32, name: u32, lane: Lane, root: RootKin
         name,
         lane,
         root,
+        color,
     });
     table.by_key.insert(key, node);
     node
 }
 
+fn set_node_color_locked(table: &mut NodeTable, node: u32, color: u32) {
+    if let Some(record) = table.nodes.get_mut(node as usize - 1) {
+        if record.color == DEFAULT_SCOPE_COLOR {
+            record.color = color;
+        }
+    }
+}
+
 /// Returns the record of one node id.
-pub fn node_record(node: u32) -> Option<(u32, u32, u32, Lane, RootKind)> {
+pub fn node_record(node: u32) -> Option<(u32, u32, u32, Lane, RootKind, u32)> {
     let table = nodes();
     let record = table.nodes.get(node as usize - 1)?;
     Some((
@@ -249,6 +273,7 @@ pub fn node_record(node: u32) -> Option<(u32, u32, u32, Lane, RootKind)> {
         record.name,
         record.lane,
         record.root,
+        record.color,
     ))
 }
 
@@ -280,6 +305,8 @@ struct NodeTotals {
 struct ThreadTotals {
     totals: HashMap<u32, NodeTotals>,
     coarse_calls: HashMap<u32, u64>,
+    fine_scopes: u64,
+    fine_dropped: u64,
 }
 
 struct OpenScope {
@@ -288,8 +315,9 @@ struct OpenScope {
     call_site: u32,
     start_ns: u64,
     begin_ns: u64,
-    span: u64,
+    scope: u64,
     child_ns: u64,
+    text: Option<String>,
 }
 
 struct ThreadState {
@@ -297,7 +325,7 @@ struct ThreadState {
     stack: Vec<OpenScope>,
     child_cache: HashMap<(u32, u32, u32, u8), u32>,
     next_token: u64,
-    next_span: u64,
+    next_scope: u64,
     index: u32,
 }
 
@@ -352,6 +380,10 @@ fn merge_totals(into: &mut ThreadTotals, from: &mut ThreadTotals) {
     for (call_site, calls) in from.coarse_calls.drain() {
         *into.coarse_calls.entry(call_site).or_insert(0) += calls;
     }
+    into.fine_scopes += from.fine_scopes;
+    into.fine_dropped += from.fine_dropped;
+    from.fine_scopes = 0;
+    from.fine_dropped = 0;
 }
 
 fn thread_state() -> Arc<Mutex<ThreadState>> {
@@ -364,7 +396,7 @@ fn thread_state() -> Arc<Mutex<ThreadState>> {
             stack: Vec::new(),
             child_cache: HashMap::new(),
             next_token: 1,
-            next_span: 1,
+            next_scope: 1,
             index: NEXT_THREAD_INDEX.fetch_add(1, Ordering::Relaxed) as u32,
         }));
         thread_registry().push(Arc::downgrade(&state));
@@ -387,6 +419,7 @@ fn thread_node(
     name: u32,
     lane: Lane,
     root: RootKind,
+    color: u32,
 ) -> u32 {
     let root_key = match root {
         RootKind::Frame => 0,
@@ -394,9 +427,13 @@ fn thread_node(
     };
     let key = (parent, call_site, name, root_key);
     if let Some(&node) = thread.child_cache.get(&key) {
+        if color != DEFAULT_SCOPE_COLOR {
+            let mut table = nodes();
+            set_node_color_locked(&mut table, node, color);
+        }
         return node;
     }
-    let node = intern_node(parent, call_site, name, lane, root);
+    let node = intern_node(parent, call_site, name, lane, root, color);
     thread.child_cache.insert(key, node);
     node
 }
@@ -408,6 +445,17 @@ fn thread_node(
 /// Enters a scope, returning the token that closes it.
 #[inline(never)]
 pub(crate) fn enter(call_site: &'static CallSite, name: ScopeName, lane: Lane) -> Option<u64> {
+    enter_colored(call_site, name, lane, DEFAULT_SCOPE_COLOR)
+}
+
+/// Enters a scope drawn in `color` (`0xRRGGBB`, or `0` for the default).
+#[inline(never)]
+pub(crate) fn enter_colored(
+    call_site: &'static CallSite,
+    name: ScopeName,
+    lane: Lane,
+    color: u32,
+) -> Option<u64> {
     if !wants(lane) {
         return None;
     }
@@ -424,18 +472,30 @@ pub(crate) fn enter(call_site: &'static CallSite, name: ScopeName, lane: Lane) -
     } else {
         RootKind::Other
     };
-    let node = thread_node(&mut thread, parent, resolved, name.id(), lane, root);
+    let node = thread_node(&mut thread, parent, resolved, name.id(), lane, root, color);
     let token = thread.next_token;
     thread.next_token += 1;
-    let span = if crate::profiling::span_export::is_installed() {
-        let span = thread.next_span;
-        thread.next_span += 1;
-        span
+    let capture_scopes = crate::profiling::scope_export::is_installed();
+    let over_budget = if capture_scopes && lane == Lane::Fine {
+        thread.totals.fine_scopes += 1;
+        if thread.totals.fine_scopes > FINE_SCOPE_BUDGET {
+            thread.totals.fine_dropped += 1;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let scope = if capture_scopes && !over_budget {
+        let scope = thread.next_scope;
+        thread.next_scope += 1;
+        scope
     } else {
         0
     };
-    let begin_ns = if span != 0 {
-        crate::profiling::span_export::now_ns()
+    let begin_ns = if scope != 0 {
+        crate::profiling::scope_export::now_ns()
     } else {
         0
     };
@@ -445,10 +505,41 @@ pub(crate) fn enter(call_site: &'static CallSite, name: ScopeName, lane: Lane) -
         call_site: resolved,
         start_ns: now_ns(),
         begin_ns,
-        span,
+        scope,
         child_ns: 0,
+        text: None,
     });
     Some(token)
+}
+
+/// Adds detail text to the scope a token names, one line per call.
+pub(crate) fn set_scope_text(token: u64, text: String) {
+    let state = thread_state();
+    let mut thread = lock_thread(&state);
+    if let Some(scope) = thread.stack.iter_mut().find(|scope| scope.token == token) {
+        match &mut scope.text {
+            Some(existing) => {
+                existing.push('\n');
+                existing.push_str(&text);
+            }
+            None => scope.text = Some(text),
+        }
+    }
+}
+
+/// Whether the scope a token names will send scope records to the capture.
+pub(crate) fn scope_has_capture(token: u64) -> bool {
+    if !crate::profiling::scope_export::is_installed() {
+        return false;
+    }
+    let state = thread_state();
+    let thread = lock_thread(&state);
+    thread
+        .stack
+        .iter()
+        .rev()
+        .find(|scope| scope.token == token)
+        .is_some_and(|scope| scope.scope != 0)
 }
 
 /// Closes the scope a token names, closing any scope opened after it first.
@@ -481,7 +572,7 @@ fn close_top(thread: &mut ThreadState) {
     if let Some(parent) = thread.stack.last_mut() {
         parent.child_ns += inclusive_ns;
     }
-    if let Some((_, _, _, lane, _)) = node_record_cached(scope.node) {
+    if let Some((_, _, _, lane, _, _)) = node_record_cached(scope.node) {
         if lane == Lane::Coarse {
             *thread
                 .totals
@@ -490,11 +581,11 @@ fn close_top(thread: &mut ThreadState) {
                 .or_insert(0) += 1;
         }
     }
-    if scope.span != 0 && crate::profiling::span_export::is_installed() {
-        let parent_span = thread.stack.last().map_or(0, |parent| parent.span);
+    if scope.scope != 0 && crate::profiling::scope_export::is_installed() {
+        let parent_scope = thread.stack.last().map_or(0, |parent| parent.scope);
         let thread_index = thread.index;
         if let Some(record) = call_site_record(scope.call_site) {
-            crate::profiling::span_export::ensure_call_site(
+            crate::profiling::scope_export::ensure_call_site(
                 scope.call_site,
                 record.name,
                 record.function,
@@ -503,19 +594,23 @@ fn close_top(thread: &mut ThreadState) {
                 record.lane,
             );
         }
-        crate::profiling::span_export::ensure_thread(thread_index, IS_FRAME_THREAD.with(Cell::get));
-        crate::profiling::span_export::emit_span(
-            scope.span,
+        crate::profiling::scope_export::ensure_thread(
+            thread_index,
+            IS_FRAME_THREAD.with(Cell::get),
+        );
+        crate::profiling::scope_export::emit_scope(
+            scope.scope,
             scope.node,
-            parent_span,
+            parent_scope,
             thread_index,
             scope.begin_ns,
-            crate::profiling::span_export::now_ns(),
+            crate::profiling::scope_export::now_ns(),
+            scope.text,
         );
     }
 }
 
-fn node_record_cached(node: u32) -> Option<(u32, u32, u32, Lane, RootKind)> {
+fn node_record_cached(node: u32) -> Option<(u32, u32, u32, Lane, RootKind, u32)> {
     let table = nodes();
     let record = table.nodes.get(node as usize - 1)?;
     Some((
@@ -524,6 +619,7 @@ fn node_record_cached(node: u32) -> Option<(u32, u32, u32, Lane, RootKind)> {
         record.name,
         record.lane,
         record.root,
+        record.color,
     ))
 }
 
@@ -547,13 +643,23 @@ pub fn begin_frame() {
 /// lane.
 const COARSE_CALL_BUDGET: u64 = 4_096;
 
+/// The most fine-lane scopes one frame records into a capture.
+///
+/// Measured on the 100k-entity benchmark at `detailed` level on the development
+/// host: a steady frame recorded 144 scopes (p95 144), and the entity-spawn
+/// frame recorded 400,124 scopes (four per entity), at 34.9 fps and 0.84 MB/s
+/// of scope records. This budget sits well above every steady frame and caps
+/// the spawn burst; past it a fine scope still counts in the recorder's totals,
+/// but is not sent to the capture and is counted in the frame's drop record.
+pub(crate) const FINE_SCOPE_BUDGET: u64 = 20_000;
+
 static WARNED_CALL_SITES: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 
 /// Ends the frame: merges every thread's totals into one summary and hands it
 /// to the sink.
 ///
 /// It also closes the frame in the capture: the frame's index moves, and the
-/// span stream receives a marker naming it, so every later record says which
+/// scope stream receives a marker naming it, so every later record says which
 /// frame it came from.
 pub fn end_frame() {
     if recording_level() != RecordingLevel::Off {
@@ -578,6 +684,9 @@ fn record_frame_summary() {
     for (call_site, calls) in retired_totals.coarse_calls.drain() {
         *coarse_calls.entry(call_site).or_insert(0) += calls;
     }
+    summary.dropped_scopes += retired_totals.fine_dropped;
+    retired_totals.fine_scopes = 0;
+    retired_totals.fine_dropped = 0;
     drop(retired_totals);
 
     for thread in thread_registry().iter() {
@@ -595,6 +704,9 @@ fn record_frame_summary() {
         for (call_site, calls) in thread.totals.coarse_calls.drain() {
             *coarse_calls.entry(call_site).or_insert(0) += calls;
         }
+        summary.dropped_scopes += thread.totals.fine_dropped;
+        thread.totals.fine_scopes = 0;
+        thread.totals.fine_dropped = 0;
     }
     if let Ok(mut registry) = THREADS.get_or_init(|| Mutex::new(Vec::new())).lock() {
         *registry = live_threads;
@@ -603,7 +715,7 @@ fn record_frame_summary() {
     let mut node_ids: Vec<u32> = merged.keys().copied().collect();
     node_ids.sort_unstable();
     for node in node_ids {
-        let Some((parent, call_site, name, lane, root)) = node_record_cached(node) else {
+        let Some((parent, call_site, name, lane, root, _color)) = node_record_cached(node) else {
             continue;
         };
         let totals = &merged[&node];

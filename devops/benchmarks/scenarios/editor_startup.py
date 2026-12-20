@@ -14,14 +14,14 @@ DESCRIPTION
       until the engine starts         settings and host construction
       until the splash shows          the loading splash's first frame
       startup cargo build             the batch build; a no-op when warm
-      module loads                    every module, one span each (see below)
+      module loads                    every module, one timing each (see below)
       renderer module                 building and loading the renderer DLL
       GPU and surface setup           adapter, device and the first surface
       until the splash hides          the editor's own setup behind the splash
       until the window is created     the editor window and its child surfaces
       until the first frame           the first presented frame
 
-    Every module the host loads gets its own span, split into the build check
+    Every module the host loads gets its own timing, split into the build check
     and DLL load, its registration, and the watchers that follow. Then the
     benchmark asks the editor to quit through the scripted channel and times
     the shutdown to the process exit.
@@ -82,11 +82,11 @@ from core.startup_timeline import (  # noqa: E402
     Milestone,
     capture_startup_metrics,
     milestone_times,
-    module_spans,
-    record_capture_module_spans,
+    module_timings,
+    record_capture_module_timings,
     record_capture_startup_analytics,
     record_milestones,
-    record_module_spans,
+    record_module_timings,
     record_startup_analytics,
     startup_log_tokens,
 )
@@ -329,11 +329,11 @@ def run(context: runner.BenchmarkContext) -> None:
             )
             if capture:
                 captured_launches.append(True)
-                record_capture_module_spans(recorder, capture["modules"])
+                record_capture_module_timings(recorder, capture["modules"])
                 record_capture_startup_analytics(recorder, capture, lines)
             else:
                 captured_launches.append(False)
-                record_module_spans(recorder, module_spans(lines))
+                record_module_timings(recorder, module_timings(lines))
                 record_startup_analytics(recorder, lines)
             context.progress(
                 repetition,

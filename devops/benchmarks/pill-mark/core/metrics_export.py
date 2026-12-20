@@ -5,30 +5,35 @@ REQUIREMENTS: Python 3.11+ (standard library only).
 
 DESCRIPTION
     A host started with `PILL_PROFILING_OUTPUT_FILE=<file>` writes pill-capture
-    version 2 JSON lines (`pill_core/src/capture/writer.rs` owns the format);
+    version 3 JSON lines (`pill_core/src/capture/writer.rs` owns the format);
     `PILL_PROFILING_CHANNELS` selects channels (for example `scopes` and the
     built-in metric channels):
 
-        {"kind":"header","format":"pill-capture","version":2,"pid":4242,"source":"export"}
+        {"kind":"header","format":"pill-capture","version":3,"pid":4242,"source":"export"}
         {"kind":"channel","name":"frame_time","state":"gathered"}
         {"kind":"metric","id":5,"name":"engine.frame_time_ms","type":"histogram","unit":"ms",
          "description":"...","channel":"frame_time"}
-        {"kind":"frame","n":61,"t_ns":250000,"values":[[5,16.6],[1,256]],"scopes":[]}
+        {"kind":"frame","n":61,"t_ns":250000,"values":[[5,16.6],[1,256]],"scope_totals":[]}
         {"kind":"late_values","n":58,"values":[[7,"opaque",0.42]]}
-        {"kind":"scope_node","node":17,"parent":4,"call_site":3}
+        {"kind":"scope_node","node":17,"parent":4,"call_site":3,"name":"physics","color":16711680}
+        {"kind":"scope_batch","n":61,"th":0,"t0":0,"s":[1],"node":[17],"p":[0],"b":[0],"e":[100],
+         "text":[[0,"bodies=64"]]}
 
     A frame's `values` entries are `[metric_id, value]` or
     `[metric_id, label_value, value]`; the metric table names the id, type,
     unit and label key. `late_values` carries values for an earlier frame,
     such as GPU timings read back after that frame was written. A frame's
-    `scopes` rows are `[node_id, inclusive_ms, self_ms, calls]`. Span table
-    records (`call_site`, `thread`, `scope_node`) and `span` records update the
-    reader's caches; tables may be repeated across windows.
+    `scope_totals` rows are `[node_id, inclusive_ms, self_ms, calls]`. Scope
+    table records (`call_site`, `thread`, `scope_node`) and `scope_batch`
+    records update the reader's caches; tables may be repeated across windows.
+    `scope_node` carries `name` when the runtime name differs from its call
+    site and `color` only for an explicit `0xRRGGBB` color; `scope_batch`
+    carries detail `text` as sparse `[index, text]` entries beside its columns.
 
     The file is only appended to, so `MetricsExportReader.read_new()` returns
     exactly what arrived since the last call. A benchmark calls it once to
     discard the warm-up, then once per measuring window. Metric definitions,
-    scope nodes and span tables are kept across windows.
+    scope nodes and scope tables are kept across windows.
 
     Every histogram the engine records - the loop's period
     (`engine.loop_period_ms`), the frontend's frame up to the end of the
@@ -52,16 +57,16 @@ from .processes import BenchmarkFailure
 PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE = "PILL_PROFILING_OUTPUT_FILE"
 PROFILING_CHANNELS_ENVIRONMENT_VARIABLE = "PILL_PROFILING_CHANNELS"
 EXPORT_FORMAT_NAME = "pill-capture"
-SUPPORTED_EXPORT_VERSION = 2
+SUPPORTED_EXPORT_VERSION = 3
 FRAME_TIME_METRIC = "engine.frame_time_ms"
 ENGINE_PASS_METRIC = "ecs.frame_time_ms"
 # The host's own timing metrics are on no channel of their own; a metric
 # pattern selects them.
 HOST_METRICS_CAPTURE_CHANNELS = "host.*"
 # The engine's built-in metric channels, plus the scopes channel when the
-# scope tree and spans are wanted.
+# scope tree and scopes are wanted.
 FRAME_CAPTURE_CHANNELS = (
-    "fps,frame_time,entity_count,archetype_count,component_count,"
+    "fps,frame_time,entity_count,archetype_count,component_count,memory,"
     "system_count,system_durations,gpu_pass_times,gpu_draw_calls,gpu_render_graph"
 )
 SCOPE_CAPTURE_CHANNELS = FRAME_CAPTURE_CHANNELS + ",scopes"
@@ -142,11 +147,48 @@ class MetricsWindow:
         for record in self.records:
             if record.get("kind") != "frame":
                 continue
-            for scope in record.get("scopes") or []:
+            for scope in record.get("scope_totals") or []:
                 if not isinstance(scope, (list, tuple)) or len(scope) < 4 or scope[0] != node:
                     continue
                 samples.append((float(scope[1]), float(scope[2]), int(scope[3])))
         return samples
+
+    def dropped_by_frame(self) -> Dict[int, int]:
+        """How many scopes each frame dropped, keyed by frame number."""
+        drops: Dict[int, int] = {}
+        for record in self.records:
+            if record.get("kind") != "dropped":
+                continue
+            frame = record.get("n")
+            count = record.get("count")
+            if isinstance(frame, int) and isinstance(count, int):
+                drops[frame] = drops.get(frame, 0) + count
+        return drops
+
+    def scope_texts(self) -> Dict[Tuple[int, int, int], str]:
+        """Detail text by `(frame, thread, scope id)` from the batches' text column."""
+        texts: Dict[Tuple[int, int, int], str] = {}
+        for record in self.records:
+            if record.get("kind") != "scope_batch":
+                continue
+            frame = record.get("n")
+            thread = record.get("th")
+            ids = record.get("s") or []
+            entries = record.get("text") or []
+            if not isinstance(frame, int) or not isinstance(thread, int):
+                continue
+            for entry in entries:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                    continue
+                index, text = entry
+                if (
+                    isinstance(index, int)
+                    and 0 <= index < len(ids)
+                    and isinstance(ids[index], int)
+                    and isinstance(text, str)
+                ):
+                    texts[(frame, thread, ids[index])] = text
+        return texts
 
     def named_values(self):
         """Yields `(metric_name, label, value)` for every recorded value, in record order."""
@@ -337,13 +379,13 @@ class MetricsExportReader:
         return node
 
     def _merge_call_site(self, node: Dict[str, Any]) -> None:
-        """Copies the call-site fields a node names into the node's dictionary."""
+        """Fills in the call-site fields a node does not carry itself."""
         site = self._call_sites.get(node.get("call_site"))
         if not site:
             return
         for key in ("name", "function", "file", "line", "lane"):
             if key in site:
-                node[key] = site[key]
+                node.setdefault(key, site[key])
 
     def read_new(self) -> MetricsWindow:
         """The records appended since the last call (complete lines only)."""
@@ -387,24 +429,40 @@ class MetricsExportReader:
             self._threads[record["id"]] = record
         elif kind == "scope_node" and isinstance(record.get("node"), int):
             node = self._node_record(record["node"])
-            for key in ("parent", "name", "function", "file", "line", "lane", "root"):
+            for key in (
+                "parent",
+                "name",
+                "color",
+                "function",
+                "file",
+                "line",
+                "lane",
+                "root",
+            ):
                 if key in record:
                     node[key] = record[key]
             if "call_site" in record:
                 node["call_site"] = record["call_site"]
                 self._merge_call_site(node)
-        elif kind == "span":
-            node_id = record.get("n")
+        elif kind == "scope_batch":
             thread = self._threads.get(record.get("th"))
             root = thread.get("root") if thread else None
-            if isinstance(node_id, int) and root:
-                self._node_roots.setdefault(node_id, root)
-                if node_id in self._scope_nodes:
-                    self._scope_nodes[node_id].setdefault("root", root)
+            if root:
+                for node_id in record.get("node") or []:
+                    if isinstance(node_id, int):
+                        self._node_roots.setdefault(node_id, root)
+                        if node_id in self._scope_nodes:
+                            self._scope_nodes[node_id].setdefault("root", root)
+            records.append(record)
         else:
             records.append(record)
 
     def _check_header(self, record: Dict[str, Any]) -> None:
-        """Refuses a capture of another format or version."""
-        if record.get("format") != EXPORT_FORMAT_NAME or int(record.get("version", 0)) != SUPPORTED_EXPORT_VERSION:
-            raise BenchmarkFailure(f"unsupported capture export: {record}")
+        """Refuses a capture of another format or version, naming the version found."""
+        found_format = record.get("format", "no format")
+        found_version = record.get("version", "no version")
+        if found_format != EXPORT_FORMAT_NAME or found_version != SUPPORTED_EXPORT_VERSION:
+            raise BenchmarkFailure(
+                f"unsupported capture export: {found_format} version {found_version}; "
+                f"this reader reads {EXPORT_FORMAT_NAME} version {SUPPORTED_EXPORT_VERSION}"
+            )

@@ -45,7 +45,7 @@ from . import (
     window_capture,
 )
 from .processes import TimedLine
-from .startup_timeline import capture_startup_metrics, module_spans
+from .startup_timeline import capture_startup_metrics, module_timings
 
 
 def _metric(identifier: str, samples: List[float], better: str = "lower", unit: str = "ms") -> dict:
@@ -186,7 +186,7 @@ def check_capture_startup_metrics() -> None:
     from pathlib import Path
 
     records = [
-        {"kind": "header", "format": "pill-capture", "version": 2, "pid": 1, "source": "export"},
+        {"kind": "header", "format": "pill-capture", "version": 3, "pid": 1, "source": "export"},
         {"kind": "metric", "id": 0, "name": "host.startup.phase_ms", "type": "histogram", "unit": "ms", "label": "phase"},
         {"kind": "metric", "id": 1, "name": "host.module.prepare_ms", "type": "histogram", "unit": "ms", "label": "module"},
         {"kind": "metric", "id": 2, "name": "host.module.register_ms", "type": "histogram", "unit": "ms", "label": "module"},
@@ -196,9 +196,9 @@ def check_capture_startup_metrics() -> None:
             "n": 0,
             "t_ns": 1,
             "values": [[0, "engine_welcome", 1.5], [0, "startup_build", 2.0], [1, "proj", 10.0], [2, "proj", 3.0]],
-            "scopes": [],
+            "scope_totals": [],
         },
-        {"kind": "frame", "n": 1, "t_ns": 2, "values": [[3, 85.5]], "scopes": []},
+        {"kind": "frame", "n": 1, "t_ns": 2, "values": [[3, 85.5]], "scope_totals": []},
     ]
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "capture.jsonl"
@@ -211,7 +211,7 @@ def check_capture_startup_metrics() -> None:
     assert capture["rss_mb"] == 85.5, capture["rss_mb"]
 
 
-def check_module_spans() -> None:
+def check_module_timings() -> None:
     """A two-module startup splits into prepare, register and settle."""
     texts: List[Tuple[float, str]] = [
         (100.0, 'module build started | step=1 steps=2 module="pill_rendering"'),
@@ -224,9 +224,9 @@ def check_module_spans() -> None:
         (3010.0, "Entering project loop. Edit ..."),
     ]
     lines = [TimedLine(index, seconds / 1000.0, text) for index, (seconds, text) in enumerate(texts)]
-    spans = module_spans(lines)
-    assert [span.module for span in spans] == ["pill_rendering", "ecs_performance_rust"]
-    first, second = spans
+    timings = module_timings(lines)
+    assert [timing.module for timing in timings] == ["pill_rendering", "ecs_performance_rust"]
+    first, second = timings
     assert math.isclose(first.ended - first.started, 330.0) and math.isclose(first.registered, 390.0)
     assert math.isclose(second.registered, 3000.0) and math.isclose(second.ended, 3010.0)
 
@@ -314,7 +314,7 @@ def check_metrics_export_reader() -> None:
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "capture.jsonl"
         path.write_text(
-            '{"kind":"header","format":"pill-capture","version":2,"pid":1,"source":"export"}\n'
+            '{"kind":"header","format":"pill-capture","version":3,"pid":1,"source":"export"}\n'
             '{"kind":"channel","name":"frame_time","state":"gathered"}\n'
             '{"kind":"metric","id":6,"name":"engine.frame_time_ms","type":"histogram","unit":"ms",'
             '"description":"Frontend frame time","channel":"frame_time"}\n'
@@ -323,7 +323,7 @@ def check_metrics_export_reader() -> None:
             '{"kind":"metric","id":5,"name":"renderer.gpu_pass_ms","type":"histogram","unit":"ms",'
             '"description":"GPU time per pass","label":"pass","channel":"gpu_pass_times"}\n'
             '{"kind":"frame","n":10,"t_ns":250000,"values":[[6,16.5],[1,3],[5,"opaque",0.35]],'
-            '"scopes":[]}\n'
+            '"scope_totals":[]}\n'
             '{"kind":"frame","n":11,"t_ns":250',
             encoding="utf-8",
         )
@@ -338,14 +338,14 @@ def check_metrics_export_reader() -> None:
         with path.open("a", encoding="utf-8") as handle:
             handle.write(
                 '500,"values":[[6,17.0],[5,"opaque",0.5]],'
-                '"scopes":[[1,2.0,1.0,1],[2,0.5,0.5,2]]}\n'
+                '"scope_totals":[[1,2.0,1.0,1],[2,0.5,0.5,2]]}\n'
                 '{"kind":"late_values","n":10,"values":[[5,"shadow",0.42]]}\n'
                 '{"kind":"call_site","id":2,"name":"frame","function":"run","file":"src/lib.rs",'
                 '"line":20,"lane":"coarse"}\n'
                 '{"kind":"thread","id":0,"name":"main","root":"frame"}\n'
                 '{"kind":"scope_node","node":1,"parent":0,"call_site":2}\n'
                 '{"kind":"scope_node","node":2,"parent":1,"call_site":2}\n'
-                '{"kind":"span","s":1,"n":1,"p":0,"th":0,"b":100,"e":900}\n'
+                '{"kind":"scope_batch","n":11,"th":0,"t0":100,"s":[1,2],"node":[1,2],"p":[0,1],"b":[0,100],"e":[800,500]}\n'
             )
         second = reader.read_new()
         assert second.histogram("engine.frame_time_ms") == [17.0], second.records
@@ -358,15 +358,25 @@ def check_metrics_export_reader() -> None:
         assert nodes[1]["name"] == "frame" and nodes[1]["root"] == "frame", nodes
         assert nodes[2]["parent"] == 1 and nodes[2]["name"] == "frame", nodes
         assert reader.read_new().records == []
-        # Older capture formats are refused rather than misread.
+        # Older capture formats are refused rather than misread, naming the version.
         old_path = Path(directory) / "old.jsonl"
         old_path.write_text('{"format":"pill-metrics","version":1,"pid":1}\n', encoding="utf-8")
         try:
             MetricsExportReader(old_path).read_new()
-        except BenchmarkFailure:
-            pass
+        except BenchmarkFailure as error:
+            assert "version 1" in str(error), str(error)
         else:
             raise AssertionError("a pill-metrics export was accepted")
+        v2_path = Path(directory) / "v2.jsonl"
+        v2_path.write_text(
+            '{"kind":"header","format":"pill-capture","version":2,"pid":1,"source":"export"}\n', encoding="utf-8"
+        )
+        try:
+            MetricsExportReader(v2_path).read_new()
+        except BenchmarkFailure as error:
+            assert "version 2" in str(error), str(error)
+        else:
+            raise AssertionError("a pill-capture version 2 export was accepted")
 
 
 def check_sample_capture() -> None:
@@ -382,9 +392,12 @@ def check_sample_capture() -> None:
     assert window.histogram_by_frame("renderer.gpu_pass_ms{pass=opaque}") == {12: 0.35}
     assert window.histogram_by_frame("renderer.gpu_pass_ms{pass=shadow}") == {10: 0.42}
     assert window.scope_samples(1) == [(0.8, 0.4, 1)], window.scope_samples(1)
+    assert window.dropped_by_frame() == {12: 4}, window.dropped_by_frame()
     nodes = {node["node"]: node for node in window.scope_nodes()}
     assert nodes[1]["name"] == "frame" and nodes[1]["root"] == "frame", nodes
     assert nodes[2]["name"] == "physics" and nodes[2]["parent"] == 1, nodes
+    assert nodes[2]["color"] == 16711680, nodes
+    assert window.scope_texts() == {(12, 0, 2): "bodies=64"}, window.scope_texts()
     assert "ecs.entities" in window.metric_names()
 
 
@@ -838,7 +851,7 @@ def check_viewer_server() -> None:
             before = set(threading.enumerate())
             connection = socket.create_connection(("127.0.0.1", port), timeout=3)
             connection.sendall(
-                f"GET /api/live?source=file&file={quote(str(capture))}&spans=1 HTTP/1.1\r\n"
+                f"GET /api/live?source=file&file={quote(str(capture))}&scopes=1 HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
             )
             stream = connection.makefile("rb")
@@ -1032,7 +1045,7 @@ def check_capture_ingest() -> None:
             connection.sendall(
                 make_frame(
                     0x1,
-                    b'{"kind":"header","format":"pill-capture","version":2}\n'
+                    b'{"kind":"header","format":"pill-capture","version":3}\n'
                     b'{"kind":"frame","n":0}\n',
                     fin=False,
                 )
@@ -1060,7 +1073,7 @@ def check_capture_ingest() -> None:
         assert created_path is not None, "no ingest capture file was created"
         lines = created_path.read_text(encoding="utf-8").splitlines()
         assert lines == [
-            '{"kind":"header","format":"pill-capture","version":2}',
+            '{"kind":"header","format":"pill-capture","version":3}',
             '{"kind":"frame","n":0}',
             '{"kind":"frame","n":1}',
         ], lines
@@ -1083,7 +1096,7 @@ def check_capture_ingest() -> None:
         relay_socket = socket.create_connection(("127.0.0.1", port), timeout=3)
         try:
             relay_socket.sendall(
-                f"GET /api/live?source=file&file={quote(str(created_path))}&spans=0 HTTP/1.1\r\n"
+                f"GET /api/live?source=file&file={quote(str(created_path))}&scopes=0 HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
             )
             relay_stream = relay_socket.makefile("rb")
@@ -1185,8 +1198,8 @@ def check_viewer_api() -> None:
             run_files = [entry for entry in captures["files"] if entry["source"] == "run"]
             assert any(entry["path"].endswith("ride_1.metrics.jsonl") for entry in run_files), run_files
 
-            # An old picture-only run stores a string under attachments.capture;
-            # the listing tolerates it and does not present it as a capture file.
+            # A string under attachments.capture is a broken capture record and
+            # is reported as a problem, never skipped quietly.
             legacy_document = dict(document)
             legacy_document["run_id"] = "legacy_2026-01-01_00-00-01"
             legacy_document["attachments"] = {"capture": "capture.png"}
@@ -1200,6 +1213,11 @@ def check_viewer_api() -> None:
                 capture["run_id"] != legacy_document["run_id"]
                 for capture in legacy_captures["captures"]
             ), legacy_captures
+            assert any(
+                problem["reason"] == "attachments.capture is not a capture record"
+                and "legacy_2026-01-01_00-00-01" in problem["file"]
+                for problem in legacy_captures["problems"]
+            ), legacy_captures["problems"]
             viewer_api._CAPTURE_CACHE.clear()
             viewer_api.catalog()
 
@@ -1207,7 +1225,7 @@ def check_viewer_api() -> None:
             project_root = root / "projects"
             project_capture = project_root / "open_world" / "open_world_trace.jsonl"
             project_capture.parent.mkdir(parents=True)
-            project_capture.write_text('{"kind":"header","format":"pill-capture","version":2}\n', encoding="utf-8")
+            project_capture.write_text('{"kind":"header","format":"pill-capture","version":3}\n', encoding="utf-8")
             ignored_capture = project_root / "open_world" / "target" / "ignored.jsonl"
             ignored_capture.parent.mkdir(parents=True)
             ignored_capture.write_text('{"kind":"frame","n":0}\n', encoding="utf-8")
@@ -1353,7 +1371,7 @@ def check_capture_import() -> None:
         try:
             capture = root / "synthetic_trace.jsonl"
             lines = [
-                json.dumps({"kind": "header", "format": "pill-capture", "version": 2, "source": "trace", "trace": "synthetic_trace"}),
+                json.dumps({"kind": "header", "format": "pill-capture", "version": 3, "source": "trace", "trace": "synthetic_trace"}),
                 json.dumps({"kind": "channel", "name": "frame_time", "state": "gathered"}),
                 json.dumps({"kind": "channel", "name": "scopes", "state": "gathered"}),
                 json.dumps({"kind": "metric", "id": 1, "name": "engine.frame_time_ms", "type": "histogram", "unit": "ms", "description": "Frame time", "channel": "frame_time"}),
@@ -1362,13 +1380,15 @@ def check_capture_import() -> None:
                 json.dumps({"kind": "call_site", "id": 3, "name": "physics", "function": "step", "file": "src/physics.rs", "line": 42, "lane": "coarse"}),
                 json.dumps({"kind": "scope_node", "node": 1, "parent": 0, "call_site": 2}),
                 json.dumps({"kind": "scope_node", "node": 2, "parent": 1, "call_site": 3}),
+                json.dumps({"kind": "thread", "id": 0, "name": "main", "root": "frame"}),
+                json.dumps({"kind": "scope_batch", "n": 9, "th": 0, "t0": 0, "s": [1, 2], "node": [1, 2], "p": [0, 1], "b": [0, 100], "e": [400, 300]}),
             ]
             for frame in range(10):
                 values = [[1, 1.0 + frame]]
                 if frame in (0, 5):
                     values.append([2, 5 if frame == 0 else 8])
                 scopes = [[1, 1.2, 0.8, 1], [2, 0.4, 0.4, 1]] if frame == 9 else []
-                lines.append(json.dumps({"kind": "frame", "n": frame, "t_ns": frame * 1000000, "values": values, "scopes": scopes}))
+                lines.append(json.dumps({"kind": "frame", "n": frame, "t_ns": frame * 1000000, "values": values, "scope_totals": scopes}))
             graph_surface = {
                 "surface_id": 0,
                 "budget_bytes_per_pixel": 4,
@@ -1482,6 +1502,251 @@ def check_live_page_model() -> None:
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+def _load_browser_devtools():
+    """The shared DevTools client under `devops/core`."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[3] / "core" / "browser_devtools.py"
+    spec = importlib.util.spec_from_file_location("pillmark_browser_devtools", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _wait_for_page(devtools, expression: str, description: str, timeout: float = 60.0) -> None:
+    """Waits until a page expression is truthy and names what timed out."""
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if devtools.evaluate(expression):
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {description}")
+
+
+def _percentile(values: List[float], fraction: float) -> float:
+    """The nearest-rank percentile of a non-empty sample."""
+    import math
+
+    ordered = sorted(values)
+    index = max(0, math.ceil(fraction * len(ordered)) - 1)
+    return ordered[index]
+
+
+def _drive_timeline_interactions(devtools, seconds: float = 2.0) -> dict:
+    """Runs wheel zoom, right-drag pan and hover while timing drawn frames."""
+    import time
+
+    devtools.evaluate("window.pillPerf.start()")
+    deadline = time.monotonic() + seconds
+    index = 0
+    while time.monotonic() < deadline:
+        x = 340 + (index % 8) * 80
+        y = 235 + (index % 5) * 30
+        devtools.command(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0},
+        )
+        if index % 30 == 0:
+            devtools.command(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseWheel", "x": 700, "y": 300, "deltaX": 0, "deltaY": -120},
+            )
+        if index % 45 == 15:
+            devtools.command(
+                "Input.dispatchMouseEvent",
+                {
+                    "type": "mousePressed",
+                    "x": 700,
+                    "y": 300,
+                    "button": "right",
+                    "buttons": 2,
+                    "clickCount": 1,
+                },
+            )
+            devtools.command(
+                "Input.dispatchMouseEvent",
+                {
+                    "type": "mouseMoved",
+                    "x": 760,
+                    "y": 310,
+                    "button": "right",
+                    "buttons": 2,
+                },
+            )
+            devtools.command(
+                "Input.dispatchMouseEvent",
+                {
+                    "type": "mouseReleased",
+                    "x": 760,
+                    "y": 310,
+                    "button": "right",
+                    "buttons": 0,
+                },
+            )
+        index += 1
+        time.sleep(0.015)
+    times = devtools.evaluate("window.pillPerf.stop()") or []
+    assert len(times) >= 10, f"the page drew only {len(times)} timed frames"
+    return {
+        "count": len(times),
+        "p50": _percentile(times, 0.50),
+        "p95": _percentile(times, 0.95),
+        "maximum": max(times),
+    }
+
+
+def check_live_timeline_performance() -> None:
+    """The timeline draws a measured capture and a growing stream under 16.7 ms p95."""
+    import shutil
+    import threading
+    import time
+    from pathlib import Path
+    from urllib.parse import quote
+
+    from . import capture_generator, viewer_jobs, viewer_server
+
+    devtools_module = _load_browser_devtools()
+    browser = devtools_module.find_browser()
+    if not browser:
+        print(
+            "  [SKIP] live timeline performance: no Chrome or Edge found; "
+            f"set PILL_WEB_BROWSER or install one of {devtools_module.BROWSER_CANDIDATES}"
+        )
+        return
+
+    repository_root = Path(__file__).resolve().parents[4]
+    perf_directory = repository_root / "local" / "pill-mark" / "perf"
+    shutil.rmtree(perf_directory, ignore_errors=True)
+    perf_directory.mkdir(parents=True, exist_ok=True)
+    standard_path = perf_directory / "standard.jsonl"
+    whole_path = perf_directory / "whole-file.jsonl"
+    live_path = perf_directory / "live.jsonl"
+
+    previous_jobs = viewer_server.ViewerRequestHandler.jobs
+    viewer_server.ViewerRequestHandler.jobs = viewer_jobs.JobRegistry()
+    server = viewer_server.ViewerHTTPServer(("127.0.0.1", 0), viewer_server.ViewerRequestHandler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    live_thread = None
+    live_info: dict = {}
+    try:
+        standard_info = capture_generator.write_capture(standard_path, "standard")
+        assert standard_info["frames"] == capture_generator.STANDARD_FRAMES, standard_info
+        assert standard_info["scopes"] == (
+            standard_info["frames"] * capture_generator.TOTAL_SCOPES_PER_FRAME
+        ), standard_info
+        assert standard_info["bytes"] <= capture_generator.WHOLE_FILE_BYTES, standard_info
+        whole_info = capture_generator.write_capture(whole_path, "whole-file")
+        assert whole_info["bytes"] <= capture_generator.WHOLE_FILE_BYTES, whole_info
+        assert whole_info["bytes"] > capture_generator.WHOLE_FILE_BYTES - 64 * 1024, whole_info
+
+        with devtools_module.BrowserSession(browser) as session:
+            devtools = session.devtools
+
+            def load_whole_capture(path: Path, info: dict, label: str) -> dict:
+                url = (
+                    f"http://127.0.0.1:{port}/live?perf=1&file="
+                    f"{quote(str(path), safe='')}"
+                )
+                devtools.command("Page.navigate", {"url": url})
+                _wait_for_page(
+                    devtools,
+                    "window.pillCaptureModel && window.pillTimelineView && "
+                    f"window.pillCaptureModel.frames.length >= {info['frames']} && "
+                    "window.pillTimelineView.glRenderer !== null && "
+                    "window.pillTimelineView.geometry !== null && "
+                    "!window.pillTimelineView.dirty && "
+                    "window.pillTimelineView.instanceCount > 0",
+                    f"{label} capture to load",
+                    timeout=90.0,
+                )
+                devtools.errors.clear()
+                result = _drive_timeline_interactions(devtools)
+                assert result["p95"] <= 16.7, f"{label} p95 {result['p95']:.2f} ms: {result}"
+                print(
+                    f"    {label} whole file: {info['bytes']:,} bytes, {info['frames']:,} frames, "
+                    f"{result['count']} timed draws, p50 {result['p50']:.2f} ms, "
+                    f"p95 {result['p95']:.2f} ms, max {result['maximum']:.2f} ms"
+                )
+                return result
+
+            load_whole_capture(standard_path, standard_info, "standard 60 s")
+            load_whole_capture(whole_path, whole_info, "64 MiB")
+
+            live_info = {"started": 0}
+
+            def publish_live_capture() -> None:
+                live_info.update(
+                    capture_generator.write_capture(
+                        live_path, "standard", pace_seconds=0.002
+                    )
+                )
+
+            live_thread = threading.Thread(target=publish_live_capture, daemon=True)
+            live_thread.start()
+            deadline = time.monotonic() + 10
+            while (not live_path.is_file() or live_path.stat().st_size < 1024) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert live_path.is_file(), "the generator did not create the live capture"
+
+            devtools.command(
+                "Page.navigate", {"url": f"http://127.0.0.1:{port}/live?perf=1"}
+            )
+            _wait_for_page(
+                devtools,
+                "window.pillCaptureModel && window.pillTimelineView && window.pillPerf",
+                "the live page",
+            )
+            devtools.errors.clear()
+            devtools.evaluate(
+                "(() => {"
+                "  const source = document.getElementById('source');"
+                "  source.value = 'file';"
+                "  source.dispatchEvent(new Event('change'));"
+                "  const value = document.getElementById('source-value');"
+                f"  value.value = {str(live_path)!r};"
+                "  value.dispatchEvent(new Event('input'));"
+                "  document.getElementById('connect').click();"
+                "})()"
+            )
+            _wait_for_page(
+                devtools,
+                "window.pillCaptureModel.frames.length >= 20 && "
+                "window.pillTimelineView.geometry !== null && "
+                "window.pillTimelineView.instanceCount > 0",
+                "live capture frames to arrive",
+                timeout=20.0,
+            )
+            frames_before = devtools.evaluate("window.pillCaptureModel.frames.length")
+            live_result = _drive_timeline_interactions(devtools, seconds=2.5)
+            frames_after = devtools.evaluate("window.pillCaptureModel.frames.length")
+            assert frames_after > frames_before, (
+                f"the live page did not grow while timing: {frames_before} -> {frames_after}"
+            )
+            assert live_result["p95"] <= 16.7, (
+                f"live feed p95 {live_result['p95']:.2f} ms: {live_result}"
+            )
+            live_thread.join(timeout=60)
+            assert not live_thread.is_alive(), "the live capture generator did not finish"
+            assert live_info.get("frames") == capture_generator.STANDARD_FRAMES, live_info
+            print(
+                f"    live feed: {frames_before:,} -> {frames_after:,} frames while timing, "
+                f"{live_result['count']} timed draws, p50 {live_result['p50']:.2f} ms, "
+                f"p95 {live_result['p95']:.2f} ms, max {live_result['maximum']:.2f} ms"
+            )
+            assert not devtools.errors, devtools.errors[:5]
+    finally:
+        if live_thread is not None and live_thread.is_alive():
+            live_thread.join(timeout=30)
+        server.shutdown()
+        server.server_close()
+        viewer_server.ViewerRequestHandler.jobs = previous_jobs
+        shutil.rmtree(perf_directory, ignore_errors=True)
+
+
 CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("exact rank test", check_exact_rank_test),
     ("tied rank test", check_tied_rank_test),
@@ -1490,7 +1755,7 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("scope tree breakdowns", check_scope_tree_breakdowns),
     ("report tree rows", check_report_tree_rows),
     ("log parsers", check_parsers),
-    ("module spans", check_module_spans),
+    ("module timings", check_module_timings),
     ("capture startup metrics", check_capture_startup_metrics),
     ("log tokens", check_log_tokens),
     ("measurement schema", check_measurement_schema),
@@ -1507,18 +1772,23 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("viewer API", check_viewer_api),
     ("capture import", check_capture_import),
     ("live page model", check_live_page_model),
+    ("live timeline performance", check_live_timeline_performance),
 ]
 
 
-def run() -> int:
-    """Runs every check; returns 0 when all pass."""
+def run(only: str = "") -> int:
+    """Runs every check, or the ones whose name contains `only`; returns 0 when all pass."""
+    selected = [(name, check) for name, check in CHECKS if not only or only in name]
+    if not selected:
+        print(f"  no check name contains {only!r}")
+        return 1
     failures = 0
-    for name, check in CHECKS:
+    for name, check in selected:
         try:
             check()
             print(f"  [OK]   {name}")
         except AssertionError as error:
             failures += 1
             print(f"  [FAIL] {name}: {error}")
-    print(f"\n  {len(CHECKS) - failures}/{len(CHECKS)} checks passed")
+    print(f"\n  {len(selected) - failures}/{len(selected)} checks passed")
     return 1 if failures else 0

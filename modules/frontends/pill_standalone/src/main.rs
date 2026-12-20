@@ -76,7 +76,7 @@ compile_error!(
 ///
 /// Terminal logging is always on. A file lane is added when `ECS_LOG_DIR` is
 /// set, naming the directory to write it in, and the `profiling` features send
-/// spans to Tracy. `pill_player` sets up both. Setup is best-effort: a failure
+/// scopes to Tracy. `pill_player` sets up both. Setup is best-effort: a failure
 /// only costs telemetry, so its message goes to stderr and the run continues.
 fn init_telemetry() {
     if let Err(error) = pill_player::init_frontend_telemetry() {
@@ -108,24 +108,26 @@ fn init_telemetry() {
 /// - A module entry in those settings is refused.
 ///
 /// Otherwise, returns the styled report of the failure that ended the run. The
-/// failure is logged first, so it appears among the spans that were active and
+/// failure is logged first, so it appears among the scopes that were active and
 /// next to the run's other log lines.
 fn run_standalone() -> miette::Result<()> {
-    // Step 1: install the miette report handler before anything can fail.
+    // Step 1: build the worker pool before any crate can start Rayon.
+    pill_core::worker_pool::install();
+    // Step 2: install the miette report handler before anything can fail.
     pill_player::install_report_handler();
-    // Step 2: install the telemetry stack. A failure only costs telemetry.
+    // Step 3: install the telemetry stack. A failure only costs telemetry.
     init_telemetry();
-    // Step 3: record Ctrl+C as a shutdown request so the loops can leave
+    // Step 4: record Ctrl+C as a shutdown request so the loops can leave
     // through their ordinary teardown.
     if !pill_core::platform::install_interrupt_handler() {
         eprintln!("[standalone] Ctrl+C shutdown handling is unavailable");
     }
-    // Step 4: in a shipping build, log the declarations the image carries.
+    // Step 5: in a shipping build, log the declarations the image carries.
     // `inventory`'s constructors run before `main` on a static build, so they
     // are already registered here.
     #[cfg(feature = "shipping")]
     pill_player::report_declarations();
-    // Step 5: get the project this build runs. A development build reads
+    // Step 6: get the project this build runs. A development build reads
     // `PROJECT_PATH` and the project's `project_settings.yaml`. A shipping
     // build uses the generated bundle instead, which
     // `devops/tools/generate_shipping_bundle.py` writes from the same settings
@@ -135,7 +137,7 @@ fn run_standalone() -> miette::Result<()> {
     let project = pill_development_host::HostConfig::from_environment()?;
     #[cfg(feature = "shipping")]
     let project = pill_shipping_bundle::static_project();
-    // Step 6: run the project, then turn a failure into the one report. An
+    // Step 7: run the project, then turn a failure into the one report. An
     // interrupt may stop setup with an error; that is the requested shutdown,
     // not a failure to report.
     #[cfg(not(feature = "rendering"))]

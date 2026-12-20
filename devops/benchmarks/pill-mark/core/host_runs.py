@@ -241,7 +241,7 @@ def build_shipping_binary(
     flag. It also regenerates the shipping bundle from the project's settings,
     forwarding the requested features, so `rendering` links the project's
     renderer components. Capture export needs no feature; `profiling` adds the
-    scope recorder and the spans a capture can include.
+    scope recorder and the scopes a capture can include.
 
     `artifacts_directory` receives the copied binary and its sidecars instead
     of `build/<date>` in the project, so a measurement leaves no build output

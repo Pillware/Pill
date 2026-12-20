@@ -7,7 +7,7 @@
 //! - Define [`ProfilingStorage`], the resource that keeps every trace gathered
 //!   so far, with the first stored frames kept up to a configurable cap.
 //! - Register the active trace with `pill_core::capture`, so the one capture
-//!   producer feeds the trace and the trace file uses pill-capture version 2.
+//!   producer feeds the trace and the trace file uses pill-capture version 3.
 //! - Drain structured trace events once per frame into storage and compute the
 //!   trace's elapsed time and duration end.
 //!
@@ -17,9 +17,10 @@
 //! The capture producer owns the record pipeline and the writer thread; the
 //! engine manager owns the storage resource and the duration rules. A trace
 //! appears in [`ProfilingStorage`] with its first gathered frame and stays after
-//! it ends. The streamed file and an exported trace use the same v2 records:
-//! a header, channel/metric/call-site/thread/scope-node/span table lines, one
-//! frame line plus any late-value and render-graph lines, and an end line.
+//! it ends. The streamed file and an exported trace use the same v3 records:
+//! a header, channel/metric/call-site/thread/scope-node/scope table lines,
+//! each frame's `scope_batch` lines, one frame line plus any late-value and
+//! render-graph lines, and an end line.
 
 // Standard library
 use std::fs::File;
@@ -73,7 +74,7 @@ pub enum ProfilingChannel {
     GpuDrawCalls,
     /// The render graph of a frame the renderer drew.
     GpuRenderGraph,
-    /// The scope tree and every scope's span.
+    /// The scope tree and every recorded scope.
     Scopes,
 }
 
@@ -1016,7 +1017,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert!(
             lines.iter().any(|line| line
-                .starts_with("{\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":2")),
+                .starts_with("{\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":3")),
             "{text}"
         );
         let frame_lines = lines
@@ -1081,7 +1082,7 @@ mod tests {
         }
         let text = std::fs::read_to_string(&export_path).expect("readable");
         assert!(
-            text.contains("\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":2"),
+            text.contains("\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":3"),
             "{text}"
         );
         assert_eq!(

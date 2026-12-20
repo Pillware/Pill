@@ -159,7 +159,7 @@ def print_size_report(
 def summarize_test_results(output: str) -> str:
     """Totals the per-binary `test result:` lines cargo prints.
 
-    Cargo reports one line per test binary, so a run spanning a dozen crates
+    Cargo reports one line per test binary, so a run covering a dozen crates
     scrolls the interesting number off the screen. This collapses them into the
     single figure a developer actually wants.
     """

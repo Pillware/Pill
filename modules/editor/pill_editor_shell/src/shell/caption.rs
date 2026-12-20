@@ -369,30 +369,30 @@ pub fn drag_zones(
     drawn.extend(session.geometry.get(&MenubarSlot::Toolbar));
     drawn.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
     // Step 2: the gaps between them, up to the window buttons.
-    let span = egui::Rect::from_min_max(
+    let region = egui::Rect::from_min_max(
         strip.min,
         egui::pos2(buttons_left.min(strip.right()), strip.bottom()),
     );
     let mut zones = Vec::new();
-    let mut cursor = span.left();
+    let mut cursor = region.left();
     for rect in drawn {
-        let start = rect.left().max(span.left());
-        let end = rect.right().min(span.right());
+        let start = rect.left().max(region.left());
+        let end = rect.right().min(region.right());
         if end <= start {
             continue;
         }
         if start - cursor >= CAPTION_DRAG_ZONE_MIN {
             zones.push(egui::Rect::from_min_max(
-                egui::pos2(cursor, span.top()),
-                egui::pos2(start, span.bottom()),
+                egui::pos2(cursor, region.top()),
+                egui::pos2(start, region.bottom()),
             ));
         }
         cursor = cursor.max(end);
     }
-    if span.right() - cursor >= CAPTION_DRAG_ZONE_MIN {
+    if region.right() - cursor >= CAPTION_DRAG_ZONE_MIN {
         zones.push(egui::Rect::from_min_max(
-            egui::pos2(cursor, span.top()),
-            egui::pos2(span.right(), span.bottom()),
+            egui::pos2(cursor, region.top()),
+            egui::pos2(region.right(), region.bottom()),
         ));
     }
     zones

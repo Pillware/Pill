@@ -23,7 +23,7 @@
 //! - `engine::dev` - development messages from `log!`/`dev_warn!`/`dev_error!`,
 //!   compiled in only with the `dev-logs` feature.
 //! - `engine::*` - the engine's permanent structured logs.
-//! - `profile::*` - profiling spans. A `ScopeGuard` asks the Tracy layer's
+//! - `profile::*` - profiling scopes. A `ScopeGuard` asks the Tracy layer's
 //!   filter whether its target is on, whatever the terminal verbosity is.
 
 /// Bounded in-process log capture for the editor console.
@@ -665,7 +665,7 @@ impl TelemetryBuilder {
         self
     }
 
-    /// Also send `profile::fine` spans to the Tracy layer, for temporary deep
+    /// Also send `profile::fine` scopes to the Tracy layer, for temporary deep
     /// investigation.
     pub fn with_fine_profiling(mut self, enabled: bool) -> Self {
         self.fine_profiling_enabled = enabled;

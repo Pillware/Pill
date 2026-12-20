@@ -20,7 +20,7 @@
 //! that all frontends share.
 //!
 //! Terminal and file verbosity are set independently of Tracy. `profile::*`
-//! spans reach Tracy only when the `profiling-tracy` feature is active, and
+//! scopes reach Tracy only when the `profiling-tracy` feature is active, and
 //! the Tracy filter never looks at a terminal log level.
 //!
 //! Telemetry starts before the project's settings are read, so nothing logged
@@ -244,7 +244,7 @@ fn file_defaults() -> LoggingConfig {
 /// (`engine::dev`) off and the rendering target at `debug`. Both lanes can be
 /// given a new filter while the process runs, through the returned handles.
 ///
-/// With the `profiling-tracy` feature on, `profile::*` spans go to Tracy
+/// With the `profiling-tracy` feature on, `profile::*` scopes go to Tracy
 /// through a filter of their own. `profiling-fine` also sends the
 /// fine-grained scopes when Tracy is compiled in.
 ///
@@ -385,7 +385,7 @@ pub fn install_report_handler() {
 /// Reports the failure that ended a run, and turns it into the one styled
 /// report.
 ///
-/// The failure is logged first, so it appears inside whatever spans were
+/// The failure is logged first, so it appears inside whatever scopes were
 /// active and in the log files next to the run's other messages. The returned
 /// report keeps the error's own code, help, labels and cause chain.
 pub fn run_failure_report<E>(error: E) -> miette::Report

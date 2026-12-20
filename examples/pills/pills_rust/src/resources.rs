@@ -103,7 +103,7 @@ pub(crate) fn load(world: &mut World) -> Result<SceneAssets, Box<dyn std::error:
 
     // Step 3: Import the material.
     let pill_material = assets
-        .import_standalone::<Material>(Path::new(PILL_MATERIAL))?
+        .import_standalone_asset::<Material>(Path::new(PILL_MATERIAL))?
         .handle;
 
     Ok(SceneAssets {

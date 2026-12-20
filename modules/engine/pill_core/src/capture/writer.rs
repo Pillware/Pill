@@ -1,18 +1,18 @@
-//! The pill-capture version 2 producer, serializer and sinks.
+//! The pill-capture version 3 producer, serializer and sinks.
 //!
 //! # Responsibilities
 //!
-//! - Own one writer thread that formats v2 JSON records and writes them to the
+//! - Own one writer thread that formats v3 JSON records and writes them to the
 //!   export file, the live socket and an active trace file.
 //! - Keep one process-wide producer that assembles each frame from the
 //!   per-thread recording buffers, the scope summary and pending render graphs.
 //! - Open `PILL_PROFILING_OUTPUT_FILE` and `PILL_PROFILING_STREAM_PORT` from
 //!   the environment, parse `PILL_PROFILING_CHANNELS`, report channel states
 //!   and warn once for a channel whose build feature is missing.
-//! - Keep the active trace's selection, route its table/span/frame records to
+//! - Keep the active trace's selection, route its table/scope/frame records to
 //!   the engine trace storage queue, and restore the scope level when a trace
 //!   that switched scope recording on ends.
-//! - Format span, metric, table and frame lines on the writer thread, never on
+//! - Format scope, metric, table and frame lines on the writer thread, never on
 //!   a scope-closing or frame thread.
 //!
 //! # Design
@@ -59,7 +59,7 @@ pub const TRACE_DEFAULT_MAX_STORED_FRAMES: usize = 100_000;
 /// How many commands may wait for the writer thread before new ones are dropped.
 const WRITER_QUEUE_CAPACITY: usize = 8192;
 
-/// A call-site record for the span timeline table.
+/// A call-site record for the scope timeline table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallSiteData {
     /// The interned call-site id.
@@ -76,10 +76,10 @@ pub struct CallSiteData {
     pub lane: String,
 }
 
-/// One thread's table record for the span timeline.
+/// One thread's table record for the scope timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadData {
-    /// The thread id used by span records.
+    /// The thread id used by scope records.
     pub id: u32,
     /// The thread name.
     pub name: String,
@@ -87,14 +87,14 @@ pub struct ThreadData {
     pub frame_thread: bool,
 }
 
-/// One recorded scope span.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpanData {
-    /// The span id.
-    pub span: u64,
+/// One recorded scope, as the producer holds it until its batch is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeData {
+    /// The scope id.
+    pub scope: u64,
     /// The scope node id.
     pub node: u32,
-    /// The parent span id, or `0`.
+    /// The parent scope id, or `0`.
     pub parent: u64,
     /// The thread id.
     pub thread: u32,
@@ -102,11 +102,36 @@ pub struct SpanData {
     pub begin_ns: u64,
     /// End time in nanoseconds on the capture clock.
     pub end_ns: u64,
+    /// The scope's detail text, when one was set.
+    pub text: Option<String>,
+}
+
+/// One scope batch: every scope one thread finished in one frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeBatch {
+    /// The frame number the batch belongs to.
+    pub frame: u64,
+    /// The thread that recorded the scopes.
+    pub thread: u32,
+    /// The time every begin and end offset is relative to, in nanoseconds.
+    pub t0: u64,
+    /// The scope ids (`s`).
+    pub ids: Vec<u64>,
+    /// The scope node ids (`node`).
+    pub nodes: Vec<u32>,
+    /// The parent scope ids, or `0` (`p`).
+    pub parents: Vec<u64>,
+    /// Begin times relative to `t0`, in nanoseconds (`b`).
+    pub begins: Vec<u64>,
+    /// End times relative to `t0`, in nanoseconds (`e`).
+    pub ends: Vec<u64>,
+    /// Sparse detail text column: `(scope index, text)` (`text`).
+    pub texts: Vec<(u32, String)>,
 }
 
 /// One scope node's totals in one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScopeSample {
+pub struct ScopeTotalsRow {
     /// The scope node id.
     pub node: u32,
     /// Inclusive time in milliseconds.
@@ -139,14 +164,14 @@ pub struct CapturedFrame {
     /// The frame's metric values.
     pub values: Vec<FrameValue>,
     /// The frame's scope-node totals.
-    pub scopes: Vec<ScopeSample>,
+    pub scope_totals: Vec<ScopeTotalsRow>,
     /// Values that arrived for earlier frames.
     pub late_values: BTreeMap<u64, Vec<FrameValue>>,
     /// Render graph documents for this frame.
     pub render_graphs: Vec<RenderGraphData>,
 }
 
-/// One structured v2 trace record kept in engine trace storage.
+/// One structured v3 trace record kept in engine trace storage.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TraceEvent {
     /// A requested channel's gathered/missing state.
@@ -165,14 +190,22 @@ pub enum TraceEvent {
         parent: u32,
         /// The call-site id.
         call_site: u32,
+        /// The node's name when it differs from its call site's name.
+        name: Option<String>,
+        /// The node's explicit `0xRRGGBB` color, when one was set.
+        color: Option<u32>,
     },
-    /// One scope span.
-    Span(SpanData),
+    /// One batch of finished scopes for one thread and frame.
+    ScopeBatch(ScopeBatch),
     /// One captured frame with its late values and render graphs.
     Frame(CapturedFrame),
-    /// A dropped span count.
+    /// A frame's dropped scope count, beside the running total.
     Dropped {
-        /// Total spans dropped so far.
+        /// The frame the drops belong to.
+        frame: u64,
+        /// Scopes dropped in this frame.
+        count: u64,
+        /// Total scopes dropped so far.
         total: u64,
     },
 }
@@ -226,7 +259,20 @@ static TRACE_EVENTS: OnceLock<Mutex<VecDeque<TraceEvent>>> = OnceLock::new();
 static TRACE_METRIC_IDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 static PENDING_RENDER_GRAPHS: OnceLock<Mutex<Vec<RenderGraphData>>> = OnceLock::new();
 static CHANNEL_STATES: OnceLock<Mutex<HashMap<String, ChannelState>>> = OnceLock::new();
-static SPAN_DROPS: AtomicU64 = AtomicU64::new(0);
+/// One frame's scope drop count waiting to reach the sinks.
+#[derive(Debug, Clone, Copy)]
+struct DropRecord {
+    frame: u64,
+    count: u64,
+    total: u64,
+}
+
+static SCOPE_DROPS: AtomicU64 = AtomicU64::new(0);
+static PENDING_DROPS: OnceLock<Mutex<Vec<DropRecord>>> = OnceLock::new();
+
+fn pending_drops() -> &'static Mutex<Vec<DropRecord>> {
+    PENDING_DROPS.get_or_init(|| Mutex::new(Vec::new()))
+}
 static FRAME_WINDOW_ENABLED: AtomicBool = AtomicBool::new(false);
 static FRAME_WINDOW: OnceLock<Mutex<Vec<CapturedFrame>>> = OnceLock::new();
 static DIRECT_SINK: OnceLock<Mutex<Option<DirectSink>>> = OnceLock::new();
@@ -525,11 +571,11 @@ fn warn_missing_build_feature_channels(selection: &ChannelSelection) {
 // Direct Line Sink
 // =============================================================================
 
-/// Installs an in-process sink that receives serialized v2 capture lines.
+/// Installs an in-process sink that receives serialized v3 capture lines.
 ///
 /// The sink runs synchronously on the thread that finishes a frame or reports
 /// a channel state; it needs no writer thread, so a browser frontend can send
-/// the lines through its WebSocket. It shares the v2 serializer and selection
+/// the lines through its WebSocket. It shares the v3 serializer and selection
 /// semantics with the environment and trace sinks. Installing while another
 /// direct sink is active leaves that sink in place and returns `true`.
 pub fn install_direct_sink(selection: ChannelSelection, callback: fn(&str)) -> bool {
@@ -630,22 +676,36 @@ fn emit_direct_thread(data: &ThreadData) {
     });
 }
 
-fn emit_direct_scope_node(node: u32, parent: u32, call_site: u32) {
+fn emit_direct_scope_node(
+    node: u32,
+    parent: u32,
+    call_site: u32,
+    name: Option<&str>,
+    color: Option<u32>,
+) {
     direct_sink_emit(|sink| {
         if !sink.selection.selects_channel(Channel::SCOPES.as_str())
             || !sink.tables.scope_node_ids.insert(node)
         {
             return None;
         }
-        Some(scope_node_line(node, parent, call_site))
+        Some(scope_node_line(node, parent, call_site, name, color))
     });
 }
 
-fn emit_direct_span(span: &SpanData) {
+fn emit_direct_scope_batch(batch: &ScopeBatch) {
     direct_sink_emit(|sink| {
         sink.selection
             .selects_channel(Channel::SCOPES.as_str())
-            .then(|| span_line(span))
+            .then(|| scope_batch_line(batch))
+    });
+}
+
+fn emit_direct_dropped(drop: &DropRecord) {
+    direct_sink_emit(|sink| {
+        sink.selection
+            .selects_channel(Channel::SCOPES.as_str())
+            .then(|| dropped_line(drop))
     });
 }
 
@@ -668,7 +728,7 @@ pub(crate) fn reset_direct_sink_for_test() {
 }
 
 // =============================================================================
-// Recording Events from the Recorder and Span Stream
+// Recording Events from the Recorder and Scope Stream
 // =============================================================================
 
 /// Sends one call-site table event.
@@ -696,7 +756,13 @@ pub fn send_thread(data: ThreadData) {
 }
 
 /// Sends one scope-node table event.
-pub fn send_scope_node(node: u32, parent: u32, call_site: u32) {
+pub fn send_scope_node(
+    node: u32,
+    parent: u32,
+    call_site: u32,
+    name: Option<&str>,
+    color: Option<u32>,
+) {
     if !any_sink_active() {
         return;
     }
@@ -705,32 +771,97 @@ pub fn send_scope_node(node: u32, parent: u32, call_site: u32) {
             node,
             parent,
             call_site,
+            name: name.map(str::to_owned),
+            color,
         });
     }
-    emit_direct_scope_node(node, parent, call_site);
+    emit_direct_scope_node(node, parent, call_site, name, color);
     send_command(WriterCommand::ScopeNode {
         node,
         parent,
         call_site,
+        name: name.map(str::to_owned),
+        color,
     });
 }
 
-/// Sends one span record.
-pub fn send_span(span: SpanData) {
+/// Sends one scope batch and returns how many of its scopes the writer queue
+/// could not accept.
+pub fn send_scope_batch(batch: ScopeBatch) -> u64 {
     if !any_sink_active() || !wants_scopes() {
-        return;
+        return 0;
+    }
+    let scope_count = batch.ids.len() as u64;
+    emit_direct_scope_batch(&batch);
+    if wants_scopes_trace() {
+        trace_events_queue().push_back(TraceEvent::ScopeBatch(batch.clone()));
+    }
+    if (environment_active() || is_trace_active())
+        && !send_command(WriterCommand::ScopeBatch(batch))
+    {
+        return scope_count;
+    }
+    0
+}
+
+/// Adds one frame's drops to the running total and sends every pending drop
+/// record the sinks will accept, keeping any record a full queue refused.
+fn record_frame_drops(frame: u64, count: u64) {
+    if count > 0 {
+        let total = SCOPE_DROPS.fetch_add(count, Ordering::Relaxed) + count;
+        pending_drops()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(DropRecord {
+                frame,
+                count,
+                total,
+            });
+    }
+    flush_pending_drops();
+}
+
+fn flush_pending_drops() {
+    let drops: Vec<DropRecord> = {
+        let mut pending = pending_drops()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *pending)
+    };
+    let mut unsent = Vec::new();
+    for drop in drops {
+        if !send_dropped_record(drop) {
+            unsent.push(drop);
+        }
+    }
+    if !unsent.is_empty() {
+        let mut pending = pending_drops()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsent.append(&mut pending);
+        *pending = unsent;
+    }
+}
+
+fn send_dropped_record(drop: DropRecord) -> bool {
+    if (environment_active() || is_trace_active())
+        && !send_command(WriterCommand::Dropped {
+            frame: drop.frame,
+            count: drop.count,
+            total: drop.total,
+        })
+    {
+        return false;
     }
     if wants_scopes_trace() {
-        trace_events_queue().push_back(TraceEvent::Span(span));
+        trace_events_queue().push_back(TraceEvent::Dropped {
+            frame: drop.frame,
+            count: drop.count,
+            total: drop.total,
+        });
     }
-    emit_direct_span(&span);
-    if (environment_active() || is_trace_active()) && !send_command(WriterCommand::Span(span)) {
-        let total = SPAN_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
-        if wants_scopes_trace() {
-            trace_events_queue().push_back(TraceEvent::Dropped { total });
-        }
-        send_command(WriterCommand::Dropped(total));
-    }
+    emit_direct_dropped(&drop);
+    true
 }
 
 fn wants_scopes_trace() -> bool {
@@ -777,18 +908,23 @@ pub fn finish_frame() {
         && !window_active
         && !trace_is_owned_here
     {
+        #[cfg(feature = "profiling")]
+        let _ = crate::profiling::scope_export::take_scope_batches();
         super::advance_frame();
         return;
     }
     let t_ns = now_ns();
     let frame_values = recording::take_frame_values();
     #[allow(unused_mut)]
-    let mut scopes = Vec::new();
+    let mut scope_totals = Vec::new();
+    #[allow(unused_mut)]
+    let mut dropped_scopes = 0u64;
     #[cfg(feature = "profiling")]
     if let Some(summary) = crate::profiling::recorder::took_frame() {
-        scopes.reserve(summary.nodes.len());
+        dropped_scopes = summary.dropped_scopes;
+        scope_totals.reserve(summary.nodes.len());
         for node in summary.nodes {
-            scopes.push(ScopeSample {
+            scope_totals.push(ScopeTotalsRow {
                 node: node.node,
                 inclusive_ms: node.inclusive_ns as f64 / 1_000_000.0,
                 self_ms: node.self_ns as f64 / 1_000_000.0,
@@ -801,7 +937,7 @@ pub fn finish_frame() {
         frame: frame_number,
         t_ns,
         values: frame_values.values,
-        scopes,
+        scope_totals,
         late_values: frame_values.late_values,
         render_graphs,
     };
@@ -809,6 +945,11 @@ pub fn finish_frame() {
     if window_active {
         frame_window().push(frame.clone());
     }
+    #[cfg(feature = "profiling")]
+    for batch in crate::profiling::scope_export::take_scope_batches() {
+        dropped_scopes += send_scope_batch(batch);
+    }
+    record_frame_drops(frame_number, dropped_scopes);
     if environment_active() || (active_trace_has_stream() && trace_is_owned_here) {
         send_command(WriterCommand::Frame(frame.clone()));
     }
@@ -853,7 +994,7 @@ fn filter_frame_for_selection(
         !values.is_empty()
     });
     if !selection.selects_channel(Channel::SCOPES.as_str()) {
-        frame.scopes.clear();
+        frame.scope_totals.clear();
     }
     if !selection.selects_render_graph() {
         frame.render_graphs.clear();
@@ -1208,6 +1349,9 @@ struct WriterHandle {
 
 static WRITER: OnceLock<WriterHandle> = OnceLock::new();
 
+#[cfg(test)]
+static WRITER_PAUSED: AtomicBool = AtomicBool::new(false);
+
 enum WriterCommand {
     ConfigureEnvironment {
         selection: ChannelSelection,
@@ -1232,10 +1376,16 @@ enum WriterCommand {
         node: u32,
         parent: u32,
         call_site: u32,
+        name: Option<String>,
+        color: Option<u32>,
     },
-    Span(SpanData),
+    ScopeBatch(ScopeBatch),
     Frame(CapturedFrame),
-    Dropped(u64),
+    Dropped {
+        frame: u64,
+        count: u64,
+        total: u64,
+    },
     Flush(SyncSender<()>),
 }
 
@@ -1306,10 +1456,7 @@ fn send_command(command: WriterCommand) -> bool {
     };
     match handle.sender.try_send(command) {
         Ok(()) => true,
-        Err(std::sync::mpsc::TrySendError::Full(_)) => {
-            SPAN_DROPS.fetch_add(1, Ordering::Relaxed);
-            false
-        }
+        Err(std::sync::mpsc::TrySendError::Full(_)) => false,
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
     }
 }
@@ -1323,6 +1470,10 @@ fn run_writer(receiver: Receiver<WriterCommand>) {
         trace: None,
     };
     while let Ok(command) = receiver.recv() {
+        #[cfg(test)]
+        while WRITER_PAUSED.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+        }
         match command {
             WriterCommand::ConfigureEnvironment {
                 selection,
@@ -1393,28 +1544,38 @@ fn run_writer(receiver: Receiver<WriterCommand>) {
             }
             WriterCommand::CallSite(data) => {
                 let line = call_site_line(&data);
-                state.write_span_table(TableKind::CallSite, data.id, &line);
+                state.write_scope_table(TableKind::CallSite, data.id, &line);
             }
             WriterCommand::Thread(data) => {
                 let line = thread_line(&data);
-                state.write_span_table(TableKind::Thread, data.id, &line);
+                state.write_scope_table(TableKind::Thread, data.id, &line);
             }
             WriterCommand::ScopeNode {
                 node,
                 parent,
                 call_site,
+                name,
+                color,
             } => {
-                let line = scope_node_line(node, parent, call_site);
-                state.write_span_table(TableKind::ScopeNode, node, &line);
+                let line = scope_node_line(node, parent, call_site, name.as_deref(), color);
+                state.write_scope_table(TableKind::ScopeNode, node, &line);
             }
-            WriterCommand::Span(span) => {
-                let line = span_line(&span);
-                state.write_span(&line);
+            WriterCommand::ScopeBatch(batch) => {
+                let line = scope_batch_line(&batch);
+                state.write_scope(&line);
             }
             WriterCommand::Frame(frame) => state.write_frame(&frame),
-            WriterCommand::Dropped(total) => {
-                let line = format!("{{\"kind\":\"dropped\",\"total\":{total}}}");
-                state.write_span(&line);
+            WriterCommand::Dropped {
+                frame,
+                count,
+                total,
+            } => {
+                let line = dropped_line(&DropRecord {
+                    frame,
+                    count,
+                    total,
+                });
+                state.write_scope(&line);
             }
             WriterCommand::Flush(ack) => {
                 if let Some(export) = state.export.as_mut() {
@@ -1459,7 +1620,7 @@ impl WriterState {
         }
     }
 
-    fn write_span_table(&mut self, kind: TableKind, id: u32, line: &str) {
+    fn write_scope_table(&mut self, kind: TableKind, id: u32, line: &str) {
         if let Some(export) = self.export.as_mut() {
             if export.selection.selects_channel(Channel::SCOPES.as_str()) {
                 let seen = match kind {
@@ -1502,7 +1663,7 @@ impl WriterState {
         }
     }
 
-    fn write_span(&mut self, line: &str) {
+    fn write_scope(&mut self, line: &str) {
         if let Some(export) = self.export.as_mut() {
             if export.selection.selects_channel(Channel::SCOPES.as_str()) {
                 write_file_line(export, line);
@@ -1610,14 +1771,14 @@ fn lines_for_frame(
 
     // Step 2: the frame record itself.
     let values = values_json(&frame.values, Some(selection));
-    let scopes = if selection.selects_channel(Channel::SCOPES.as_str()) {
-        scopes_json(&frame.scopes)
+    let scope_totals = if selection.selects_channel(Channel::SCOPES.as_str()) {
+        scope_totals_json(&frame.scope_totals)
     } else {
         String::new()
     };
     lines.push(SinkLine {
         line: format!(
-            "{{\"kind\":\"frame\",\"n\":{},\"t_ns\":{},\"values\":[{values}],\"scopes\":[{scopes}]}}",
+            "{{\"kind\":\"frame\",\"n\":{},\"t_ns\":{},\"values\":[{values}],\"scope_totals\":[{scope_totals}]}}",
             frame.frame, frame.t_ns
         ),
         is_table: false,
@@ -1684,7 +1845,7 @@ fn write_trace_line(sink: &mut TraceFileSink, line: &str) {
 // Serialization
 // =============================================================================
 
-/// Serializes one structured trace event into the v2 lines it writes to a
+/// Serializes one structured trace event into the v3 lines it writes to a
 /// trace file or export.
 pub fn serialize_trace_event(event: &TraceEvent) -> Vec<String> {
     match event {
@@ -1696,15 +1857,23 @@ pub fn serialize_trace_event(event: &TraceEvent) -> Vec<String> {
             node,
             parent,
             call_site,
-        } => vec![scope_node_line(*node, *parent, *call_site)],
-        TraceEvent::Span(span) => vec![span_line(span)],
+            name,
+            color,
+        } => vec![scope_node_line(
+            *node,
+            *parent,
+            *call_site,
+            name.as_deref(),
+            *color,
+        )],
+        TraceEvent::ScopeBatch(batch) => vec![scope_batch_line(batch)],
         TraceEvent::Frame(frame) => {
             let mut lines = vec![format!(
-                "{{\"kind\":\"frame\",\"n\":{},\"t_ns\":{},\"values\":[{}],\"scopes\":[{}]}}",
+                "{{\"kind\":\"frame\",\"n\":{},\"t_ns\":{},\"values\":[{}],\"scope_totals\":[{}]}}",
                 frame.frame,
                 frame.t_ns,
                 values_json(&frame.values, None),
-                scopes_json(&frame.scopes)
+                scope_totals_json(&frame.scope_totals)
             )];
             for (target_frame, late_values) in &frame.late_values {
                 let values = values_json(late_values, None);
@@ -1719,16 +1888,22 @@ pub fn serialize_trace_event(event: &TraceEvent) -> Vec<String> {
             }
             lines
         }
-        TraceEvent::Dropped { total } => {
-            vec![format!("{{\"kind\":\"dropped\",\"total\":{total}}}")]
-        }
+        TraceEvent::Dropped {
+            frame,
+            count,
+            total,
+        } => vec![dropped_line(&DropRecord {
+            frame: *frame,
+            count: *count,
+            total: *total,
+        })],
     }
 }
 
-/// The v2 header line.
+/// The v3 header line.
 pub fn header_line(source: &str, trace_name: Option<&str>) -> String {
     let mut line = format!(
-        "{{\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":2,\"pid\":{},\"source\":{}}}",
+        "{{\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":3,\"pid\":{},\"source\":{}}}",
         crate::platform::process_id(),
         json_string(source)
     );
@@ -1798,16 +1973,81 @@ fn thread_line(data: &ThreadData) -> String {
     )
 }
 
-fn scope_node_line(node: u32, parent: u32, call_site: u32) -> String {
-    format!(
-        "{{\"kind\":\"scope_node\",\"node\":{node},\"parent\":{parent},\"call_site\":{call_site}}}"
-    )
+fn scope_node_line(
+    node: u32,
+    parent: u32,
+    call_site: u32,
+    name: Option<&str>,
+    color: Option<u32>,
+) -> String {
+    let mut line = format!(
+        "{{\"kind\":\"scope_node\",\"node\":{node},\"parent\":{parent},\"call_site\":{call_site}"
+    );
+    if let Some(name) = name {
+        line.push_str(",\"name\":");
+        line.push_str(&json_string(name));
+    }
+    if let Some(color) = color {
+        line.push_str(&format!(",\"color\":{color}"));
+    }
+    line.push('}');
+    line
 }
 
-fn span_line(span: &SpanData) -> String {
+fn scope_batch_line(batch: &ScopeBatch) -> String {
+    let ids = batch
+        .ids
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let nodes = batch
+        .nodes
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let parents = batch
+        .parents
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let begins = batch
+        .begins
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let ends = batch
+        .ends
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut line = format!(
+        "{{\"kind\":\"scope_batch\",\"n\":{},\"th\":{},\"t0\":{},\"s\":[{ids}],\"node\":[{nodes}],\"p\":[{parents}],\"b\":[{begins}],\"e\":[{ends}]",
+        batch.frame, batch.thread, batch.t0
+    );
+    if !batch.texts.is_empty() {
+        let texts = batch
+            .texts
+            .iter()
+            .map(|(index, text)| format!("[{index},{}]", json_string(text)))
+            .collect::<Vec<_>>()
+            .join(",");
+        line.push_str(",\"text\":[");
+        line.push_str(&texts);
+        line.push(']');
+    }
+    line.push('}');
+    line
+}
+
+fn dropped_line(drop: &DropRecord) -> String {
     format!(
-        "{{\"kind\":\"span\",\"s\":{},\"n\":{},\"p\":{},\"th\":{},\"b\":{},\"e\":{}}}",
-        span.span, span.node, span.parent, span.thread, span.begin_ns, span.end_ns
+        "{{\"kind\":\"dropped\",\"n\":{},\"count\":{},\"total\":{}}}",
+        drop.frame, drop.count, drop.total
     )
 }
 
@@ -1840,8 +2080,8 @@ fn frame_value_json(value: &FrameValue) -> String {
     }
 }
 
-fn scopes_json(scopes: &[ScopeSample]) -> String {
-    scopes
+fn scope_totals_json(scope_totals: &[ScopeTotalsRow]) -> String {
+    scope_totals
         .iter()
         .map(|scope| {
             format!(

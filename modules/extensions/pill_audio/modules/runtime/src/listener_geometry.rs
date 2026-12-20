@@ -107,9 +107,9 @@ mod tests {
     fn ear_separation_is_preserved_under_rotation() {
         for degrees in [0.0, 37.0, 90.0, 180.0, 271.5] {
             let (left, right) = ear_positions([3.0, 4.0, 0.0], degrees);
-            let span = ((left[0] - right[0]).powi(2) + (left[1] - right[1]).powi(2)).sqrt();
+            let distance = ((left[0] - right[0]).powi(2) + (left[1] - right[1]).powi(2)).sqrt();
             assert!(
-                (span - 2.0 * EAR_SEPARATION).abs() < EPSILON,
+                (distance - 2.0 * EAR_SEPARATION).abs() < EPSILON,
                 "separation drifted at {degrees} degrees"
             );
         }

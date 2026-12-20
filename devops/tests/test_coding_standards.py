@@ -15,12 +15,13 @@ DESCRIPTION
 
     Deliberate exemptions are listed beside the rule they weaken.
 
-    The checks are the ten `section()` titles `main()` prints, in run order:
+    The checks are the eleven `section()` titles `main()` prints, in run order:
     module headers, safety comments, public docs, import groups, tests
     placement, egui state, colour literals, shell patch openings, shell
-    re-export blocks and log calls (the logging guide's string and long
-    targets, value-only messages, trailing periods, `message` fields and
-    prints). That list is the single source; this header does not repeat it.
+    re-export blocks, log calls (the logging guide's string and long targets,
+    value-only messages, trailing periods, `message` fields and prints) and the
+    no-span vocabulary rule. That list is the single source; this header does
+    not repeat it.
 
     The two window sizes are tunable through the environment:
     `SAFETY_WINDOW_LINES` (default 30) and `DOC_WINDOW_LINES` (default 12).
@@ -217,6 +218,52 @@ CFG_TEST_ATTRIBUTE_PATTERN = re.compile(r"^\s*#\[cfg\(test\)\]\s*$")
 INLINE_TESTS_BLOCK_PATTERN = re.compile(r"^\s*mod tests(\s|$)")
 FILE_TESTS_DECLARATION_PATTERN = re.compile(
     r"^\s*(?:pub\s+)?mod (?:tests|[A-Za-z0-9_]+_tests)\s*;"
+)
+
+# The no-span vocabulary rule: the project calls a profiling region and each
+# timed run of it a scope, never a span. It scans Rust, Python, JavaScript and
+# Markdown under the three source trees, except the families the rule keeps and
+# the outside names listed below.
+SPAN_SCAN_ROOTS = ("modules", "devops", "examples")
+SPAN_SCAN_EXTENSIONS = {".rs", ".py", ".js", ".mjs", ".md"}
+SPAN_TOKEN_PATTERN = re.compile(r"span", re.IGNORECASE)
+# Families that keep the word because it means a byte range, a scanline or a
+# C# `Span<T>` there.
+SPAN_EXCEPTION_PATHS = (
+    "modules/extensions/rendering/pill_software_renderer/",
+    "modules/hosting/pill_settings/",
+    "modules/editor/pill_editor_core/src/problems.rs",
+    "modules/editor/pill_editor_core/src/icon_sheet.rs",
+    "modules/csharp/",
+    "modules/hosting/pill_development_host/src/csharp/",
+    "devops/tools/generate_documentation_markdown.py",
+    "devops/tests/test_csharp_bridge.py",
+    # This lint defines the rule, so its own patterns and cases name the token.
+    "devops/tests/test_coding_standards.py",
+)
+# Names this project does not own: the tracing crate's spans, proc_macro2's
+# Span, .NET Span<T>, tracy_client's GpuSpan, miette's LabeledSpan, codespan,
+# and the HTML <span> element.
+SPAN_ALLOWED_TOKEN_PATTERNS = (
+    re.compile(r"LookupSpan"),
+    re.compile(r"new_spanned"),
+    re.compile(r"spanned::Spanned"),
+    re.compile(r"proc_macro2::Span"),
+    re.compile(r"Span::call_site"),
+    re.compile(r"use proc_macro2::\{Span"),
+    re.compile(r"span-locations"),
+    re.compile(r"span_alloc"),
+    re.compile(r"GpuSpan"),
+    re.compile(r"LabeledSpan"),
+    re.compile(r"trace_span"),
+    re.compile(r"span!"),
+    re.compile(r"pub use tracing::\{[^}]*\}"),
+    re.compile(r"span = \w+\.span\(\)"),
+    re.compile(r"\.span\(\)"),
+    re.compile(r"Span<"),
+    re.compile(r"ReadOnlySpan|CreateSpan|AsSpan|PushSpan|WriteSpan|IterateSpanReadPair"),
+    re.compile(r"codespan"),
+    re.compile(r"['\"]span['\"]"),
 )
 
 # The editor shell's hot-patch contract. A patch crate is the edited file's
@@ -1039,7 +1086,7 @@ def iterate_macro_calls(text: str, pattern) -> List[Tuple[int, re.Match, str]]:
     """Every macro call `pattern` opens in `text`: (line, match, argument text).
 
     The argument text runs to the matching `)`, skipping string contents, so a
-    call that spans lines is read whole. Calls on comment lines are skipped.
+    call that covers lines is read whole. Calls on comment lines are skipped.
     """
     calls = []
     for match in pattern.finditer(text):
@@ -1797,6 +1844,25 @@ def self_test() -> int:
         outcome = "PASS" if collector.violation_count == expected else "FAIL"
         passed &= outcome == "PASS"
         print(f"  {outcome}  {description}")
+
+    # The no-span vocabulary rule fires on a planted name and stays quiet for
+    # the outside names it lists.
+    vocabulary_cases = (
+        ("a planted span identifier fails", "fn span_name() {}", 1),
+        ("a planted span variable fails", "let span = 1;", 1),
+        ("a scope name passes", "let scope_totals = 1;", 0),
+        ("a tracing re-export passes", "pub use tracing::{debug, info, span, trace_span};", 0),
+        ("a proc_macro2 Span passes", "let call_site = proc_macro2::Span::call_site();", 0),
+        ("a .NET Span<T> passes", "public readonly Span<byte> Raw => _raw;", 0),
+        ("an HTML span element passes", "const label = document.createElement('span');", 0),
+        ("a codespan crate name passes", '"codespan_reporting",', 0),
+    )
+    for description, source, expected in vocabulary_cases:
+        collector = SilentCollector()
+        check_span_tokens("modules/example/src/lib.rs", source, collector)
+        outcome = "PASS" if collector.violation_count == expected else "FAIL"
+        passed &= outcome == "PASS"
+        print(f"  {outcome}  {description}")
     return 0 if passed else 1
 
 
@@ -1881,6 +1947,77 @@ def collect_files(targets: List[Path], excludes: List[Path]) -> List[Path]:
     return sorted(found, key=lambda path: path.as_posix())
 
 
+def span_line_has_token(line: str) -> bool:
+    """Whether a line holds the span token outside the allowed outside names."""
+    if not SPAN_TOKEN_PATTERN.search(line):
+        return False
+    cleaned = line
+    for pattern in SPAN_ALLOWED_TOKEN_PATTERNS:
+        cleaned = pattern.sub("", cleaned)
+    return bool(SPAN_TOKEN_PATTERN.search(cleaned))
+
+
+def is_span_exception_path(relative_path: str) -> bool:
+    """Whether a repository-relative path belongs to a family that keeps span."""
+    return relative_path.startswith(SPAN_EXCEPTION_PATHS)
+
+
+def is_under_path(path: Path, parent: Path) -> bool:
+    """Whether `path` is `parent` or lies below it."""
+    resolved = path.resolve()
+    root = parent.resolve()
+    return resolved == root or root in resolved.parents
+
+
+def find_span_files(targets: List[Path], excludes: List[Path]) -> List[Path]:
+    """Every source file the no-span vocabulary rule checks under the targets."""
+    found: List[Path] = []
+    for target in targets:
+        if target.is_file():
+            files = [target]
+        else:
+            files = []
+            for root_dir, dir_names, file_names in os.walk(target):
+                root_path = Path(root_dir)
+                dir_names[:] = [
+                    name
+                    for name in sorted(dir_names)
+                    if name not in EXCLUDED_DIRECTORY_NAMES
+                    and not (
+                        root_path.resolve() == REPOSITORY_ROOT and name in ROOT_ONLY_EXCLUDED_DIRECTORY_NAMES
+                    )
+                    and not any(is_under_path(root_path / name, exclude) for exclude in excludes)
+                ]
+                files.extend(root_path / name for name in sorted(file_names))
+        for path in files:
+            if path.suffix.lower() not in SPAN_SCAN_EXTENSIONS:
+                continue
+            try:
+                relative = path.resolve().relative_to(REPOSITORY_ROOT).as_posix()
+            except ValueError:
+                continue
+            if not any(relative == root or relative.startswith(root + "/") for root in SPAN_SCAN_ROOTS):
+                continue
+            if is_span_exception_path(relative):
+                continue
+            if any(is_under_path(path, exclude) for exclude in excludes):
+                continue
+            found.append(path)
+    unique = {path.resolve(): path for path in found}
+    return [unique[key] for key in sorted(unique, key=lambda path: path.as_posix())]
+
+
+def check_span_tokens(display_path: str, text: str, collector: ViolationCollector) -> None:
+    """Reports every line that uses the span token outside the exception list."""
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if span_line_has_token(line):
+            collector.record(
+                display_path,
+                "no span vocabulary",
+                f"line {line_number}: {line.strip()}",
+            )
+
+
 def write_report(path: Path, files: List[Path], collector: ViolationCollector) -> None:
     """Writes the machine-readable report `--report` promises.
 
@@ -1923,7 +2060,9 @@ def main() -> int:
         print(colorize("Pill comment & layout lint - self test", ANSI_BOLD))
         return self_test()
     targets = resolve_targets(arguments)
-    files = collect_files(targets, [Path(entry) for entry in arguments.exclude])
+    excludes = [Path(entry) for entry in arguments.exclude]
+    files = collect_files(targets, excludes)
+    vocabulary_files = find_span_files(targets, excludes)
 
     if arguments.list:
         for path in files:
@@ -1937,55 +2076,60 @@ def main() -> int:
     under = ", ".join(display_path_for(target) for target in targets)
     print(colorize("Pill comment & layout lint", ANSI_BOLD))
     print(f"Scanning {len(files)} .rs file(s) under {under}")
-    if not files:
+    if not files and not vocabulary_files:
         print("No Rust source files found.")
         return 0
 
     collector = ViolationCollector()
-    # Every file is read once and its lines reused by all ten checks.
+    # Every file is read once and its lines reused by all eleven checks.
     sources = [(path, display_path_for(path), *read_lines(path)) for path in files]
 
-    section("(1/10) Module header")
+    section("(1/11) Module header")
     for _, display_path, lines, text in sources:
         check_module_header(lines, text, display_path, collector)
 
-    section("(2/10) Safety comments")
+    section("(2/11) Safety comments")
     for _, display_path, lines, _text in sources:
         check_safety_comments(lines, display_path, collector)
 
-    section("(3/10) Public item docs")
+    section("(3/11) Public item docs")
     for _, display_path, lines, _text in sources:
         check_public_item_docs(lines, display_path, collector)
 
-    section("(4/10) Import groups")
+    section("(4/11) Import groups")
     for _, display_path, lines, _text in sources:
         check_import_group_order(lines, display_path, collector)
         check_import_group_contents(lines, display_path, collector)
 
-    section("(5/10) Tests at the bottom")
+    section("(5/11) Tests at the bottom")
     for _, display_path, lines, text in sources:
         check_tests_at_bottom(lines, text, display_path, collector)
         check_outline_test_module_name(lines, display_path, collector)
 
-    section("(6/10) egui state (reloadable crates)")
+    section("(6/11) egui state (reloadable crates)")
     for _, display_path, lines, _text in sources:
         check_egui_context_storage(lines, display_path, collector)
 
-    section("(7/10) colour literals (editor UI)")
+    section("(7/11) colour literals (editor UI)")
     for _, display_path, lines, _text in sources:
         check_colour_literals(lines, display_path, collector)
 
-    section("(8/10) shell patch openings (editor shell)")
+    section("(8/11) shell patch openings (editor shell)")
     for _, display_path, lines, _text in sources:
         check_shell_patch_openings(lines, display_path, collector)
 
-    section("(9/10) shell re-export blocks (editor shell)")
+    section("(9/11) shell re-export blocks (editor shell)")
     for _, display_path, lines, _text in sources:
         check_shell_reexport_blocks(lines, display_path, collector)
 
-    section("(10/10) log calls and prints (modules/)")
+    section("(10/11) log calls and prints (modules/)")
     for _, display_path, lines, text in sources:
         check_log_calls(text, lines, display_path, collector)
+
+    section("(11/11) no span vocabulary (modules/, devops/, examples/)")
+    for path in vocabulary_files:
+        _, text = read_lines(path)
+        check_span_tokens(display_path_for(path), text, collector)
 
     if arguments.report:
         write_report(Path(arguments.report), files, collector)

@@ -91,6 +91,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.paths import REPOSITORY_ROOT  # noqa: E402
 from core.projects import SCENE_PROJECT_ROOT, repository_relative  # noqa: E402
+from core.browser_devtools import BROWSER_CANDIDATES, DevToolsSocket, find_browser  # noqa: E402
 from core.web import ASSET_PACK_FILE_NAME, WEB_MODULE_NAME  # noqa: E402
 from core.suite_common import (  # noqa: E402
     SHIPPING_BUNDLE_PATHS,
@@ -173,15 +174,6 @@ EDITOR_MIN_SECONDS = 20.0
 BUILD_TIMEOUT = 1800
 BROWSER_START_TIMEOUT = 30
 
-# Browsers tried in order when `PILL_WEB_BROWSER` is not set.
-BROWSER_CANDIDATES = (
-    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-)
-
 # Reports every WebGPU uncaptured error and device loss to the console; runs
 # before the page's own scripts.
 INJECTED_SCRIPT = r"""
@@ -201,88 +193,8 @@ INJECTED_SCRIPT = r"""
 """
 
 # =============================================================================
-# DevTools connection
-# =============================================================================
-
-
-class DevToolsSocket:
-    """A minimal client-side WebSocket, enough for the DevTools protocol."""
-
-    def __init__(self, url: str):
-        address = url[len("ws://"):]
-        host_port, path = address.split("/", 1)
-        host, port = host_port.split(":")
-        self.connection = socket.create_connection((host, int(port)))
-        key = base64.b64encode(os.urandom(16)).decode()
-        request = (
-            f"GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\n"
-            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.connection.sendall(request.encode())
-        response = b""
-        while b"\r\n\r\n" not in response:
-            response += self.connection.recv(1)
-        self.next_identifier = 0
-
-    def send(self, method: str, params=None) -> int:
-        """Send one command as a masked text frame; returns its id."""
-        self.next_identifier += 1
-        payload = json.dumps(
-            {"id": self.next_identifier, "method": method, "params": params or {}}
-        ).encode()
-        header = bytearray([0x81])
-        length = len(payload)
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header += struct.pack(">H", length)
-        else:
-            header.append(0x80 | 127)
-            header += struct.pack(">Q", length)
-        mask = os.urandom(4)
-        header += mask
-        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-        self.connection.sendall(bytes(header) + masked)
-        return self.next_identifier
-
-    def read_exactly(self, count: int) -> bytes:
-        """Read `count` bytes or raise when the connection closes."""
-        data = b""
-        while len(data) < count:
-            chunk = self.connection.recv(count - len(data))
-            if not chunk:
-                raise ConnectionError("the browser closed the DevTools connection")
-            data += chunk
-        return data
-
-    def receive(self) -> dict:
-        """Read one message, reassembling continuation frames."""
-        message = b""
-        while True:
-            first, second = self.read_exactly(2)
-            length = second & 0x7F
-            if length == 126:
-                length = struct.unpack(">H", self.read_exactly(2))[0]
-            elif length == 127:
-                length = struct.unpack(">Q", self.read_exactly(8))[0]
-            message += self.read_exactly(length)
-            if first & 0x80:
-                return json.loads(message.decode("utf-8", errors="replace"))
-
-
-# =============================================================================
 # Steps
 # =============================================================================
-
-
-def find_browser():
-    """The browser to drive: `PILL_WEB_BROWSER`, else the first one installed."""
-    configured = os.environ.get("PILL_WEB_BROWSER")
-    if configured:
-        return configured if Path(configured).is_file() else None
-    return next((path for path in BROWSER_CANDIDATES if Path(path).is_file()), None)
 
 
 def serve(directory: Path) -> http.server.ThreadingHTTPServer:
@@ -368,7 +280,7 @@ def live_file_has_frame(port: int, capture_path: str, timeout: float) -> bool:
     try:
         query = urllib.parse.quote(capture_path, safe="")
         connection.sendall(
-            f"GET /api/live?source=file&file={query}&spans=0 HTTP/1.1\r\n"
+            f"GET /api/live?source=file&file={query}&scopes=0 HTTP/1.1\r\n"
             f"Host: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
         )
         stream = connection.makefile("rb")
@@ -418,10 +330,10 @@ def verify_capture_stream(capture_port: int, before_files: set) -> tuple:
     if not any(
         record.get("kind") == "header"
         and record.get("format") == "pill-capture"
-        and record.get("version") == 2
+        and record.get("version") == 3
         for record in records
     ):
-        failures.append("the ingest capture has no pill-capture v2 header")
+        failures.append("the ingest capture has no pill-capture v3 header")
     if not any(
         record.get("kind") == "channel"
         and record.get("name") == "frame_time"

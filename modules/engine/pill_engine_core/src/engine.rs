@@ -68,6 +68,10 @@ static ECS_COMPONENTS: Metric = Metric::gauge("ecs.components")
     .unit(Unit::Count)
     .channel(Channel::COMPONENT_COUNT)
     .description("Registered component types");
+static ECS_MEMORY_ESTIMATE: Metric = Metric::gauge("ecs.memory_estimate_kb")
+    .unit(Unit::Count)
+    .channel(Channel::MEMORY)
+    .description("Estimated world memory in kilobytes");
 static ECS_FRAME_TIME: Metric = Metric::histogram("ecs.frame_time_ms")
     .unit(Unit::Milliseconds)
     .channel(Channel::FRAME_TIME)
@@ -195,7 +199,7 @@ impl std::fmt::Display for SystemOwner {
 /// One registered system with its runtime bookkeeping.
 ///
 /// Holds the system's name, its boxed instance, its access pattern, whether
-/// it is enabled, and the per-frame timing data that the Tracy span and the
+/// it is enabled, and the per-frame timing data that the Tracy scope and the
 /// utilization metrics read.
 struct RegisteredSystem {
     /// The phase of the frame this system runs in.
@@ -248,7 +252,7 @@ struct RegisteredSystem {
     enabled: bool,
     /// Running average of this system's execution time in nanoseconds,
     /// smoothed over about the last 32 frames. It is shown in the system's
-    /// Tracy span as the splitting hint; the parallel iterators keep their own
+    /// Tracy scope as the splitting hint; the parallel iterators keep their own
     /// per-label timing.
     average_duration_nanos: u64,
     /// Execution time in nanoseconds from the most recent frame, used by the
@@ -277,7 +281,7 @@ struct BatchMember<'a> {
     last_run_tick: u32,
     /// Tick reserved for this member on the dispatching thread.
     this_run_tick: u32,
-    /// Registration name, for the Tracy span and the failure record.
+    /// Registration name, for the Tracy scope and the failure record.
     name: &'a str,
     /// The scope name made at registration, shared with the sequential path.
     scope_name: crate::profiling::ScopeName,
@@ -1656,7 +1660,7 @@ impl Engine {
     ///
     /// The record is inserted where its `(phase, order)` belongs, not appended.
     /// The scheduler derives execution order from the list's positions, and the
-    /// list spans every artifact, so insertion is what makes an `order` number
+    /// list covers every artifact, so insertion is what makes an `order` number
     /// global. Equal pairs keep insertion order. A system an artifact's
     /// `register` half adds after its declarations therefore runs after them,
     /// and a reload that registers a module's systems again puts them back
@@ -2211,13 +2215,14 @@ impl Engine {
         // beside the world numbers instead of being named the frame time. The
         // frontend's frame (`engine.frame_time_ms`) runs from the start it
         // passed in to the end of this pass. The loop's period
-        // (`engine.loop_period_ms`) is the whole span between two frame starts,
+        // (`engine.loop_period_ms`) is the whole interval between two frame starts,
         // so it also covers the draw, the present and the wait for the next
         // redraw. The three numbers therefore differ.
         ECS_ENTITIES.set(self.world.entity_count() as f64);
         ECS_ARCHETYPES.set(self.world.storage.archetypes.len() as f64);
         ECS_SYSTEMS.set(self.systems.len() as f64);
         ECS_COMPONENTS.set(self.world.component_registry.len() as f64);
+        ECS_MEMORY_ESTIMATE.set(self.world.memory_estimate() as f64 / 1024.0);
         ECS_FRAME_TIME.record(frame_started_at.elapsed().as_secs_f64() * 1000.0);
     }
 

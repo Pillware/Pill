@@ -28,7 +28,7 @@ rendering = []
 # A windowless runtime: the renderer draws into its own pixel buffer and the
 # frames go to the display output the project registered.
 display = []
-# The scope recorder, the scope tree and spans for captures.
+# The scope recorder, the scope tree and scopes for captures.
 profiling = ["pill_engine/profiling"]
 # Adds the Tracy backend: scopes, plots, frame marks and log lines.
 profiling-tracy = ["profiling", "pill_engine/profiling-tracy", "pill_core/profiling-tracy"]

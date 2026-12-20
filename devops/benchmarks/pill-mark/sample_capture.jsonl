@@ -1,4 +1,4 @@
-{"kind":"header","format":"pill-capture","version":2,"pid":4242,"source":"export"}
+{"kind":"header","format":"pill-capture","version":3,"pid":4242,"source":"export"}
 {"kind":"channel","name":"frame_time","state":"gathered"}
 {"kind":"channel","name":"gpu_pass_times","state":"gathered"}
 {"kind":"channel","name":"scopes","state":"gathered"}
@@ -6,14 +6,13 @@
 {"kind":"metric","id":1,"name":"ecs.entities","type":"gauge","unit":"count","description":"Entities in the world","channel":"entity_count"}
 {"kind":"metric","id":5,"name":"renderer.gpu_pass_ms","type":"histogram","unit":"ms","description":"GPU time per pass","label":"pass","channel":"gpu_pass_times"}
 {"kind":"call_site","id":2,"name":"frame","function":"run","file":"src/lib.rs","line":20,"lane":"coarse"}
-{"kind":"call_site","id":3,"name":"physics","function":"step","file":"src/physics.rs","line":42,"lane":"coarse"}
+{"kind":"call_site","id":3,"name":"step","function":"step","file":"src/physics.rs","line":42,"lane":"coarse"}
 {"kind":"thread","id":0,"name":"main","root":"frame"}
 {"kind":"scope_node","node":1,"parent":0,"call_site":2}
-{"kind":"scope_node","node":2,"parent":1,"call_site":3}
-{"kind":"span","s":1,"n":1,"p":0,"th":0,"b":100,"e":900}
-{"kind":"span","s":2,"n":2,"p":1,"th":0,"b":200,"e":600}
-{"kind":"frame","n":12,"t_ns":1000,"values":[[6,16.5],[1,256],[5,"opaque",0.35]],"scopes":[[1,0.8,0.4,1],[2,0.4,0.4,1]]}
+{"kind":"scope_node","node":2,"parent":1,"call_site":3,"name":"physics","color":16711680}
+{"kind":"scope_batch","n":12,"th":0,"t0":100,"s":[1,2],"node":[1,2],"p":[0,1],"b":[0,100],"e":[800,500],"text":[[1,"bodies=64"]]}
+{"kind":"frame","n":12,"t_ns":1000,"values":[[6,16.5],[1,256],[5,"opaque",0.35]],"scope_totals":[[1,0.8,0.4,1],[2,0.4,0.4,1]]}
 {"kind":"late_values","n":10,"values":[[5,"shadow",0.42]]}
 {"kind":"render_graph","n":12,"surface":0,"graph":{"schema_version":1}}
-{"kind":"dropped","total":4}
+{"kind":"dropped","n":12,"count":4,"total":4}
 {"kind":"end","frames":12,"duration_ms":200.5}

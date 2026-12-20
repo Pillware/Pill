@@ -11,12 +11,12 @@ DESCRIPTION
     Launches the development host on the `open_world` benchmark project, whose
     camera rides a spline from one end to the other at a rate the benchmark
     sets, and records the ride as a **capture**: the engine's pill-capture
-    version 2 file, with the scopes channel included when `--scopes` is on.
+    version 3 file, with the scopes channel included when `--scopes` is on.
 
     A capture is frames, not a format of its own. The project contributes one
     metric - `open_world.rail.progress`, the camera's place on the rail, one
     sample per frame - and the engine contributes the frame time, the per-system
-    times, gauges and, with `--scopes`, one span per scope. The frame time and the
+    times, gauges and, with `--scopes`, one record per scope. The frame time and the
     rail progress are two per-frame series in the same file, so "frame 812 of
     the ride" is one frame in both.
 
@@ -141,7 +141,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--scopes",
         action="store_true",
-        help="also record every scope as a span (about 16 KB per frame)",
+        help="also record every scope (about 16 KB per frame)",
     )
     parser.add_argument(
         "--render-graph",
@@ -275,7 +275,7 @@ def run(context: runner.BenchmarkContext) -> None:
     recorder.parameter("profiling_feature", "on" if arguments.scopes else "off")
     recorder.parameter("warmup", not arguments.no_warmup)
     recorder.note(
-        "The capture is the engine's pill-capture version 2 file: one frame time and one rail progress "
+        "The capture is the engine's pill-capture version 3 file: one frame time and one rail progress "
         "sample per frame, with the scopes channel in the same file when --scopes is on. Capture export "
         "needs no profiling feature; --scopes builds the host with the profiling feature."
     )
@@ -337,7 +337,7 @@ def run(context: runner.BenchmarkContext) -> None:
             "progress_metric": PROGRESS_METRIC,
             "reads": (
                 "One capture per recorded ride in this run's folder; with --scopes the scopes channel is in the "
-                "same pill-capture version 2 file. The frame time, the rail progress and - in a windowed run - "
+                "same pill-capture version 3 file. The frame time, the rail progress and - in a windowed run - "
                 "every GPU pass's time are per-frame series naming the frame they belong to."
             ),
         },

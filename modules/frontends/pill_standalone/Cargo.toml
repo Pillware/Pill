@@ -44,7 +44,7 @@ rendering = [
     "pill_player/rendering",
     "pill_development_host?/rendering",
 ]
-# The scope recorder, the scope tree and spans for captures.
+# The scope recorder, the scope tree and scopes for captures.
 profiling = ["pill_player/profiling", "pill_development_host?/profiling"]
 # Adds the Tracy backend: scopes, plots, frame marks and log lines.
 profiling-tracy = [

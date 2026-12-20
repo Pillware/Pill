@@ -284,7 +284,7 @@ def _record_capture_burst(context: runner.BenchmarkContext, image_path: Path, wr
                     "render_graph": True,
                     "profiling_channels": add_render_graph_detail_channel(FRAME_CAPTURE_CHANNELS),
                     "reads": (
-                        "One pill-capture version 2 file in this run's folder with render graph structure "
+                        "One pill-capture version 3 file in this run's folder with render graph structure "
                         "and full detail records, plus the picture PNG of the first captured frame."
                     ),
                 },

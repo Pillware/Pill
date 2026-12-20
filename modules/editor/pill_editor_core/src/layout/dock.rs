@@ -280,7 +280,7 @@ impl EditorDock {
             EditorTab::Game,
         ]);
         let tree = state.main_surface_mut();
-        // Step 1: split the bottom row off the root first, because it spans
+        // Step 1: split the bottom row off the root first, because it covers
         // the full window width. The node that was there keeps the space
         // above it.
         let [upper, _assets] = tree.split_below(

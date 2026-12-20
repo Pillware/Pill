@@ -392,6 +392,14 @@ def _build_capture_files(benchmark: Optional[str]) -> Dict[str, Any]:
             continue
         attachments = document.get("attachments")
         capture = attachments.get("capture") if isinstance(attachments, dict) else None
+        if capture is not None and not isinstance(capture, dict):
+            problems.append(
+                {
+                    "file": repository_relative(storage.measurement_path(folder, entry["run_id"])),
+                    "reason": "attachments.capture is not a capture record",
+                }
+            )
+            continue
         if not isinstance(capture, dict):
             continue
         names = capture.get("files") or []

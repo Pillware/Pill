@@ -11,7 +11,7 @@
 #   measured from the points rather than trusted from the file), and fills it
 #   even-odd with scanline coverage: vertical samples per pixel, four for a
 #   large icon and eight for one 64 pixels and smaller, plus the exact
-#   fraction each span covers of the pixel it starts and ends in, as straight
+#   fraction each extent covers of the pixel it starts and ends in, as straight
 #   RGBA over nothing - the mark alone, no disc behind it.
 #
 #   It renders two colourways, each named after the surface it is drawn for:
@@ -283,10 +283,10 @@ def fit_subpaths(subpaths, side):
     ys = [y for subpath in subpaths for _, y in subpath]
     left, right = min(xs), max(xs)
     top, bottom = min(ys), max(ys)
-    span = max(right - left, bottom - top)
-    if span <= 0.0:
+    extent = max(right - left, bottom - top)
+    if extent <= 0.0:
         raise SystemExit("the mark has no extent: {}x{}".format(right - left, bottom - top))
-    scale = side * MARK_FILL / span
+    scale = side * MARK_FILL / extent
     middle_x = (left + right) / 2.0
     middle_y = (top + bottom) / 2.0
     centre = side / 2.0
@@ -311,8 +311,8 @@ def polygon_edges(subpaths):
 # --- coverage -------------------------------------------------------------
 
 
-def add_span(delta, extra, side, start, end, weight):
-    """Add one covered span to a row: a difference array plus partial ends."""
+def add_coverage(delta, extra, side, start, end, weight):
+    """Add one covered extent to a row: a difference array plus partial ends."""
     start = max(0.0, min(float(side), start))
     end = max(0.0, min(float(side), end))
     if end <= start:
@@ -347,7 +347,7 @@ def render_icon(subpaths, side, mark_grey):
             ]
             crossings.sort()
             for index in range(0, len(crossings) - 1, 2):
-                add_span(
+                add_coverage(
                     mark_delta,
                     mark_extra,
                     side,

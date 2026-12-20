@@ -158,7 +158,7 @@ class Step:
     # pick up.
     cleanup: List[List[str]] = field(default_factory=list)
     # With `--changed`, the step runs only when a changed path matches one of
-    # these globs (fnmatch, `*` spans folders); empty means it always runs.
+    # these globs (fnmatch, `*` covers folders); empty means it always runs.
     paths: List[str] = field(default_factory=list)
 
 

@@ -279,7 +279,7 @@ def command_self_test(arguments: argparse.Namespace) -> int:
     """Checks the statistics and the comparison against known answers."""
     from core import self_test
 
-    return self_test.run()
+    return self_test.run(arguments.only or "")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -375,7 +375,7 @@ def build_parser() -> argparse.ArgumentParser:
     import_parser = commands.add_parser(
         "import",
         help="import a capture or trace as a stored measurement",
-        description="Imports one pill-capture version 2 capture or game trace as a stored run, "
+        description="Imports one pill-capture version 3 capture or game trace as a stored run, "
         "with one metric per capture metric, channel breakdowns and scope metrics.",
         parents=[store_option],
     )
@@ -397,6 +397,11 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.set_defaults(handler=command_serve)
 
     self_test_parser = commands.add_parser("self-test", help="check the statistics against known answers")
+    self_test_parser.add_argument(
+        "--only",
+        default="",
+        help="run only the checks whose name contains this text",
+    )
     self_test_parser.set_defaults(handler=command_self_test)
     return parser
 

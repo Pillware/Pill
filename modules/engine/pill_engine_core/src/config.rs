@@ -211,7 +211,10 @@ pub fn set_entities_per_slice_override(entity_count: usize) {
 /// hardware report uses.
 ///
 /// A host calls it once from its start-up report, before the engine is built.
+/// It installs the process worker pool when nothing did yet, so the count it
+/// prints is the one the engine runs on.
 pub fn print_parallel_config() {
+    pill_core::worker_pool::install();
     let rayon_thread_count = rayon::current_num_threads();
     let lines = [
         format!("├─ Rayon threads: {rayon_thread_count}"),

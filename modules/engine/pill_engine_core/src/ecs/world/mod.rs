@@ -29,7 +29,7 @@ use std::collections::HashMap;
 
 // External crates
 use pill_core::telemetry::telemetry_target;
-use pill_core::{debug, error, info, warn};
+use pill_core::{debug, error, warn};
 
 // Current crate
 #[cfg(feature = "development")]

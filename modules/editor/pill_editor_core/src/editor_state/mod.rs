@@ -850,7 +850,7 @@ impl EditorSelection {
             }
             SelectionClick::Range => {
                 let anchor = current.elements().last().map(|element| element.id);
-                let span = anchor
+                let range = anchor
                     .and_then(|anchor| {
                         reported
                             .iter()
@@ -865,7 +865,7 @@ impl EditorSelection {
                         };
                         reported[first..=last].to_vec()
                     });
-                span.unwrap_or_else(|| vec![target])
+                range.unwrap_or_else(|| vec![target])
             }
         };
         if !next.set(kind.to_string(), elements) {

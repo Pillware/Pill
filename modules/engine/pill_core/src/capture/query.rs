@@ -182,11 +182,12 @@ mod tests {
     }
 
     #[test]
-    fn spans_channel_name_does_not_select_the_scopes_channel() {
-        let parsed =
-            parse_capture_query("profiling_stream=ws://localhost/ingest&profiling_channels=spans");
+    fn arbitrary_channel_name_does_not_select_the_scopes_channel() {
+        let parsed = parse_capture_query(
+            "profiling_stream=ws://localhost/ingest&profiling_channels=samples",
+        );
 
-        assert_eq!(parsed.selection().selectors(), ["spans"]);
+        assert_eq!(parsed.selection().selectors(), ["samples"]);
         assert!(!parsed.selection().selects_channel("scopes"));
     }
 }

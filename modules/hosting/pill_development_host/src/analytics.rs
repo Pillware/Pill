@@ -299,8 +299,8 @@ pub(crate) fn inspect_pe(path: &Path) -> Option<PeInspection> {
                     .try_into()
                     .ok()?,
             );
-            let section_span = virtual_size.max(raw_size);
-            if rva >= virtual_address && rva < virtual_address.saturating_add(section_span) {
+            let section_extent = virtual_size.max(raw_size);
+            if rva >= virtual_address && rva < virtual_address.saturating_add(section_extent) {
                 let file_offset = raw_pointer as usize + (rva - virtual_address) as usize;
                 if file_offset < image_bytes.len() {
                     return Some(file_offset);
@@ -764,9 +764,9 @@ struct ModuleAnalytics {
     cargo_unit_ms: Option<u64>,
     /// Completed reloads of this module.
     reload_count: u32,
-    /// When this module's build step started, for the prepare span.
+    /// When this module's build step started, for the prepare timing.
     prepare_started_at: Option<Instant>,
-    /// When this module's registration ended, for the settle span.
+    /// When this module's registration ended, for the settle timing.
     settle_started_at: Option<Instant>,
 }
 
@@ -1011,14 +1011,14 @@ pub(crate) fn record_startup_phase(phase: &str) {
     });
 }
 
-/// Marks the start of `module_name`'s build step, for the prepare span.
+/// Marks the start of `module_name`'s build step, for the prepare timing.
 pub(crate) fn begin_module_prepare(module_name: &str) {
     with_module(module_name, |module| {
         module.prepare_started_at = Some(Instant::now());
     });
 }
 
-/// Ends `module_name`'s watcher and patch arming span, when registration set
+/// Ends `module_name`'s watcher and patch arming timing, when registration set
 /// its start.
 pub(crate) fn finish_module_settle(module_name: &str) {
     with_module(module_name, |module| {
@@ -1805,7 +1805,7 @@ fn wrap_dependency_names(dependency_names: &[&str], width: usize) -> Vec<String>
 /// Called at the end of the reload step, once the frame's reloads are done, so
 /// the console shows the build → stage → load → init → migrate breakdown as it
 /// happens. `reload_started_at` is the moment the reload transaction began,
-/// before the first build, so the total spans the whole cascade - the edited
+/// before the first build, so the total covers the whole cascade - the edited
 /// module plus the queued project reload - and not only the last reload.
 /// Returns the number of reload events reported.
 ///

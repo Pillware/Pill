@@ -441,7 +441,7 @@ impl EditorWindow {
                 (value, None)
             }
             HandleKind::Plane { first, second } => {
-                // The plane is the one the pair spans. Its normal is the
+                // The plane is the one the pair lies in. Its normal is the
                 // remaining axis, in world space and local space alike.
                 let normal = basis[3 - first - second];
                 let Some(point) =

@@ -48,7 +48,7 @@ default = []
 # A windowed host: loads the renderer module and attaches it to the frontend's
 # window. Nothing is forwarded to `pill_engine` or `pill_core`.
 rendering = ["dep:renderer_dependency_graph", "pill_player/rendering"]
-# The scope recorder, the scope tree and spans for captures.
+# The scope recorder, the scope tree and scopes for captures.
 profiling = ["pill_engine/profiling", "pill_player/profiling"]
 # Adds the Tracy backend: scopes, plots, frame marks and log lines.
 profiling-tracy = [

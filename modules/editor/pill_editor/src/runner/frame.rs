@@ -408,7 +408,7 @@ impl EditorWindow {
         // End the `UI refresh` Tracy frame. It is a secondary frame, not a
         // primary one. The engine already marks one primary frame per world
         // frame, and the editor runs exactly one of those per redraw, so a
-        // primary mark here would split every redraw into two frames. This span
+        // primary mark here would split every redraw into two frames. This scope
         // covers the whole redraw, presentation included.
         pill_core::profile_secondary_frame_mark!("UI refresh");
     }

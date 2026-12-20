@@ -328,11 +328,11 @@ fn sample(track: &[Keyframe], cycle: f32) -> f32 {
         let (start_time, start_value, easing) = pair[0];
         let (end_time, end_value, _) = pair[1];
         if cycle <= end_time {
-            let span = end_time - start_time;
-            if span <= f32::EPSILON {
+            let duration = end_time - start_time;
+            if duration <= f32::EPSILON {
                 return end_value;
             }
-            let along = ease(easing, (cycle - start_time) / span);
+            let along = ease(easing, (cycle - start_time) / duration);
             return start_value + (end_value - start_value) * along;
         }
     }

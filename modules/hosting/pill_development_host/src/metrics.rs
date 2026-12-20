@@ -58,7 +58,7 @@ pub(crate) static HOST_MODULE_SETTLE: LabelledMetric = Metric::histogram("host.m
     .unit(Unit::Milliseconds)
     .description("Time spent arming one module's watchers and patch session")
     .label("module");
-/// One module's build-step-to-DLL-loaded span, labelled by module name.
+/// One module's build-step-to-DLL-loaded timing, labelled by module name.
 pub(crate) static HOST_MODULE_PREPARE: LabelledMetric = Metric::histogram("host.module.prepare_ms")
     .unit(Unit::Milliseconds)
     .description("From one module's build step start to its DLL being mapped")

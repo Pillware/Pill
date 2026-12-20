@@ -2631,7 +2631,7 @@ fn start_patch_build(
 /// build ran is a fresh edit the fast path may handle immediately.
 ///
 /// The second element is the attempt's own start, so this frame's analytics
-/// total can span the build. It is `None` when nothing was collected.
+/// total can cover the build. It is `None` when nothing was collected.
 fn advance_patch_attempt(host: &mut DevHost) -> (bool, Option<Instant>) {
     let Some(mut in_flight) = host.patch_attempt.take() else {
         return (false, None);
@@ -3339,7 +3339,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
     let (failed_attempt, collected_patch_started_at) = advance_patch_attempt(host);
     if let Some(started_at) = collected_patch_started_at {
         // The collected build ran while earlier frames kept rendering. Its
-        // transaction began when the attempt did, so the total spans the build
+        // transaction began when the attempt did, so the total covers the build
         // instead of only the milliseconds this frame spent installing it.
         if started_at < reload_started_at {
             reload_started_at = started_at;
@@ -3601,7 +3601,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
         );
 
         // Count the reload as caused by the watcher signal that asked for it,
-        // so the managed backend can time the whole save-to-swap span. The
+        // so the managed backend can time the whole save-to-swap interval. The
         // entry is taken here because it belongs to exactly this reload; a
         // cascade the pipeline queued itself has no source trigger and times
         // from the frame instead.

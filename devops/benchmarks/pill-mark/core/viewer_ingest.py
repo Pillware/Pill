@@ -6,7 +6,7 @@ REQUIREMENTS: Python 3.11+ (standard library only).
 DESCRIPTION
     A browser game cannot open a local socket or write a capture file. Its
     page opens a WebSocket to `pill-mark serve` at `/api/ingest` and sends the
-    same newline-delimited pill-capture version 2 lines the native stream
+    same newline-delimited pill-capture version 3 lines the native stream
     carries. This module implements the server side of the handshake and frame
     reader and writes each received line to a fresh capture file under
     `local/pill-mark/ingest/`.

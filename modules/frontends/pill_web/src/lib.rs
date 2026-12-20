@@ -277,14 +277,17 @@ pub fn start_project<F>(project: StaticProject, launch: F)
 where
     F: FnOnce(Runtime) + 'static,
 {
-    // Step 1: Set up readable panics and console logging before anything can
+    // Step 1: Install the worker pool. The browser build has no Rayon
+    // threads, so this does nothing there.
+    pill_core::worker_pool::install();
+    // Step 2: Set up readable panics and console logging before anything can
     // fail.
     console_error_panic_hook::set_once();
     if let Err(error) = pill_player::init_telemetry(None) {
         web_sys::console::error_1(&format!("[web] telemetry failed to start: {error}").into());
     }
 
-    // Step 2: With no pack URL, `pill_player::setup` starts the project and
+    // Step 3: With no pack URL, `pill_player::setup` starts the project and
     // mounts the pack it embeds, if there is one.
     let Some(url) = project.asset_pack_url else {
         match pill_player::setup(project) {
@@ -294,7 +297,7 @@ where
         return;
     };
 
-    // Step 3: With a pack URL, download the pack, mount it, then start the
+    // Step 4: With a pack URL, download the pack, mount it, then start the
     // project. The download runs on the browser's event loop, so the page
     // keeps painting while it waits.
     pill_core::platform::futures::spawn(async move {

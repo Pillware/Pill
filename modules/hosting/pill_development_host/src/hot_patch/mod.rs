@@ -47,7 +47,7 @@ use std::time::SystemTime;
 // External crates
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
-use pill_core::{debug, info, warn};
+use pill_core::{debug, warn};
 use pill_engine::Engine;
 
 // Current crate

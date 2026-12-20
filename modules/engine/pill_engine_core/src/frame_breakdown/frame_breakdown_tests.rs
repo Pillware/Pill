@@ -50,7 +50,7 @@ fn captured_frame(frame: u64, values: Vec<FrameValue>) -> CapturedFrame {
         frame,
         t_ns: frame * 1_000_000,
         values,
-        scopes: Vec::new(),
+        scope_totals: Vec::new(),
         late_values: BTreeMap::new(),
         render_graphs: Vec::new(),
     }

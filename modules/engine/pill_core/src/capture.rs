@@ -1,4 +1,4 @@
-//! Unified capture: recording metrics, frames and spans for the v2 sinks.
+//! Unified capture: recording metrics, frames and scopes for the v3 sinks.
 //!
 //! # Responsibilities
 //!
@@ -11,7 +11,7 @@
 //! - Keep every recorded value for a running profiling trace, in every build,
 //!   until the trace drains it once per frame ([`begin_profiling_collection`],
 //!   [`take_profiling_samples`]).
-//! - Build pill-capture version 2 frames from the recorded values, scope
+//! - Build pill-capture version 3 frames from the recorded values, scope
 //!   summary and render graphs ([`finish_frame`]).
 //! - Stream the capture's records - the same JSON lines the export files hold -
 //!   to a connected client over a local TCP socket ([`install_from_environment`],
@@ -38,7 +38,7 @@
 //! connection replaces an older one, so a page reload never needs the game
 //! restarted.
 //! Every line the export files receive is written to the socket too, after the
-//! table lines a client needs in order to read a span.
+//! table lines a client needs in order to read a scope.
 //!
 //! A client that stalls must never slow a frame down. The socket is owned by a
 //! writer thread and a bounded queue stands in front of it; a full queue drops
@@ -80,12 +80,12 @@ pub use writer::{
     attach_render_graph_at, channel_report, end_trace, environment_active,
     explicitly_requests_channel, finish_frame, flush_capture, frame_window_enabled, header_line,
     install_direct_sink, install_from_environment as install_capture_from_environment,
-    is_trace_active, now_ns, report_channel_state, send_call_site, send_scope_node, send_span,
-    send_thread, serialize_trace_event, set_frame_window_enabled, start_trace,
+    is_trace_active, now_ns, report_channel_state, send_call_site, send_scope_batch,
+    send_scope_node, send_thread, serialize_trace_event, set_frame_window_enabled, start_trace,
     take_frame_window_frames, take_trace_events, wants_scopes, CallSiteData, CapturedFrame,
-    RenderGraphData, ScopeSample, SpanData, ThreadData, TraceEvent, TraceStartConfiguration,
-    TraceStreamOptions, PROFILING_CHANNELS_VARIABLE, PROFILING_OUTPUT_FILE_VARIABLE,
-    TRACE_DEFAULT_MAX_STORED_FRAMES,
+    RenderGraphData, ScopeBatch, ScopeData, ScopeTotalsRow, ThreadData, TraceEvent,
+    TraceStartConfiguration, TraceStreamOptions, PROFILING_CHANNELS_VARIABLE,
+    PROFILING_OUTPUT_FILE_VARIABLE, TRACE_DEFAULT_MAX_STORED_FRAMES,
 };
 
 use metric::MetricType as InternalMetricType;
@@ -538,6 +538,19 @@ fn run_writer(stream: Arc<CaptureStream>, receiver: Receiver<String>) {
 // Tests
 // =============================================================================
 
+/// Serializes the tests that share the process-wide capture sinks and
+/// collection state, including recorder tests that install a capture sink.
+#[cfg(test)]
+pub(crate) fn capture_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static CAPTURE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(all(test, feature = "profiling"))]
+pub(crate) use writer::reset_direct_sink_for_test;
+
 #[cfg(test)]
 mod tests {
     // Standard library
@@ -549,10 +562,7 @@ mod tests {
     /// Serializes the tests that read the process-wide collection, which other
     /// tests recording at the same time would otherwise add to.
     fn collection_test_lock() -> MutexGuard<'static, ()> {
-        static COLLECTION_TEST_LOCK: Mutex<()> = Mutex::new(());
-        COLLECTION_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        capture_test_lock()
     }
 
     /// A running collection keeps every recorded value under its name, labels
@@ -880,7 +890,7 @@ mod tests {
         assert!(Channel::is_reserved("gpu_render_graph"));
         assert!(Channel::is_reserved("gpu_render_graph_detail"));
         assert!(Channel::is_reserved("gpu_pipeline_statistics"));
-        assert!(!Channel::is_reserved("spans"));
+        assert!(!Channel::is_reserved("samples"));
         assert!(!Channel::is_reserved("open_world"));
         let default_selection = ChannelSelection::all();
         assert!(!default_selection.is_explicit());
@@ -894,12 +904,12 @@ mod tests {
         assert!(selection.selects_metric("open_world.rail.progress", None));
         assert!(!selection.selects_metric("other.metric", None));
 
-        let spans_selection = ChannelSelection::from_names(["spans"]);
-        assert_eq!(spans_selection.selectors(), ["spans"]);
-        assert!(!spans_selection.selects_channel(Channel::SCOPES.as_str()));
-        assert!(spans_selection.selects_channel("spans"));
-        assert_ne!(channel_report("spans"), channel_report("scopes"));
-        assert_eq!(channel_report("spans").name.as_str(), "spans");
+        let samples_selection = ChannelSelection::from_names(["samples"]);
+        assert_eq!(samples_selection.selectors(), ["samples"]);
+        assert!(!samples_selection.selects_channel(Channel::SCOPES.as_str()));
+        assert!(samples_selection.selects_channel("samples"));
+        assert_ne!(channel_report("samples"), channel_report("scopes"));
+        assert_eq!(channel_report("samples").name.as_str(), "samples");
 
         assert!(ChannelSelection::from_names(["gpu_render_graph"]).selects_render_graph());
         assert!(ChannelSelection::from_names(["gpu_render_graph_detail"]).selects_render_graph());
@@ -921,10 +931,10 @@ mod tests {
         );
     }
 
-    /// The environment export writes a v2 header, channel record, metric table
+    /// The environment export writes a v3 header, channel record, metric table
     /// and frame record, filtered by the selected channels.
     #[test]
-    fn environment_capture_writes_a_v2_export_for_the_selected_channels() {
+    fn environment_capture_writes_a_v3_export_for_the_selected_channels() {
         static FRAME_METRIC: Metric = Metric::histogram("engine.capture_export_ms")
             .unit(Unit::Milliseconds)
             .channel(Channel::FRAME_TIME);
@@ -948,7 +958,7 @@ mod tests {
 
         let text = std::fs::read_to_string(&path).expect("the capture export is readable");
         assert!(
-            text.contains("\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":2"),
+            text.contains("\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":3"),
             "{text}"
         );
         assert!(
@@ -979,21 +989,21 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A selection that names `spans` writes that channel's missing report and
+    /// A selection that names `samples` writes that channel's missing report and
     /// no `scopes` channel record.
     #[test]
-    fn spans_selection_does_not_select_the_scopes_channel() {
+    fn unrelated_selection_does_not_select_the_scopes_channel() {
         let _guard = collection_test_lock();
         #[cfg(feature = "profiling")]
         let _recorder_guard = crate::profiling::recorder::test_lock();
         let path = std::env::temp_dir().join(format!(
-            "pill_capture_spans_export_test_{}.jsonl",
+            "pill_capture_samples_export_test_{}.jsonl",
             std::process::id()
         ));
         assert!(writer::install_environment_capture(
             Some(path.clone()),
             None,
-            ChannelSelection::from_names(["spans"])
+            ChannelSelection::from_names(["samples"])
         ));
         let saved_frame_index = FRAME_INDEX.load(Ordering::Relaxed);
         finish_frame();
@@ -1001,7 +1011,7 @@ mod tests {
 
         let text = std::fs::read_to_string(&path).expect("the capture export is readable");
         assert!(
-            text.contains("\"kind\":\"channel\",\"name\":\"spans\",\"state\":\"missing\""),
+            text.contains("\"kind\":\"channel\",\"name\":\"samples\",\"state\":\"missing\""),
             "{text}"
         );
         assert!(
@@ -1122,10 +1132,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The live socket replays the v2 stream header, channel and metric table
+    /// The live socket replays the v3 stream header, channel and metric table
     /// to a client that connects after the frame was recorded.
     #[test]
-    fn stream_sink_serves_v2_tables_to_a_late_client() {
+    fn stream_sink_serves_v3_tables_to_a_late_client() {
         static STREAM_METRIC: Metric = Metric::gauge("engine.stream_test_gauge")
             .unit(Unit::Count)
             .channel(Channel::ENTITY_COUNT);
@@ -1165,7 +1175,7 @@ mod tests {
             }
         }
         assert!(
-            text.contains("\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":2"),
+            text.contains("\"kind\":\"header\",\"format\":\"pill-capture\",\"version\":3"),
             "{text}"
         );
         assert!(
@@ -1230,7 +1240,7 @@ mod tests {
             .find(|record| record["kind"] == "header")
             .expect("direct sink emits a header");
         assert_eq!(header["format"], "pill-capture");
-        assert_eq!(header["version"], 2);
+        assert_eq!(header["version"], 3);
         assert_eq!(header["source"], "stream");
         let channel_names: Vec<&str> = records
             .iter()
@@ -1295,6 +1305,45 @@ mod tests {
         assert_eq!(channel["name"], "missing_direct_test_channel");
         assert_eq!(channel["state"], "missing");
         assert_eq!(channel["reason"], "no metric declares this channel");
+    }
+
+    /// The direct line sink writes a scope batch as the version 3 record.
+    #[test]
+    fn direct_sink_emits_a_scope_batch() {
+        let _recording_guard = begin_capture_recording_test();
+        writer::reset_direct_sink_for_test();
+        DIRECT_SINK_LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+
+        assert!(install_direct_sink(
+            ChannelSelection::from_names(["scopes"]),
+            collect_direct_sink_line
+        ));
+        send_scope_batch(ScopeBatch {
+            frame: 3,
+            thread: 0,
+            t0: 100,
+            ids: vec![1],
+            nodes: vec![2],
+            parents: vec![0],
+            begins: vec![0],
+            ends: vec![50],
+            texts: Vec::new(),
+        });
+        writer::reset_direct_sink_for_test();
+        end_capture_recording_test();
+        let lines: Vec<String> = DIRECT_SINK_LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert!(
+            lines.iter().any(|line| {
+                line == "{\"kind\":\"scope_batch\",\"n\":3,\"th\":0,\"t0\":100,\"s\":[1],\"node\":[2],\"p\":[0],\"b\":[0],\"e\":[50]}"
+            }),
+            "{lines:#?}"
+        );
     }
 
     static DIRECT_SINK_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());

@@ -21,7 +21,7 @@ use std::cell::{Cell, RefCell};
 
 // External crates
 use pill_core::capture::{Channel, LabelledMetric, Metric, Unit};
-use pill_core::profiling::{GpuApi, GpuStatistics, GpuTimeline, GpuTimelineSpan};
+use pill_core::profiling::{GpuApi, GpuStatistics, GpuTimeline, GpuTimelineScope};
 use pill_core::telemetry::telemetry_target;
 use pill_core::warn;
 use wgpu::{
@@ -296,7 +296,7 @@ impl GpuProfiler {
         // Step 1: Drop the timeline once no profiler is connected any more.
         let is_profiler_connected = pill_core::profiling::profiler_connected();
         if !is_profiler_connected && self.gpu_timeline.is_some() {
-            self.forget_pending_spans();
+            self.forget_pending_scopes();
             self.gpu_timeline = None;
         }
         // Step 2: Create a timeline when a profiler connects and none exists.
@@ -314,7 +314,7 @@ impl GpuProfiler {
             return;
         };
         // Scopes still waiting belong to the previous connection.
-        self.forget_pending_spans();
+        self.forget_pending_scopes();
         self.gpu_timeline = GpuTimeline::new(
             "GPU",
             gpu_api,
@@ -327,10 +327,10 @@ impl GpuProfiler {
     /// Drops every scope that is still waiting for its timestamps, without
     /// telling Tracy. These scopes belong to a timeline the profiler no longer
     /// knows, so their end cannot be sent anywhere.
-    fn forget_pending_spans(&mut self) {
+    fn forget_pending_scopes(&mut self) {
         for record in &mut self.frame_records {
-            for span in record.spans.drain(..).flatten() {
-                span.discard();
+            for scope in record.scopes.drain(..).flatten() {
+                scope.discard();
             }
         }
     }
@@ -408,8 +408,8 @@ impl GpuProfiler {
             if record.gpu_timeline_generation != self.gpu_timeline_generation
                 || self.gpu_timeline.is_none()
             {
-                for span in record.spans.drain(..).flatten() {
-                    span.discard();
+                for scope in record.scopes.drain(..).flatten() {
+                    scope.discard();
                 }
             }
 
@@ -430,8 +430,8 @@ impl GpuProfiler {
                 }
                 let mut section_timings = Vec::new();
                 for (pair_index, pair) in timestamp_ticks.as_chunks::<2>().0.iter().enumerate() {
-                    if let Some(Some(span)) = record.spans.get(pair_index) {
-                        span.upload(pair[0] as i64, pair[1] as i64);
+                    if let Some(Some(scope)) = record.scopes.get(pair_index) {
+                        scope.upload(pair[0] as i64, pair[1] as i64);
                     }
                     let section_name = record
                         .timestamp_query_names
@@ -530,7 +530,7 @@ impl GpuProfiler {
             }
 
             // The record drops at the end of this loop body, which hands the
-            // spans it still holds to Tracy.
+            // scopes it still holds to Tracy.
         }
     }
 
@@ -623,13 +623,13 @@ impl GpuProfiler {
             let record = &mut self.frame_records[self.frame_slot_index];
             record.gpu_timeline_generation = self.gpu_timeline_generation;
             if query_index.is_multiple_of(2) {
-                let span = self
+                let scope = self
                     .gpu_timeline
                     .as_ref()
-                    .and_then(|timeline| timeline.begin_span(region_name, file!(), line!()));
-                record.spans.push(span);
-            } else if let Some(Some(span)) = record.spans.last_mut() {
-                span.end();
+                    .and_then(|timeline| timeline.begin_scope(region_name, file!(), line!()));
+                record.scopes.push(scope);
+            } else if let Some(Some(scope)) = record.scopes.last_mut() {
+                scope.end();
             }
 
             Some(query_index)
@@ -798,7 +798,7 @@ struct FrameRecord {
     frame_sequence: u64,
     /// The scope for each timestamp pair, or `None` when there was no
     /// timeline, or Tracy had no room for the scope, when the pair began.
-    spans: Vec<Option<GpuTimelineSpan>>,
+    scopes: Vec<Option<GpuTimelineScope>>,
     /// The timeline generation the scopes began on.
     gpu_timeline_generation: u64,
     timestamp_query_names: Vec<String>,

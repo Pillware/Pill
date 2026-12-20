@@ -825,7 +825,7 @@ pub fn run_frame(
         unsaved_asset_paths: &unsaved_asset_paths,
     };
     // The whole egui pass - layout, widgets and the dock - as one scope.
-    // It closes before the settle stage below, so the span is the pass itself.
+    // It closes before the settle stage below, so the scope is the pass itself.
     let output = {
         let _scope = pill_core::profile_scope!("egui pass");
         context.run_ui(raw_input, |ui| {
