@@ -86,7 +86,9 @@ dependencies = [
  "pill_core",
  "pill_engine",
  "pill_project_ui",
+ "pill_renderer_api",
  "pill_rendering",
+ "pill_rendering_core",
  "serde",
 ]
 
@@ -878,6 +880,19 @@ dependencies = [
  "tobj",
  "trait_type_map",
  "zune-jpeg",
+]
+
+[[package]]
+name = "pill_rendering_core"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "pill_core",
+ "pill_engine",
+ "pill_renderer_api",
+ "pill_rendering",
+ "pill_ui_frame",
 ]
 
 [[package]]
