@@ -117,6 +117,7 @@ struct PartSpace {
 pub struct SceneData {
     entries: Vec<Entry>,
     matrices: Vec<ModelRows>,
+    last_matrices: Option<Vec<ModelRows>>,
     bounds: Vec<Aabb>,
     slot_entities: Vec<Entity>,
     parts: [PartSpace; 2],
@@ -138,6 +139,7 @@ impl SceneData {
         Self {
             entries: Vec::new(),
             matrices: Vec::new(),
+            last_matrices: None,
             bounds: Vec::new(),
             slot_entities: Vec::new(),
             parts: [PartSpace::default(), PartSpace::default()],
@@ -146,6 +148,20 @@ impl SceneData {
             bins: bins::BinTable::default(),
             sync: sync::SyncState::default(),
         }
+    }
+
+    /// An empty scene that also remembers where each moving drawable was at the sync before.
+    pub fn with_last_matrices() -> Self {
+        Self {
+            last_matrices: Some(Vec::new()),
+            ..Self::new()
+        }
+    }
+
+    /// Each dynamic slot's model matrix at the sync before, for a scene that keeps them. A new
+    /// drawable's is the one it has now.
+    pub fn last_matrices(&self) -> Option<&[ModelRows]> {
+        self.last_matrices.as_deref()
     }
 
     /// Every slot's model matrix. Slots no drawable owns hold stale values.
@@ -247,7 +263,10 @@ impl SceneData {
 
     /// Drops every drawable; the next sync adds the world's drawables again.
     fn clear(&mut self) {
-        *self = Self::new();
+        *self = Self {
+            last_matrices: self.last_matrices.take().map(|_| Vec::new()),
+            ..Self::new()
+        };
     }
 
     // -------------------------------------------------------------------------
@@ -293,7 +312,27 @@ impl SceneData {
         let slot = base + range.start + range.len;
         range.len += 1;
         self.write_slot(slot, part, entity, matrix, bounds);
+        self.set_last_matrix(slot, matrix);
         self.set_state(entity, State::Drawn { bin, part, slot });
+    }
+
+    fn set_last_matrix(&mut self, slot: u32, matrix: ModelRows) {
+        if let Some(last_matrices) = &mut self.last_matrices {
+            last_matrices[slot as usize] = matrix;
+        }
+    }
+
+    /// Makes the matrix each dynamic slot holds now the one of the sync before.
+    fn remember_matrices(&mut self) {
+        let Some(mut last_matrices) = self.last_matrices.take() else {
+            return;
+        };
+        for bin in self.bins() {
+            let slots = self.range_slots(bin, Part::Dynamic);
+            let slots = slots.start as usize..slots.end as usize;
+            last_matrices[slots.clone()].copy_from_slice(&self.matrices[slots]);
+        }
+        self.last_matrices = Some(last_matrices);
     }
 
     /// Takes a drawable out of its range; the range's last drawable fills the
@@ -319,6 +358,9 @@ impl SceneData {
     fn relocate(&mut self, bin: BinId, part: Part, from: u32, to: u32) {
         let (from, entity) = (from as usize, self.slot_entities[from as usize]);
         self.write_slot(to, part, entity, self.matrices[from], self.bounds[from]);
+        if let Some(last_matrices) = &mut self.last_matrices {
+            last_matrices[to as usize] = last_matrices[from];
+        }
         self.slot_entities[from] = Entity::NULL;
         self.set_state(
             entity,
@@ -449,6 +491,9 @@ impl SceneData {
         let growth = capacity - old_capacity;
         let total = (self.matrices.len() as u32 + growth) as usize;
         self.matrices.resize(total, [[0.0; 4]; 3]);
+        if let Some(last_matrices) = &mut self.last_matrices {
+            last_matrices.resize(total, [[0.0; 4]; 3]);
+        }
         self.bounds.resize(total, Aabb::EMPTY);
         self.slot_entities.resize(total, Entity::NULL);
         self.parts[part as usize].capacity = capacity;
@@ -458,6 +503,9 @@ impl SceneData {
             let moved = dynamic_base as usize..(dynamic_base + dynamic_capacity) as usize;
             let destination = (dynamic_base + growth) as usize;
             self.matrices.copy_within(moved.clone(), destination);
+            if let Some(last_matrices) = &mut self.last_matrices {
+                last_matrices.copy_within(moved.clone(), destination);
+            }
             self.bounds.copy_within(moved.clone(), destination);
             self.slot_entities.copy_within(moved, destination);
             self.slot_entities[dynamic_base as usize..destination].fill(Entity::NULL);

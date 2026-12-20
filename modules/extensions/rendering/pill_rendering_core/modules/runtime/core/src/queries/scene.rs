@@ -14,7 +14,7 @@ use pill_renderer_api::pass::{UploadContext, View, WorldQuery};
 use super::InstanceBuffer;
 use crate::scene::check::SceneCheck;
 use crate::scene::visibility::{find_visible_runs, ViewFrustum};
-use crate::scene::SceneData;
+use crate::scene::{Bin, SceneData};
 
 /// How many matrices the instance buffer grows by, so a growing scene replaces it rarely.
 const INSTANCE_GROWTH_STEP: u32 = 10_000;
@@ -83,6 +83,15 @@ impl WorldQuery for SceneQuery {
 }
 
 impl SceneQuery {
+    /// A query that also keeps where each moving drawable was the frame before, for
+    /// [`Self::moving_draws`].
+    pub fn with_last_matrices() -> Self {
+        Self {
+            scene: SceneData::with_last_matrices(),
+            ..Self::default()
+        }
+    }
+
     /// The draws a view can see. A mesh that is not on the GPU yet is left out.
     pub fn draws(&self, gpu: &dyn Gpu, view: &View) -> Vec<SceneDraw> {
         self.draws_in(gpu, &ViewFrustum::of_view(view))
@@ -90,6 +99,23 @@ impl SceneQuery {
 
     /// [`Self::draws`] for a view that is not a surface's, such as a light's.
     pub fn draws_in(&self, gpu: &dyn Gpu, frustum: &ViewFrustum) -> Vec<SceneDraw> {
+        self.draws_of(gpu, frustum, |bin| self.scene.bin_slots(bin))
+    }
+
+    /// The draws a view can see of drawables that moved in the last few frames.
+    pub fn moving_draws(&self, gpu: &dyn Gpu, view: &View) -> Vec<SceneDraw> {
+        self.draws_of(gpu, &ViewFrustum::of_view(view), |bin| {
+            let [_, dynamic] = self.scene.bin_slots(bin);
+            [dynamic]
+        })
+    }
+
+    fn draws_of<const RANGES: usize>(
+        &self,
+        gpu: &dyn Gpu,
+        frustum: &ViewFrustum,
+        slots_of: impl Fn(&Bin) -> [Range<u32>; RANGES],
+    ) -> Vec<SceneDraw> {
         let _zone = pill_core::profile_scope!("scene query: draws");
         let mut draws = Vec::with_capacity(self.scene.bin_count());
         let mut runs = Vec::new();
@@ -101,7 +127,7 @@ impl SceneQuery {
             let Some(material) = built.or_else(|| gpu.default_material()) else {
                 continue;
             };
-            for slots in self.scene.bin_slots(bin) {
+            for slots in slots_of(bin) {
                 if slots.is_empty() {
                     continue;
                 }

@@ -118,6 +118,7 @@ impl SceneData {
             self.clear();
             self.sync.restore_epoch = world.restore_epoch();
         }
+        self.remember_matrices();
         let registry = world.component_registry();
         let (Some(transform_bit), Some(renderer_bit)) = (
             registry.get_bit(&ComponentId::of::<TransformComponent>()),
@@ -345,8 +346,12 @@ impl SceneData {
                     Part::Static => Part::Dynamic,
                     Part::Dynamic => Part::Static,
                 };
+                let last_matrix = self.matrices[slot as usize];
                 self.remove_slot(bin, part, slot);
                 self.insert_at(bin, other_part, entity, model_rows(transform));
+                if let Some(slot) = self.slot_of(entity) {
+                    self.set_last_matrix(slot, last_matrix);
+                }
             }
             _ => {
                 self.take_out(entity);

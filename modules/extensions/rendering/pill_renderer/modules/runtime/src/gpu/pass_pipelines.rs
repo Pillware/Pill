@@ -29,6 +29,10 @@ use crate::resources::{
 };
 use crate::Instance;
 
+/// The rows of an instance's matrix of the frame before, at the locations after its own.
+const LAST_MATRIX_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
+    wgpu::vertex_attr_array![8 => Float32x4, 9 => Float32x4, 10 => Float32x4];
+
 /// Everything one compile needs, so it can run on another thread.
 pub(crate) struct RenderPipelineSource {
     pub(crate) name: String,
@@ -55,6 +59,14 @@ impl RenderPipelineSource {
             VertexInput::Meshes => &[
                 Some(RendererMesh::vertex_buffer_layout()),
                 Some(Instance::vertex_buffer_layout()),
+            ],
+            VertexInput::MovedMeshes => &[
+                Some(RendererMesh::vertex_buffer_layout()),
+                Some(Instance::vertex_buffer_layout()),
+                Some(wgpu::VertexBufferLayout {
+                    attributes: &LAST_MATRIX_ATTRIBUTES,
+                    ..Instance::vertex_buffer_layout()
+                }),
             ],
         };
         let blend = if self.blend {

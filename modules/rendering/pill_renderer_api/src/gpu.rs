@@ -157,6 +157,8 @@ pub enum VertexInput {
     Fullscreen,
     /// The engine's mesh vertices at slot 0 and one instance matrix per instance at slot 1.
     Meshes,
+    /// [`Self::Meshes`], with each instance's matrix of the frame before at slot 2.
+    MovedMeshes,
 }
 
 /// Who fills bind groups 2 and 3. Groups 0 and 1 are always the engine's and the camera's.
