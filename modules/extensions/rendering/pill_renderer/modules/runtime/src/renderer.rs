@@ -737,6 +737,7 @@ pub struct SharedGpuState {
     /// Format of the depth buffer each surface owns, and of every geometry
     /// pass's depth attachment.
     pub(crate) depth_format: wgpu::TextureFormat,
+    pub(crate) can_draw_packed_light: bool,
     /// GPU timestamps and pipeline statistics, when `engine.gpu_profiling`
     /// asked for them and the device has the features.
     gpu_profiler: Option<GpuProfiler>,
@@ -853,6 +854,9 @@ impl SharedGpuState {
         // renders into it declares the same one, so the constant is the only
         // place the format is written.
         let depth_format = RendererTexture::DEPTH_FORMAT;
+        let can_draw_packed_light = device
+            .features()
+            .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE);
         let surface_format = surface.render_format();
         let depth_texture =
             RendererTexture::new_depth_texture(&device, surface.size(), "depth_texture")?;
@@ -1011,6 +1015,7 @@ impl SharedGpuState {
             device,
             queue,
             depth_format,
+            can_draw_packed_light,
             gpu_profiler,
             frames_since_gpu_report: 0,
             render_graph_capture_frames_remaining,

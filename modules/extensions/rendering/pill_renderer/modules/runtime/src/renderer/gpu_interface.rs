@@ -320,12 +320,20 @@ impl Gpu for Renderer {
                 }
             };
         let device = &self.state.device;
+        let format = match (descriptor.usage, descriptor.format) {
+            (TextureUsage::RenderTarget, TextureFormat::Rg11b10Ufloat)
+                if !self.state.can_draw_packed_light =>
+            {
+                TextureFormat::Rgba16Float
+            }
+            (_, format) => format,
+        };
         let (texture, view) = created(device, descriptor.label, || {
             create_texture_with_view(
                 device,
                 descriptor.label,
                 descriptor.size,
-                to_wgpu_format(descriptor.format),
+                to_wgpu_format(format),
                 usage,
             )
         })?;

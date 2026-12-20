@@ -132,6 +132,14 @@ impl Picture {
         pairs.filter(|(mine, theirs)| mine != theirs).count()
     }
 
+    /// The most levels any channel differs by from another picture of the same size.
+    pub(crate) fn farthest_level(&self, other: &Self) -> u8 {
+        assert_eq!(self.size, other.size);
+        let pairs = self.rgba.iter().zip(&other.rgba);
+        let levels = pairs.map(|(mine, theirs)| mine.abs_diff(*theirs));
+        levels.max().unwrap_or(0)
+    }
+
     fn different_colours(&self) -> usize {
         let pixels = self.rgba.as_chunks::<4>().0;
         pixels

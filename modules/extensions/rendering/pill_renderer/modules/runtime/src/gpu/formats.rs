@@ -35,6 +35,7 @@ define_format_pairs!(
     Bgra8Unorm,
     Bgra8UnormSrgb,
     Rgb10a2Unorm,
+    Rg11b10Ufloat,
     Rgba16Float,
     Rgba32Float,
     Depth16Unorm,

@@ -263,10 +263,9 @@ impl SceneData {
 
     /// Drops every drawable; the next sync adds the world's drawables again.
     fn clear(&mut self) {
-        *self = Self {
-            last_matrices: self.last_matrices.take().map(|_| Vec::new()),
-            ..Self::new()
-        };
+        let mut empty = Self::new();
+        empty.last_matrices = self.last_matrices.take().map(|_| Vec::new());
+        *self = empty;
     }
 
     // -------------------------------------------------------------------------
