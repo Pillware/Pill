@@ -96,6 +96,11 @@ fn apply_fog_0( color_1 : vec3<f32>,  world_position_0 : vec3<f32>) -> vec3<f32>
     return mix(color_1, fog_0.color_0, vec3<f32>(fog_factor_0));
 }
 
+fn storable_light_0( light_2 : vec3<f32>) -> vec3<f32>
+{
+    return min(light_2, vec3<f32>(65504.0f));
+}
+
 struct PixelOutput_0
 {
     @location(0) output_0 : vec4<f32>,
@@ -131,8 +136,9 @@ fn fs_main( _S6 : pixelInput_0, @builtin(position) sv_position_1 : vec4<f32>) ->
     var _S8 : vec3<f32> = builtin_light_0(albedo_1, _S6.TBN_normal_0);
     var colour_1 : vec3<f32> = apply_fog_0(_S8, _S6.world_position_1);
     var result_0 : PixelOutput_0;
-    var _S9 : vec4<f32> = vec4<f32>(colour_1, sampled_0.w);
-    result_0.output_0 = _S9;
+    var _S9 : vec3<f32> = storable_light_0(colour_1);
+    var _S10 : vec4<f32> = vec4<f32>(_S9, sampled_0.w);
+    result_0.output_0 = _S10;
     return result_0;
 }
 

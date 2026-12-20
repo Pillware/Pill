@@ -19,10 +19,8 @@
 // * One output. The reference writes colour, velocity and ambient to three MRT
 //   targets; this port has a single target and no velocity pass, so the BRDF
 //   result is the whole output.
-// * No IBL. The reference samples cooked irradiance, a prefiltered specular
-//   chain and a BRDF LUT. This port has no f32 or mipped texture upload, so
-//   ambient is a flat term in `pbr_surface.hlsl` instead - the one place the
-//   lighting model is visibly cheaper than the reference.
+// * No BRDF LUT. `pbr_surface.hlsl` samples the sky's diffuse and specular
+//   light and fits the third lookup analytically.
 // * The lights come from the frame's light block, which the renderer fills from
 //   the world's `DirectionalLightComponent` and `AmbientLightComponent` values.
 // * Material parameters are four `float4` slots, which is exactly how the Rust

@@ -353,6 +353,14 @@ impl Surface {
         if matches!(backing, Backing::Texture(_)) {
             usage |= wgpu::TextureUsages::COPY_SRC;
         }
+        if crate::gpu::screenshot::requested_path().is_some() {
+            if crate::gpu::screenshot::is_supported(color_format) {
+                usage |= wgpu::TextureUsages::COPY_SRC & surface_capabilities.usages;
+            }
+            if !usage.contains(wgpu::TextureUsages::COPY_SRC) {
+                warn!(target: telemetry_target::RENDERING, "no screenshot: this window's images cannot be copied");
+            }
+        }
         let surface_configuration = wgpu::SurfaceConfiguration {
             usage,
             format: color_format,

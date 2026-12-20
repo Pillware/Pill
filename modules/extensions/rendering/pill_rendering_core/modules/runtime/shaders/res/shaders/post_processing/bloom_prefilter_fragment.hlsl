@@ -1,20 +1,17 @@
-// Bright pass: the one bloom step this project runs.
+// Bloom source: the frame blurred with nine taps, drawn at half size.
 //
 // Edit here - `pill_assets` regenerates the .wgsl.
 //
 // The reference builds bloom as a pyramid: a chain of downsampled targets and a
 // matching upsample chain. This engine gives each named target one size, chosen
-// by the first pass that writes it, so the chain here is a single level, and
-// what survives is the part the composite needs - the light above the cut-off,
-// softened so the bloom does not look like it was cut out with scissors. The
-// reference's threshold-free downsample would need the pyramid to be a
-// threshold at all.
+// by the first pass that writes it, so the chain here is a single level.
+// `threshold` and `knee` can limit it to bright pixels; both ship as 0.
 
 struct MaterialParams
 {
-    // x = cut-off: brightness a pixel has to exceed before it blooms.
+    // x = the brightness a pixel has to exceed before it blooms.
     float4 threshold;
-    // x = knee: how softly the bloom ramps in above the cut-off.
+    // x = how softly the bloom ramps in above the threshold.
     float4 knee;
 };
 
@@ -71,7 +68,7 @@ PixelOutput fs_main(PixelInput input)
     }
     float3 colour = sum / 16.0;
 
-    // Knee: what is over the cut-off keeps a fraction of how far over it is, so
+    // Knee: what is over the threshold keeps a fraction of how far over it is, so
     // a bright surface fades into the bloom instead of switching it on.
     float brightness = max(max(colour.r, colour.g), colour.b);
     float contribution = max(brightness - material.threshold.x, 0.0);

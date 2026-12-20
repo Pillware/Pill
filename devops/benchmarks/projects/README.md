@@ -25,6 +25,7 @@ edit.
 | [`minimal_scene/`](minimal_scene/README.md) | One cube, one camera, one light, spinning. | `host_startup`, `editor_startup`, `editor_scene_startup`, `development_clean_build_and_launch`, `shipping_release_build`, `hot_reload` |
 | [`ecs_performance/`](ecs_performance/README.md) | 100,000 pills moved through a curl noise field every frame. | `pills_iteration`, `pills_windowed` |
 | [`open_world/`](open_world/README.md) | A blank world whose camera rides a spline, recording every frame. | `flythrough` |
+| [`gltf_viewer/`](gltf_viewer/README.md) | One glTF model under an HDR sky, to check materials by eye. | none |
 
 ## Conventions
 

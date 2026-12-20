@@ -35,6 +35,8 @@ wgpu = { version = "31", default-features = false, features = [
 # Raw Vulkan for the acceleration structures wgpu keeps private; same version
 # as wgpu-hal 31, so the `ash::Device` type matches.
 ash = { version = "0.38", optional = true }
+# Encodes `PILL_SCREENSHOT`; `pill_rendering` already links it for its textures.
+png = "0.18"
 # The GPU caches key their slot tables the way the shader assets do.
 indexmap = "2"
 # The renderer contract: the backend trait this crate implements and the frame
@@ -66,8 +68,6 @@ pill_assets = { path = "../../../../../assets/pill_assets" }
 ray_tracing = ["dep:ash", "wgpu/spirv"]
 
 [dev-dependencies]
-# Saves the pictures of a failed comparison; `pill_rendering` already links it.
-png = "0.18"
 # Runs the async device setup of the ray tracing proof to completion.
 pollster = "0.4"
 

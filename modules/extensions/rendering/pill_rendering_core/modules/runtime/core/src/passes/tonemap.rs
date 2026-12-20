@@ -26,25 +26,19 @@ pub struct TonemapOutputs {
     pub ldr: Target,
 }
 
-/// The curve runs from black to `hdr_max` and maps `mid_grey_in` to `mid_grey_out`.
-/// `contrast` is its exponent and `shoulder` bends the highlights down.
+/// Colours up to `highlight_start` show as authored and brighter ones are compressed.
+/// `highlight_desaturation` is how fast a compressed highlight fades to white.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TonemapSettings {
-    pub contrast: f32,
-    pub shoulder: f32,
-    pub hdr_max: f32,
-    pub mid_grey_in: f32,
-    pub mid_grey_out: f32,
+    pub highlight_start: f32,
+    pub highlight_desaturation: f32,
 }
 
 impl Default for TonemapSettings {
     fn default() -> Self {
         Self {
-            contrast: 1.6,
-            shoulder: 0.977,
-            hdr_max: 8.0,
-            mid_grey_in: 0.18,
-            mid_grey_out: 0.267,
+            highlight_start: 0.8,
+            highlight_desaturation: 0.15,
         }
     }
 }
@@ -72,7 +66,10 @@ impl Pass for TonemapPass {
     }
 
     fn init(&self, ctx: &mut InitContext<'_>) -> Result<TonemapGpu> {
-        let settings = &self.settings;
+        let TonemapSettings {
+            highlight_start,
+            highlight_desaturation,
+        } = self.settings;
         let pipeline = ctx.fullscreen_pipeline(SHADER, self.outputs.ldr)?;
         let lit = ctx.texture(self.inputs.lit)?;
         let sampler = ctx.gpu.create_sampler(SamplerDescriptor::default())?;
@@ -80,13 +77,7 @@ impl Pass for TonemapPass {
             pipeline,
             values: ctx.values(
                 pipeline,
-                &[
-                    value(settings.contrast),
-                    value(settings.shoulder),
-                    value(settings.hdr_max),
-                    value(settings.mid_grey_in),
-                    value(settings.mid_grey_out),
-                ],
+                &[value(highlight_start), value(highlight_desaturation)],
             )?,
             textures: ctx.textures(pipeline, &[(lit, sampler)])?,
         })

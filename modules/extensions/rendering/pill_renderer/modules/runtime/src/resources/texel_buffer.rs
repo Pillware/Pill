@@ -38,6 +38,7 @@ use crate::assets::Texture;
 // =============================================================================
 
 /// One image's texels on the GPU.
+#[cfg_attr(not(ray_tracing_enabled), allow(dead_code))]
 pub(crate) struct TexelBuffer {
     /// The texels, in row-major order, one layer after another.
     texel_buffer: wgpu::Buffer,
@@ -71,11 +72,13 @@ impl TexelBuffer {
     }
 
     /// The texels, as a storage buffer.
+    #[cfg_attr(not(ray_tracing_enabled), allow(dead_code))]
     pub(crate) fn texel_buffer(&self) -> &wgpu::Buffer {
         &self.texel_buffer
     }
 
     /// The image's size in texels: one layer's width and height.
+    #[cfg_attr(not(ray_tracing_enabled), allow(dead_code))]
     pub(crate) fn texel_size(&self) -> (u32, u32) {
         self.texel_size
     }

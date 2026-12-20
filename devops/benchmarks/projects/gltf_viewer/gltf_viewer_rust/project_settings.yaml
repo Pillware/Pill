@@ -1,0 +1,22 @@
+# One glTF model under an HDR sky, for checking materials and lighting by eye.
+# PILL_GLTF names the .gltf or .glb, PILL_SKY the .hdr; fetch_assets.py gets the defaults.
+
+name: "glTF Viewer"
+build_binary_name: "GltfViewerRust"
+version: "0.1.0"
+description: "One glTF model under an HDR sky, with an orbit camera."
+
+modules:
+  pill_rendering:
+    enabled: true
+  pill_renderer:
+    enabled: true
+
+host:
+  logging:
+    targets:
+      engine::rendering: info
+      project: info
+
+engine:
+  debug_draw: false

@@ -20,33 +20,24 @@ import argparse
 import json
 import sys
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from core.downloads import download
+from core.paths import REPOSITORY_ROOT
 
 RAW = "https://raw.githubusercontent.com/qian-o/GLTF-Assets/main/Bistro/"
 LFS = "https://media.githubusercontent.com/media/qian-o/GLTF-Assets/main/Bistro/"
 GLTF = "BistroExterior.gltf"
 PARALLEL_DOWNLOADS = 16
-REPOSITORY = Path(__file__).resolve().parents[4]
-DEFAULT_OUT = REPOSITORY / "local" / "assets" / "bistro"
+DEFAULT_OUT = REPOSITORY_ROOT / "local" / "assets" / "bistro"
 
 
-def download(base: str, relative: str, out: Path, expected_size: int = 0) -> int:
+def fetch(base: str, relative: str, out: Path, expected_size: int = 0) -> int:
     """Downloads `base + relative` to `out / relative`; returns the bytes fetched (0 when skipped)."""
-    target = out / relative
-    if target.exists() and target.stat().st_size > 0 and (expected_size == 0 or target.stat().st_size == expected_size):
-        return 0
-    target.parent.mkdir(parents=True, exist_ok=True)
-    url = base + urllib.parse.quote(relative)
-    with urllib.request.urlopen(url, timeout=120) as response:
-        data = response.read()
-    if expected_size and len(data) != expected_size:
-        raise RuntimeError(f"{relative}: got {len(data)} bytes, the glTF declares {expected_size}")
-    partial = target.with_name(target.name + ".part")
-    partial.write_bytes(data)
-    partial.replace(target)
-    return len(data)
+    return download(base + urllib.parse.quote(relative), out / relative, expected_size)
 
 
 def main() -> int:
@@ -55,14 +46,14 @@ def main() -> int:
     arguments = parser.parse_args()
     out = arguments.out
 
-    fetched = download(RAW, GLTF, out)
+    fetched = fetch(RAW, GLTF, out)
     document = json.loads((out / GLTF).read_text(encoding="utf-8"))
     buffers = [(buffer["uri"], buffer["byteLength"]) for buffer in document.get("buffers", []) if "uri" in buffer]
     images = sorted({image["uri"] for image in document.get("images", []) if "uri" in image})
 
     jobs = [(LFS, uri, size) for uri, size in buffers] + [(RAW, uri, 0) for uri in images]
     with ThreadPoolExecutor(PARALLEL_DOWNLOADS) as pool:
-        sizes = list(pool.map(lambda job: download(job[0], job[1], out, job[2]), jobs))
+        sizes = list(pool.map(lambda job: fetch(job[0], job[1], out, job[2]), jobs))
     fetched += sum(sizes)
 
     on_disk = sum((out / relative).stat().st_size for _, relative, _ in jobs) + (out / GLTF).stat().st_size
