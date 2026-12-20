@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 // External crates
-use pill_assets::gltf_scene::{AlphaMode, SceneMaterial, SceneMesh, SceneTexture, TextureKind};
+use pill_assets::gltf_scene::{
+    AlphaMode, Scene, SceneMaterial, SceneMesh, SceneTexture, TextureKind,
+};
 use pill_engine::Handle;
 
 // Current crate
@@ -114,6 +116,64 @@ pub fn texture_slots(material: &SceneMaterial) -> [(&'static str, Option<usize>)
         ("metallic_roughness", material.metallic_roughness),
         ("emissive", material.emissive),
     ]
+}
+
+/// A mesh whose material gives off light of its own, so a lamp can stand in its place.
+pub struct GlowingMesh {
+    /// The mean of its vertices.
+    pub position: [f32; 3],
+    /// Linear RGB, its brightest channel at 1.
+    pub color: [f32; 3],
+    /// The index of its material.
+    pub material: usize,
+}
+
+/// Every mesh of `scene` that glows. Decodes the textures they glow through.
+pub fn glowing_meshes(scene: &Scene) -> Result<Vec<GlowingMesh>, String> {
+    let colors = scene
+        .materials
+        .iter()
+        .map(|material| glow_color(material, &scene.textures))
+        .collect::<Result<Vec<_>, String>>()?;
+    let glowing = scene.meshes.iter().filter_map(|mesh| {
+        let positions = mesh.vertices.iter();
+        let sum: glam::Vec3 = positions
+            .map(|vertex| glam::Vec3::from(vertex.position))
+            .sum();
+        Some(GlowingMesh {
+            position: (sum / mesh.vertices.len().max(1) as f32).to_array(),
+            color: colors[mesh.material]?,
+            material: mesh.material,
+        })
+    });
+    Ok(glowing.collect())
+}
+
+fn glow_color(
+    material: &SceneMaterial,
+    textures: &[SceneTexture],
+) -> Result<Option<[f32; 3]>, String> {
+    let factor = glam::Vec3::from(material.emissive_factor);
+    if factor.max_element() <= 0.0 {
+        return Ok(None);
+    }
+    let texture = match material.emissive {
+        Some(index) => mean_color(&textures[index].decode()?.0),
+        None => glam::Vec3::ONE,
+    };
+    let color = factor * texture;
+    let brightest = color.max_element();
+    Ok((brightest > 0.0).then(|| (color / brightest).to_array()))
+}
+
+/// The linear mean of sRGB texels.
+fn mean_color(rgba: &[u8]) -> glam::Vec3 {
+    let linear: [f64; 256] = std::array::from_fn(|level| (level as f64 / 255.0).powf(2.2));
+    let texels = rgba.as_chunks::<4>().0;
+    let sum = texels.iter().fold([0.0; 3], |sum, texel| {
+        std::array::from_fn(|channel| sum[channel] + linear[usize::from(texel[channel])])
+    });
+    glam::Vec3::from(sum.map(|sum| (sum / texels.len().max(1) as f64) as f32))
 }
 
 /// A glTF image, decoded and halved to the size cap when it is uploaded.
@@ -258,6 +318,42 @@ mod tests {
                 assert_eq!(built.parameters.get(name), Some(&expected), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn glowing_mesh_is_a_lamp_in_its_middle_in_its_own_colour() {
+        let material = |emissive_factor| SceneMaterial {
+            name: "material".to_string(),
+            base_color: None,
+            normal: None,
+            metallic_roughness: None,
+            emissive: None,
+            base_color_factor: [1.0; 4],
+            metallic: 0.0,
+            roughness: 1.0,
+            emissive_factor,
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+        };
+        let glowing = SceneMesh {
+            material: 1,
+            ..triangle([[0.0; 2]; 3])
+        };
+        let scene = Scene {
+            meshes: vec![triangle([[0.0; 2]; 3]), glowing],
+            materials: vec![material([0.0; 3]), material([2.0, 1.0, 0.0])],
+            textures: Vec::new(),
+        };
+        let lamps = glowing_meshes(&scene).expect("no texture to decode");
+        let [lamp] = lamps.as_slice() else {
+            panic!("{} lamps", lamps.len());
+        };
+        assert_eq!(lamp.color, [1.0, 0.5, 0.0]);
+        assert_eq!(lamp.position, [1.0 / 3.0, 1.0 / 3.0, 0.0]);
+        assert_eq!(lamp.material, 1);
+
+        let half_red = [[255, 0, 0, 255], [0, 0, 0, 255]].concat();
+        assert_eq!(mean_color(&half_red), glam::Vec3::new(0.5, 0.0, 0.0));
     }
 
     #[test]

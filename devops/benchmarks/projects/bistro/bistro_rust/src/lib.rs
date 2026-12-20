@@ -1,5 +1,5 @@
 //! Amazon Lumberyard Bistro (Exterior) for PillMark's `flythrough`, read by `pill_assets`.
-//! # Responsibilities: one entity per primitive, a sun and a sky; `rail.rs` and `fly.rs` move the camera
+//! # Responsibilities: one entity per primitive, sun, sky and lamps; `rail.rs` and `fly.rs` move the camera
 
 // Standard library
 use std::path::{Path, PathBuf};
@@ -7,16 +7,17 @@ use std::path::{Path, PathBuf};
 // External crates
 use pill_assets::gltf_scene::{Scene, SceneMaterial};
 use pill_engine::{pill_project, AssetLoader, AssetManager, Engine, Handle, World};
-use pill_rendering::gltf::GltfImport;
+use pill_rendering::gltf::{glowing_meshes, GltfImport};
 use pill_rendering::{
     sky_material, AmbientLightComponent, CameraComponent, DirectionalLightComponent, Material,
-    Mesh, MeshRendererComponent, Shader, SkyComponent, Texture, TextureType, TransformComponent,
-    EQUIRECT_SHADER_PATH,
+    Mesh, MeshRendererComponent, PointLightComponent, Shader, SkyComponent, Texture, TextureType,
+    TransformComponent, CUTOUT_SHADER_GUID, EQUIRECT_SHADER_PATH,
 };
 
 extern crate self as bistro_rust;
 
 mod fly;
+mod look;
 mod rail;
 mod swap;
 
@@ -27,6 +28,9 @@ const GLTF_FILE: &str = "BistroExterior.gltf";
 /// Where the sun shines towards (a low afternoon sun).
 const SUN_TRAVEL_DIRECTION: [f32; 3] = [-0.45, -0.55, -0.7];
 const SUN_INTENSITY: f32 = 3.0;
+/// Intensity and range of a lamp, and of string lights and shop signs.
+const LAMP: (f32, f32) = (24.0, 12.0);
+const SMALL_LAMP: (f32, f32) = (6.0, 6.0);
 /// The flat fill of a run without a sky.
 const AMBIENT_INTENSITY: f32 = 0.15;
 /// The sky when `PILL_BISTRO_SKY` is unset: an outdoor street, by its Poly Haven name.
@@ -66,8 +70,12 @@ pub fn init(engine: &mut Engine) -> u32 {
     0
 }
 
-/// The half every reload repeats: the rendering types. The loaded scene stays.
+/// The half every reload repeats: the rendering types and the pipeline. The loaded scene stays.
 pub fn register(engine: &mut Engine) -> u32 {
+    if let Err(error) = look::insert_state(engine.world_mut()) {
+        pill_core::error!(target: "project", "the pipeline is refused: {error}");
+        return 1;
+    }
     pill_rendering::register(engine)
 }
 
@@ -83,6 +91,7 @@ struct DecodedBistro {
     materials: Vec<SceneMaterial>,
     meshes: std::vec::IntoIter<(Mesh, usize)>,
     mesh_count: usize,
+    lamps: Vec<([f32; 3], PointLightComponent)>,
     texture_handles: Vec<Handle<Texture>>,
     material_handles: Vec<Handle<Material>>,
     mesh_handles: Vec<(Handle<Mesh>, usize)>,
@@ -114,7 +123,9 @@ fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
             .and_then(|value| value.parse().ok())
             .unwrap_or(0),
         normal_green_points_down: true,
+        cutout_shader: None,
     };
+    let lamps = lamps_of(&scene)?;
     let triangles: usize = scene.meshes.iter().map(|mesh| mesh.indices.len() / 3).sum();
 
     let Scene {
@@ -145,6 +156,7 @@ fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
         material_handles: Vec::with_capacity(materials.len()),
         mesh_handles: Vec::with_capacity(meshes.len()),
         mesh_count: meshes.len(),
+        lamps,
         textures: textures.into_iter(),
         materials,
         meshes: meshes.into_iter(),
@@ -167,6 +179,7 @@ impl DecodedBistro {
             let assets = world
                 .get_resource_mut::<AssetManager>()
                 .ok_or_else(|| "the engine AssetManager resource is missing".to_string())?;
+            self.import.cutout_shader = assets.handle_by_guid(CUTOUT_SHADER_GUID);
             if let Some(texture) = self.textures.next() {
                 self.texture_handles.push(assets.add(texture));
                 return Ok(false);
@@ -201,6 +214,7 @@ impl DecodedBistro {
             return Ok(false);
         }
         spawn_lights(world, self.has_sky)?;
+        spawn_lamps(world, &self.lamps)?;
         rail::insert_state(world);
         fly::insert_state(world);
         if let Some(at_seconds) = self.swap_at_seconds {
@@ -222,6 +236,7 @@ impl DecodedBistro {
         pill_core::info!(
             target: "project",
             meshes = self.mesh_count,
+            lamps = self.lamps.len(),
             materials = self.materials.len(),
             textures = self.texture_handles.len(),
             triangles = self.triangles,
@@ -232,6 +247,37 @@ impl DecodedBistro {
         );
         Ok(true)
     }
+}
+
+/// A point light in each mesh that glows.
+fn lamps_of(scene: &Scene) -> Result<Vec<([f32; 3], PointLightComponent)>, String> {
+    let lamps = glowing_meshes(scene)?.into_iter().map(|mesh| {
+        let name = &scene.materials[mesh.material].name;
+        let is_small = name.contains("StringLights") || name.contains("Shopsign");
+        let (intensity, range) = if is_small { SMALL_LAMP } else { LAMP };
+        let light = PointLightComponent {
+            color: mesh.color,
+            intensity,
+            range,
+        };
+        (mesh.position, light)
+    });
+    Ok(lamps.collect())
+}
+
+fn spawn_lamps(
+    world: &mut World,
+    lamps: &[([f32; 3], PointLightComponent)],
+) -> Result<(), String> {
+    for (position, light) in lamps {
+        let place = TransformComponent {
+            translation: *position,
+            ..Default::default()
+        };
+        let lamp = world.create_entity().with(place).with(*light);
+        lamp.build().map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// The RGBA8 bytes of `texture`'s level 0.

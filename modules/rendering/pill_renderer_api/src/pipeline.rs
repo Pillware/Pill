@@ -954,14 +954,22 @@ impl ActivePipeline {
     pub fn is_set(&self) -> bool {
         self.0.is_some()
     }
+
+    /// [`set_pipeline`] for a system, which holds this resource and not the World.
+    pub fn set(&mut self, pipeline: Pipeline) -> Result<()> {
+        pipeline.check()?;
+        self.0 = Some(Arc::new(Mutex::new(pipeline)));
+        Ok(())
+    }
 }
 
 /// Makes the renderer draw with this pipeline from the next frame on. One that
 /// [`Pipeline::check`] refuses is not set, and the pipeline in use stays.
 pub fn set_pipeline(world: &mut World, pipeline: Pipeline) -> Result<()> {
-    pipeline.check()?;
+    let mut active = ActivePipeline::default();
+    active.set(pipeline)?;
     // Inserted anew each time: a reload drops the resources a game did not insert again.
-    world.insert_resource(ActivePipeline(Some(Arc::new(Mutex::new(pipeline)))));
+    world.insert_resource(active);
     Ok(())
 }
 

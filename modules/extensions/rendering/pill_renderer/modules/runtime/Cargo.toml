@@ -70,6 +70,9 @@ ray_tracing = ["dep:ash", "wgpu/spirv"]
 [dev-dependencies]
 # Runs the async device setup of the ray tracing proof to completion.
 pollster = "0.4"
+# `model_pictures.rs` loads the models of the test projects.
+pill_assets = { path = "../../../../../assets/pill_assets", features = ["gltf_scene", "ktx2"] }
+pill_rendering = { path = "../../../pill_rendering_core/modules/runtime/data", features = ["gltf"] }
 
 [package.metadata.pill]
 # Naming the data crate here, rather than deriving `<renderer>_data`, is what

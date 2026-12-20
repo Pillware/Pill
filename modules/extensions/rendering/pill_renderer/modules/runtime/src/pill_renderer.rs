@@ -306,6 +306,8 @@ mod engine_pass_tests;
 #[cfg(test)]
 mod light_tests;
 #[cfg(test)]
+mod model_pictures;
+#[cfg(test)]
 mod motion_tests;
 #[cfg(test)]
 mod pass_tests;

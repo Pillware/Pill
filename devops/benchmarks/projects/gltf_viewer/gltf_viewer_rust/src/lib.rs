@@ -8,15 +8,18 @@ use std::path::{Path, PathBuf};
 use glam::{EulerRot, Quat, Vec3};
 use pill_assets::gltf_scene::Scene;
 use pill_engine::{
-    pill_project, system, AssetLoader, AssetManager, Component, Engine, Handle, Input, MouseButton,
-    Query, Res, ResMut, Resource, SystemError, World,
+    pill_project, system, AssetLoader, AssetManager, Component, Engine, Handle, Input, KeyCode,
+    MouseButton, Query, Res, ResMut, Resource, SystemError, World,
 };
+use pill_renderer_api::pipeline::ActivePipeline;
 use pill_rendering::gltf::GltfImport;
 use pill_rendering::{
     sky_material, CameraComponent, DirectionalLightComponent, Material, Mesh,
     MeshRendererComponent, Shader, SkyComponent, Texture, TextureType, TransformComponent,
-    EQUIRECT_SHADER_PATH,
+    CUTOUT_SHADER_GUID, EQUIRECT_SHADER_PATH,
 };
+use pill_rendering_core::default_pipeline::{engine_pipeline, PipelineOptions};
+use pill_rendering_core::passes::FxaaSettings;
 
 extern crate self as gltf_viewer_rust;
 
@@ -53,6 +56,12 @@ struct Orbit {
 
 impl Resource for Orbit {}
 
+/// Whether the picture's edges are smoothed.
+#[derive(Default)]
+struct SmoothEdges(bool);
+
+impl Resource for SmoothEdges {}
+
 /// Starts loading the model and the sky on a load thread. Reloads run [`register`].
 #[pill_project(register = register)]
 pub fn init(engine: &mut Engine) -> u32 {
@@ -71,8 +80,12 @@ pub fn init(engine: &mut Engine) -> u32 {
     0
 }
 
-/// The half every reload repeats: the rendering types. The loaded scene stays.
+/// The half every reload repeats: the rendering types and the choice of pipeline. The loaded
+/// scene stays.
 pub fn register(engine: &mut Engine) -> u32 {
+    let world = engine.world_mut();
+    world.insert_resource(SmoothEdges::default());
+    world.insert_resource(ActivePipeline::default());
     pill_rendering::register(engine)
 }
 
@@ -119,7 +132,10 @@ fn build_scene(world: &mut World, files: Files) -> Result<(), String> {
 }
 
 fn spawn_model(world: &mut World, scene: Scene) -> Result<(), String> {
-    let import = GltfImport::default();
+    let import = GltfImport {
+        cutout_shader: assets(world)?.handle_by_guid(CUTOUT_SHADER_GUID),
+        ..Default::default()
+    };
     let textures: Vec<Handle<Texture>> = scene
         .textures
         .into_iter()
@@ -188,6 +204,32 @@ pub(crate) fn orbit_system(
         camera.far = orbit.distance * FAR_PER_DISTANCE;
         transform.translation = (orbit.centre + rotation * Vec3::Z * orbit.distance).to_array();
         transform.rotation = rotation.to_array();
+    }
+    Ok(())
+}
+
+/// Smooths the picture's edges, or stops, when X goes down.
+#[system(name = "gltf_viewer_smooth_edges", order = 511)]
+pub(crate) fn smooth_edges_system(
+    input: Res<Input>,
+    mut smooth: ResMut<SmoothEdges>,
+    mut active: ResMut<ActivePipeline>,
+) -> Result<(), SystemError> {
+    let (Some(input), Some(mut smooth), Some(mut active)) =
+        (input.get(), smooth.get_mut(), active.get_mut())
+    else {
+        return Ok(());
+    };
+    if !input.key_pressed(KeyCode::KeyX) {
+        return Ok(());
+    }
+    smooth.0 = !smooth.0;
+    let pipeline = engine_pipeline(PipelineOptions {
+        fxaa: smooth.0.then(FxaaSettings::default),
+        ..Default::default()
+    });
+    if let Err(error) = active.set(pipeline) {
+        pill_core::error!(target: "project", "the pipeline is refused: {error}");
     }
     Ok(())
 }
