@@ -43,6 +43,9 @@ use std::collections::BTreeMap;
 use pill_engine::common_components::TransformComponent;
 use pill_engine::resource;
 
+// Current crate
+use crate::editor::GBufferDebugView;
+
 // =============================================================================
 // Constants
 // =============================================================================
@@ -106,7 +109,9 @@ pub enum PassTarget {
 // =============================================================================
 
 /// Which faces a pass drops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum CullMode {
     /// Back faces, which is the default for solid geometry.
     #[default]
@@ -527,7 +532,7 @@ pub struct RenderFrame {
     /// Which G-buffer channel the editor's scene views show this frame, or
     /// `None` for the normal picture. The renderer draws it only on
     /// [`Self::editor_views`].
-    pub gbuffer_debug_view: Option<crate::editor::GBufferDebugView>,
+    pub gbuffer_debug_view: Option<GBufferDebugView>,
     /// The surfaces this frame marks as editor views, in ascending order.
     ///
     /// A surface bound to a view camera is an editor's own viewport. It draws
@@ -591,6 +596,16 @@ pub struct RenderFrame {
     /// a tool's UI pass built this update, one per surface, and the textures
     /// those lists sample. An empty value means no UI.
     pub ui: pill_ui_frame::UiFrame,
+}
+
+impl RenderFrame {
+    /// The G-buffer view that takes the place of this surface's picture. The graph summary
+    /// does not: it is text over the picture.
+    pub fn gbuffer_view_on(&self, surface: crate::SurfaceId) -> Option<GBufferDebugView> {
+        let view = self.gbuffer_debug_view?;
+        let covers = view != GBufferDebugView::GraphSummary && self.editor_views.contains(&surface);
+        covers.then_some(view)
+    }
 }
 
 impl Default for RenderFrame {

@@ -50,7 +50,6 @@
 
 // Standard library
 use std::collections::BTreeMap;
-use std::path::Path;
 
 // External crates
 use pill_engine::{AssetGuid, AssetManager, Handle};
@@ -59,7 +58,7 @@ use pill_rendering::{
 };
 
 // Current crate
-use crate::pipelines::ShaderSourceRecord;
+use crate::pipelines::{import_material, ShaderSourceRecord};
 pub use crate::{
     SKY_CUBEMAP_FRAGMENT as CUBEMAP_FRAGMENT, SKY_EQUIRECT_FRAGMENT as EQUIRECT_FRAGMENT,
     SKY_VERTEX,
@@ -183,18 +182,7 @@ pub fn create_default_assets(
     assets: &mut AssetManager,
 ) -> Result<InstalledSky, Box<dyn std::error::Error>> {
     let (equirect_shader, cubemap_shader) = install_shaders(assets)?;
-    let default_sky_material = match assets.handle_by_name::<Material>(DEFAULT_SKY_MATERIAL_PATH) {
-        Some(material_handle) => material_handle,
-        None => assets
-            .import_standalone_asset::<Material>(Path::new(DEFAULT_SKY_MATERIAL_PATH))
-            .map_err(|error| {
-                format!(
-                    "module '{}' requires its resource '{DEFAULT_SKY_MATERIAL_PATH}', which did not import: {error}",
-                    crate::MODULE_NAME
-                )
-            })?
-            .handle,
-    };
+    let default_sky_material = import_material(assets, DEFAULT_SKY_MATERIAL_PATH)?;
     Ok((equirect_shader, cubemap_shader, default_sky_material))
 }
 

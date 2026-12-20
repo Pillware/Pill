@@ -1,33 +1,5 @@
-//! The GPU objects that mirror the asset store: one object per live shader,
-//! texture, mesh and material, rebuilt only when its asset changes.
-//!
 //! # Responsibilities
-//!
-//! - Hold one GPU object per live asset and the content version it was built
-//!   from.
-//! - Bring those objects up to date when the store's revision (its change
-//!   counter) changes, and only the ones that changed: an edited texture is
-//!   uploaded again while its neighbours keep the objects they already have,
-//!   and a removed asset frees its slot.
-//! - Own the resource epoch, the counter that goes up whenever a shader or
-//!   texture object changes. The rendering chain reads it to learn that its bind groups
-//!   are out of date.
-//! - Resolve a frame's instances to the GPU handles the draw path needs, and
-//!   hold the default shader and material that an asset naming none falls back
-//!   to.
-//!
-//! # Design
-//!
-//! This mirrors the store instead of caching it. `AssetManager` finds an asset
-//! by its handle, while this keys its GPU objects by asset key. A key alone
-//! does not say whether the asset behind it is still live, so every sync reads
-//! the store's list for its own asset type and notes which keys are still in
-//! it.
-//!
-//! A failure is per asset and never fatal: a texture that will not upload, a
-//! shader that will not compile or a material whose pipeline will not build is
-//! named in the log and skipped. Its version is left unrecorded, so the next
-//! store revision tries it again.
+//! - Keeps one GPU object per live asset. One that fails is logged and tried again when it changes.
 
 // Standard library
 use std::collections::{HashMap, HashSet};
@@ -38,7 +10,6 @@ use pill_core::jobs::{self, JobSet};
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_engine::{AssetManager, Handle};
-use pill_rendering_core::scene::SceneData;
 
 // Current crate
 use crate::{
@@ -49,14 +20,13 @@ use crate::{
     error::Result,
     frame::{
         render_queue::{compose_render_queue_key, QueuedDraw},
-        RenderFrame, RenderInstance,
+        RenderInstance,
     },
     renderer::SharedGpuState,
-    rendering_chain::RenderingChainContext,
     resources::{
         uploads::{MeshJob, TextureObjects, Uploaded, UploadedMesh, UploadedTexture, Uploads},
         RendererMaterial, RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
-        RendererShaderHandle, RendererTexture, RendererTextureHandle, UniformGroupReads, Vertex,
+        RendererShaderHandle, RendererTextureHandle, UniformGroupReads, Vertex,
     },
     Instance,
 };
@@ -173,7 +143,7 @@ pub(crate) struct RenderingResourcesManager {
     /// Mesh objects by asset key.
     meshes: GpuObjectColumn<RendererMeshHandle>,
     /// Builds the texture and mesh objects as jobs on the engine's pool.
-    upload_jobs: Uploads,
+    pub(crate) upload_jobs: Uploads,
     /// The texture jobs on their way and the ones that failed.
     texture_jobs: UploadLedger,
     /// The mesh jobs on their way and the ones that failed.
@@ -188,9 +158,6 @@ pub(crate) struct RenderingResourcesManager {
     default_shader: RendererShaderHandle,
     /// The material an instance draws with when its material never built.
     default_material: RendererMaterialHandle,
-    /// Bumped by each sync that creates, recreates or drops a shader object, which outdates every
-    /// pass pipeline; passes notice texture changes by handle instead.
-    resource_epoch: u64,
     /// Scratch: the keys the store still holds for the column being synced.
     ///
     /// One set serves all four columns, because the four syncs run one after
@@ -299,7 +266,6 @@ impl RenderingResourcesManager {
             shader_jobs: UploadLedger::default(),
             default_shader,
             default_material,
-            resource_epoch: 0,
             live_asset_keys: HashSet::new(),
             changed_asset_keys: HashSet::new(),
             uploads: UploadTally::default(),
@@ -327,12 +293,11 @@ impl RenderingResourcesManager {
         self.uploads.started_at.get_or_insert_with(Instant::now);
         let sync_started_at = Instant::now();
 
-        // Step 1: Shaders, which materials and passes build against. Only they advance the
-        // epoch; passes notice texture changes by handle.
+        // Step 1: Shaders, which materials build against.
         self.changed_asset_keys.clear();
         let scan = self.scanned_revision != Some(revision);
         self.scanned_revision = Some(revision);
-        let (epoch_advanced, shaders_deferred) = self.sync_shaders(assets, state, scan);
+        let shaders_deferred = self.sync_shaders(assets, state, scan);
         // Step 2: Meshes and textures finished on the pool. A mesh draws once it lands; a
         // texture's materials bind a stand-in until then.
         let (mut uploaded_meshes, mut uploaded_textures) = (Vec::new(), Vec::new());
@@ -351,9 +316,6 @@ impl RenderingResourcesManager {
             self.invalidate_dependent_materials(assets);
         }
         self.sync_materials(assets, state);
-        if epoch_advanced {
-            self.resource_epoch = self.resource_epoch.wrapping_add(1);
-        }
         self.uploads.frames += 1;
         self.uploads.longest_frame_ms = self
             .uploads
@@ -365,6 +327,12 @@ impl RenderingResourcesManager {
         }
         self.synced_revision = Some(revision);
         self.log_drained_uploads();
+    }
+
+    /// Whether every asset of `assets` is on the GPU.
+    #[cfg(test)]
+    pub(crate) fn is_caught_up(&self, assets: &AssetManager) -> bool {
+        self.synced_revision == Some(assets.revision())
     }
 
     /// Logs what was uploaded since the sync last caught up, when anything was.
@@ -465,12 +433,13 @@ impl RenderingResourcesManager {
             .collect()
     }
 
+    #[cfg(ray_tracing_enabled)]
     /// The scene's bins as queue items, in their draw order: one item for a
     /// bin's static slots and one for its dynamic slots.
     pub(crate) fn build_scene_queue(
         &self,
-        scene: &SceneData,
-        frame: &RenderFrame,
+        scene: &pill_rendering_core::scene::SceneData,
+        frame: &crate::frame::RenderFrame,
         state: &SharedGpuState,
     ) -> Vec<QueuedDraw> {
         let mut queue = Vec::with_capacity(2 * scene.bin_count());
@@ -525,50 +494,29 @@ impl RenderingResourcesManager {
         Some((shader_handle, material_handle, mesh_handle))
     }
 
-    /// Returns the shader column, which the rendering chain reads to find the pipeline
-    /// behind a pass's shader.
-    pub(crate) fn shader_handles(&self) -> &GpuObjectColumn<RendererShaderHandle> {
-        &self.shaders
-    }
-
-    /// Returns the material object the store built for `raw_key`, when it holds
-    /// one.
-    ///
-    /// The frame carries the scene's sky as a material key, and the rendering chain
-    /// resolves it here to the bind groups the sky pass binds. A material that
-    /// never built has no object, and then the frame draws no sky.
+    /// The material object the store built for `raw_key`, once it is built.
     pub(crate) fn material_of_key(&self, raw_key: u64) -> Option<RendererMaterialHandle> {
         self.materials.object_handle(raw_key)
     }
 
-    /// Returns what the rendering chain needs from these caches to build its GPU objects.
-    ///
-    /// The rendering chain reads the shader and texture columns by key, plus the epoch
-    /// that changes when one of them is rebuilt. Handing them over together
-    /// keeps the borrow split in one place instead of at every call site. The
-    /// surface arrives as the pieces the rendering chain reads (its format, its size, its
-    /// depth buffer and its offscreen targets) rather than as one whole target,
-    /// so the rendering chain those pieces belong to can be rebuilt at the same time.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn rendering_chain_context<'a>(
-        &'a self,
-        state: &'a mut SharedGpuState,
-        surface_format: wgpu::TextureFormat,
-        surface_size: (u32, u32),
-        depth_texture: &'a RendererTexture,
-        offscreen_targets: &'a mut HashMap<String, RendererTexture>,
-    ) -> RenderingChainContext<'a> {
-        RenderingChainContext {
-            state,
-            surface_format,
-            surface_size,
-            depth_texture,
-            offscreen_targets,
-            shader_handles: &self.shaders,
-            shader_jobs: &self.shader_jobs,
-            texture_handles: &self.textures,
-            resource_epoch: self.resource_epoch,
-        }
+    /// The mesh object the store built for `raw_key`, once it is uploaded.
+    pub(crate) fn mesh_of_key(&self, raw_key: u64) -> Option<RendererMeshHandle> {
+        self.meshes.object_handle(raw_key)
+    }
+
+    /// The shader object the store built for `raw_key`, once it is compiled.
+    pub(crate) fn shader_of_key(&self, raw_key: u64) -> Option<RendererShaderHandle> {
+        self.shaders.object_handle(raw_key)
+    }
+
+    /// The texture object the store built for `raw_key`, once it is uploaded.
+    pub(crate) fn texture_of_key(&self, raw_key: u64) -> Option<RendererTextureHandle> {
+        self.textures.object_handle(raw_key)
+    }
+
+    /// What a mesh draws with while its own material is not built.
+    pub(crate) fn default_material(&self) -> RendererMaterialHandle {
+        self.default_material
     }
 
     /// Forgets the version of every material that reads an asset this sync
@@ -700,14 +648,13 @@ impl RenderingResourcesManager {
     }
 
     /// Takes in finished compiles and, when `scan`, sends changed shaders and drops removed ones.
-    /// Returns (a shader object changed, a shader is still compiling).
+    /// Returns whether a shader is still compiling.
     fn sync_shaders(
         &mut self,
         assets: &AssetManager,
         state: &mut SharedGpuState,
         scan: bool,
-    ) -> (bool, bool) {
-        let mut shader_object_changed = false;
+    ) -> bool {
         // Step 1: Take in the finished objects. Replacing an existing object is a recompile,
         // which the log line below reports.
         for compiled in self.shader_compiles.take_finished() {
@@ -733,7 +680,10 @@ impl RenderingResourcesManager {
                 continue;
             }
             let shader_object = match compiled.object {
-                Ok(shader_object) => shader_object,
+                Ok(mut shader_object) => {
+                    shader_object.asset_key = Some(compiled.key);
+                    shader_object
+                }
                 Err(error) => {
                     pill_core::warn!(
                         target: telemetry_target::RENDERING,
@@ -755,7 +705,6 @@ impl RenderingResourcesManager {
             self.shaders
                 .insert(compiled.key, gpu_handle, compiled.version);
             self.changed_asset_keys.insert(compiled.key);
-            shader_object_changed = true;
             if shader_recompiled {
                 pill_core::info!(
                     target: telemetry_target::RENDERING,
@@ -766,7 +715,7 @@ impl RenderingResourcesManager {
             }
         }
         if !scan {
-            return (shader_object_changed, self.shader_jobs.waiting());
+            return self.shader_jobs.waiting();
         }
 
         // Step 2: Send every changed shader not already compiling or failed at this version.
@@ -837,15 +786,14 @@ impl RenderingResourcesManager {
             if let Some(gpu_handle) = self.shaders.remove(removed_key) {
                 state.renderer_resource_storage.shaders.remove(gpu_handle);
                 self.changed_asset_keys.insert(removed_key);
-                shader_object_changed = true;
             }
         }
         self.shader_jobs.retain_failures(&self.live_asset_keys);
-        (shader_object_changed, self.shader_jobs.waiting())
+        self.shader_jobs.waiting()
     }
 
-    /// Same-sized mesh changes are written in place, others rebuilt on the upload thread. No epoch
-    /// bump: draws resolve mesh handles per frame. Returns whether a mesh is still on its way.
+    /// Same-sized mesh changes are written in place, others rebuilt on the upload thread.
+    /// Returns whether a mesh is still on its way.
     fn sync_meshes(
         &mut self,
         assets: &AssetManager,
@@ -1074,16 +1022,14 @@ impl RenderingResourcesManager {
         true
     }
 
-    /// Returns the asset key of the shader the installed rendering chain's geometry pass
-    /// names, or `None` when the store does not hold that shader.
+    /// The lit shader a material that names none draws with.
     fn rendering_chain_shader_key(&self, assets: &AssetManager) -> Option<u64> {
         assets
             .handle_by_name::<Shader>(crate::config::pbr_pipeline::SHADER_PATH)
             .map(asset_key)
     }
 
-    /// Returns the GPU object of the shader the installed rendering chain's geometry pass
-    /// names, or `None` when that shader has no object on the GPU.
+    /// The GPU object of that shader, once it is compiled.
     fn rendering_chain_shader(&self, assets: &AssetManager) -> Option<RendererShaderHandle> {
         self.rendering_chain_shader_key(assets)
             .and_then(|key| self.shaders.object_handle(key))
@@ -1200,9 +1146,10 @@ fn install_default_shader_and_material(
     Ok((shader_handle, material_handle))
 }
 
+#[cfg(ray_tracing_enabled)]
 /// Whether any geometry pass culls no faces. An instance such a pass draws must
 /// not be culled by the traced primary rays either.
-fn any_pass_culls_no_faces(frame: &RenderFrame) -> bool {
+fn any_pass_culls_no_faces(frame: &crate::frame::RenderFrame) -> bool {
     frame.passes.iter().any(|pass| {
         pass.settings.kind == pill_renderer_api::PassKind::Geometry
             && pass.settings.cull == pill_renderer_api::CullMode::None

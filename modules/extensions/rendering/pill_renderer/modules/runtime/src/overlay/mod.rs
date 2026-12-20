@@ -1,59 +1,15 @@
-//! The overlay: everything drawn on top of the scene, after the project's
-//! rendering chain has drawn it.
-//!
-//! The overlay is two drawers recorded into one render pass: the debug drawer
-//! draws the project's debug lines, gizmo handles and labels on every surface,
-//! and the editor drawer draws the selection outline, the scene grid and the
-//! scene icons on the surfaces the frame marks as editor views. Last, the
-//! debug labels are laid out for the UI painter to draw.
-//!
 //! # Responsibilities
-//!
-//! - Build the two drawers' pipelines once, beside the rendering chain's
-//!   ([`Overlay::new`]).
-//! - Decide what one surface draws and record its one pass: the editor's grid
-//!   and outline edge, the debug lines, gizmos and points, then the editor's
-//!   scene icons ([`Overlay::record`]).
-//! - Keep the pipeline building blocks both drawers share
-//!   ([`PipelineDescription`], `create_pipeline`, `create_depth_state`,
-//!   `set_viewport`).
-//! - Hand the debug labels to the UI painter as a `pill_ui_frame` list over
-//!   the bitmap font (`label_list`, [`font::texture_set`]).
-//!
-//! # Design
-//!
-//! None of this goes through the rendering chain. A project's rendering chain decides how its
-//! scene looks, but an outline or a debug line has to look the same whatever
-//! the rendering chain is. The overlay draws after the rendering chain into the same surface view
-//! and reads the depth buffer the rendering chain's geometry passes left, so geometry in
-//! front of a depth-tested line hides it. The mask pass draws the frame's
-//! instances straight from the instance buffer the rendering chain already uploaded, so
-//! a scene slot is also an instance index there.
-//!
-//! Both drawers share one `LoadOp::Load` pass per surface - a pass per drawer
-//! would add a load/store per surface on tile-based GPUs: the editor drawer's
-//! `draw_under` draws the grid and outline edge, the debug drawer's `draw`
-//! draws the lines, triangles and points, and the editor drawer's `draw_over`
-//! draws the icons last.
-//!
-//! Lines and gizmo triangles are anti-aliased without multisampling. Their
-//! corners are projected on the processor, each shape is widened in screen
-//! space by its feather, and the shape's fragment shader fades that band back
-//! down to the edge the shape really has. The outline fades the outermost pixel
-//! of the band it traces around the mask. Multisampling would cost every
-//! surface of every frontend; this costs only the overlay's own primitives.
-// Standard library
+//! - Draws debug lines, gizmos, labels, outline, grid and icons over the picture in one render pass.
 
 // External crates
 use pill_renderer_api::editor::icons::IconQuad;
-use pill_rendering_core::scene::SceneData;
 use pill_ui_frame::UiTexture;
 
 // Current crate
 use crate::components::RenderViewport;
-use crate::error::{try_run_gpu_work_capturing_errors, RendererError, Result};
-use crate::frame::{render_queue::QueuedDraw, RenderFrame};
-use crate::resources::{RendererCamera, RendererResourceStorage};
+use crate::error::{created, Result};
+use crate::frame::RenderFrame;
+use crate::resources::{RendererCamera, RendererMeshHandle, RendererResourceStorage};
 
 /// The bitmap font the debug labels are drawn in, and its painter texture.
 pub(crate) mod font;
@@ -64,7 +20,7 @@ mod editor_drawer;
 pub(crate) use debug_drawer::label_list;
 use debug_drawer::DebugDrawer;
 pub(crate) use editor_drawer::OverlayTargets;
-use editor_drawer::{outlined_slots, EditorDrawInputs, EditorDrawer};
+use editor_drawer::{EditorDrawInputs, EditorDrawer};
 
 // =============================================================================
 // Overlay Frame
@@ -74,9 +30,9 @@ use editor_drawer::{outlined_slots, EditorDrawInputs, EditorDrawer};
 pub(crate) struct OverlayFrame<'a> {
     /// The surface being drawn.
     pub surface: u32,
-    /// The view the rendering chain drew into.
+    /// The view the picture was drawn into.
     pub color_view: &'a wgpu::TextureView,
-    /// The depth the rendering chain's geometry left.
+    /// The depth the scene's meshes left.
     pub depth_view: &'a wgpu::TextureView,
     /// The region the scene was drawn into.
     pub viewport: RenderViewport,
@@ -84,11 +40,10 @@ pub(crate) struct OverlayFrame<'a> {
     pub camera: &'a RendererCamera,
     /// The render frame this surface draws its overlay from.
     pub frame: &'a RenderFrame,
-    pub render_queue: &'a [QueuedDraw],
-    pub scene: &'a SceneData,
-    /// The instance buffer the rendering chain drew from.
+    /// Each outlined mesh, and its instance in `instance_buffer`.
+    pub outlined: &'a [(RendererMeshHandle, u32)],
     pub instance_buffer: &'a wgpu::Buffer,
-    /// The storage the queue's meshes are fetched from.
+    /// The storage the outlined meshes are fetched from.
     pub storage: &'a RendererResourceStorage,
     /// The scene icons this surface shows, in the editor's own order.
     pub icons: &'a [IconQuad],
@@ -140,11 +95,8 @@ impl Overlay {
         depth_format: wgpu::TextureFormat,
         camera_bind_group_layout: &wgpu::BindGroupLayout,
     ) -> Result<Self> {
-        try_run_gpu_work_capturing_errors(device, || {
+        created(device, "overlay pipelines", || {
             Self::create(device, color_format, depth_format, camera_bind_group_layout)
-        })
-        .map_err(|error_detail| RendererError::Other {
-            detail: format!("overlay pipelines: {error_detail}"),
         })
     }
 
@@ -206,10 +158,10 @@ impl Overlay {
         let is_editor_view = render_frame
             .editor_views
             .contains(&pill_renderer_api::SurfaceId(overlay_frame.surface));
-        let outlined_slots = if is_editor_view {
-            outlined_slots(render_frame, overlay_frame.scene)
+        let outlined = if is_editor_view {
+            overlay_frame.outlined
         } else {
-            Vec::new()
+            &[]
         };
         // The scene grid, when the frame asked for one on this surface. The
         // editor draws it on the viewports bound to a view; a game's surface
@@ -220,7 +172,7 @@ impl Overlay {
             None
         };
         if render_frame.debug.is_empty()
-            && outlined_slots.is_empty()
+            && outlined.is_empty()
             && grid_cell_size.is_none()
             && overlay_frame.icons.is_empty()
         {
@@ -237,7 +189,7 @@ impl Overlay {
             &EditorDrawInputs {
                 overlay_targets,
                 overlay_frame: &overlay_frame,
-                outlined_slots: &outlined_slots,
+                outlined,
                 grid_cell_size,
             },
         );
@@ -369,7 +321,7 @@ fn create_depth_state(
 }
 
 /// Clip a pass to the region the scene was drawn into.
-fn set_viewport(pass: &mut wgpu::RenderPass, viewport: RenderViewport) {
+pub(crate) fn set_viewport(pass: &mut wgpu::RenderPass, viewport: RenderViewport) {
     pass.set_viewport(
         viewport.x as f32,
         viewport.y as f32,

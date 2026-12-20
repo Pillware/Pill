@@ -296,16 +296,21 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
             graph_begin,
         )
         report = json.loads(report_path.read_text(encoding="utf-8"))
+        # The graph summary is text over the picture, so the UI pass draws it.
+        drawn_by = "ui" if mode == "graph" else "gbuffer.debug_view"
         debug_nodes = [
-            node
+            (surface, node)
             for surface in report["surfaces"]
             for node in surface["nodes"]
-            if node["name"] == "gbuffer.debug_view"
+            if node["name"] == drawn_by
         ]
-        assert debug_nodes, f"no gbuffer.debug_view node for {mode}"
-        assert debug_nodes[0]["state"] == "ran", debug_nodes[0]
-        if expected_read is not None:
-            assert expected_read in debug_nodes[0]["reads"], debug_nodes[0]["reads"]
+        assert debug_nodes, f"no {drawn_by} node for {mode}"
+        surface, debug_node = debug_nodes[0]
+        assert debug_node["state"] == "ran", debug_node
+        # A device that cannot trace has no traced buffer to read.
+        context = surface.get("frame_context") or {}
+        if expected_read and context.get("ray_tracing", {}).get("on"):
+            assert expected_read in debug_node["reads"], debug_node["reads"]
         assert "GPU error" not in session.read_since(begin), (
             "the G-buffer debug view produced a GPU error"
         )

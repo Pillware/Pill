@@ -191,6 +191,8 @@ pub struct DevHost {
     queued_reload_generation: u64,
     /// The `queued_reload_generation` value the frame loop last rebuilt for.
     last_processed_queued_reload: u64,
+    linked_edit_generation: Arc<AtomicU64>,
+    last_linked_edit: u64,
     /// Whether a pending project reload is waiting for the world's loads, so
     /// the wait is logged once.
     reload_waits_for_loads: bool,
@@ -460,6 +462,7 @@ impl DevHost {
             return true;
         }
         self.source_edit_generation.load(Ordering::Acquire) != self.last_processed_source_edit
+            || self.linked_edit_generation.load(Ordering::Acquire) != self.last_linked_edit
     }
 
     /// Rebuild and load a module the host may have skipped, or force a
@@ -1140,6 +1143,10 @@ impl RenderingHost {
             return false;
         }
         let world: &mut pill_engine::World = self.host.runtime.engine_mut().world_mut();
+        let read_by_passes: Vec<bool> = cooked
+            .iter()
+            .map(|shader| tell_passes(world, &shader.source_relative_path))
+            .collect();
         // A clone, so the registry can be called against the asset manager,
         // which is a second resource of the same world.
         let Some(registry) = world.get_resource::<pill_engine::ImportRegistry>().cloned() else {
@@ -1149,8 +1156,13 @@ impl RenderingHost {
             return false;
         };
         let mut delivered = false;
-        for shader in cooked {
+        for (shader, is_read) in cooked.iter().zip(read_by_passes) {
             let path = Path::new(&shader.source_relative_path);
+            // A pass's own shader is no asset, and importing it would write metadata beside it.
+            if is_read && !registry.is_loaded(assets, path) {
+                delivered = true;
+                continue;
+            }
             match registry.reimport(assets, path) {
                 Ok(outcome) => {
                     delivered = true;
@@ -1969,6 +1981,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     };
 
     let source_edit_generation = Arc::new(AtomicU64::new(0));
+    let linked_edit_generation = Arc::new(AtomicU64::new(0));
     let source_trigger_log = Arc::new(crate::watchers::TriggerLog::new());
     if switches.hot_reloading {
         if let Err(error) = spawn_source_watcher(
@@ -1979,6 +1992,22 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
             Some(Arc::clone(&source_trigger_log)),
         ) {
             return Err(fail_setup(runtime, error.into()));
+        }
+        // An engine pass the project draws with is compiled into the project, so saving one
+        // rebuilds it. A crate loaded as a module has a watcher of its own.
+        #[cfg(feature = "rendering")]
+        for (package, watch_directory) in
+            project_module_config.linked_sources(&workspace_root, &host_config.extensions)
+        {
+            if let Err(error) = spawn_source_watcher(
+                workspace_root.clone(),
+                &package,
+                &watch_directory,
+                Arc::clone(&linked_edit_generation),
+                None,
+            ) {
+                return Err(fail_setup(runtime, error.into()));
+            }
         }
     } else {
         info!(
@@ -2098,6 +2127,8 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
         last_processed_source_edit: 0,
         queued_reload_generation: 0,
         last_processed_queued_reload: 0,
+        linked_edit_generation,
+        last_linked_edit: 0,
         reload_waits_for_loads: false,
         native_build: None,
         asset_reimport_generations: std::collections::HashMap::new(),
@@ -3705,6 +3736,10 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
     // project image again. A producer states its reason by increasing one of
     // them; recording the values seen after the reload marks exactly those
     // reasons handled, so a save that arrives mid-build stays pending.
+    let linked_edit = host.linked_edit_generation.load(Ordering::Acquire);
+    if std::mem::replace(&mut host.last_linked_edit, linked_edit) != linked_edit {
+        host.queued_reload_generation += 1;
+    }
     let source_edit_generation = host.source_edit_generation.load(Ordering::Acquire);
     let queued_reload_generation = host.queued_reload_generation;
     let reload_pending = source_edit_generation != host.last_processed_source_edit
@@ -4084,6 +4119,8 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
         .collect();
     let asset_root = host.asset_directory.clone();
     let world = host.runtime.engine_mut().world_mut();
+    let mut read_by_passes: Vec<String> = touched_paths.clone();
+    read_by_passes.retain(|source| tell_passes(world, source));
     // A clone, so the registry can be called against the asset manager, which
     // is a second resource of the same world.
     let Some(registry) = world.get_resource::<pill_engine::ImportRegistry>().cloned() else {
@@ -4126,10 +4163,9 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
                     moved_from.push(old_name);
                     continue;
                 }
-                // A `.meta` written or edited for a source nothing has loaded
-                // concerns no running asset; importing it here would load it
-                // just because its sidecar changed.
-                if through_metadata && !registry.is_loaded(assets, path) {
+                // Neither a `.meta` nor a file that only a pass reads makes its source an asset.
+                let is_wanted = !through_metadata && !read_by_passes.contains(&source);
+                if !is_wanted && !registry.is_loaded(assets, path) {
                     continue;
                 }
                 let import_outcome =
@@ -4267,6 +4303,15 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
         );
     }
     change_count
+}
+
+/// Has the passes that read this file of the project built again. Returns whether there are any.
+fn tell_passes(world: &mut pill_engine::World, path: &str) -> bool {
+    let file = pill_renderer_api::gpu::AssetFile {
+        scope: pill_renderer_api::gpu::AssetScope::Game,
+        path: path.to_owned().into(),
+    };
+    pill_renderer_api::pipeline::file_edited(world, file)
 }
 
 /// Logs a reimport's outcome; a failed one kept the loaded value.

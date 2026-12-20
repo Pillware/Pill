@@ -74,7 +74,7 @@ PASS_LABEL = "dwdw.render_pass"
 # A pass of the rendering chain the renderer installs for itself. Seeing one on
 # the same line as the project's pass would mean the file's rendering chain
 # never replaced it.
-DEFAULT_RENDERING_CHAIN_LABEL = "pill.pbr.pass."
+DEFAULT_RENDERING_CHAIN_LABEL = "OpaquePass"
 
 RENDERING_CHAIN_TOKEN = "rendering chain:"
 ENTRY_PATTERN = re.compile(r"(?P<label>[^\s()]+)\((?P<draws>\d+)\)")

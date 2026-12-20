@@ -62,6 +62,9 @@ pub mod frame;
 /// drawn, the registry an editor reads, and the pass that runs them.
 pub mod gizmos;
 
+/// The GPU as a pass sees it, free of any graphics library.
+pub mod gpu;
+
 /// The universal G-buffer vocabulary: channel names and the active channel set.
 pub mod gbuffer;
 
@@ -71,6 +74,12 @@ pub mod indirect_lighting;
 
 /// The lights a frame is drawn with, in the layout every lit shader reads.
 pub mod lights;
+
+/// What a graphics programmer writes: passes and World queries.
+pub mod pass;
+
+/// Passes composed into a frame, and the one the World draws with.
+pub mod pipeline;
 
 /// The roles a rendering provider can fill, what a provider declares, the
 /// gates it passes through and the report it leaves behind.
@@ -124,6 +133,10 @@ pub use gizmos::{
 };
 pub use indirect_lighting::IndirectLighting;
 pub use lights::{DirectionalLightBlock, LightBlock, DIRECTIONAL_LIGHT_CAPACITY};
+pub use pass::{
+    FrameContext, InitContext, Pass, PassIo, QueryHandle, Target, UploadContext, View, WorldQuery,
+};
+pub use pipeline::{clear_pipeline, set_pipeline, Pipeline};
 pub use providers::{
     ProviderBackend, ProviderDecision, ProviderDeclaration, ProviderGate, ProviderGranularity,
     ProviderReport, ProviderReportRow, ProviderToggles, Role, RoleStandIn,

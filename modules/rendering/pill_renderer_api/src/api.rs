@@ -127,12 +127,10 @@ pub struct RenderCapabilities {
 /// not drawn leaves every field at zero.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderMetrics {
-    /// CPU time spent preparing the frame: syncing the assets, building the
-    /// draw queue and the instance buffer, uploading the instances, and
-    /// refreshing the ray-traced geometry when ray tracing is on.
+    /// CPU time spent bringing the GPU copies of the assets up to date.
     pub prepare_micros: u64,
-    /// CPU time spent planning each extra surface's rendering chain and submitting every
-    /// drawn surface to the GPU.
+    /// CPU time spent uploading what the world queries found, then recording and submitting
+    /// every drawn surface.
     pub submit_micros: u64,
     /// Passes of the frame's rendering chain that had at least one draw.
     ///
