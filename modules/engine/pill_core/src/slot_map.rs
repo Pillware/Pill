@@ -147,6 +147,12 @@ pub struct SlotMap<K, V> {
     key_type_marker: PhantomData<fn() -> K>,
 }
 
+impl<K: SlotKey, V> Default for SlotMap<K, V> {
+    fn default() -> Self {
+        Self::with_capacity_and_key(0)
+    }
+}
+
 impl<K: SlotKey, V> SlotMap<K, V> {
     /// Creates an empty map for key type `K` and value type `V`, with room for
     /// `capacity` values before the slot vector has to grow.
@@ -226,5 +232,13 @@ impl<K: SlotKey, V> SlotMap<K, V> {
             self.free_slot_indices.push(key_data.index);
         }
         Some(removed_value)
+    }
+
+    /// Every stored value with its handle, in slot order.
+    pub fn iter(&self) -> impl Iterator<Item = (K, &V)> {
+        self.slots.iter().enumerate().filter_map(|(index, slot)| {
+            let value = slot.stored_value.as_ref()?;
+            Some((K::new(index as u32, slot.version), value))
+        })
     }
 }

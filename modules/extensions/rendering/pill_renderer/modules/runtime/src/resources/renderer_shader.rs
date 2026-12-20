@@ -40,9 +40,7 @@ use crate::{
     assets::{ShaderParameterSlot, ShaderTextureKind, ShaderTextureSlot},
     error::{RendererError, Result},
     gpu::layout_entries::{sampler_entry_of_type, texture_entry, uniform_buffer_entry},
-    resources::{
-        build_shader_gbuffer_prepass, GBufferDrawParams, GBufferPrepassPath, ShaderGBufferPrepass,
-    },
+    passes::{OwnStages, ShaderParts},
 };
 
 // =============================================================================
@@ -90,8 +88,12 @@ pub struct RendererShader {
 
     pub has_custom_vertex_stage: bool,
 
-    /// The G-buffer prepass path and the extra pipelines it needs.
-    gbuffer_prepass: ShaderGBufferPrepass,
+    pub(crate) gbuffer_stages: OwnStages,
+
+    /// The shader asset this was built from; `None` for the built-in default.
+    pub(crate) asset_key: Option<u64>,
+    pub(crate) vertex_wgsl: String,
+    pub(crate) fragment_wgsl: String,
 }
 
 impl RendererShader {
@@ -310,22 +312,6 @@ impl RendererShader {
         // custom vertex stage is any vertex source other than the engine's
         // own; a discard is any `discard` in the fragment WGSL.
         let custom_vertex = vertex_wgsl != pill_rendering_shaders::DEFAULT_VERTEX.source;
-        let fragment_discards = wgsl_has_discard(fragment_wgsl);
-        let gbuffer_path = if fragment_discards {
-            GBufferPrepassPath::Discard
-        } else if custom_vertex {
-            GBufferPrepassPath::CustomVertex
-        } else {
-            GBufferPrepassPath::Default
-        };
-        if gbuffer_path != GBufferPrepassPath::Default {
-            info!(
-                target: telemetry_target::RENDERING,
-                shader = name,
-                path = gbuffer_path.name(),
-                "gbuffer prepass path"
-            );
-        }
         if custom_vertex && !wgsl_vertex_position_is_invariant(vertex_wgsl) {
             warn!(
                 target: telemetry_target::RENDERING,
@@ -333,21 +319,34 @@ impl RendererShader {
                 "gbuffer custom vertex position is not invariant"
             );
         }
-        let gbuffer_prepass = match depth_format {
-            Some(depth_format) => build_shader_gbuffer_prepass(
+        let gbuffer_stages = match depth_format {
+            Some(depth_format) => OwnStages::build(
                 device,
-                gbuffer_path,
-                &vertex_shader_module,
-                &fragment_shader_module,
-                engine_bind_group_layout,
-                camera_bind_group_layout,
-                textures_bind_group_layout.as_ref(),
-                &pipeline_layout,
-                depth_format,
-                vertex_layouts,
+                &ShaderParts {
+                    vertex: &vertex_shader_module,
+                    fragment: &fragment_shader_module,
+                    layout: &pipeline_layout,
+                    engine_and_camera: [engine_bind_group_layout, camera_bind_group_layout],
+                    textures: textures_bind_group_layout.as_ref(),
+                    vertex_buffers: &vertex_layouts
+                        .iter()
+                        .map(|layout| Some(layout.clone()))
+                        .collect::<Vec<_>>(),
+                    depth_format,
+                    moves_vertices: custom_vertex,
+                    discards: wgsl_has_discard(fragment_wgsl),
+                },
             )?,
-            None => ShaderGBufferPrepass::default_path(),
+            None => OwnStages::None,
         };
+        if !matches!(gbuffer_stages, OwnStages::None) {
+            info!(
+                target: telemetry_target::RENDERING,
+                shader = name,
+                path = gbuffer_stages.name(),
+                "gbuffer prepass path"
+            );
+        }
 
         // Step 5: Record the shader, then log what it declares.
         let renderer_shader = Self {
@@ -360,7 +359,10 @@ impl RendererShader {
             reads_engine_parameters: uniform_groups.reads_engine_parameters,
             reads_camera_parameters: uniform_groups.reads_camera_parameters,
             has_custom_vertex_stage: custom_vertex,
-            gbuffer_prepass,
+            gbuffer_stages,
+            asset_key: None,
+            vertex_wgsl: vertex_wgsl.to_owned(),
+            fragment_wgsl: fragment_wgsl.to_owned(),
         };
 
         // One line per shader, hidden unless `engine::rendering` is at debug:
@@ -383,49 +385,6 @@ impl RendererShader {
         );
 
         Ok(renderer_shader)
-    }
-
-    /// Which G-buffer prepass path this shader takes.
-    pub(crate) fn gbuffer_path(&self) -> GBufferPrepassPath {
-        self.gbuffer_prepass.path
-    }
-
-    /// The custom-vertex single prepass pipeline, when the shader takes that path.
-    pub(crate) fn gbuffer_custom_vertex_pipeline(&self) -> Option<&wgpu::RenderPipeline> {
-        self.gbuffer_prepass.custom_vertex_pipeline.as_ref()
-    }
-
-    /// The depth-only prepass pipeline a discarding shader draws first.
-    pub(crate) fn gbuffer_discard_depth_pipeline(&self) -> Option<&wgpu::RenderPipeline> {
-        self.gbuffer_prepass.discard_depth_pipeline.as_ref()
-    }
-
-    /// The channel prepass pipeline a discarding shader draws at equal depth.
-    pub(crate) fn gbuffer_discard_channel_pipeline(&self) -> Option<&wgpu::RenderPipeline> {
-        self.gbuffer_prepass.discard_channel_pipeline.as_ref()
-    }
-
-    /// Builds the dynamic per-draw bind group for a custom-vertex or discard
-    /// channel draw.
-    pub(crate) fn create_gbuffer_draw_bind_group(
-        &self,
-        device: &wgpu::Device,
-        params_buffer: &wgpu::Buffer,
-    ) -> Option<wgpu::BindGroup> {
-        let layout = self.gbuffer_prepass.draw_bind_group_layout.as_ref()?;
-        let size = std::num::NonZeroU64::new(std::mem::size_of::<GBufferDrawParams>() as u64)?;
-        Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gbuffer_draw_params_bind_group"),
-            layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: params_buffer,
-                    offset: 0,
-                    size: Some(size),
-                }),
-            }],
-        }))
     }
 }
 
@@ -529,16 +488,16 @@ pub(crate) fn check_slot_shape(
     slot_owner_label: &str,
     slot_name: &str,
     slot_kind: ShaderTextureKind,
-    texture: &crate::resources::RendererTexture,
+    view_dimension: wgpu::TextureViewDimension,
 ) -> Result<()> {
     let expected_view_dimension = slot_view_dimension(slot_kind);
-    if texture.view_dimension == expected_view_dimension {
+    if view_dimension == expected_view_dimension {
         return Ok(());
     }
     Err(RendererError::Other {
         detail: format!(
             "{slot_owner_label} binds a {:?} texture to slot `{slot_name}`, which its shader declares as {slot_kind:?}",
-            texture.view_dimension
+            view_dimension
         ),
     })
 }

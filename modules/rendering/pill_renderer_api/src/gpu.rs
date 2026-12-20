@@ -1,0 +1,459 @@
+//! # Responsibilities
+//! - Describes the GPU to a pass: wgpu's names and plain ids, but no wgpu type.
+
+// Standard library
+use std::any::Any;
+use std::borrow::Cow;
+use std::ops::Range;
+
+// External crates
+pub use pill_engine::asset_store::AssetScope;
+
+// Current crate
+use crate::error::Result;
+use crate::{AssetKey, CullMode, RenderViewport};
+
+macro_rules! define_gpu_ids {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
+        $(
+            $(#[$doc])*
+            /// It is good only on the device that made it.
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+            pub struct $name(u64);
+
+            impl $name {
+                /// Only the [`Gpu`] that issues ids builds one; its bits mean nothing elsewhere.
+                pub const fn from_raw(raw: u64) -> Self {
+                    Self(raw)
+                }
+
+                /// The value the issuing [`Gpu`] put in.
+                pub const fn raw(self) -> u64 {
+                    self.0
+                }
+            }
+        )*
+    };
+}
+
+define_gpu_ids!(
+    /// A render or compute pipeline.
+    PipelineId,
+    /// A buffer.
+    BufferId,
+    /// A texture and its default view.
+    TextureId,
+    /// A sampler.
+    SamplerId,
+    /// A bind group.
+    BindGroupId,
+);
+
+/// One object a [`Gpu`] made, as [`Gpu::release`] takes it back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuObject {
+    Pipeline(PipelineId),
+    Buffer(BufferId),
+    Texture(TextureId),
+    Sampler(SamplerId),
+    BindGroup(BindGroupId),
+}
+
+/// One asset file a pass names, by its path inside the engine's or the game's folder.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AssetFile {
+    pub scope: AssetScope,
+    pub path: Cow<'static, str>,
+}
+
+impl AssetFile {
+    /// A file the engine ships.
+    pub const fn engine(path: &'static str) -> Self {
+        Self {
+            scope: AssetScope::Engine,
+            path: Cow::Borrowed(path),
+        }
+    }
+
+    /// A file of the game's project.
+    pub const fn game(path: &'static str) -> Self {
+        Self {
+            scope: AssetScope::Game,
+            path: Cow::Borrowed(path),
+        }
+    }
+}
+
+/// The two `.hlsl` files one pipeline is compiled from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ShaderFile {
+    pub vertex: AssetFile,
+    pub fragment: AssetFile,
+}
+
+impl ShaderFile {
+    /// A shader from any two files, such as an engine vertex stage under a game's fragment stage.
+    pub const fn new(vertex: AssetFile, fragment: AssetFile) -> Self {
+        Self { vertex, fragment }
+    }
+}
+
+/// A shader whose two stages are engine files.
+pub const fn engine_shader(vertex: &'static str, fragment: &'static str) -> ShaderFile {
+    ShaderFile::new(AssetFile::engine(vertex), AssetFile::engine(fragment))
+}
+
+/// A shader whose two stages are game files.
+pub const fn game_shader(vertex: &'static str, fragment: &'static str) -> ShaderFile {
+    ShaderFile::new(AssetFile::game(vertex), AssetFile::game(fragment))
+}
+
+/// The texel formats passes use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextureFormat {
+    R8Unorm,
+    R32Float,
+    R32Uint,
+    Rg16Float,
+    Rg32Float,
+    Rgba8Unorm,
+    Rgba8UnormSrgb,
+    Bgra8Unorm,
+    Bgra8UnormSrgb,
+    Rgb10a2Unorm,
+    Rgba16Float,
+    Rgba32Float,
+    Depth32Float,
+}
+
+/// Where a pipeline's shader comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ShaderSource {
+    /// Two files, read through the asset store.
+    File(ShaderFile),
+    /// A `Shader` the asset manager already holds.
+    Asset(AssetKey),
+}
+
+impl From<ShaderFile> for ShaderSource {
+    fn from(file: ShaderFile) -> Self {
+        Self::File(file)
+    }
+}
+
+/// What a render pipeline's vertex stage is fed with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VertexInput {
+    /// No buffers: one triangle over the whole target, `draw(0..3, 0..1)`.
+    Fullscreen,
+    /// The engine's mesh vertices at slot 0 and one instance matrix per instance at slot 1.
+    Meshes,
+}
+
+/// Who fills bind groups 2 and 3. Groups 0 and 1 are always the engine's and the camera's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Bindings {
+    /// The pass, in the layout its shader files declare.
+    Pass,
+    /// Each drawn material; its shader is an asset named by the fragment file's path.
+    Material,
+}
+
+/// How a pipeline treats the depth buffer. A pixel passes at less or equal depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DepthUse {
+    Ignore,
+    Test,
+    TestAndWrite,
+}
+
+/// Everything a render pipeline is compiled from. Equal descriptors share one pipeline.
+/// `depth_bindings` names the textures and samplers of group 3 that read a depth buffer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RenderPipelineDescriptor {
+    pub shader: ShaderSource,
+    pub vertex_input: VertexInput,
+    pub bindings: Bindings,
+    pub color_formats: Vec<TextureFormat>,
+    pub blend: bool,
+    pub depth: DepthUse,
+    pub cull: CullMode,
+    pub depth_bindings: Vec<u32>,
+}
+
+impl RenderPipelineDescriptor {
+    /// One triangle over the whole target, with bind groups of the pass's own.
+    pub fn fullscreen(shader: impl Into<ShaderSource>, color_format: TextureFormat) -> Self {
+        Self {
+            shader: shader.into(),
+            vertex_input: VertexInput::Fullscreen,
+            bindings: Bindings::Pass,
+            color_formats: vec![color_format],
+            blend: false,
+            depth: DepthUse::Ignore,
+            cull: CullMode::None,
+            depth_bindings: Vec::new(),
+        }
+    }
+
+    /// Solid meshes, each drawn with its material's values and textures.
+    pub fn meshes(shader: impl Into<ShaderSource>, color_format: TextureFormat) -> Self {
+        Self {
+            vertex_input: VertexInput::Meshes,
+            bindings: Bindings::Material,
+            depth: DepthUse::TestAndWrite,
+            cull: CullMode::Back,
+            ..Self::fullscreen(shader, color_format)
+        }
+    }
+}
+
+/// How far a pipeline's compile has come. Compiles run beside the frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PipelineStatus {
+    Compiling,
+    Ready,
+    Failed(String),
+}
+
+/// What a buffer is bound as. Every buffer can also be written from the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BufferUsage {
+    Vertex,
+    Index,
+    Uniform,
+    Storage,
+}
+
+/// What a texture is for. Every texture can be sampled and written from the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextureUsage {
+    Image,
+    RenderTarget,
+    Storage,
+}
+
+/// A 2D texture to create.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextureDescriptor<'a> {
+    pub label: &'a str,
+    pub size: (u32, u32),
+    pub format: TextureFormat,
+    pub usage: TextureUsage,
+}
+
+/// How a sampler reads between and beyond texels. The default is linear and clamped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SamplerDescriptor {
+    pub nearest: bool,
+    pub repeat: bool,
+}
+
+/// One entry of a bind group; its place in the list is its binding number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Binding {
+    Buffer(BufferId),
+    Texture(TextureId),
+    Sampler(SamplerId),
+}
+
+/// A mesh asset's GPU copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuMesh {
+    pub vertices: BufferId,
+    pub indices: BufferId,
+    pub index_count: u32,
+}
+
+/// A material asset's GPU copy. A material without values or textures has no group for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuMaterial {
+    /// Its shader's own pipeline, which draws into the surface's formats.
+    pub pipeline: PipelineId,
+    pub values: Option<BindGroupId>,
+    pub textures: Option<BindGroupId>,
+    /// The shader asset it is drawn with; `None` for the renderer's built-in one.
+    pub shader: Option<AssetKey>,
+    /// Its shader has a vertex stage of its own, so a mesh's box does not bound what it draws.
+    pub moves_vertices: bool,
+}
+
+/// What was made, freed and read between two calls of [`Gpu::take_scope`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuScope {
+    pub objects: Vec<GpuObject>,
+    pub released: Vec<GpuObject>,
+    pub files: Vec<AssetFile>,
+}
+
+impl GpuScope {
+    /// Brings the list of what its maker owns up to date. An object is freed as often as it was
+    /// made, because equal pipelines are one object.
+    pub(crate) fn settle(&mut self, owned: &mut Vec<GpuObject>) {
+        owned.append(&mut self.objects);
+        for released in self.released.drain(..) {
+            if let Some(place) = owned.iter().position(|object| *object == released) {
+                owned.swap_remove(place);
+            }
+        }
+    }
+}
+
+/// The device, its objects and the frame being recorded.
+pub trait Gpu: Any {
+    /// Different for every device ever opened. An id is only good on the device that made it.
+    fn device_id(&self) -> u64;
+
+    /// The pipeline turns to this pass: what is built and recorded from here on is its work.
+    fn pass_started(&mut self, _name: &str) {}
+
+    /// The running pass leaves the frame as it was: it failed, or still waits for its pipelines.
+    fn pass_skipped(&mut self, _reason: &str) {}
+
+    /// Returns at once; [`Self::pipeline_status`] says when the pipeline can draw.
+    fn create_render_pipeline(
+        &mut self,
+        descriptor: &RenderPipelineDescriptor,
+    ) -> Result<PipelineId>;
+
+    /// A compute pipeline from one WGSL file with the entry point `cs_main`. It binds only what
+    /// that file declares, so groups 0 and 1 are the pass's own here.
+    fn create_compute_pipeline(&mut self, shader: &AssetFile) -> Result<PipelineId>;
+
+    fn pipeline_status(&self, pipeline: PipelineId) -> PipelineStatus;
+
+    fn create_buffer(&mut self, label: &str, size: u64, usage: BufferUsage) -> Result<BufferId>;
+
+    fn create_texture(&mut self, descriptor: &TextureDescriptor<'_>) -> Result<TextureId>;
+
+    fn create_sampler(&mut self, descriptor: SamplerDescriptor) -> Result<SamplerId>;
+
+    /// A texture file, decoded and given mip levels as its `.meta` file says. Saving the file
+    /// runs the pass's `init` again.
+    fn load_texture(&mut self, file: &AssetFile) -> Result<TextureId>;
+
+    /// A model file's buffers, reloaded as [`Self::load_texture`] does.
+    fn load_mesh(&mut self, file: &AssetFile) -> Result<GpuMesh>;
+
+    /// A bind group in the layout `pipeline` has at `group`.
+    fn create_bind_group(
+        &mut self,
+        pipeline: PipelineId,
+        group: u32,
+        bindings: &[Binding],
+    ) -> Result<BindGroupId>;
+
+    /// Frees an object its pass or query made. What they never free goes when they are rebuilt.
+    fn release(&mut self, object: GpuObject);
+
+    /// What was created and read since the last call, so a caller can free or rebuild it.
+    fn take_scope(&mut self) -> GpuScope;
+
+    /// Takes effect before anything this frame recorded, as wgpu's queue writes do.
+    fn write_buffer(&mut self, buffer: BufferId, offset: u64, bytes: &[u8]);
+
+    /// Fills a texture with tightly packed rows; takes effect as [`Self::write_buffer`] does.
+    fn write_texture(&mut self, texture: TextureId, texels: &[u8]);
+
+    /// Records a picture made on the CPU, sRGB RGBA8, stretched over the whole target.
+    fn draw_pixels(&mut self, target: TextureId, size: (u32, u32), pixels: &[u8]) -> Result<()>;
+
+    fn texture_size(&self, texture: TextureId) -> (u32, u32);
+
+    fn texture_format(&self, texture: TextureId) -> TextureFormat;
+
+    /// Records a render pass with bind groups 0 and 1 already bound.
+    fn begin_render_pass<'a>(
+        &'a mut self,
+        descriptor: &RenderPassDescriptor<'_>,
+    ) -> Result<Box<dyn RenderPass + 'a>>;
+
+    fn begin_compute_pass<'a>(&'a mut self, label: &str) -> Result<Box<dyn ComputePass + 'a>>;
+
+    /// The shader asset cooked from this fragment file, once the asset manager holds it.
+    fn shader_key(&self, shader: &ShaderFile) -> Option<AssetKey>;
+
+    /// A mesh asset's GPU copy, once it is uploaded.
+    fn mesh(&self, mesh: AssetKey) -> Option<GpuMesh>;
+
+    /// A material asset's GPU copy, once it is built.
+    fn material(&self, material: AssetKey) -> Option<GpuMaterial>;
+
+    /// What a mesh is drawn with while its own material is not built.
+    fn default_material(&self) -> Option<GpuMaterial>;
+}
+
+impl dyn Gpu {
+    /// The renderer behind this interface, for the passes that live in its own crate.
+    pub fn downcast_mut<T: Gpu>(&mut self) -> Option<&mut T> {
+        (self as &mut dyn Any).downcast_mut()
+    }
+}
+
+/// A colour texture a render pass draws into. `clear: None` keeps what it holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorAttachment {
+    pub texture: TextureId,
+    pub clear: Option<[f32; 4]>,
+}
+
+/// The depth texture a render pass tests against. A clear puts it at the far plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepthAttachment {
+    pub texture: TextureId,
+    pub clear: bool,
+}
+
+/// A render pass to record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderPassDescriptor<'a> {
+    pub label: &'a str,
+    pub color: &'a [ColorAttachment],
+    pub depth: Option<DepthAttachment>,
+    /// The rectangle clip space maps onto; the whole target without one.
+    pub viewport: Option<RenderViewport>,
+    /// The pixels that may change; every one without it.
+    pub scissor: Option<RenderViewport>,
+}
+
+/// A render pass being recorded. Dropping it ends the pass.
+pub trait RenderPass {
+    fn set_pipeline(&mut self, pipeline: PipelineId);
+
+    fn set_bind_group(&mut self, group: u32, bind_group: BindGroupId);
+
+    fn set_vertex_buffer(&mut self, slot: u32, buffer: BufferId);
+
+    /// Indices are `u32`.
+    fn set_index_buffer(&mut self, buffer: BufferId);
+
+    fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>);
+
+    fn draw_indexed(&mut self, indices: Range<u32>, instances: Range<u32>);
+
+    /// Binds a material's values and textures at groups 2 and 3.
+    fn set_material(&mut self, material: &GpuMaterial) {
+        if let Some(values) = material.values {
+            self.set_bind_group(2, values);
+        }
+        if let Some(textures) = material.textures {
+            self.set_bind_group(3, textures);
+        }
+    }
+
+    /// Binds a mesh's buffers and draws these instances of it.
+    fn draw_mesh(&mut self, mesh: &GpuMesh, instances: Range<u32>) {
+        self.set_vertex_buffer(0, mesh.vertices);
+        self.set_index_buffer(mesh.indices);
+        self.draw_indexed(0..mesh.index_count, instances);
+    }
+}
+
+/// A compute pass being recorded. Dropping it ends the pass.
+pub trait ComputePass {
+    fn set_pipeline(&mut self, pipeline: PipelineId);
+
+    fn set_bind_group(&mut self, group: u32, bind_group: BindGroupId);
+
+    fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32);
+}

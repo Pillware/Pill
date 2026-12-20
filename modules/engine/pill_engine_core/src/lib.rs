@@ -160,8 +160,8 @@ pub use assets::import_registry::{
 pub use assets::loading::{import_scene_document, load_scene_asset, scene_database};
 pub use assets::loads::{LoadId, LoadState, Loads, Progress};
 pub use assets::metadata::{
-    AssetImport, AssetImportError, ImportOutcome, ImportedAsset, MetadataPolicy, MetadataSource,
-    PendingReimport, ReimportOutcome, ReimportStart,
+    decode_file, AssetImport, AssetImportError, ImportOutcome, ImportedAsset, MetadataPolicy,
+    MetadataSource, PendingReimport, ReimportOutcome, ReimportStart,
 };
 pub use assets::reference::AssetReference;
 pub use assets::standalone::{render_standalone, StandaloneAsset};

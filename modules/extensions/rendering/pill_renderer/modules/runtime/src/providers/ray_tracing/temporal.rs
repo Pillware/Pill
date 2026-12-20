@@ -1,25 +1,5 @@
-//! The temporal accumulation's pure helpers: history sizes, reset reasons,
-//! camera-cut and relight tests, and the R2 sampling sequence.
-//!
 //! # Responsibilities
-//!
-//! - Name the packed history sizes the temporal pass allocates and test their
-//!   layout.
-//! - Decide which reset reason wins when several apply in one frame
-//!   ([`winning_reset_reason`]).
-//! - Test camera cuts ([`is_camera_cut`]) and light-block changes
-//!   ([`light_block_changed`]) against named thresholds.
-//! - Decide the reflection history feedback and its roughness-scaled spatial
-//!   filter radius ([`reflection_history_feedback`],
-//!   [`reflection_spatial_radius`]).
-//! - Provide the R2 sequence and the interleaved gradient rotation the bounce
-//!   sampling uses ([`r2_sequence`], [`interleaved_gradient_rotation`]).
-//!
-//! # Design
-//!
-//! These are plain functions over plain data, so they are unit-tested without
-//! a device or a shader. The temporal compute pass reads the same values; the
-//! shader mirrors the sequence and the rotation.
+//! - Says when history no longer fits, and tests the formulas the shaders also compute.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -27,32 +7,13 @@
 use core::f32::consts::TAU;
 
 // External crates
-use pill_renderer_api::LightBlock;
+use pill_core::math::Vector3f;
+use pill_renderer_api::{CameraComponent, LightBlock};
+use pill_rendering_core::camera::CameraParameters;
 
 // =============================================================================
 // Constants
 // =============================================================================
-
-/// Bytes per pixel of one shadow history buffer: four 16-bit visibilities.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const SHADOW_HISTORY_BYTES_PER_PIXEL: u64 = 8;
-/// Bytes per pixel of one indirect history buffer: bounced radiance and sky
-/// visibility packed in 16-bit halves.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const INDIRECT_HISTORY_BYTES_PER_PIXEL: u64 = 8;
-/// Bytes per pixel of one reflection history buffer: reflected colour and
-/// reached flag packed in 16-bit halves.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const REFLECTION_HISTORY_BYTES_PER_PIXEL: u64 = 8;
-/// Bytes per pixel of the ping-pong history lengths: one packed `u32` per
-/// buffer, holding the three histories' lengths as 8-bit fields.
-pub(crate) const HISTORY_LENGTHS_BYTES_PER_PIXEL: u64 = 8;
-/// Bytes per pixel the histories add: two buffers per signal plus the lengths.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const HISTORY_BYTES_PER_PIXEL: u64 = SHADOW_HISTORY_BYTES_PER_PIXEL * 2
-    + INDIRECT_HISTORY_BYTES_PER_PIXEL * 2
-    + REFLECTION_HISTORY_BYTES_PER_PIXEL * 2
-    + HISTORY_LENGTHS_BYTES_PER_PIXEL;
 
 /// How far the camera may turn before a camera cut fires, in degrees.
 pub(crate) const CAMERA_CUT_ANGLE_DEGREES: f32 = 30.0;
@@ -227,6 +188,27 @@ pub(crate) struct CameraCutState {
     pub(crate) view_distance: f32,
 }
 
+impl CameraCutState {
+    /// The state of a surface's camera, `parameters` being what the shaders see of it.
+    pub(crate) fn new(camera: &CameraComponent, parameters: &CameraParameters) -> Self {
+        let inverse = parameters.inverse_view_projection_matrix;
+        let near = inverse.project_point3(Vector3f::ZERO);
+        let far = inverse.project_point3(Vector3f::Z);
+        let position = parameters.camera_position;
+        Self {
+            position: [position.x, position.y, position.z],
+            forward: (far - near).normalize_or_zero().to_array(),
+            projection: if camera.orthographic {
+                CameraProjection::Orthographic
+            } else {
+                CameraProjection::Perspective
+            },
+            vertical_field_of_view_degrees: camera.vertical_fov,
+            view_distance: camera.far,
+        }
+    }
+}
+
 /// Whether the change between two frames is a camera cut.
 ///
 /// A cut fires on a projection change, a field-of-view change past the named
@@ -395,17 +377,6 @@ mod tests {
             casts_shadows: 1.0,
         });
         block
-    }
-
-    /// The packed histories add up to 56 bytes per pixel: two buffers of eight
-    /// for each of the three signals and eight for the two lengths.
-    #[test]
-    fn the_packed_history_sizes_add_up() {
-        assert_eq!(SHADOW_HISTORY_BYTES_PER_PIXEL, 8);
-        assert_eq!(INDIRECT_HISTORY_BYTES_PER_PIXEL, 8);
-        assert_eq!(REFLECTION_HISTORY_BYTES_PER_PIXEL, 8);
-        assert_eq!(HISTORY_LENGTHS_BYTES_PER_PIXEL, 8);
-        assert_eq!(HISTORY_BYTES_PER_PIXEL, 56);
     }
 
     /// The structural reset wins when several conditions apply in one frame.

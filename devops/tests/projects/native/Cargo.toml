@@ -14,7 +14,9 @@ pill_core = { path = "../../../../modules/engine/pill_core" }
 # Renderer data only (components, assets, pipelines); the GPU renderer is the host's.
 # `default-features = false` makes this edge choose its features explicitly.
 pill_rendering = { path = "../../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/data", default-features = false }
-# The component gizmos this project declares draw through this crate.
+# The engine's passes and queries, which `src/game_pipeline.rs` draws with beside its own.
+pill_rendering_core = { path = "../../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/core" }
+# The component gizmos and the project's own passes draw through this crate.
 pill_renderer_api = { path = "../../../../modules/rendering/pill_renderer_api" }
 # Linked directly so the project can name the `Spline` type; do not also load it as a
 # module (see `init`). `test-hooks` adds the demo observables the reload suites watch.

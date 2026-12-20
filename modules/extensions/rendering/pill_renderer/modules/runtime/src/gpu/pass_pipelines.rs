@@ -1,0 +1,850 @@
+//! # Responsibilities
+//! - Compiles the pipelines of passes as jobs, and shares them between equal descriptors.
+
+// Standard library
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
+
+// External crates
+use indexmap::IndexMap;
+use pill_core::jobs::JobSet;
+use pill_core::slot_map::SlotMap;
+use pill_core::telemetry::telemetry_target;
+use pill_core::warn;
+use pill_renderer_api::gpu::{
+    AssetFile, Bindings, DepthUse, PipelineStatus, RenderPipelineDescriptor, ShaderFile,
+    ShaderSource, VertexInput,
+};
+
+// Current crate
+use crate::assets::{ShaderParameterSlot, ShaderTextureSlot};
+use crate::error::{try_run_gpu_work_capturing_errors, ErrorContext, RendererError, Result};
+use crate::frame::CullMode;
+use crate::gpu::formats::to_wgpu_format;
+use crate::gpu::layout_entries::{
+    sampler_entry_of_type, storage_buffer_entry, texture_entry, uniform_buffer_entry,
+};
+use crate::resources::{
+    RendererMesh, RendererResourceStorage, RendererShader, RendererShaderHandle, Vertex,
+};
+use crate::Instance;
+
+/// Everything one compile needs, so it can run on another thread.
+pub(crate) struct RenderPipelineSource {
+    pub(crate) name: String,
+    pub(crate) vertex_wgsl: String,
+    pub(crate) fragment_wgsl: String,
+    /// Groups 0 to 3; a group the shader does not use gets an empty layout.
+    pub(crate) layouts: [Option<wgpu::BindGroupLayout>; 4],
+    pub(crate) vertex_input: VertexInput,
+    pub(crate) cull: CullMode,
+    pub(crate) depth: DepthUse,
+    pub(crate) blend: bool,
+    pub(crate) target_formats: Vec<wgpu::TextureFormat>,
+    pub(crate) depth_format: wgpu::TextureFormat,
+}
+
+impl RenderPipelineSource {
+    pub(crate) fn compile(&self, device: &wgpu::Device) -> Result<wgpu::RenderPipeline> {
+        let vertex_module = shader_module(device, "pass_vertex_shader", &self.vertex_wgsl);
+        let fragment_module = shader_module(device, "pass_fragment_shader", &self.fragment_wgsl);
+        let pipeline_layout = pipeline_layout(device, &self.name, &self.layouts);
+        let vertex_layouts: &[Option<wgpu::VertexBufferLayout>] = match self.vertex_input {
+            VertexInput::Fullscreen => &[],
+            VertexInput::Meshes => &[
+                Some(RendererMesh::vertex_buffer_layout()),
+                Some(Instance::vertex_buffer_layout()),
+            ],
+        };
+        let blend = if self.blend {
+            wgpu::BlendState::ALPHA_BLENDING
+        } else {
+            wgpu::BlendState::REPLACE
+        };
+        let color_targets: Vec<Option<wgpu::ColorTargetState>> = self
+            .target_formats
+            .iter()
+            .map(|format| {
+                Some(wgpu::ColorTargetState {
+                    format: *format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })
+            })
+            .collect();
+        // Less or equal: a sky at the far plane fills what no mesh covered, and a mesh a depth
+        // prepass already drew passes at its own depth.
+        let depth_stencil = (self.depth != DepthUse::Ignore).then(|| wgpu::DepthStencilState {
+            format: self.depth_format,
+            depth_write_enabled: Some(self.depth == DepthUse::TestAndWrite),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        });
+        try_run_gpu_work_capturing_errors(device, || {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(&format!("{}_pipeline", self.name)),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &vertex_module,
+                    entry_point: Some("vs_main"),
+                    buffers: vertex_layouts,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &fragment_module,
+                    entry_point: Some("fs_main"),
+                    targets: &color_targets,
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: match self.cull {
+                        CullMode::Back => Some(wgpu::Face::Back),
+                        CullMode::Front => Some(wgpu::Face::Front),
+                        CullMode::None => None,
+                    },
+                    ..Default::default()
+                },
+                depth_stencil,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+        .map_err(|detail| RendererError::Other { detail })
+    }
+}
+
+/// One shader stage, or several in one text.
+pub(crate) fn shader_module(device: &wgpu::Device, label: &str, wgsl: &str) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    })
+}
+
+/// The layout of groups 0 to 3; a missing one becomes an empty one.
+pub(crate) fn pipeline_layout(
+    device: &wgpu::Device,
+    name: &str,
+    layouts: &[Option<wgpu::BindGroupLayout>; 4],
+) -> wgpu::PipelineLayout {
+    let empty = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("pass_empty_bind_group_layout"),
+        entries: &[],
+    });
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("{name}_pipeline_layout")),
+        bind_group_layouts: &layouts
+            .each_ref()
+            .map(|layout| Some(layout.as_ref().unwrap_or(&empty))),
+        immediate_size: 0,
+    })
+}
+
+/// A compute shader's entry point with its groups.
+pub(crate) fn compute_pipeline(
+    device: &wgpu::Device,
+    name: &str,
+    module: &wgpu::ShaderModule,
+    entry_point: &str,
+    layouts: &[Option<wgpu::BindGroupLayout>; 4],
+) -> wgpu::ComputePipeline {
+    let layout = pipeline_layout(device, name, layouts);
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(name),
+        layout: Some(&layout),
+        module,
+        entry_point: Some(entry_point),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+pill_core::define_slot_key!(PassPipelineHandle);
+
+/// A pipeline ready to be set.
+#[derive(Clone)]
+pub(crate) enum ReadyPipeline {
+    Render(wgpu::RenderPipeline),
+    Compute(wgpu::ComputePipeline),
+}
+
+#[derive(Clone, PartialEq)]
+enum Descriptor {
+    Render(RenderPipelineDescriptor),
+    Compute(AssetFile),
+}
+
+/// What the text came from.
+#[derive(Clone, Copy, PartialEq)]
+enum SourceVersion {
+    Files,
+    Shader(RendererShaderHandle),
+    /// The shader asset is not on the GPU yet.
+    Waiting,
+}
+
+/// The values and textures a shader asset's materials fill.
+type ShaderSlots = (
+    IndexMap<String, ShaderParameterSlot>,
+    IndexMap<String, ShaderTextureSlot>,
+);
+
+/// A render shader's text, and the layouts of its groups 0 to 3.
+struct ShaderText {
+    version: SourceVersion,
+    vertex_wgsl: String,
+    fragment_wgsl: String,
+    layouts: [Option<wgpu::BindGroupLayout>; 4],
+    slots: ShaderSlots,
+}
+
+enum State {
+    Compiling,
+    Ready(ReadyPipeline),
+    Failed(String),
+}
+
+/// An `outdated` one draws on for the passes that have it, and no other gets it.
+struct PassPipeline {
+    descriptor: Descriptor,
+    outdated: bool,
+    was_ready: bool,
+    version: SourceVersion,
+    layouts: [Option<wgpu::BindGroupLayout>; 4],
+    slots: ShaderSlots,
+    state: State,
+    users: u32,
+}
+
+/// The device objects and formats every compile shares.
+pub(crate) struct PipelineContext<'a> {
+    pub(crate) device: &'a wgpu::Device,
+    pub(crate) storage: &'a RendererResourceStorage,
+    pub(crate) camera_layout: &'a wgpu::BindGroupLayout,
+    pub(crate) depth_format: wgpu::TextureFormat,
+}
+
+impl PipelineContext<'_> {
+    fn engine_and_camera_layouts(&self) -> [Option<wgpu::BindGroupLayout>; 2] {
+        let engine_layout = &self
+            .storage
+            .engine_parameters
+            .engine_parameters_bind_group_layout;
+        [
+            Some(engine_layout.clone()),
+            Some(self.camera_layout.clone()),
+        ]
+    }
+
+    /// Two cooked files, with groups 2 and 3 laid out as they declare them.
+    fn read_files(&self, file: &ShaderFile, depth_bindings: &[u32]) -> Result<ShaderText> {
+        let vertex_wgsl = read_wgsl(&file.vertex)?;
+        let fragment_wgsl = read_wgsl(&file.fragment)?;
+        let own_layout = |group, depth_bindings| {
+            bind_group_layout(
+                self.device,
+                &[&vertex_wgsl, &fragment_wgsl],
+                group,
+                wgpu::ShaderStages::VERTEX_FRAGMENT,
+                depth_bindings,
+            )
+        };
+        let [engine, camera] = self.engine_and_camera_layouts();
+        Ok(ShaderText {
+            version: SourceVersion::Files,
+            layouts: [
+                engine,
+                camera,
+                own_layout(2, &[]),
+                own_layout(3, depth_bindings),
+            ],
+            slots: Default::default(),
+            vertex_wgsl,
+            fragment_wgsl,
+        })
+    }
+
+    /// A shader asset, whose groups 2 and 3 are the ones its materials fill.
+    fn read_shader_asset(&self, source: &ShaderSource) -> Option<ShaderText> {
+        let (handle, shader) = find_shader(self.storage, source)?;
+        let [engine, camera] = self.engine_and_camera_layouts();
+        Some(ShaderText {
+            version: SourceVersion::Shader(handle),
+            vertex_wgsl: shader.vertex_wgsl.clone(),
+            fragment_wgsl: shader.fragment_wgsl.clone(),
+            layouts: [
+                engine,
+                camera,
+                shader.parameters_bind_group_layout.clone(),
+                shader.textures_bind_group_layout.clone(),
+            ],
+            slots: (shader.parameter_slots.clone(), shader.texture_slots.clone()),
+        })
+    }
+}
+
+/// The GPU copy of a shader asset. A file names the asset made from its fragment stage.
+pub(crate) fn find_shader<'a>(
+    storage: &'a RendererResourceStorage,
+    source: &ShaderSource,
+) -> Option<(RendererShaderHandle, &'a RendererShader)> {
+    storage.shaders.iter().find(|(_, shader)| match source {
+        ShaderSource::File(file) => shader.name == file.fragment.path,
+        ShaderSource::Asset(key) => shader.asset_key == Some(key.0),
+    })
+}
+
+/// The version tells a late compile of replaced text from the current one.
+type Compiled = (
+    PassPipelineHandle,
+    SourceVersion,
+    std::result::Result<ReadyPipeline, String>,
+);
+
+/// Every pipeline a pass asked for and has not released.
+#[derive(Default)]
+pub(crate) struct PassPipelines {
+    entries: SlotMap<PassPipelineHandle, PassPipeline>,
+    compiles: JobSet<Compiled>,
+}
+
+impl PassPipelines {
+    pub(crate) fn create_render(
+        &mut self,
+        context: &PipelineContext<'_>,
+        descriptor: &RenderPipelineDescriptor,
+    ) -> Result<PassPipelineHandle> {
+        let shared = Descriptor::Render(descriptor.clone());
+        if let Some(handle) = self.share(&shared) {
+            return Ok(handle);
+        }
+        let text = match (&descriptor.shader, descriptor.bindings) {
+            (ShaderSource::File(file), Bindings::Pass) => {
+                Some(context.read_files(file, &descriptor.depth_bindings)?)
+            }
+            (shader, _) => context.read_shader_asset(shader),
+        };
+        if let (None, ShaderSource::File(file)) = (&text, &descriptor.shader) {
+            // The asset may still load, unless there is no such file.
+            read_wgsl(&file.fragment)?;
+        }
+        let version = text
+            .as_ref()
+            .map_or(SourceVersion::Waiting, |text| text.version);
+        let handle = self.insert(shared, version, Default::default());
+        if let Some(text) = text {
+            self.compile_render(context, handle, text);
+        }
+        Ok(handle)
+    }
+
+    /// Starts compiling a compute shader file, or returns the pipeline an equal one made.
+    pub(crate) fn create_compute(
+        &mut self,
+        device: &wgpu::Device,
+        file: &AssetFile,
+    ) -> Result<PassPipelineHandle> {
+        let descriptor = Descriptor::Compute(file.clone());
+        if let Some(handle) = self.share(&descriptor) {
+            return Ok(handle);
+        }
+        let wgsl = read_wgsl(file)?;
+        let version = SourceVersion::Files;
+        let layouts = [0, 1, 2, 3].map(|group| {
+            bind_group_layout(device, &[&wgsl], group, wgpu::ShaderStages::COMPUTE, &[])
+        });
+        let handle = self.insert(descriptor, version, layouts.clone());
+        let name = file.path.to_string();
+        let job_device = device.clone();
+        self.compiles.spawn("pass pipeline compile", move || {
+            let compiled = catch_compile(|| {
+                let module = shader_module(&job_device, &name, &wgsl);
+                try_run_gpu_work_capturing_errors(&job_device, || {
+                    compute_pipeline(&job_device, &name, &module, "cs_main", &layouts)
+                })
+                .map(ReadyPipeline::Compute)
+            });
+            (handle, version, compiled)
+        });
+        Ok(handle)
+    }
+
+    /// Takes in finished compiles and compiles again what a rebuilt shader asset replaced.
+    /// Once per frame.
+    pub(crate) fn update(&mut self, context: &PipelineContext<'_>) {
+        // The job catches its own panic, so every result carries its handle.
+        for (handle, version, compiled) in self.compiles.take_finished().into_iter().flatten() {
+            let entry = self.entries.get_mut(handle);
+            let Some(entry) = entry.filter(|entry| entry.version == version) else {
+                continue;
+            };
+            let reason = match compiled {
+                Ok(pipeline) => {
+                    entry.state = State::Ready(pipeline);
+                    entry.was_ready = true;
+                    continue;
+                }
+                Err(reason) => reason,
+            };
+            let was_ready = entry.was_ready;
+            let outcome = if matches!(entry.state, State::Ready(_)) {
+                "drawn as before"
+            } else {
+                entry.state = State::Failed(reason.clone());
+                "not drawn"
+            };
+            // A pass asks only until its pipeline was ready once.
+            if was_ready {
+                let shader = self.shader_files(context.storage, handle).pop();
+                let shader = shader.map_or_else(String::new, |(_, name)| name);
+                warn!(
+                    target: telemetry_target::RENDERING,
+                    shader = shader.as_str(),
+                    "an edited shader does not fit its pass, which is {outcome}: {reason}"
+                );
+            }
+        }
+        let outdated: Vec<(PassPipelineHandle, ShaderText)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.version != SourceVersion::Files)
+            .filter_map(|(handle, entry)| {
+                let Descriptor::Render(descriptor) = &entry.descriptor else {
+                    return None;
+                };
+                let (built, _) = find_shader(context.storage, &descriptor.shader)?;
+                let is_current = entry.version == SourceVersion::Shader(built);
+                let text = (!is_current).then(|| context.read_shader_asset(&descriptor.shader));
+                Some((handle, text??))
+            })
+            .collect();
+        for (handle, text) in outdated {
+            self.compile_render(context, handle, text);
+        }
+    }
+
+    /// Whether any pipeline is still being compiled.
+    #[cfg(test)]
+    pub(crate) fn is_compiling(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|(_, entry)| matches!(entry.state, State::Compiling))
+    }
+
+    /// How far a pipeline got, with the reason when it failed.
+    pub(crate) fn status(&self, handle: PassPipelineHandle) -> PipelineStatus {
+        match self.entries.get(handle).map(|entry| &entry.state) {
+            Some(State::Ready(_)) => PipelineStatus::Ready,
+            Some(State::Compiling) => PipelineStatus::Compiling,
+            Some(State::Failed(reason)) => PipelineStatus::Failed(reason.clone()),
+            None => PipelineStatus::Failed("the pipeline was released".to_owned()),
+        }
+    }
+
+    /// The compiled pipeline, or `None` while it is not ready.
+    pub(crate) fn ready(&self, handle: PassPipelineHandle) -> Option<&ReadyPipeline> {
+        match &self.entries.get(handle)?.state {
+            State::Ready(pipeline) => Some(pipeline),
+            _ => None,
+        }
+    }
+
+    /// The shader files and the stage each one is, for tools that show a frame.
+    pub(crate) fn shader_files(
+        &self,
+        storage: &RendererResourceStorage,
+        handle: PassPipelineHandle,
+    ) -> Vec<(&'static str, String)> {
+        let file = |file: &AssetFile| file.path.to_string();
+        match self.entries.get(handle).map(|entry| &entry.descriptor) {
+            Some(Descriptor::Compute(shader)) => vec![("compute", file(shader))],
+            Some(Descriptor::Render(descriptor)) => match &descriptor.shader {
+                ShaderSource::File(shader) => vec![
+                    ("vertex", file(&shader.vertex)),
+                    ("fragment", file(&shader.fragment)),
+                ],
+                source => {
+                    let shader = find_shader(storage, source);
+                    let name = shader.map(|(_, shader)| shader.name.clone());
+                    let name = name.unwrap_or_default();
+                    vec![("vertex", name.clone()), ("fragment", name)]
+                }
+            },
+            None => Vec::new(),
+        }
+    }
+
+    /// The layout of one of the bind groups the shader declares.
+    pub(crate) fn layout(
+        &self,
+        handle: PassPipelineHandle,
+        group: u32,
+    ) -> Result<&wgpu::BindGroupLayout> {
+        self.entries
+            .get(handle)
+            .and_then(|entry| entry.layouts.get(group as usize)?.as_ref())
+            .context(format!(
+                "the pipeline's shader declares no bind group {group}"
+            ))
+    }
+
+    /// One user fewer; the last one frees the pipeline.
+    pub(crate) fn release(&mut self, handle: PassPipelineHandle) {
+        if let Some(entry) = self.entries.get_mut(handle) {
+            entry.users -= 1;
+            if entry.users == 0 {
+                self.entries.remove(handle);
+            }
+        }
+    }
+
+    /// Has the next pass that names this file compile it again. A shader asset needs no word of
+    /// it: `update` follows its GPU copy.
+    pub(crate) fn file_edited(&mut self, file: &AssetFile) {
+        let reads = |entry: &PassPipeline| match &entry.descriptor {
+            Descriptor::Compute(shader) => shader == file,
+            Descriptor::Render(descriptor) => match &descriptor.shader {
+                ShaderSource::File(shader) => shader.vertex == *file || shader.fragment == *file,
+                ShaderSource::Asset(_) => false,
+            },
+        };
+        let entries = self.entries.iter();
+        let readers = entries.filter(|(_, entry)| entry.version == SourceVersion::Files);
+        let readers: Vec<PassPipelineHandle> = readers
+            .filter(|(_, entry)| reads(entry))
+            .map(|(handle, _)| handle)
+            .collect();
+        for handle in readers {
+            if let Some(entry) = self.entries.get_mut(handle) {
+                entry.outdated = true;
+            }
+        }
+    }
+
+    fn share(&mut self, descriptor: &Descriptor) -> Option<PassPipelineHandle> {
+        let (handle, _) = self
+            .entries
+            .iter()
+            .find(|(_, entry)| !entry.outdated && entry.descriptor == *descriptor)?;
+        self.entries.get_mut(handle)?.users += 1;
+        Some(handle)
+    }
+
+    fn insert(
+        &mut self,
+        descriptor: Descriptor,
+        version: SourceVersion,
+        layouts: [Option<wgpu::BindGroupLayout>; 4],
+    ) -> PassPipelineHandle {
+        self.entries.insert(PassPipeline {
+            descriptor,
+            outdated: false,
+            was_ready: false,
+            version,
+            layouts,
+            slots: Default::default(),
+            state: State::Compiling,
+            users: 1,
+        })
+    }
+
+    /// Starts compiling `text`. A pipeline that is ready draws on until then, unless the
+    /// shader's slots changed: its materials then no longer fit it.
+    fn compile_render(
+        &mut self,
+        context: &PipelineContext<'_>,
+        handle: PassPipelineHandle,
+        text: ShaderText,
+    ) {
+        let Some(entry) = self.entries.get_mut(handle) else {
+            return;
+        };
+        let Descriptor::Render(descriptor) = &entry.descriptor else {
+            return;
+        };
+        if entry.slots != text.slots || !matches!(entry.state, State::Ready(_)) {
+            entry.state = State::Compiling;
+        }
+        entry.version = text.version;
+        entry.slots = text.slots;
+        entry.layouts = text.layouts.clone();
+        let source = RenderPipelineSource {
+            name: match &descriptor.shader {
+                ShaderSource::File(file) => file.fragment.path.to_string(),
+                ShaderSource::Asset(key) => format!("shader asset {}", key.0),
+            },
+            vertex_wgsl: text.vertex_wgsl,
+            fragment_wgsl: text.fragment_wgsl,
+            layouts: text.layouts,
+            vertex_input: descriptor.vertex_input,
+            cull: descriptor.cull,
+            depth: descriptor.depth,
+            blend: descriptor.blend,
+            target_formats: descriptor
+                .color_formats
+                .iter()
+                .map(|format| to_wgpu_format(*format))
+                .collect(),
+            depth_format: context.depth_format,
+        };
+        let device = context.device.clone();
+        let version = text.version;
+        self.compiles.spawn("pass pipeline compile", move || {
+            let compiled = catch_compile(|| {
+                source
+                    .compile(&device)
+                    .map(ReadyPipeline::Render)
+                    .map_err(|error| error.to_string())
+            });
+            (handle, version, compiled)
+        });
+    }
+}
+
+/// A panic fails this pipeline alone, and its pass hears back.
+fn catch_compile(
+    compile: impl FnOnce() -> std::result::Result<ReadyPipeline, String>,
+) -> std::result::Result<ReadyPipeline, String> {
+    catch_unwind(AssertUnwindSafe(compile))
+        .unwrap_or_else(|payload| Err(pill_core::jobs::panic_text(payload.as_ref())))
+}
+
+/// The WGSL cooked beside a shader file.
+fn read_wgsl(file: &AssetFile) -> Result<String> {
+    let path = Path::new(file.path.as_ref()).with_extension("wgsl");
+    let bytes = pill_engine::asset_store::read_from(file.scope, &path)
+        .context(format!("shader `{}`", file.path))?;
+    String::from_utf8(bytes).context(format!("shader `{}`", file.path))
+}
+
+/// The layout of one bind group, as the stages' `@group`/`@binding` lines declare it.
+pub(crate) fn bind_group_layout(
+    device: &wgpu::Device,
+    stages: &[&str],
+    group: u32,
+    visibility: wgpu::ShaderStages,
+    depth_bindings: &[u32],
+) -> Option<wgpu::BindGroupLayout> {
+    let entries = layout_entries(stages, group, visibility, depth_bindings);
+    (!entries.is_empty()).then(|| {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pass_bind_group_layout"),
+            entries: &entries,
+        })
+    })
+}
+
+fn layout_entries(
+    stages: &[&str],
+    group: u32,
+    visibility: wgpu::ShaderStages,
+    depth_bindings: &[u32],
+) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let mut entries: Vec<wgpu::BindGroupLayoutEntry> = Vec::new();
+    for statement in stages.iter().flat_map(|wgsl| wgsl.split(';')) {
+        let Some((binding, declared_type)) = declared_binding(statement, group) else {
+            continue;
+        };
+        if entries.iter().any(|entry| entry.binding == binding) {
+            continue;
+        }
+        let reads_depth = depth_bindings.contains(&binding);
+        entries.extend(layout_entry(
+            binding,
+            visibility,
+            declared_type,
+            reads_depth,
+        ));
+    }
+    entries.sort_by_key(|entry| entry.binding);
+    entries
+}
+
+/// The binding and type of `@group(g) @binding(b) var<space> name : type`, in either order.
+fn declared_binding(statement: &str, group: u32) -> Option<(u32, &str)> {
+    let attribute = |name: &str| -> Option<u32> {
+        let (_, rest) = statement.split_once(name)?;
+        rest.split_once(')')?.0.trim().parse().ok()
+    };
+    if attribute("@group(")? != group {
+        return None;
+    }
+    let binding = attribute("@binding(")?;
+    let (_, after_attributes) = statement.split_once('@')?;
+    let (_, declaration) = after_attributes.split_once("var")?;
+    Some((binding, declaration))
+}
+
+/// The entry of `<space> name : type`, or of `name : type` for a texture or a sampler.
+fn layout_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    declaration: &str,
+    reads_depth: bool,
+) -> Option<wgpu::BindGroupLayoutEntry> {
+    let (name, declared_type) = declaration.split_once(':')?;
+    let declared_type = declared_type.trim();
+    if let Some(space) = name.trim().strip_prefix('<') {
+        if space.starts_with("uniform") {
+            return Some(uniform_buffer_entry(binding, visibility));
+        }
+        let read_only = !space.contains("write");
+        // No vertex stage may write a storage buffer.
+        let visibility = if read_only {
+            visibility
+        } else {
+            visibility - wgpu::ShaderStages::VERTEX
+        };
+        return Some(storage_buffer_entry(binding, visibility, read_only));
+    }
+    if declared_type == "sampler_comparison" {
+        let comparison = wgpu::SamplerBindingType::Comparison;
+        return Some(sampler_entry_of_type(binding, visibility, comparison));
+    }
+    if declared_type == "sampler" {
+        let sampler_type = if reads_depth {
+            wgpu::SamplerBindingType::NonFiltering
+        } else {
+            wgpu::SamplerBindingType::Filtering
+        };
+        return Some(sampler_entry_of_type(binding, visibility, sampler_type));
+    }
+    if let Some(storage) = declared_type.strip_prefix("texture_storage_2d<") {
+        let (format, access) = storage.trim_end_matches('>').split_once(',')?;
+        return Some(wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: visibility - wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::StorageTexture {
+                access: match access.trim() {
+                    "read" => wgpu::StorageTextureAccess::ReadOnly,
+                    "read_write" => wgpu::StorageTextureAccess::ReadWrite,
+                    _ => wgpu::StorageTextureAccess::WriteOnly,
+                },
+                format: storage_format(format.trim())?,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+            count: None,
+        });
+    }
+    let sample_type = if declared_type.starts_with("texture_depth") {
+        wgpu::TextureSampleType::Depth
+    } else if declared_type.ends_with("<u32>") {
+        wgpu::TextureSampleType::Uint
+    } else if declared_type.ends_with("<i32>") {
+        wgpu::TextureSampleType::Sint
+    } else {
+        wgpu::TextureSampleType::Float {
+            filterable: !reads_depth,
+        }
+    };
+    let shape = declared_type.split('<').next().unwrap_or(declared_type);
+    let view_dimension = match shape.trim_start_matches("texture_depth_") {
+        "texture_2d" | "2d" => wgpu::TextureViewDimension::D2,
+        "texture_2d_array" | "2d_array" => wgpu::TextureViewDimension::D2Array,
+        "texture_cube" | "cube" => wgpu::TextureViewDimension::Cube,
+        "texture_3d" => wgpu::TextureViewDimension::D3,
+        _ => return None,
+    };
+    Some(texture_entry(
+        binding,
+        visibility,
+        sample_type,
+        view_dimension,
+    ))
+}
+
+fn storage_format(name: &str) -> Option<wgpu::TextureFormat> {
+    Some(match name {
+        "r32float" => wgpu::TextureFormat::R32Float,
+        "r32uint" => wgpu::TextureFormat::R32Uint,
+        "rg32float" => wgpu::TextureFormat::Rg32Float,
+        "rgba8unorm" => wgpu::TextureFormat::Rgba8Unorm,
+        "rgba16float" => wgpu::TextureFormat::Rgba16Float,
+        "rgba32float" => wgpu::TextureFormat::Rgba32Float,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAGMENT: &str = "
+        @binding(0) @group(3) var depth_texture_0 : texture_2d<f32>;
+        @binding(1) @group(3) var depth_sampler_0 : sampler;
+        @binding(2) @group(3) var sky_0 : texture_cube<f32>;
+        @binding(0) @group(2) var<uniform> material_0 : MaterialParams;
+        @group(2) @binding(1) var<storage, read> lights : array<vec4<f32>>;
+        fn fs_main() { var x : f32 = 0.0; }";
+
+    fn types(group: u32, depth_bindings: &[u32]) -> Vec<(u32, wgpu::BindingType)> {
+        layout_entries(
+            &[FRAGMENT, FRAGMENT],
+            group,
+            wgpu::ShaderStages::VERTEX_FRAGMENT,
+            depth_bindings,
+        )
+        .into_iter()
+        .map(|entry| (entry.binding, entry.ty))
+        .collect()
+    }
+
+    #[test]
+    fn a_group_is_laid_out_as_its_shader_declares_it() {
+        let buffer = |ty| wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        assert_eq!(
+            types(2, &[]),
+            [
+                (0, buffer(wgpu::BufferBindingType::Uniform)),
+                (
+                    1,
+                    buffer(wgpu::BufferBindingType::Storage { read_only: true })
+                ),
+            ]
+        );
+        let texture = |view_dimension| wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension,
+            multisampled: false,
+        };
+        assert_eq!(
+            types(3, &[]),
+            [
+                (0, texture(wgpu::TextureViewDimension::D2)),
+                (
+                    1,
+                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
+                ),
+                (2, texture(wgpu::TextureViewDimension::Cube)),
+            ]
+        );
+        assert!(types(1, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_depth_binding_is_read_unfiltered() {
+        assert_eq!(
+            types(3, &[0, 1])[..2],
+            [
+                (
+                    0,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    }
+                ),
+                (
+                    1,
+                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering)
+                ),
+            ]
+        );
+    }
+}

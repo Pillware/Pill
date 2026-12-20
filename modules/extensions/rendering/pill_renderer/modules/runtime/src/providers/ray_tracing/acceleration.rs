@@ -36,48 +36,23 @@ use std::collections::{HashMap, HashSet};
 
 // External crates
 use ash::vk;
+use pill_renderer_api::RenderFrame;
 use pill_rendering_core::scene::{ModelRows, SceneData};
+use pill_rendering_shaders::layouts::SkyBlock;
+use wgpu::util::DeviceExt;
 
 // Current crate
 use crate::{
     frame::render_queue::QueuedDraw,
     providers::ray_tracing::{
         device::RawDevice,
-        indirect_pass::{self, IndirectDispatch},
         memory::{MemoryUse, RawBuffer},
         previous_transforms::PreviousTransforms,
-        reflection_pass::{self, ReflectionDispatch, SkyAppearance, TracedInstance, TracedSky},
-        shadow_pass,
-        trace_pipeline::{TraceFrameBlock, TraceViewBlock},
+        signal::{SignalBuffers, TracePushConstants, TracedSignal},
+        trace_pipeline::{TraceFrameBlock, TracePipeline, TraceViewBlock},
     },
-    resources::{
-        texel_buffer::TexelBuffer, RendererMesh, RendererMeshHandle, RendererResourceStorage,
-    },
+    resources::{RendererMesh, RendererMeshHandle, RendererResourceStorage},
 };
-
-// =============================================================================
-// SkySample
-// =============================================================================
-
-/// The scene's sky as one dispatch shows it: the panorama's texels, and how the
-/// sky pass draws them.
-///
-/// A ray that leaves the scene returns the part of the panorama it points at,
-/// so a polished surface shows the studio it stands in rather than one colour.
-pub(crate) struct SkySample<'a> {
-    /// The panorama, uploaded beside its texture.
-    pub(crate) panorama: &'a TexelBuffer,
-    /// Multiplies the panorama's radiance.
-    pub(crate) exposure: f32,
-    /// Linear RGB multiplied into it.
-    pub(crate) tint: [f32; 3],
-    /// Degrees the panorama is turned about the world's up axis.
-    pub(crate) rotation_degrees: f32,
-    /// The sky's average radiance, which the lit shader takes back out of its
-    /// ambient term. This stage adds a reflection on top of a surface's shading
-    /// instead of lighting it, so it never reads the value directly.
-    pub(crate) irradiance: [f32; 3],
-}
 
 // =============================================================================
 // Constants
@@ -155,6 +130,23 @@ impl InstanceRecord {
 // =============================================================================
 // Scene tables
 // =============================================================================
+
+/// One instance's slice of the pools and its material, as `traced_common.hlsl` lays it out. The
+/// paddings keep each `float4` at a multiple of 16 bytes, which HLSL needs and Rust would not do.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct TracedInstance {
+    pub(crate) vertex_offset: u32,
+    pub(crate) index_offset: u32,
+    pub(crate) padding: [u32; 2],
+    pub(crate) base_color: [f32; 4],
+    pub(crate) metallic_roughness: [f32; 2],
+    pub(crate) has_history: u32,
+    pub(crate) reserved: u32,
+    pub(crate) emissive: [f32; 3],
+    pub(crate) reserved_emissive: u32,
+    pub(crate) previous_rows: [[f32; 4]; 3],
+}
 
 /// What the scene closest-hit shader reads: the pools that hold every mesh's
 /// vertices and indices, and one entry per scene slot.
@@ -269,6 +261,7 @@ struct FrameStructure {
     instance_capacity: u32,
     /// The frame block the traced passes bind: the frame's light block.
     frame_block: RawBuffer,
+    sky_block: RawBuffer,
 }
 
 impl FrameStructure {
@@ -311,6 +304,13 @@ impl FrameStructure {
             "traced frame block",
             MemoryUse::Upload,
         )?;
+        let sky_block = RawBuffer::new(
+            raw,
+            std::mem::size_of::<SkyBlock>() as vk::DeviceSize,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            "traced sky block",
+            MemoryUse::Upload,
+        )?;
         Ok(Self {
             structure,
             storage,
@@ -318,6 +318,7 @@ impl FrameStructure {
             instances,
             instance_capacity: clamped_capacity,
             frame_block,
+            sky_block,
         })
     }
 
@@ -349,8 +350,18 @@ impl FrameStructure {
             self.scratch.destroy(raw);
             self.instances.destroy(raw);
             self.frame_block.destroy(raw);
+            self.sky_block.destroy(raw);
         }
     }
+}
+
+/// One surface as a trace sees it.
+pub(crate) struct TraceTarget<'a> {
+    pub(crate) surface_id: u32,
+    pub(crate) view: TraceViewBlock,
+    pub(crate) geometry: &'a wgpu::Buffer,
+    pub(crate) surface: &'a wgpu::Buffer,
+    pub(crate) output: &'a wgpu::Buffer,
 }
 
 // =============================================================================
@@ -389,21 +400,15 @@ pub(crate) struct RayTracingScene {
     view_blocks: HashMap<(usize, u32), RawBuffer>,
     /// Last frame's model rows per entity, for the motion vectors.
     previous_transforms: PreviousTransforms,
-    /// The shadow pass: the raw pipeline its dispatch is recorded with. It is
-    /// built by the first frame that traces.
-    shadow_pass: Option<shadow_pass::ShadowPass>,
-    /// The reflection pass, built the same way and for the same reason.
-    reflection_pass: Option<reflection_pass::ReflectionPass>,
-    /// The indirect lighting pass, built the same way and for the same reason.
-    indirect_pass: Option<indirect_pass::IndirectPass>,
+    pipelines: HashMap<&'static str, TracePipeline>,
+    sky_texels: wgpu::Buffer,
+    black_texel: wgpu::Buffer,
     /// The reflection tables: the pools a mesh's vertices and indices live in,
     /// and one entry per frame draw naming its slice and its material. Built by
     /// the first frame that traces reflections.
     reflection_tables: Option<ReflectionSceneTables>,
     /// Which slot of the ring the current frame's structure lives in.
     current_slot: Option<usize>,
-    /// The current frame's top-level structure, which the dispatch binds.
-    current_top_level: Option<vk::AccelerationStructureKHR>,
 }
 
 impl RayTracingScene {
@@ -427,6 +432,11 @@ impl RayTracingScene {
             MemoryUse::DeviceOnly,
         )?;
         let mesh_scratch_size = mesh_scratch.size();
+        let black_texel = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("traced sky stand-in"),
+            contents: &[0; 4],
+            usage: wgpu::BufferUsages::STORAGE,
+        });
         Ok(Self {
             raw,
             scratch_alignment,
@@ -440,12 +450,11 @@ impl RayTracingScene {
             retired_structures: Vec::new(),
             view_blocks: HashMap::new(),
             previous_transforms: PreviousTransforms::default(),
-            shadow_pass: None,
-            reflection_pass: None,
-            indirect_pass: None,
+            pipelines: HashMap::new(),
+            sky_texels: black_texel.clone(),
+            black_texel,
             reflection_tables: None,
             current_slot: None,
-            current_top_level: None,
         })
     }
 
@@ -470,17 +479,8 @@ impl RayTracingScene {
                     view_block.destroy(&self.raw);
                 }
             }
-            if let Some(mut shadow_pass) = self.shadow_pass.take() {
-                shadow_pass.release_surface(&self.raw, surface);
-                self.shadow_pass = Some(shadow_pass);
-            }
-            if let Some(mut reflection_pass) = self.reflection_pass.take() {
-                reflection_pass.release_surface(&self.raw, surface);
-                self.reflection_pass = Some(reflection_pass);
-            }
-            if let Some(mut indirect_pass) = self.indirect_pass.take() {
-                indirect_pass.release_surface(&self.raw, surface);
-                self.indirect_pass = Some(indirect_pass);
+            for pipeline in self.pipelines.values_mut() {
+                pipeline.release_surface(&self.raw, surface);
             }
         }
     }
@@ -511,7 +511,6 @@ impl RayTracingScene {
     /// Returns a message when a structure cannot be created, sized or recorded.
     /// The caller logs it and keeps drawing: a frame without ray tracing is
     /// better than a frame that does not arrive.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_frame(
         &mut self,
         device: &wgpu::Device,
@@ -519,9 +518,7 @@ impl RayTracingScene {
         storage: &RendererResourceStorage,
         queue_items: &[QueuedDraw],
         scene: &SceneData,
-        lights: &pill_renderer_api::LightBlock,
-        settings: &pill_renderer_api::RayTracingSettings,
-        frame_sequence: u32,
+        data: &RenderFrame,
     ) -> Result<BuildReport, String> {
         // Step 1: Create the structures of the meshes that need one, in queue
         // order and once each.
@@ -590,14 +587,30 @@ impl RayTracingScene {
         let record_bytes: Vec<u8> = bytemuck::cast_slice(&self.instance_records).to_vec();
         frame.instances.write(&self.raw, &record_bytes)?;
         let mut frame_block_bytes = Vec::with_capacity(std::mem::size_of::<TraceFrameBlock>());
-        TraceFrameBlock::new(*lights, settings)
-            .with_sequence(frame_sequence)
+        TraceFrameBlock::new(data.lights, &data.ray_tracing_settings)
+            .with_sequence(data.sequence as u32)
             .write_bytes(&mut frame_block_bytes);
         frame.frame_block.write(&self.raw, &frame_block_bytes)?;
-        // The dispatch of this frame binds this slot's structure.
-        let current_structure = frame.structure;
+        let sky = data.sky.and_then(|sky| {
+            let panorama = storage.texel_buffers.get(&sky.texture.0)?;
+            Some((sky, panorama))
+        });
+        let sky_block = sky.map_or_else(SkyBlock::off, |(sky, panorama)| {
+            SkyBlock::with_sky_panorama(
+                panorama.texel_size(),
+                sky.exposure,
+                sky.tint,
+                sky.rotation_degrees,
+                sky.irradiance,
+            )
+        });
+        frame
+            .sky_block
+            .write(&self.raw, bytemuck::bytes_of(&sky_block))?;
+        self.sky_texels = sky
+            .map_or(&self.black_texel, |(_, panorama)| panorama.texel_buffer())
+            .clone();
         self.current_slot = Some(slot);
-        self.current_top_level = Some(current_structure);
 
         // Step 4: Record every build into one wgpu encoder and submit it.
         self.record_builds(device, queue, slot, &pending_meshes, report.instance_count)?;
@@ -686,15 +699,6 @@ impl RayTracingScene {
         Ok(view_block_buffer.buffer_handle())
     }
 
-    /// Records one surface's primary G-buffer dispatch into `encoder`.
-    ///
-    /// The dispatch traces one camera ray per pixel and writes the packed
-    /// geometry, surface and previous records. It is recorded before the
-    /// shadow, indirect and reflection dispatches, because those read the
-    /// buffers it writes.
-    ///
-    /// # Errors
-    ///
     /// The frame's traced instance table, when it was uploaded.
     pub(crate) fn traced_instance_buffer(&self) -> Option<&wgpu::Buffer> {
         self.reflection_tables
@@ -702,459 +706,67 @@ impl RayTracingScene {
             .map(|tables| &tables.instances)
     }
 
-    /// Records one surface's shadow dispatch into `encoder`.
-    ///
-    /// The pass binds this frame's top-level structure and `mask`, then traces
-    /// one ray per mask pixel. It is recorded before the surface's raster
-    /// passes, because those read the mask it writes.
-    ///
-    /// # Errors
-    ///
-    /// Returns a message when the pipeline cannot be built, when the frame has
-    /// no structure yet, or when the mask has no Vulkan handle. The caller logs
-    /// it and draws the surface unshadowed.
-    pub(crate) fn trace_shadows(
+    /// Records one signal's rays over one surface. `encoder` must hold no commands of wgpu's,
+    /// which does not track the buffers the rays touch.
+    pub(crate) fn trace(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        surface: u32,
-        mask: &wgpu::Buffer,
-        gbuffer_geometry: &wgpu::Buffer,
-        gbuffer_surface: &wgpu::Buffer,
-        view: &TraceViewBlock,
+        signal: &TracedSignal,
+        target: &TraceTarget<'_>,
     ) -> Result<(), String> {
         let slot = self
             .current_slot
-            .ok_or_else(|| "this frame built no top-level structure".to_string())?;
-        let view_block = self.view_block_handle(slot, surface, view)?;
-        let view_size = (view.surface_size[0].max(1), view.surface_size[1].max(1));
-        let top_level = self
-            .current_top_level
-            .ok_or_else(|| "this frame built no top-level structure".to_string())?;
-        let frame_block = self
-            .frames
-            .get(slot)
-            .map(|frame| frame.frame_block.buffer_handle())
-            .ok_or_else(|| "this frame built no frame block".to_string())?;
-        let Some(reflection_tables) = self.reflection_tables.as_ref() else {
-            return Err("this frame uploaded no reflection tables".to_string());
+            .ok_or("no structure was built this frame")?;
+        let view_block = self.view_block_handle(slot, target.surface_id, &target.view)?;
+        let Self {
+            raw,
+            pipelines,
+            frames,
+            reflection_tables,
+            sky_texels,
+            ..
+        } = self;
+        let frame = &frames[slot];
+        let tables = reflection_tables.as_ref();
+        let tables = tables.ok_or("the scene's tables were not uploaded this frame")?;
+        let buffers = SignalBuffers {
+            output: vulkan_buffer(target.output)?,
+            instances: vulkan_buffer(&tables.instances)?,
+            vertices: vulkan_buffer(&tables.vertices)?,
+            indices: vulkan_buffer(&tables.indices)?,
+            sky_texels: vulkan_buffer(sky_texels)?,
+            sky_block: frame.sky_block.buffer_handle(),
+            frame_block: frame.frame_block.buffer_handle(),
+            view_block,
+            geometry: vulkan_buffer(target.geometry)?,
+            surface: vulkan_buffer(target.surface)?,
         };
-        // SAFETY: the mask is alive for the submission this encoder becomes.
-        let raw_mask = unsafe {
-            mask.as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
+        if !pipelines.contains_key(signal.label) {
+            pipelines.insert(signal.label, signal.pipeline(raw)?);
         }
-        .ok_or_else(|| "the shadow mask has no Vulkan handle".to_string())?;
-        // SAFETY: the tables are alive for the submission this encoder becomes.
-        let raw_instances = unsafe {
-            reflection_tables
-                .instances
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the reflection instance table has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_vertex_pool = unsafe {
-            reflection_tables
-                .vertices
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the reflection vertex pool has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_indices = unsafe {
-            reflection_tables
-                .indices
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the reflection index pool has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_geometry = unsafe {
-            gbuffer_geometry
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the G-buffer geometry has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_surface = unsafe {
-            gbuffer_surface
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the G-buffer surface has no Vulkan handle".to_string())?;
-
-        // The pass is taken out and put back, so the scene's own fields can be
-        // read while it is used.
-        let mut shadow_pass = match self.shadow_pass.take() {
-            Some(shadow_pass) => shadow_pass,
-            None => shadow_pass::ShadowPass::new(&self.raw)?,
+        let pipeline = pipelines.get_mut(signal.label);
+        let pipeline = pipeline.ok_or("the pipeline went missing")?;
+        let set = pipeline.descriptor_set_for(raw, slot, target.surface_id)?;
+        signal.write_set(raw, set, frame.structure, &buffers);
+        let [width, height] = target.view.surface_size.map(|length| length.max(1));
+        let push_constants = TracePushConstants {
+            inverse_view_projection: target.view.inverse_view_projection,
+            width,
+            height,
         };
-        let raw = &self.raw;
-        let mut failure: Option<String> = None;
-        // SAFETY: wgpu hands the raw encoder of a recording command encoder,
-        // and the mask and the structure are alive for the submission.
+        // SAFETY: wgpu hands over the raw encoder of a recording command encoder, and every
+        // object bound here is alive for the submission it becomes.
         unsafe {
-            encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, ()>(|hal_encoder| {
-                let Some(hal_encoder) = hal_encoder else {
-                    failure = Some("the ray tracing path needs the Vulkan backend".to_string());
-                    return;
-                };
-                let command_buffer = hal_encoder.raw_handle();
-                let dispatch = shadow_pass::ShadowDispatch {
-                    mask: raw_mask,
-                    instances: raw_instances,
-                    instance_pool: raw_vertex_pool,
-                    instance_pool_indices: raw_indices,
-                    top_level,
-                    frame_block,
-                    view_block,
-                    gbuffer_geometry: raw_geometry,
-                    gbuffer_surface: raw_surface,
-                    mask_size: view_size,
-                    inverse_view_projection: view.inverse_view_projection,
-                    surface_index: surface,
-                    frame_slot_index: slot,
-                };
-                if let Err(error) = shadow_pass.record_dispatch(raw, command_buffer, dispatch) {
-                    failure = Some(error);
-                    return;
-                }
-                record_visibility_barrier(raw, command_buffer);
-            });
-        }
-        self.shadow_pass = Some(shadow_pass);
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    /// Records one surface's reflection dispatch into `encoder`.
-    ///
-    /// The pass binds this frame's top-level structure, `colour` and the two
-    /// tables the closest-hit reads, then traces one ray per pixel. It runs
-    /// before the surface's raster passes, because the lit shaders read the
-    /// colour it writes.
-    ///
-    /// # Errors
-    ///
-    /// Returns a message when the pipeline cannot be built, when this frame has
-    /// no structure, or when a buffer or a table has no Vulkan handle.
-    // Every argument is one value the dispatch needs and no smaller group of
-    // them travels together, the same reason the shadow pass names them one by
-    // one.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn trace_reflections(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        surface: u32,
-        colour: &wgpu::Buffer,
-        view_size: (u32, u32),
-        gbuffer_geometry: &wgpu::Buffer,
-        gbuffer_surface: &wgpu::Buffer,
-        view: &TraceViewBlock,
-        sky: Option<SkySample<'_>>,
-    ) -> Result<(), String> {
-        let slot = self
-            .current_slot
-            .ok_or_else(|| "this frame built no top-level structure".to_string())?;
-        let view_block = self.view_block_handle(slot, surface, view)?;
-        let top_level = self
-            .current_top_level
-            .ok_or_else(|| "this frame built no top-level structure".to_string())?;
-        let frame_block = self
-            .frames
-            .get(slot)
-            .map(|frame| frame.frame_block.buffer_handle())
-            .ok_or_else(|| "this frame built no frame block".to_string())?;
-        let Some(reflection_tables) = self.reflection_tables.as_ref() else {
-            return Err("this frame uploaded no reflection tables".to_string());
-        };
-        // SAFETY: every buffer is alive for the submission this encoder
-        // becomes, and all of them were built on the Vulkan backend.
-        let raw_colour = unsafe {
-            colour
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the reflection buffer has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_instances = unsafe {
-            reflection_tables
-                .instances
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the reflection instance table has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_vertex_pool = unsafe {
-            reflection_tables
-                .vertices
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the reflection vertex pool has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_indices = unsafe {
-            reflection_tables
-                .indices
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the reflection index pool has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_geometry = unsafe {
-            gbuffer_geometry
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the G-buffer geometry has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_surface = unsafe {
-            gbuffer_surface
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the G-buffer surface has no Vulkan handle".to_string())?;
-        let raw_sky = match &sky {
-            Some(sky) => Some(
-                // SAFETY: the buffer is alive for the submission this encoder
-                // becomes, and it was built on the Vulkan backend.
-                unsafe {
-                    sky.panorama
-                        .texel_buffer()
-                        .as_hal::<wgpu::hal::api::Vulkan>()
-                        .map(|hal_buffer| hal_buffer.raw_handle())
-                }
-                .ok_or_else(|| "the sky panorama has no Vulkan handle".to_string())?,
-            ),
-            None => None,
-        };
-        let reflection_sky = TracedSky {
-            panorama_texels: raw_sky,
-            sky_appearance: sky
-                .map(|sky| SkyAppearance {
-                    panorama_size: sky.panorama.texel_size(),
-                    exposure: sky.exposure,
-                    tint: sky.tint,
-                    rotation_degrees: sky.rotation_degrees,
-                    irradiance: sky.irradiance,
-                })
-                .unwrap_or_default(),
-        };
-
-        let mut reflection_pass = match self.reflection_pass.take() {
-            Some(reflection_pass) => reflection_pass,
-            None => reflection_pass::ReflectionPass::new(&self.raw)?,
-        };
-        let raw = &self.raw;
-        let mut failure: Option<String> = None;
-        // SAFETY: wgpu hands the raw encoder of a recording command encoder,
-        // and every buffer and structure bound here is alive for it.
-        unsafe {
-            encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, ()>(|hal_encoder| {
-                let Some(hal_encoder) = hal_encoder else {
-                    failure = Some("the ray tracing path needs the Vulkan backend".to_string());
-                    return;
-                };
-                let command_buffer = hal_encoder.raw_handle();
-                let dispatch = ReflectionDispatch {
-                    colour: raw_colour,
-                    instances: raw_instances,
-                    instance_pool: raw_vertex_pool,
-                    instance_pool_indices: raw_indices,
-                    top_level,
-                    frame_block,
-                    view_block,
-                    gbuffer_geometry: raw_geometry,
-                    gbuffer_surface: raw_surface,
-                    colour_buffer_size: view_size,
-                    inverse_view_projection: view.inverse_view_projection,
-                    surface_index: surface,
-                    frame_slot_index: slot,
-                    sky: reflection_sky,
-                };
-                if let Err(error) = reflection_pass.record_dispatch(raw, command_buffer, dispatch) {
-                    failure = Some(error);
-                    return;
-                }
-                // SAFETY: the command buffer is recording.
-                record_traced_output_barrier(raw, command_buffer);
-            });
-        }
-        self.reflection_pass = Some(reflection_pass);
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    /// Records one surface's indirect lighting dispatch into `encoder`.
-    ///
-    /// The pass binds this frame's top-level structure, the two buffers the ray
-    /// generation stage writes and the two tables the closest hit reads, then
-    /// traces the hemisphere rays from each primary hit. It runs before the
-    /// surface's raster passes, because the lit shaders read what it writes.
-    ///
-    /// # Errors
-    ///
-    /// Returns a message when the pipeline cannot be built, when this frame has
-    /// no structure, or when a buffer or a table has no Vulkan handle.
-    // Every argument is one value the dispatch needs and no smaller group of
-    // them travels together, the same reason the reflection pass names them one
-    // by one.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn trace_indirect(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        surface: u32,
-        diffuse: &wgpu::Buffer,
-        occlusion: &wgpu::Buffer,
-        view_size: (u32, u32),
-        gbuffer_geometry: &wgpu::Buffer,
-        gbuffer_surface: &wgpu::Buffer,
-        view: &TraceViewBlock,
-        sky: Option<SkySample<'_>>,
-    ) -> Result<(), String> {
-        let slot = self
-            .current_slot
-            .ok_or_else(|| "this frame built no top-level structure".to_string())?;
-        let view_block = self.view_block_handle(slot, surface, view)?;
-        let top_level = self
-            .current_top_level
-            .ok_or_else(|| "this frame built no top-level structure".to_string())?;
-        let frame_block = self
-            .frames
-            .get(slot)
-            .map(|frame| frame.frame_block.buffer_handle())
-            .ok_or_else(|| "this frame built no frame block".to_string())?;
-        let Some(reflection_tables) = self.reflection_tables.as_ref() else {
-            return Err("this frame uploaded no reflection tables".to_string());
-        };
-        // SAFETY: every buffer is alive for the submission this encoder
-        // becomes, and all of them were built on the Vulkan backend.
-        let raw_diffuse = unsafe {
-            diffuse
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the indirect diffuse buffer has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_occlusion = unsafe {
-            occlusion
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the occlusion buffer has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_geometry = unsafe {
-            gbuffer_geometry
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the G-buffer geometry has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_surface = unsafe {
-            gbuffer_surface
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the G-buffer surface has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_instances = unsafe {
-            reflection_tables
-                .instances
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the reflection instance table has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_vertex_pool = unsafe {
-            reflection_tables
-                .vertices
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the reflection vertex pool has no Vulkan handle".to_string())?;
-        // SAFETY: as above.
-        let raw_indices = unsafe {
-            reflection_tables
-                .indices
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| "the reflection index pool has no Vulkan handle".to_string())?;
-        let raw_sky = match &sky {
-            Some(sky) => Some(
-                // SAFETY: the buffer is alive for the submission this encoder
-                // becomes, and it was built on the Vulkan backend.
-                unsafe {
-                    sky.panorama
-                        .texel_buffer()
-                        .as_hal::<wgpu::hal::api::Vulkan>()
-                        .map(|hal_buffer| hal_buffer.raw_handle())
-                }
-                .ok_or_else(|| "the sky panorama has no Vulkan handle".to_string())?,
-            ),
-            None => None,
-        };
-        let indirect_sky = TracedSky {
-            panorama_texels: raw_sky,
-            sky_appearance: sky
-                .map(|sky| SkyAppearance {
-                    panorama_size: sky.panorama.texel_size(),
-                    exposure: sky.exposure,
-                    tint: sky.tint,
-                    rotation_degrees: sky.rotation_degrees,
-                    irradiance: sky.irradiance,
-                })
-                .unwrap_or_default(),
-        };
-
-        let mut indirect_pass = match self.indirect_pass.take() {
-            Some(indirect_pass) => indirect_pass,
-            None => indirect_pass::IndirectPass::new(&self.raw)?,
-        };
-        let raw = &self.raw;
-        let mut failure: Option<String> = None;
-        // SAFETY: wgpu hands the raw encoder of a recording command encoder,
-        // and every buffer and structure bound here is alive for it.
-        unsafe {
-            encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, ()>(|hal_encoder| {
-                let Some(hal_encoder) = hal_encoder else {
-                    failure = Some("the ray tracing path needs the Vulkan backend".to_string());
-                    return;
-                };
-                let command_buffer = hal_encoder.raw_handle();
-                let dispatch = IndirectDispatch {
-                    diffuse_buffer: raw_diffuse,
-                    occlusion_buffer: raw_occlusion,
-                    instances: raw_instances,
-                    instance_pool: raw_vertex_pool,
-                    instance_pool_indices: raw_indices,
-                    top_level_structure: top_level,
-                    frame_block,
-                    view_block,
-                    gbuffer_geometry: raw_geometry,
-                    gbuffer_surface: raw_surface,
-                    surface_size: view_size,
-                    inverse_view_projection: view.inverse_view_projection,
-                    surface_index: surface,
-                    frame_slot_index: slot,
-                    sky: indirect_sky,
-                };
-                if let Err(error) = indirect_pass.record_dispatch(raw, command_buffer, dispatch) {
-                    failure = Some(error);
-                    return;
-                }
-                // SAFETY: the command buffer is recording.
-                record_traced_output_barrier(raw, command_buffer);
-            });
-        }
-        self.indirect_pass = Some(indirect_pass);
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
+            encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|encoder| {
+                let commands = encoder
+                    .ok_or("the ray tracing path needs the Vulkan backend")?
+                    .raw_handle();
+                record_traced_buffer_barrier(raw, commands);
+                let push_constants = bytemuck::bytes_of(&push_constants);
+                pipeline.record_dispatch(raw, commands, set, push_constants, width, height);
+                record_traced_buffer_barrier(raw, commands);
+                Ok(())
+            })
         }
     }
 
@@ -1351,23 +963,10 @@ impl RayTracingScene {
         mesh_handle: RendererMeshHandle,
         mesh: &RendererMesh,
     ) -> Result<PendingMesh, String> {
-        // Step 1: Copy the raw handles out and drop the guards: they hold
-        // wgpu's resource lock while they live.
-        // SAFETY: both buffers outlive the build, and this path only runs on the
-        // Vulkan backend.
-        let vertex_handle = unsafe {
-            mesh.vertex_buffer
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| format!("mesh `{}` has no Vulkan vertex buffer", mesh.name))?;
-        // SAFETY: as above.
-        let index_handle = unsafe {
-            mesh.index_buffer
-                .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|hal_buffer| hal_buffer.raw_handle())
-        }
-        .ok_or_else(|| format!("mesh `{}` has no Vulkan index buffer", mesh.name))?;
+        let vertex_handle = vulkan_buffer(&mesh.vertex_buffer)
+            .map_err(|error| format!("mesh `{}`: {error}", mesh.name))?;
+        let index_handle = vulkan_buffer(&mesh.index_buffer)
+            .map_err(|error| format!("mesh `{}`: {error}", mesh.name))?;
         // SAFETY: both handles were just read from live buffers.
         let vertex_address = unsafe { self.raw.buffer_device_address(vertex_handle) };
         // SAFETY: as above.
@@ -1551,22 +1150,13 @@ impl Drop for RayTracingScene {
     /// still holds are released with the device, because a device is created
     /// for one renderer image and never outlives it.
     fn drop(&mut self) {
-        let shadow_pass = self.shadow_pass.take();
-        let reflection_pass = self.reflection_pass.take();
-        let indirect_pass = self.indirect_pass.take();
         // SAFETY: the scene is dropped before the device it was built on.
         unsafe {
             for view_block_entry in self.view_blocks.drain() {
                 view_block_entry.1.destroy(&self.raw);
             }
-            if let Some(shadow_pass) = shadow_pass {
-                shadow_pass.destroy(&self.raw);
-            }
-            if let Some(reflection_pass) = reflection_pass {
-                reflection_pass.destroy(&self.raw);
-            }
-            if let Some(indirect_pass) = indirect_pass {
-                indirect_pass.destroy(&self.raw);
+            for (_, pipeline) in self.pipelines.drain() {
+                pipeline.destroy(&self.raw);
             }
         }
     }
@@ -1749,49 +1339,10 @@ unsafe fn record_commands(
     }
 }
 
-/// Orders the shadow dispatch's mask writes before the fragment shaders that
-/// read them.
-///
-/// The dispatch runs in the ray tracing stage and the lit pass samples the mask
-/// later in the same command buffer, so one barrier between the two stages is
-/// what makes the shadow visible in the frame it was traced for.
-///
-/// # Safety
-///
-/// `command_buffer` must be recording.
-unsafe fn record_visibility_barrier(raw: &RawDevice, command_buffer: vk::CommandBuffer) {
-    let mask_visibility_barrier = vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-        .dst_access_mask(vk::AccessFlags::SHADER_READ);
-    // SAFETY: forwarded from this function's contract.
-    unsafe {
-        raw.device().cmd_pipeline_barrier(
-            command_buffer,
-            vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
-            vk::DependencyFlags::empty(),
-            &[mask_visibility_barrier],
-            &[],
-            &[],
-        );
-    }
-}
-
-/// Orders a traced dispatch's buffer writes before the fragment shaders that
-/// read them and before the copy that reads them back.
-///
-/// The reflection and indirect dispatches both write buffers the lit shader
-/// reads as a storage buffer, which the shadow pass's barrier already covers.
-/// The evidence lines, however, copy those buffers to staging ones (a transfer,
-/// which needs its own destination stage and access). Without this barrier the
-/// copy may read the buffer's cleared contents instead of what the dispatch
-/// wrote.
-///
-/// # Safety
-///
-/// `command_buffer` must be recording.
-unsafe fn record_traced_output_barrier(raw: &RawDevice, command_buffer: vk::CommandBuffer) {
-    let traced_output_barrier = vk::MemoryBarrier::default()
+/// Orders a trace after what it reads was written and before what it writes is read; wgpu sees
+/// neither. `command_buffer` must be recording.
+unsafe fn record_traced_buffer_barrier(raw: &RawDevice, command_buffer: vk::CommandBuffer) {
+    let barrier = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
         .dst_access_mask(
             vk::AccessFlags::SHADER_READ
@@ -1806,11 +1357,22 @@ unsafe fn record_traced_output_barrier(raw: &RawDevice, command_buffer: vk::Comm
             vk::PipelineStageFlags::ALL_COMMANDS,
             vk::PipelineStageFlags::ALL_COMMANDS,
             vk::DependencyFlags::empty(),
-            &[traced_output_barrier],
+            &[barrier],
             &[],
             &[],
         );
     }
+}
+
+/// The Vulkan buffer behind a wgpu one. It is valid while `buffer` is alive.
+fn vulkan_buffer(buffer: &wgpu::Buffer) -> Result<vk::Buffer, String> {
+    // SAFETY: only the handle leaves the guard, and the caller keeps the buffer alive.
+    unsafe {
+        buffer
+            .as_hal::<wgpu::hal::api::Vulkan>()
+            .map(|hal_buffer| hal_buffer.raw_handle())
+    }
+    .ok_or_else(|| "a traced buffer has no Vulkan handle".to_string())
 }
 
 /// Rounds `offset_to_align` up to the next multiple of `byte_alignment`.
@@ -1929,6 +1491,14 @@ mod tests {
         assert_eq!(record.custom_index_and_mask >> 24, INSTANCE_MASK);
         assert_eq!(record.offset_and_flags, 0);
         assert_eq!(record.acceleration_structure_address, 0x1234_5678);
+    }
+
+    #[test]
+    fn a_traced_instance_is_one_hundred_twelve_bytes() {
+        assert_eq!(std::mem::size_of::<TracedInstance>(), 112);
+        assert_eq!(std::mem::offset_of!(TracedInstance, has_history), 40);
+        assert_eq!(std::mem::offset_of!(TracedInstance, emissive), 48);
+        assert_eq!(std::mem::offset_of!(TracedInstance, previous_rows), 64);
     }
 
     #[test]
