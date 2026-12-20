@@ -84,17 +84,27 @@ impl AssetFile {
     }
 }
 
-/// The two `.hlsl` files one pipeline is compiled from.
+/// Where a fragment stage starts unless a shader names another function.
+pub const FRAGMENT_ENTRY: &str = "fs_main";
+
+/// The two `.hlsl` files one pipeline is compiled from. `fragment_entry` is the function the
+/// fragment stage starts at, so one file can hold every step of a pass.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ShaderFile {
     pub vertex: AssetFile,
     pub fragment: AssetFile,
+    pub fragment_entry: &'static str,
 }
 
 impl ShaderFile {
     /// A shader from any two files, such as an engine vertex stage under a game's fragment stage.
+    /// The fragment stage starts at `fs_main`.
     pub const fn new(vertex: AssetFile, fragment: AssetFile) -> Self {
-        Self { vertex, fragment }
+        Self {
+            vertex,
+            fragment,
+            fragment_entry: FRAGMENT_ENTRY,
+        }
     }
 }
 
@@ -402,7 +412,8 @@ pub trait Gpu: Any {
     /// A model file's buffers, reloaded as [`Self::load_texture`] does.
     fn load_mesh(&mut self, file: &AssetFile) -> Result<GpuMesh>;
 
-    /// A bind group in the layout `pipeline` has at `group`.
+    /// A bind group in the layout `pipeline` has at `group`. `bindings` are in the order of their
+    /// numbers in the shader, without those its entry points do not read.
     fn create_bind_group(
         &mut self,
         pipeline: PipelineId,

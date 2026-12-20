@@ -3,7 +3,7 @@
 
 // External crates
 use pill_renderer_api::editor::GBufferDebugView;
-use pill_renderer_api::gpu::{DepthBias, DepthUse, VertexInput};
+use pill_renderer_api::gpu::{DepthBias, DepthUse, VertexInput, FRAGMENT_ENTRY};
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo, PixelBuffer, Target};
 use pill_renderer_api::CullMode;
 use pill_rendering_shaders::FULLSCREEN_VERTEX;
@@ -102,6 +102,7 @@ impl Pass for GBufferViewPass {
             name: self.name().to_owned(),
             vertex_wgsl: FULLSCREEN_VERTEX.source.to_owned(),
             fragment_wgsl: fragment.to_owned(),
+            fragment_entry: FRAGMENT_ENTRY,
             layouts: [Some(layout.clone()), None, None, None],
             vertex_input: VertexInput::Fullscreen,
             cull: CullMode::None,
