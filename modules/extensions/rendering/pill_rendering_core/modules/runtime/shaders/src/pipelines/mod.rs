@@ -22,21 +22,22 @@
 
 // External crates
 use pill_engine::{AssetGuid, AssetImport, AssetManager, Handle, MetadataPolicy};
+#[cfg(feature = "wgsl")]
+use pill_rendering::Material;
 use pill_rendering::Shader;
 
 /// The unlit, lambert and toon built-ins.
 pub mod builtin;
-/// The PBR frame: the lit geometry pass and the post-processing half it
-/// composes.
+/// The content of the default PBR picture.
 #[cfg(feature = "wgsl")]
 pub mod pbr_pipeline;
-/// The post-processing passes the PBR frame composes.
+/// The shaders and materials of the post-processing passes.
 #[cfg(feature = "wgsl")]
 pub mod post_processing;
 /// The simple lit rendering chain a project can opt into.
 #[cfg(feature = "wgsl")]
 pub mod simple_pipeline;
-/// The sky pass drawn where the lit pass wrote nothing.
+/// The sky shaders, the sky material, and a sky pass for pipeline files.
 #[cfg(feature = "wgsl")]
 pub mod sky;
 
@@ -121,6 +122,26 @@ pub fn create_shader_from_file(
         "`{shader_source_path}` must carry the guid its module declares"
     );
     Ok(imported_shader.handle)
+}
+
+/// Imports the material a shipped file names, or hands back the one the store
+/// already holds.
+#[cfg(feature = "wgsl")]
+fn import_material(
+    assets: &mut AssetManager,
+    path: &str,
+) -> Result<Handle<Material>, Box<dyn std::error::Error>> {
+    if let Some(material) = assets.handle_by_name::<Material>(path) {
+        return Ok(material);
+    }
+    let imported = assets.import_standalone_asset::<Material>(std::path::Path::new(path));
+    let imported = imported.map_err(|error| {
+        format!(
+            "module '{}' requires its resource '{path}', which did not import: {error}",
+            crate::MODULE_NAME
+        )
+    })?;
+    Ok(imported.handle)
 }
 
 // =============================================================================

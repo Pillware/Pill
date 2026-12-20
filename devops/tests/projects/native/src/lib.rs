@@ -51,8 +51,13 @@ use pill_rendering::{
 use pill_spline::Spline;
 
 mod follow_target;
+/// This project's own rendering pipeline.
+pub mod game_pipeline;
+mod inset_pass;
 mod layout_witness;
+mod nearest_balls;
 mod physics;
+mod raycast_pass;
 /// The scene's tuning constants. Public because hot patches compile separately
 /// and import the same settings.
 pub mod settings;
@@ -197,6 +202,15 @@ pub fn register(engine: &mut Engine) -> u32 {
     // keeping the reload's copy would leave the system pointing at a resource
     // the world no longer has.
     engine.world_mut().insert_resource(SplineProbeState::new());
+    // Set on every generation, because a reload takes the last one's passes away.
+    if std::env::var_os(game_pipeline::GAME_PIPELINE_VARIABLE).is_some() {
+        let pipeline = game_pipeline::game_pipeline();
+        if let Err(reason) = pill_renderer_api::pipeline::set_pipeline(engine.world_mut(), pipeline)
+        {
+            error!(target: "project", "the game pipeline is refused: {reason}");
+            return 1;
+        }
+    }
     // A generation that runs against a world the first one filled - every
     // reload - must point the fresh state at the spline that is already there.
     refresh_probe_entity_id(engine);

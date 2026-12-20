@@ -62,7 +62,7 @@ use trait_type_map::TraitAccessible;
 
 // Current crate
 use crate::asset::{Asset, AssetGuid, AssetLoadError, AssetLoadResult, AssetManager, Handle};
-use crate::asset_store::{self, pack_key};
+use crate::asset_store::{self, pack_key, AssetScope};
 
 // =============================================================================
 // Metadata files
@@ -1105,6 +1105,30 @@ impl AssetManager {
 // Settings as JSON
 // =============================================================================
 
+/// Decodes a source file with the settings beside it, for a caller that keeps the asset itself.
+pub fn decode_file<T: ImportedAsset>(scope: AssetScope, path: &Path) -> AssetLoadResult<T> {
+    let name = pack_key(path).ok_or_else(|| AssetLoadError::PathNotFound {
+        path: path.to_owned(),
+    })?;
+    let settings = settings_beside::<T>(Some(scope), path)?;
+    T::import(&name, &asset_store::read_from(scope, path)?, &settings)
+}
+
+/// The settings in the metadata file beside `path`, or the type's defaults when there is none.
+fn settings_beside<T: ImportedAsset>(
+    scope: Option<AssetScope>,
+    path: &Path,
+) -> AssetLoadResult<T::ImportSettings> {
+    let metadata_path = metadata_path_for(path).ok_or_else(|| AssetLoadError::PathNotFound {
+        path: path.to_owned(),
+    })?;
+    match asset_store::read_in(scope, &metadata_path) {
+        Ok(bytes) => Ok(parse_metadata::<T>(&metadata_path, &bytes)?.settings),
+        Err(AssetLoadError::PathNotFound { .. }) => Ok(T::ImportSettings::default()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Returns the import settings `T` would use for the source at `path`, as
 /// JSON: the metadata file's, or the type's defaults when there is none.
 ///
@@ -1116,15 +1140,7 @@ impl AssetManager {
 /// Returns an [`AssetLoadError`] when the path does not normalize, or its
 /// metadata file exists but cannot be read as `T`'s.
 pub fn settings_json_for<T: ImportedAsset>(path: &Path) -> AssetLoadResult<serde_json::Value> {
-    let metadata_path = metadata_path_for(path).ok_or_else(|| AssetLoadError::PathNotFound {
-        path: path.to_owned(),
-    })?;
-    let settings = match asset_store::read(&metadata_path) {
-        Ok(bytes) => parse_metadata::<T>(&metadata_path, &bytes)?.settings,
-        Err(AssetLoadError::PathNotFound { .. }) => T::ImportSettings::default(),
-        Err(error) => return Err(error),
-    };
-    settings_to_json::<T>(path, &settings)
+    settings_to_json::<T>(path, &settings_beside::<T>(None, path)?)
 }
 
 /// Reads `settings_document` as `T`'s import settings and writes it back,

@@ -38,7 +38,9 @@ use pill_engine::{system, AssetManager, Entity, Handle, Query, Res, ResMut, Syst
 pub use pill_renderer_api::frame::{
     CullMode, PassKind, PassTarget, RenderFrame, RenderInstance, ResolvedPass,
 };
+use pill_renderer_api::pipeline::ActivePipeline;
 use pill_rendering::{Material, MaterialParameter, PostProcessProfile, Texture};
+use pill_rendering_core::frame::RenderingChainSky;
 use pill_rendering_shaders::pipelines::sky;
 
 // Current crate
@@ -122,16 +124,12 @@ fn declared_profile(
     (declared.first().map(|(_, profile)| *profile), count)
 }
 
-/// Decides what the frame does with the sky the scene declares.
-///
-/// The material is the sky's value; the rendering chain's pass says which shader the rendering chain
-/// is willing to draw it through. A pass that names another shader cannot draw
-/// this material, and a material with no panorama has nothing to draw, so both
-/// are refused rather than drawn wrongly.
+/// `files_sky` is the sky pass of the selected pipeline file, which draws one shader alone.
+/// Without files the sky is drawn through its own shader.
 fn decide_sky(
     assets: &AssetManager,
     declared_sky_material: Option<Handle<Material>>,
-    rendering_chain_sky: &pill_rendering_core::frame::RenderingChainSky,
+    files_sky: Option<&RenderingChainSky>,
 ) -> SkyDecision {
     let Some(material_handle) = declared_sky_material else {
         return SkyDecision::Undeclared;
@@ -142,20 +140,15 @@ fn decide_sky(
     if material.shader == Handle::INVALID {
         return SkyDecision::MaterialUnusable;
     }
-    let pass_shader = match rendering_chain_sky {
-        pill_rendering_core::frame::RenderingChainSky::None => return SkyDecision::NoPass,
-        pill_rendering_core::frame::RenderingChainSky::SwitchedOff { .. } => {
-            return SkyDecision::PassSwitchedOff;
+    match files_sky {
+        None => {}
+        Some(RenderingChainSky::None) => return SkyDecision::NoPass,
+        Some(RenderingChainSky::SwitchedOff { .. }) => return SkyDecision::PassSwitchedOff,
+        Some(RenderingChainSky::Pass { shader, .. }) => {
+            if *shader != Some(material.shader) {
+                return SkyDecision::ShaderMismatch;
+            }
         }
-        pill_rendering_core::frame::RenderingChainSky::Pass { shader, .. } => *shader,
-    };
-    let Some(pass_shader) = pass_shader else {
-        return SkyDecision::ShaderMismatch;
-    };
-    if pill_rendering_core::frame::frame_asset_key(pass_shader)
-        != pill_rendering_core::frame::frame_asset_key(material.shader)
-    {
-        return SkyDecision::ShaderMismatch;
     }
     let Some(panorama) = material.textures.get(sky::SKY_SLOT) else {
         return SkyDecision::NoPanorama;
@@ -497,7 +490,7 @@ fn log_clamped_traced_settings(
 pub fn rendering_system(
     mut frame: ResMut<RenderFrame>,
     assets: Res<AssetManager>,
-    rendering_manager: Res<RenderingManager>,
+    (rendering_manager, chosen_pipeline): (Res<RenderingManager>, Res<ActivePipeline>),
     (
         time,
         surface_cameras,
@@ -647,19 +640,15 @@ pub fn rendering_system(
             "the scene declares more than one post-processing profile; the entity with the lowest id is used"
         );
     }
-    // The rendering chain's sky pass and the scene's material have to agree, and only the
-    // frame holds both: the pass says which shader the rendering chain is willing to draw,
-    // the material names its own. A sky the rendering chain cannot draw is skipped here,
-    // and its light, its fog colour and its traced image go with it, so
-    // appearance and lighting cannot diverge. A scene that declares no sky, or
-    // one that is drawn, says nothing.
-    let rendering_chain_sky = pill_rendering_core::frame::rendering_chain_sky(
-        assets,
-        rendering_manager
-            .get()
-            .and_then(|rendering_manager| rendering_manager.pipeline()),
-    );
-    let sky_decision = decide_sky(assets, declared_sky_material, &rendering_chain_sky);
+    // A sky that cannot be drawn is skipped here, and its light, its fog colour and its traced
+    // image go with it, so the picture and the lighting always agree.
+    let files = rendering_manager.get().and_then(RenderingManager::pipeline);
+    // The files a project selected decide nothing while the game draws with a pipeline of its own.
+    let is_chosen = chosen_pipeline.get().is_some_and(|chosen| chosen.is_set());
+    let files = files.filter(|_| !is_chosen);
+    let files = pill_rendering_core::frame::drawable_files(assets, files);
+    let files_sky = files.map(|_| pill_rendering_core::frame::rendering_chain_sky(assets, files));
+    let sky_decision = decide_sky(assets, declared_sky_material, files_sky.as_ref());
     report_sky_decision(sky_decision);
     // The sky's own image and radiance: the average, scaled by its exposure and
     // tint, is what the ambient term carries, and the appearance travels with
@@ -702,9 +691,7 @@ pub fn rendering_system(
         &mut frame,
         pill_rendering_core::frame::FrameInput {
             assets,
-            pipeline: rendering_manager
-                .get()
-                .and_then(|rendering_manager| rendering_manager.pipeline()),
+            pipeline: files,
             append_pipelines: &append_pipelines,
             delta_seconds,
             debug: debug_frame,
@@ -1290,27 +1277,34 @@ mod tests {
                 Material::builder("sky.empty").shader(&equirect).build(),
             )
             .expect("a free name");
-        let matching_pass = pill_rendering_core::frame::RenderingChainSky::Pass {
+        let matching_pass = RenderingChainSky::Pass {
             pass_name: "sky".to_owned(),
             shader: Some(equirect),
         };
 
         assert_eq!(
-            decide_sky(&assets, None, &matching_pass),
+            decide_sky(&assets, None, Some(&matching_pass)),
             SkyDecision::Undeclared,
             "a scene with no sky expects nothing of the rendering chain"
         );
         assert_eq!(
-            decide_sky(&assets, Some(drawn_material), &matching_pass),
+            decide_sky(&assets, Some(drawn_material), Some(&matching_pass)),
             SkyDecision::Drawn {
                 material: drawn_material
             }
         );
         assert_eq!(
+            decide_sky(&assets, Some(drawn_material), None),
+            SkyDecision::Drawn {
+                material: drawn_material
+            },
+            "no pipeline file: the sky is drawn through its own shader"
+        );
+        assert_eq!(
             decide_sky(
                 &assets,
                 Some(drawn_material),
-                &pill_rendering_core::frame::RenderingChainSky::None
+                Some(&RenderingChainSky::None)
             ),
             SkyDecision::NoPass
         );
@@ -1318,9 +1312,9 @@ mod tests {
             decide_sky(
                 &assets,
                 Some(drawn_material),
-                &pill_rendering_core::frame::RenderingChainSky::SwitchedOff {
+                Some(&RenderingChainSky::SwitchedOff {
                     pass_name: "sky".to_owned()
-                }
+                })
             ),
             SkyDecision::PassSwitchedOff
         );
@@ -1328,10 +1322,10 @@ mod tests {
             decide_sky(
                 &assets,
                 Some(drawn_material),
-                &pill_rendering_core::frame::RenderingChainSky::Pass {
+                Some(&RenderingChainSky::Pass {
                     pass_name: "sky".to_owned(),
                     shader: Some(cubemap),
-                }
+                })
             ),
             SkyDecision::ShaderMismatch,
             "a cubemap pass cannot draw an equirect material"
@@ -1340,20 +1334,20 @@ mod tests {
             decide_sky(
                 &assets,
                 Some(drawn_material),
-                &pill_rendering_core::frame::RenderingChainSky::Pass {
+                Some(&RenderingChainSky::Pass {
                     pass_name: "sky".to_owned(),
                     shader: None,
-                }
+                })
             ),
             SkyDecision::ShaderMismatch,
             "a pass that names no shader draws no sky"
         );
         assert_eq!(
-            decide_sky(&assets, Some(panorama_less_material), &matching_pass),
+            decide_sky(&assets, Some(panorama_less_material), Some(&matching_pass)),
             SkyDecision::NoPanorama
         );
         assert_eq!(
-            decide_sky(&assets, Some(Handle::INVALID), &matching_pass),
+            decide_sky(&assets, Some(Handle::INVALID), Some(&matching_pass)),
             SkyDecision::MaterialUnusable,
             "a handle the store does not hold is not a sky material"
         );

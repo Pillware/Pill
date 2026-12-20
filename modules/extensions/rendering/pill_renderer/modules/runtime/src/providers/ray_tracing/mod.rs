@@ -44,7 +44,10 @@ pub(crate) mod acceleration;
 /// them.
 #[cfg(ray_tracing_enabled)]
 pub(crate) mod device;
-/// The packed primary G-buffer layout and its CPU-side packing helpers.
+/// The spatial filter over every accumulated signal.
+#[cfg(ray_tracing_enabled)]
+pub(crate) mod filter_pass;
+/// The packed G-buffer: the pass that fills it and its layout.
 #[cfg(ray_tracing_enabled)]
 pub(crate) mod gbuffer;
 /// The indirect lighting pass: the raw pipeline that fills each surface's
@@ -58,9 +61,6 @@ pub(crate) mod memory;
 /// Last frame's model rows per entity, for the traced motion vectors.
 #[cfg(ray_tracing_enabled)]
 pub(crate) mod previous_transforms;
-/// The primary G-buffer pass: the raw pipeline that traces the camera ray once
-/// per pixel.
-#[cfg(ray_tracing_enabled)]
 /// The reflection pass: the raw pipeline its dispatch is recorded with.
 #[cfg(ray_tracing_enabled)]
 pub(crate) mod reflection_pass;
@@ -68,7 +68,10 @@ pub(crate) mod reflection_pass;
 /// mask.
 #[cfg(ray_tracing_enabled)]
 pub(crate) mod shadow_pass;
-/// The temporal accumulation's pure helpers: history sizes, resets, camera
+/// What the traced passes share: stages, bindings and the trace of a surface.
+#[cfg(ray_tracing_enabled)]
+pub(crate) mod signal;
+/// The temporal accumulation's pure helpers: resets, camera
 /// cuts, relights and the R2 sampling sequence.
 #[cfg(ray_tracing_enabled)]
 pub(crate) mod temporal;
@@ -294,6 +297,9 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, ray_tracing_enabled))]
+mod denoise_tests;
 
 /// The proof that wgpu 31's own ray tracing pipeline API runs the shadow
 /// pass's stages, kept out of every build but a test one.

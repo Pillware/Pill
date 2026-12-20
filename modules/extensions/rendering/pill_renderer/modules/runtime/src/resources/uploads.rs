@@ -13,7 +13,7 @@ use pill_core::telemetry::telemetry_target;
 // Current crate
 use crate::{
     assets::{Mesh, Texture, TextureType},
-    error::try_run_gpu_work_capturing_errors,
+    error::{try_run_gpu_work_capturing_errors, RendererError},
     gpu::{
         staging_pool::{StagingLease, StagingPool},
         texture_uploader::TextureUploader,
@@ -109,6 +109,32 @@ impl Uploads {
             landed: VecDeque::new(),
             staging: StagingPool::default(),
         }
+    }
+
+    /// Uploads a texture a pass loaded itself. It holds its texels once the commands are submitted.
+    pub(crate) fn upload_now(
+        &self,
+        texture: &mut Texture,
+    ) -> Result<(RendererTexture, wgpu::CommandBuffer), RendererError> {
+        let refused = |detail| RendererError::Other { detail };
+        decode_texels(texture).map_err(refused)?;
+        let label = Some("pass texture upload");
+        let descriptor = wgpu::CommandEncoderDescriptor { label };
+        let mut encoder = self.device.create_command_encoder(&descriptor);
+        let uploaded = RendererTexture::new_texture(
+            &self.device,
+            &self.uploader,
+            &mut encoder,
+            Some(&texture.name),
+            &texture.rgba,
+            texture.width,
+            texture.height,
+            texture.texture_type,
+            None,
+        )?;
+        let finish = || encoder.finish();
+        let commands = try_run_gpu_work_capturing_errors(&self.device, finish).map_err(refused)?;
+        Ok((uploaded, commands))
     }
 
     /// Starts uploading `texture` on the engine's pool with staging lent from the pool; `false`

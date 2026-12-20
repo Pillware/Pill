@@ -2747,6 +2747,7 @@ dependencies = [
  "pill_rendering_core",
  "pill_rendering_shaders",
  "pill_ui_frame",
+ "png",
  "pollster",
  "serde",
  "thiserror 2.0.20",

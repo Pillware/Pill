@@ -5,8 +5,6 @@
 //!
 //! - Name the bind group each kind of shader data goes in. The engine's
 //!   shaders declare these numbers and the drawers bind against them.
-//! - Set how many instances the mesh drawer's instance buffer starts with and
-//!   how many it adds each time it grows.
 //! - Re-export the built-in pipelines and the records of the cooked files they
 //!   were built from ([`all_shader_sources`]), which live in the shared shader
 //!   crate beside the `.hlsl` sources they draw through.
@@ -34,19 +32,6 @@ pub use pill_rendering_shaders::pipelines::{
 // =============================================================================
 // Constants
 // =============================================================================
-
-/// Instances the mesh drawer's instance buffer starts with, and the step it
-/// grows by.
-///
-/// The drawer allocates this many up front. When a frame holds more instances
-/// than that, it reallocates the buffer in whole steps of this size, so a frame
-/// only slightly larger than the old buffer still fits. The value sets the
-/// buffer size, not a limit on how many instances a frame may draw.
-pub const INSTANCE_BUFFER_GROWTH_STEP: usize = 10000;
-
-/// Initial capacity for a staging vector of instances, sized like
-/// [`INSTANCE_BUFFER_GROWTH_STEP`].
-pub const INITIAL_INSTANCE_VECTOR_CAPACITY: usize = 10000;
 
 /// Bind group the engine's per-frame parameters go in. A shader that reads them
 /// declares it.

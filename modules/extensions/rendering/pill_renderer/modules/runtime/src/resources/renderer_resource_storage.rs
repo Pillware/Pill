@@ -150,6 +150,12 @@ impl RendererResourceStorage {
         Ok(storage)
     }
 
+    /// The camera a surface is drawn through.
+    pub(crate) fn camera(&self, camera: RendererCameraHandle) -> Result<&RendererCamera> {
+        let camera = self.cameras.get(camera);
+        camera.ok_or(RendererError::RendererResourceNotFound)
+    }
+
     /// Returns the handle of the stand-in texture that a slot of `slot_kind`
     /// falls back to when it binds nothing. Returns `None` for a depth slot,
     /// because only a pass's own input can supply one.

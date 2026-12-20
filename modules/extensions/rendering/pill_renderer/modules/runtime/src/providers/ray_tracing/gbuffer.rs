@@ -1,31 +1,24 @@
-//! The traced primary G-buffer's packed layout and its CPU-side packing
-//! helpers.
-//!
 //! # Responsibilities
-//!
-//! - Name the per-pixel byte sizes of the geometry, surface and previous
-//!   G-buffers and the traced-buffer budget.
-//! - Pack and unpack the octahedral normals and the 16-bit halves the shader
-//!   writes, so the CPU and the shaders agree on every bit.
-//! - Pin the layout in unit tests: the round trip and the per-pixel byte sum.
-//!
-//! # Design
-//!
-//! One pixel holds three fixed records: `uint2` geometry (shading and
-//! geometric normal, each octahedral in two 16-bit halves), `uint4` surface
-//! (hit distance `f32`, instance index, roughness and metallic halves, motion
-//! halves), and `uint2` previous (distance `f32` and shading normal). The
-//! shaders write exactly these words; this module mirrors them so the renderer
-//! can read the buffers back without guessing.
+//! - Packs the drawn G-buffer into the records the traced passes read ([`PackedGBuffer`]).
 
-#![cfg_attr(not(test), allow(dead_code))]
+// External crates
+use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo, PixelBuffer, QueryHandle};
+use pill_renderer_api::pipeline::Pipeline;
 
 // Current crate
-use crate::renderer::{f16_bits_to_f32, f32_to_f16_bits};
+use crate::error::{ErrorContext, Result};
+use crate::gpu::half_floats::f16_bits_to_f32;
+#[cfg(test)]
+use crate::gpu::half_floats::f32_to_f16_bits;
+use crate::gpu::pass_pipelines::{bind_group_layout, compute_pipeline, shader_module};
+use crate::gpu::uniform_buffer::create_uniform_buffer;
+use crate::passes::{renderer, GBufferTargets};
+use crate::queries::TracedSceneQuery;
+use crate::renderer::not_drawing;
+use crate::Renderer;
 
-// =============================================================================
-// Constants
-// =============================================================================
+// Rays cannot read the drawn channels: a raw image layout change would run behind wgpu's back.
+const PACK_SHADER: &str = include_str!("../../../res/shaders/gbuffer/pack_compute.wgsl");
 
 /// Bytes per pixel of the G-buffer geometry record.
 pub(crate) const GBUFFER_GEOMETRY_BYTES_PER_PIXEL: u64 = 8;
@@ -33,27 +26,188 @@ pub(crate) const GBUFFER_GEOMETRY_BYTES_PER_PIXEL: u64 = 8;
 pub(crate) const GBUFFER_SURFACE_BYTES_PER_PIXEL: u64 = 16;
 /// Bytes per pixel of the previous G-buffer record.
 pub(crate) const GBUFFER_PREVIOUS_BYTES_PER_PIXEL: u64 = 8;
-/// Bytes per pixel the three G-buffer records take together.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const GBUFFER_BYTES_PER_PIXEL: u64 = GBUFFER_GEOMETRY_BYTES_PER_PIXEL
-    + GBUFFER_SURFACE_BYTES_PER_PIXEL
-    + GBUFFER_PREVIOUS_BYTES_PER_PIXEL;
-
-/// The per-pixel traced-buffer budget the renderer logs its allocation
-/// against: the 40-byte ping-pong G-buffer, the three 8-byte role buffers and
-/// the 56-byte packed histories and lengths.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL: u64 = 120;
 
 /// The two-half word an instance without history writes into the motion
 /// channel: two half NaNs, which no finite motion vector can equal.
+#[cfg(test)]
 pub(crate) const NO_HISTORY_MOTION_BITS: u32 = 0x7FFF_7FFF;
+
+/// `geometry` holds the two normals; `surface` distance, instance, roughness, metallic and motion;
+/// `previous` distance and normal, kept for one more frame to tell whether history still fits.
+#[derive(Clone, Copy)]
+pub(crate) struct PackedGBuffer {
+    pub(crate) geometry: PixelBuffer,
+    pub(crate) surface: PixelBuffer,
+    pub(crate) previous: PixelBuffer,
+}
+
+impl PackedGBuffer {
+    pub(crate) fn add(pipeline: &mut Pipeline) -> Self {
+        Self {
+            geometry: pipeline.pixel_buffer("gbuffer.geometry", GBUFFER_GEOMETRY_BYTES_PER_PIXEL),
+            surface: pipeline.pixel_buffer("gbuffer.surface", GBUFFER_SURFACE_BYTES_PER_PIXEL),
+            previous: pipeline.history_buffer("gbuffer.previous", GBUFFER_PREVIOUS_BYTES_PER_PIXEL),
+        }
+    }
+
+    /// Declares that a pass reads this frame's surfaces.
+    pub(super) fn read_by(&self, io: &mut PassIo) {
+        io.read(self.geometry);
+        io.read(self.surface);
+    }
+}
+
+pub(crate) struct GBufferPackPass {
+    pub(crate) scene: QueryHandle<TracedSceneQuery>,
+    pub(crate) drawn: GBufferTargets,
+    pub(crate) packed: PackedGBuffer,
+}
+
+/// What the pack pass holds on the GPU.
+pub(crate) struct GBufferPackGpu {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    params: wgpu::Buffer,
+}
+
+/// The uniform `pack_compute.wgsl` reads.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PackParams {
+    inverse_view_projection: [[f32; 4]; 4],
+    camera_position: [f32; 4],
+    surface_size: [u32; 2],
+    viewport_offset: [u32; 2],
+    viewport_size: [u32; 2],
+    pad: [u32; 6],
+}
+
+impl GBufferPackGpu {
+    /// Compiles the pack shader.
+    pub(super) fn new(device: &wgpu::Device) -> Result<Self> {
+        let stages = wgpu::ShaderStages::COMPUTE;
+        let layout = bind_group_layout(device, &[PACK_SHADER], 0, stages, &[])
+            .context("the pack shader declares its bindings")?;
+        let label = "gbuffer_pack";
+        let module = shader_module(device, label, PACK_SHADER);
+        let layouts = [Some(layout.clone()), None, None, None];
+        let params_size = size_of::<PackParams>() as u64;
+        Ok(Self {
+            pipeline: compute_pipeline(device, label, &module, "cs_main", &layouts),
+            layout,
+            params: create_uniform_buffer(device, "gbuffer_pack_params", params_size),
+        })
+    }
+}
+
+impl Pass for GBufferPackPass {
+    type Gpu = GBufferPackGpu;
+
+    fn name(&self) -> &str {
+        "gbuffer.pack"
+    }
+
+    fn io(&self, io: &mut PassIo) {
+        io.query(self.scene);
+        for target in self.drawn.all() {
+            io.read(target);
+        }
+        io.write(self.packed.geometry);
+        io.write(self.packed.surface);
+        io.write(self.packed.previous);
+    }
+
+    fn init(&self, ctx: &mut InitContext<'_>) -> Result<GBufferPackGpu> {
+        GBufferPackGpu::new(&renderer(ctx.gpu)?.state.device)
+    }
+
+    fn draw(&mut self, gpu: &mut GBufferPackGpu, frame: &mut FrameContext<'_>) -> Result<()> {
+        let view = frame.view();
+        let mut channels = Vec::with_capacity(4);
+        for target in self.drawn.all() {
+            channels.push(frame.texture(target)?);
+        }
+        let mut records = Vec::with_capacity(3);
+        let PackedGBuffer {
+            geometry,
+            surface,
+            previous,
+        } = self.packed;
+        for buffer in [geometry, surface, previous] {
+            records.push(frame.buffer(buffer)?);
+        }
+        let renderer = renderer(frame.gpu)?;
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: gpu.params.as_entire_binding(),
+        }];
+        for (binding, channel) in (1..).zip(channels) {
+            let resource = wgpu::BindingResource::TextureView(renderer.view(channel)?);
+            entries.push(wgpu::BindGroupEntry { binding, resource });
+        }
+        let scene = renderer.state.ray_tracing.as_ref();
+        let instances = scene.and_then(|scene| scene.traced_instance_buffer());
+        entries.push(wgpu::BindGroupEntry {
+            binding: 5,
+            resource: instances
+                .context("no traced instances this frame")?
+                .as_entire_binding(),
+        });
+        let storage = &renderer.state.renderer_resource_storage;
+        for (binding, record) in (6..).zip(records) {
+            let buffer = renderer.objects.buffer(storage, record)?;
+            entries.push(wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            });
+        }
+        let device = &renderer.state.device;
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gbuffer_pack_bind_group"),
+            layout: &gpu.layout,
+            entries: &entries,
+        });
+        let Renderer {
+            state, recording, ..
+        } = renderer;
+        let recording = recording.as_mut().ok_or_else(not_drawing)?;
+        let storage = &state.renderer_resource_storage;
+        let camera = &storage.camera(recording.camera)?.parameters_data;
+        let viewport = view.viewport;
+        let params = PackParams {
+            inverse_view_projection: camera.inverse_view_projection_matrix.to_cols_array_2d(),
+            camera_position: camera.camera_position.to_array(),
+            surface_size: [view.size.0, view.size.1],
+            viewport_offset: [viewport.x, viewport.y],
+            viewport_size: [viewport.width, viewport.height],
+            pad: [0; 6],
+        };
+        state
+            .queue
+            .write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
+        let mut pass = recording
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(self.name()),
+                timestamp_writes: None,
+            });
+        pass.set_pipeline(&gpu.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(
+            viewport.width.div_ceil(8).max(1),
+            viewport.height.div_ceil(8).max(1),
+            1,
+        );
+        Ok(())
+    }
+}
 
 // =============================================================================
 // Packing
 // =============================================================================
 
 /// Packs two finite floats as two 16-bit halves into one 32-bit word.
+#[cfg(test)]
 pub(crate) fn pack_half_pair(low_half: f32, high_half: f32) -> u32 {
     let low_half_bits = f32_to_f16_bits(low_half) as u32;
     let high_half_bits = f32_to_f16_bits(high_half) as u32;
@@ -71,6 +225,7 @@ pub(crate) fn unpack_half_pair(word: u32) -> (f32, f32) {
 }
 
 /// Packs four values into the two words a packed role-buffer pixel holds.
+#[cfg(test)]
 pub(crate) fn pack_role_pixel(channels: [f32; 4]) -> [u32; 2] {
     [
         pack_half_pair(channels[0], channels[1]),
@@ -86,6 +241,7 @@ pub(crate) fn unpack_role_pixel(packed_words: [u32; 2]) -> [f32; 4] {
 }
 
 /// Encodes a unit normal into two octahedral 16-bit halves.
+#[cfg(test)]
 pub(crate) fn encode_normal(normal: [f32; 3]) -> u32 {
     let length = normal[0].abs() + normal[1].abs() + normal[2].abs();
     let scale = if length > 0.0 { 1.0 / length } else { 0.0 };
@@ -103,6 +259,7 @@ pub(crate) fn encode_normal(normal: [f32; 3]) -> u32 {
 }
 
 /// Decodes an octahedral pair of 16-bit halves back into a unit normal.
+#[cfg(test)]
 pub(crate) fn decode_normal(word: u32) -> [f32; 3] {
     let (x_half, y_half) = unpack_half_pair(word);
     let x = x_half * 2.0 - 1.0;
@@ -128,35 +285,6 @@ pub(crate) fn decode_normal(word: u32) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The three records add up to the per-pixel byte sum the layout promises.
-    #[test]
-    fn the_gbuffer_records_add_up_to_their_per_pixel_byte_sum() {
-        assert_eq!(GBUFFER_GEOMETRY_BYTES_PER_PIXEL, 8);
-        assert_eq!(GBUFFER_SURFACE_BYTES_PER_PIXEL, 16);
-        assert_eq!(GBUFFER_PREVIOUS_BYTES_PER_PIXEL, 8);
-        assert_eq!(GBUFFER_BYTES_PER_PIXEL, 32);
-        const {
-            assert!(GBUFFER_BYTES_PER_PIXEL <= TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL);
-        }
-    }
-
-    /// The resident layout sums to the named budget: two previous G-buffers,
-    /// three roles and the histories.
-    #[test]
-    fn the_resident_traced_layout_sums_to_the_budget() {
-        let gbuffer_bytes_per_pixel = GBUFFER_GEOMETRY_BYTES_PER_PIXEL
-            + GBUFFER_SURFACE_BYTES_PER_PIXEL
-            + GBUFFER_PREVIOUS_BYTES_PER_PIXEL * 2;
-        let role_buffer_bytes_per_pixel = 8 * 3;
-        let history_bytes_per_pixel =
-            crate::providers::ray_tracing::temporal::HISTORY_BYTES_PER_PIXEL;
-        assert_eq!(
-            gbuffer_bytes_per_pixel + role_buffer_bytes_per_pixel + history_bytes_per_pixel,
-            TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL
-        );
-        assert_eq!(TRACED_BUFFER_BUDGET_BYTES_PER_PIXEL, 120);
-    }
 
     /// A packed role-buffer pixel round-trips through its two half words.
     #[test]
