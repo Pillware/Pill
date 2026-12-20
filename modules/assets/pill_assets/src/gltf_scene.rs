@@ -80,19 +80,24 @@ pub struct SceneTexture {
     pub kind: TextureKind,
     pub width: u32,
     pub height: u32,
-    pub image: SceneImage,
+    image: SceneImage,
 }
 
 /// An encoded image, shared by every texture that uses it.
 #[derive(Clone)]
-pub struct SceneImage {
+struct SceneImage {
     bytes: Arc<[u8]>,
 }
 
-impl SceneImage {
-    /// The base level as RGBA8: `(texels, width, height)`.
+impl SceneTexture {
+    /// The base level as RGBA8: `(texels, width, height)`. A normal map that stores only red
+    /// and green gets its blue computed.
     pub fn decode(&self) -> Result<(Vec<u8>, u32, u32), String> {
-        decode_image(&self.bytes)
+        let (mut rgba, width, height) = decode_image(&self.image.bytes)?;
+        if self.kind == TextureKind::Normal {
+            fill_missing_blue(&mut rgba);
+        }
+        Ok((rgba, width, height))
     }
 }
 
@@ -178,7 +183,10 @@ pub fn parse(bytes: &[u8], mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, Str
             .as_ref()
             .and_then(|specular| specular.specular_texture.as_ref())
             .map(|info| info.index);
-        let metallic_roughness = pbr.metallic_roughness_texture.as_ref().map(|info| info.index).or(specular);
+        let own_metallic_roughness = pbr.metallic_roughness_texture.as_ref().map(|info| info.index);
+        let metallic_roughness = own_metallic_roughness.or(specular);
+        // The factor scales the metallic-roughness texture, not the specular one standing in for it.
+        let specular_stands_in = own_metallic_roughness.is_none() && specular.is_some();
         let mut slot = |texture: Option<usize>, kind| texture_slot(&document, texture, kind, &mut textures_by_use, &mut jobs);
         materials.push(SceneMaterial {
             name: format!("material_{index}"),
@@ -188,7 +196,7 @@ pub fn parse(bytes: &[u8], mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, Str
             emissive: slot(material.emissive_texture.as_ref().map(|info| info.index), TextureKind::Color)?,
             base_color_factor: pbr.base_color_factor,
             metallic: pbr.metallic_factor,
-            roughness: pbr.roughness_factor,
+            roughness: if specular_stands_in { 1.0 } else { pbr.roughness_factor },
             emissive_factor: material.emissive_factor,
             alpha_mode: match material.alpha_mode {
                 goth_gltf::AlphaMode::Opaque => AlphaMode::Opaque,
@@ -397,6 +405,21 @@ fn decode_image(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
         Err("a KTX2 image needs pill_assets' `ktx2` feature".to_string())
     } else {
         Err("unsupported image (expected PNG, JPEG or KTX2)".to_string())
+    }
+}
+
+/// Computes the blue of a normal map that holds 0 there, from a unit normal's red and green.
+/// A map with any blue is left as it is: no outward normal has blue 0.
+fn fill_missing_blue(rgba: &mut [u8]) {
+    let texels = rgba.as_chunks_mut::<4>().0;
+    if texels.iter().any(|texel| texel[2] != 0) {
+        return;
+    }
+    for texel in texels {
+        let x = f32::from(texel[0]) / 127.5 - 1.0;
+        let y = f32::from(texel[1]) / 127.5 - 1.0;
+        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+        texel[2] = ((z + 1.0) * 127.5).round() as u8;
     }
 }
 
@@ -781,6 +804,56 @@ mod tests {
         assert_eq!(material.emissive_factor, [1.0, 0.0, 0.0]);
         assert_eq!((material.base_color, material.normal, material.metallic_roughness, material.emissive), (None, None, None, None));
         assert!(scene.textures.is_empty());
+    }
+
+    #[test]
+    fn normal_map_with_blue_0_gets_the_blue_of_a_unit_normal() {
+        let mut rgba = vec![128, 128, 0, 255, 218, 128, 0, 255];
+        fill_missing_blue(&mut rgba);
+        for texel in rgba.as_chunks::<4>().0 {
+            let [x, y, z] = [texel[0], texel[1], texel[2]].map(|value| f32::from(value) / 127.5 - 1.0);
+            assert!(z > 0.0, "{texel:?} points into the surface");
+            assert!(((x * x + y * y + z * z).sqrt() - 1.0).abs() < 0.01, "{texel:?} is not unit length");
+        }
+    }
+
+    #[test]
+    fn normal_map_with_blue_present_is_unchanged() {
+        let stored = vec![128, 128, 0, 255, 218, 128, 200, 255];
+        let mut rgba = stored.clone();
+        fill_missing_blue(&mut rgba);
+        assert_eq!(rgba, stored);
+    }
+
+    #[test]
+    fn specular_stand_in_gives_roughness_factor_1() {
+        let pixel = {
+            let mut png = Vec::new();
+            let mut encoder = png::Encoder::new(&mut png, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().expect("a header");
+            writer.write_image_data(&[0, 188, 0, 255]).expect("a pixel");
+            writer.finish().expect("a whole file");
+            format!("data:image/png;base64,{}", base64(&png))
+        };
+        let parse_material = |material: &str| {
+            let gltf = triangle_gltf("", material, None).replacen(
+                r#""buffers":"#,
+                &format!(r#""images":[{{"uri":"{pixel}"}}],"textures":[{{"source":0}}],"buffers":"#),
+                1,
+            );
+            let scene = parse(gltf.as_bytes(), |_| Err("no files".to_string())).expect("parses");
+            scene.materials[0].clone()
+        };
+        let stand_in = parse_material(
+            r#"{"pbrMetallicRoughness":{"roughnessFactor":0.55},
+                "extensions":{"KHR_materials_specular":{"specularTexture":{"index":0}}}}"#,
+        );
+        assert_eq!((stand_in.metallic_roughness, stand_in.roughness), (Some(0), 1.0));
+        let own = parse_material(
+            r#"{"pbrMetallicRoughness":{"roughnessFactor":0.55,"metallicRoughnessTexture":{"index":0}}}"#,
+        );
+        assert_eq!((own.metallic_roughness, own.roughness), (Some(0), 0.55));
     }
 
     #[test]

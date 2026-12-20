@@ -230,7 +230,10 @@ fn loud_profile(assets: &mut AssetManager) -> PostProcessProfile {
             post_processing::BLOOM_COMPOSITE_MATERIAL,
             &[("strength", 0.5)],
         ),
-        (post_processing::TONEMAP_MATERIAL, &[("contrast", 1.2)]),
+        (
+            post_processing::TONEMAP_MATERIAL,
+            &[("highlight_start", 0.4)],
+        ),
         (
             post_processing::LENS_MATERIAL,
             &[
@@ -575,7 +578,7 @@ fn add_own_stage_spheres(world: &mut World) {
     let mut discarding = shipped;
     discarding.name = "test.discarding".to_owned();
     let end = discarding.fragment_wgsl.rfind("    return ");
-    let cut = "    if (_S68.vertex_texture_coords_1.y < 0.5) { discard; }\n";
+    let cut = "    if (_S57.vertex_texture_coords_1.y < 0.5) { discard; }\n";
     let end = end.expect("a fragment stage returns");
     discarding.fragment_wgsl.insert_str(end, cut);
 

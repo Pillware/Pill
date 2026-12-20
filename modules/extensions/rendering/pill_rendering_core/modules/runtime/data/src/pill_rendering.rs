@@ -38,6 +38,10 @@ pub mod color_space;
 /// The world-side draw components and [`register_components`].
 pub mod components;
 
+/// glTF scene data → engine assets (feature `gltf`).
+#[cfg(feature = "gltf")]
+pub mod gltf;
+
 /// The resource a game sets its pipeline in.
 mod rendering_manager;
 

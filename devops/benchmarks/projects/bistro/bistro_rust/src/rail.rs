@@ -1,7 +1,7 @@
 //! The camera rail `flythrough` measures: down the main street, along the
 //! side street and round the plaza fountain, at eye height and constant speed.
-//! It records `open_world.rail.progress` every frame and logs
-//! `[open_world] rail complete` once at the end.
+//! Until the player flies, it records `open_world.rail.progress` every frame and
+//! logs `[open_world] rail complete` once at the end.
 
 // External crates
 use pill_engine::{system, Res, ResMut, Resource, SystemError, Time, World};
@@ -22,7 +22,9 @@ const RAIL_POINTS: [[f32; 2]; 36] = [
 const EYE_HEIGHT: f32 = 2.0;
 /// The camera looks at the rail this far ahead, which smooths its turns.
 const LOOK_AHEAD_METRES: f32 = 6.0;
-/// Ride length when `OPEN_WORLD_RIDE_SECONDS` is unset.
+/// The environment variable that sets the ride length.
+pub(crate) const RIDE_SECONDS_VARIABLE: &str = "OPEN_WORLD_RIDE_SECONDS";
+/// Ride length when [`RIDE_SECONDS_VARIABLE`] is unset.
 const DEFAULT_RIDE_SECONDS: f32 = 30.0;
 /// Frames at the rail's start before the ride clock runs.
 const SETTLE_FRAMES: u32 = 10;
@@ -43,7 +45,7 @@ impl Resource for RailState {}
 
 pub(crate) fn insert_state(world: &mut World) {
     let ride_seconds =
-        crate::env_seconds("OPEN_WORLD_RIDE_SECONDS").unwrap_or(DEFAULT_RIDE_SECONDS);
+        crate::env_seconds(RIDE_SECONDS_VARIABLE).unwrap_or(DEFAULT_RIDE_SECONDS);
     let (points, distances) = sample_rail();
     world.insert_resource(RailState {
         points,
@@ -55,16 +57,20 @@ pub(crate) fn insert_state(world: &mut World) {
     });
 }
 
-/// Moves the camera along the rail; progress 0 → 1 over the ride.
+/// Moves the camera along the rail until the player flies it; progress 0 → 1 over the ride.
 #[system(name = "bistro_rail", order = 510)]
 pub(crate) fn rail_system(
     time: Res<Time>,
+    fly: Res<crate::fly::FlyCamera>,
     mut rail: ResMut<RailState>,
     mut cameras: pill_engine::Query<(&mut TransformComponent, &CameraComponent)>,
 ) -> Result<(), SystemError> {
     let (Some(time), Some(mut rail)) = (time.get(), rail.get_mut()) else {
         return Ok(());
     };
+    if fly.get().is_some_and(|fly| fly.active) {
+        return Ok(());
+    }
     let now = time.elapsed_seconds();
     let progress = if rail.settle_frames_left > 0 {
         rail.settle_frames_left -= 1;

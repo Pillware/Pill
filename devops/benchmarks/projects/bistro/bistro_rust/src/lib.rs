@@ -1,23 +1,22 @@
-//! Amazon Lumberyard Bistro (Exterior) for PillMark's `flythrough`: the glTF
-//! scene read by `pill_assets`, one entity per primitive, a sun, and a camera
-//! riding a rail through the streets (see `rail.rs`).
+//! Amazon Lumberyard Bistro (Exterior) for PillMark's `flythrough`, read by `pill_assets`.
+//! # Responsibilities: one entity per primitive, a sun and a sky; `rail.rs` and `fly.rs` move the camera
 
 // Standard library
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 // External crates
-use pill_assets::gltf_scene::{
-    Scene, SceneImage, SceneMaterial, SceneMesh, SceneTexture, TextureKind,
-};
-use pill_engine::{pill_project, AssetManager, Engine, Handle, World};
+use pill_assets::gltf_scene::{Scene, SceneMaterial};
+use pill_engine::{pill_project, AssetLoader, AssetManager, Engine, Handle, World};
+use pill_rendering::gltf::GltfImport;
 use pill_rendering::{
-    AmbientLightComponent, CameraComponent, DirectionalLightComponent, Material, Mesh,
-    MeshRendererComponent, MeshVertex, TexelSource, Texture, TextureType, TransformComponent,
+    sky_material, AmbientLightComponent, CameraComponent, DirectionalLightComponent, Material,
+    Mesh, MeshRendererComponent, Shader, SkyComponent, Texture, TextureType, TransformComponent,
+    EQUIRECT_SHADER_PATH,
 };
 
 extern crate self as bistro_rust;
 
+mod fly;
 mod rail;
 mod swap;
 
@@ -28,7 +27,12 @@ const GLTF_FILE: &str = "BistroExterior.gltf";
 /// Where the sun shines towards (a low afternoon sun).
 const SUN_TRAVEL_DIRECTION: [f32; 3] = [-0.45, -0.55, -0.7];
 const SUN_INTENSITY: f32 = 3.0;
+/// The flat fill of a run without a sky.
 const AMBIENT_INTENSITY: f32 = 0.15;
+/// The sky when `PILL_BISTRO_SKY` is unset: an outdoor street, by its Poly Haven name.
+const DEFAULT_SKY: &str = "san_giuseppe_bridge";
+/// Turns [`DEFAULT_SKY`] until its sun stands where the scene's sun shines from.
+const DEFAULT_SKY_ROTATION_DEGREES: f32 = 111.4;
 
 /// Adds the camera, so frames draw from the start, and starts loading Bistro: glTF decode on a
 /// load thread, then scene and lights enter the world a few per frame. Reloads run [`register`].
@@ -71,6 +75,7 @@ pub fn register(engine: &mut Engine) -> u32 {
 /// has got into the world.
 struct DecodedBistro {
     started: std::time::Instant,
+    import: GltfImport,
     parse_seconds: f32,
     texture_bytes: usize,
     triangles: usize,
@@ -82,7 +87,15 @@ struct DecodedBistro {
     material_handles: Vec<Handle<Material>>,
     mesh_handles: Vec<(Handle<Mesh>, usize)>,
     entities_spawned: usize,
+    sky: Option<Sky>,
+    has_sky: bool,
     swap_at_seconds: Option<f32>,
+}
+
+/// A panorama and how far it is turned around the vertical axis.
+struct Sky {
+    panorama: Texture,
+    rotation_degrees: f32,
 }
 
 /// Reads the glTF into engine meshes and textures (texels decoded by the renderer at upload).
@@ -94,10 +107,14 @@ fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
         })?;
     let parse_seconds = started.elapsed().as_secs_f32();
 
-    let max_texture: u32 = std::env::var("PILL_BISTRO_MAX_TEXTURE")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
+    let import = GltfImport {
+        name_prefix: "bistro_".to_string(),
+        max_texture_edge: std::env::var("PILL_BISTRO_MAX_TEXTURE")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+        normal_green_points_down: true,
+    };
     let triangles: usize = scene.meshes.iter().map(|mesh| mesh.indices.len() / 3).sum();
 
     let Scene {
@@ -107,18 +124,20 @@ fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
     } = scene;
     let textures = textures
         .into_iter()
-        .map(|texture| to_texture(texture, max_texture))
+        .map(|texture| import.texture(texture))
         .collect::<Result<Vec<Texture>, String>>()?;
     let texture_bytes: usize = textures.iter().map(level0_bytes).sum();
     let meshes: Vec<(Mesh, usize)> = meshes
         .into_iter()
         .map(|mesh| {
             let material = mesh.material;
-            (to_mesh(mesh), material)
+            (import.mesh(mesh), material)
         })
         .collect();
+    let sky = load_sky();
     Ok(DecodedBistro {
         started,
+        import,
         parse_seconds,
         texture_bytes,
         triangles,
@@ -130,14 +149,20 @@ fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
         materials,
         meshes: meshes.into_iter(),
         entities_spawned: 0,
+        has_sky: sky.is_some(),
+        sky,
         swap_at_seconds: env_seconds("PILL_BISTRO_SWAP_AT_S"),
     })
 }
 
 impl DecodedBistro {
-    /// Adds one texture, material, mesh or entity per call, in that order, then the lights, the
-    /// rail and the swap. `Ok(true)` once the whole scene is in.
+    /// Adds the sky, so its light is built while the rest uploads, then one texture, material,
+    /// mesh or entity per call, then the lights, the cameras and the swap. `Ok(true)` when done.
     fn apply_one(&mut self, world: &mut World) -> Result<bool, String> {
+        if let Some(sky) = self.sky.take() {
+            spawn_sky(world, sky)?;
+            return Ok(false);
+        }
         if self.entities_spawned == 0 {
             let assets = world
                 .get_resource_mut::<AssetManager>()
@@ -148,8 +173,10 @@ impl DecodedBistro {
             }
             if let Some(material) = self.materials.get(self.material_handles.len()) {
                 let texture_handles = &self.texture_handles;
-                let handle =
-                    assets.add(to_material(material, |index| Some(texture_handles[index])));
+                let handle = assets.add(
+                    self.import
+                        .material(material, |index| Some(texture_handles[index])),
+                );
                 self.material_handles.push(handle);
                 return Ok(false);
             }
@@ -173,8 +200,9 @@ impl DecodedBistro {
             self.entities_spawned += 1;
             return Ok(false);
         }
-        spawn_lights(world)?;
+        spawn_lights(world, self.has_sky)?;
         rail::insert_state(world);
+        fly::insert_state(world);
         if let Some(at_seconds) = self.swap_at_seconds {
             let materials = self
                 .materials
@@ -182,7 +210,13 @@ impl DecodedBistro {
                 .cloned()
                 .zip(self.material_handles.iter().copied())
                 .collect();
-            swap::insert_state(world, at_seconds, self.texture_handles.clone(), materials);
+            swap::insert_state(
+                world,
+                at_seconds,
+                self.import.clone(),
+                self.texture_handles.clone(),
+                materials,
+            );
         }
 
         pill_core::info!(
@@ -200,42 +234,6 @@ impl DecodedBistro {
     }
 }
 
-/// Scene material → engine material, each texture index named by the handle `texture_handle`
-/// gives it; a slot whose texture has none is left out.
-fn to_material(
-    material: &SceneMaterial,
-    texture_handle: impl Fn(usize) -> Option<Handle<Texture>>,
-) -> Material {
-    let mut builder = Material::builder(format!("bistro_{}", material.name))
-        .color_parameter(
-            "pbr_base",
-            [
-                material.base_color_factor[0],
-                material.base_color_factor[1],
-                material.base_color_factor[2],
-            ],
-        )
-        .scalar_parameter("pbr_roughness", material.roughness)
-        .scalar_parameter("pbr_metallic", material.metallic)
-        .color_parameter("pbr_emissive", material.emissive_factor);
-    for (slot, texture) in texture_slots(material) {
-        if let Some(handle) = texture.and_then(&texture_handle) {
-            builder = builder.texture(slot, &handle);
-        }
-    }
-    builder.build()
-}
-
-/// Each material texture slot with the scene texture index it samples.
-fn texture_slots(material: &SceneMaterial) -> [(&'static str, Option<usize>); 4] {
-    [
-        ("base_color", material.base_color),
-        ("normal", material.normal),
-        ("metallic_roughness", material.metallic_roughness),
-        ("emissive", material.emissive),
-    ]
-}
-
 /// The RGBA8 bytes of `texture`'s level 0.
 fn level0_bytes(texture: &Texture) -> usize {
     texture.width as usize * texture.height as usize * 4
@@ -249,106 +247,60 @@ fn env_seconds(name: &str) -> Option<f32> {
         .filter(|seconds| *seconds > 0.0)
 }
 
-/// CPU mesh → engine mesh; the bitangent follows the glTF tangent's handedness.
-fn to_mesh(mesh: SceneMesh) -> Mesh {
-    let vertices = mesh
-        .vertices
-        .iter()
-        .map(|vertex| {
-            let [tx, ty, tz, handedness] = vertex.tangent;
-            let [nx, ny, nz] = vertex.normal;
-            MeshVertex {
-                position: vertex.position,
-                texture_coordinates: vertex.uv,
-                normal: vertex.normal,
-                tangent: [tx, ty, tz],
-                bitangent: [
-                    (ny * tz - nz * ty) * handedness,
-                    (nz * tx - nx * tz) * handedness,
-                    (nx * ty - ny * tx) * handedness,
-                ],
-            }
-        })
-        .collect();
-    let mut engine_mesh = Mesh::from_data(format!("bistro_{}", mesh.name), vertices, mesh.indices);
-    if !mesh.has_tangents {
-        engine_mesh.calculate_tangents();
+/// The panorama `PILL_BISTRO_SKY` names, or `None` for `none` and for one that does not load.
+fn load_sky() -> Option<Sky> {
+    let name = std::env::var("PILL_BISTRO_SKY").unwrap_or_else(|_| DEFAULT_SKY.to_string());
+    if name == "none" {
+        return None;
     }
-    engine_mesh
-}
-
-/// CPU texture → engine texture, decoded at upload: colour stays sRGB,
-/// everything else linear.
-fn to_texture(texture: SceneTexture, max_texture: u32) -> Result<Texture, String> {
-    let texture_type = match texture.kind {
-        TextureKind::Color => TextureType::Color,
-        TextureKind::Linear | TextureKind::Normal => TextureType::Normal,
-    };
-    let halvings = halvings(texture.width, texture.height, max_texture);
-    let source = BistroTexels {
-        image: texture.image,
-        halvings,
-    };
-    Texture::from_source(
-        format!("bistro_{}", texture.name),
-        texture_type,
-        texture.width >> halvings,
-        texture.height >> halvings,
-        Arc::new(source),
-    )
-    .map_err(|error| error.to_string())
-}
-
-/// A Bistro image, decoded and halved to the size cap when it is uploaded.
-#[derive(Debug)]
-struct BistroTexels {
-    image: SceneImage,
-    halvings: u32,
-}
-
-impl TexelSource for BistroTexels {
-    fn decode(&self) -> Result<Vec<u8>, String> {
-        let (mut rgba, mut width, mut height) = self.image.decode()?;
-        for _ in 0..self.halvings {
-            (rgba, width, height) = halve(&rgba, width, height);
-        }
-        Ok(rgba)
-    }
-}
-
-/// How many times a texture is halved for its longer edge to be at most `max`
-/// (0 = no cap).
-fn halvings(mut width: u32, mut height: u32, max: u32) -> u32 {
-    let mut count = 0;
-    while max > 0 && width.max(height) > max && width > 1 && height > 1 {
-        (width, height) = (width / 2, height / 2);
-        count += 1;
-    }
-    count
-}
-
-/// RGBA8 texels at half the size (2×2 box).
-fn halve(source: &[u8], source_width: u32, source_height: u32) -> (Vec<u8>, u32, u32) {
-    let (width, height) = (source_width / 2, source_height / 2);
-    let at = |x: u32, y: u32, channel: u32| {
-        u32::from(source[((y * source_width + x) * 4 + channel) as usize])
-    };
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            for channel in 0..4 {
-                let sum = at(2 * x, 2 * y, channel)
-                    + at(2 * x + 1, 2 * y, channel)
-                    + at(2 * x, 2 * y + 1, channel)
-                    + at(2 * x + 1, 2 * y + 1, channel);
-                rgba.push(((sum + 2) / 4) as u8);
-            }
+    let path = assets_folder().join(format!("hdri/{name}_1k.hdr"));
+    let loader = AssetLoader::Path(path);
+    match Texture::new("bistro_sky", TextureType::Equirect, loader) {
+        Ok(panorama) => Some(Sky {
+            panorama,
+            rotation_degrees: if name == DEFAULT_SKY {
+                DEFAULT_SKY_ROTATION_DEGREES
+            } else {
+                0.0
+            },
+        }),
+        Err(error) => {
+            pill_core::warn!(
+                target: "project",
+                "no sky: {error} (run devops/benchmarks/projects/gltf_viewer/fetch_assets.py)"
+            );
+            None
         }
     }
-    (rgba, width, height)
 }
 
-fn spawn_lights(world: &mut World) -> Result<(), String> {
+fn spawn_sky(world: &mut World, sky: Sky) -> Result<(), String> {
+    let assets = world
+        .get_resource_mut::<AssetManager>()
+        .ok_or("the engine AssetManager resource is missing")?;
+    let shader = assets
+        .handle_by_name::<Shader>(EQUIRECT_SHADER_PATH)
+        .ok_or("no renderer installed the panorama sky shader")?;
+    let panorama = assets.add(sky.panorama);
+    let rotation = sky.rotation_degrees;
+    let material = assets.add(sky_material(
+        "bistro_sky",
+        shader,
+        panorama,
+        1.0,
+        [1.0; 3],
+        rotation,
+    ));
+    world
+        .create_entity()
+        .with(SkyComponent::new(material))
+        .build()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// The sun, and the flat fill when no sky lights the scene.
+fn spawn_lights(world: &mut World, has_sky: bool) -> Result<(), String> {
     let travel = glam::Vec3::from_array(SUN_TRAVEL_DIRECTION).normalize();
     world
         .create_entity()
@@ -363,6 +315,9 @@ fn spawn_lights(world: &mut World) -> Result<(), String> {
         })
         .build()
         .map_err(|error| error.to_string())?;
+    if has_sky {
+        return Ok(());
+    }
     world
         .create_entity()
         .with(AmbientLightComponent {
@@ -374,15 +329,15 @@ fn spawn_lights(world: &mut World) -> Result<(), String> {
     Ok(())
 }
 
-/// The asset folder: `PILL_BISTRO_DIR`, or `<repo>/local/assets/bistro`.
+/// Bistro's folder: `PILL_BISTRO_DIR`, or `<repo>/local/assets/bistro`.
 fn bistro_folder() -> PathBuf {
     std::env::var_os("PILL_BISTRO_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(default_asset_folder)
+        .unwrap_or_else(|| assets_folder().join("bistro"))
 }
 
-/// `<repo>/local/assets/bistro`, found from this project's place in the repo.
-fn default_asset_folder() -> PathBuf {
+/// `<repo>/local/assets`, found from this project's place in the repo.
+fn assets_folder() -> PathBuf {
     let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file!());
     source_path
         .ancestors()
@@ -390,5 +345,4 @@ fn default_asset_folder() -> PathBuf {
         .expect("this file lives in devops/benchmarks/projects/bistro/bistro_rust/src")
         .join("local")
         .join("assets")
-        .join("bistro")
 }

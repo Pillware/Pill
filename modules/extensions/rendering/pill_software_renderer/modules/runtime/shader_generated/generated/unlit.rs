@@ -3,7 +3,7 @@
 // Written by pill_shader_translator: regenerate it, never edit it.
 
 // External crates
-use pill_shader_runtime::{BindingKind, Mat3, Mat4, ShaderBinding, ShaderInfo, Texture2d, Vec2, Vec3, Vec4, clamp_scalar, exp, length, mix, normalize};
+use pill_shader_runtime::{BindingKind, Mat3, Mat4, ShaderBinding, ShaderInfo, Texture2d, Vec2, Vec3, Vec4, clamp_scalar, exp, length, min, mix, normalize};
 
 /// The `CameraParams_std140_0` struct.
 #[repr(C)]
@@ -211,6 +211,14 @@ pub fn apply_fog_0(
     return mix(color_1, fog_0.color_0, fog_factor_0);
 }
 
+/// The storable_light_0 function.
+#[allow(clippy::all, unused)]
+pub fn storable_light_0(
+    light_0: Vec3,
+) -> Vec3 {
+    return min(light_0, Vec3::new(65504.0_f32, 65504.0_f32, 65504.0_f32));
+}
+
 /// The fragment function.
 #[allow(clippy::all, unused)]
 pub fn fragment(
@@ -224,8 +232,9 @@ pub fn fragment(
     let mut result_0: PixelOutput_0 = Default::default();
     let sampled_0 = color_texture_0.sample_nearest(input.vertex_texture_coords_0);
     let colour_0 = apply_fog_0((Vec3::new(sampled_0.x, sampled_0.y, sampled_0.z) * Vec3::new(material_0.tint_0.x, material_0.tint_0.y, material_0.tint_0.z)), input.world_position_1, camera_0, fog_0);
-    let _s3 = Vec4::new(colour_0.x, colour_0.y, colour_0.z, sampled_0.w);
-    result_0.output_0 = _s3;
+    let _s3 = storable_light_0(colour_0);
+    let _s4 = Vec4::new(_s3.x, _s3.y, _s3.z, sampled_0.w);
+    result_0.output_0 = _s4;
     return result_0;
 }
 

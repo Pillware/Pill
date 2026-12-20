@@ -426,7 +426,8 @@ float trace_distribution_ggx(float3 normal, float3 halfway, float roughness)
 
 float trace_visibility_smith_ggx(float n_dot_v, float n_dot_l, float roughness)
 {
-    float a2 = roughness * roughness;
+    float a = roughness * roughness;
+    float a2 = a * a;
     float gv = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
     float gl = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
     return 0.5 / (gv + gl + 1e-7);

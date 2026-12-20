@@ -7,13 +7,13 @@ asset:
   parameters:
     # A negative value bows the sides outward; a positive one pinches them in.
     barrel_k1:
-      Scalar: -0.06
+      Scalar: 0.0
     # How far the vignette pulls the corners down.
     vignette_strength:
-      Scalar: 0.5
+      Scalar: 0.0
     # How far red and blue split at the edge, as a scale of the radius squared.
     chromatic_aberration:
-      Scalar: 0.004
+      Scalar: 0.0
     # Per-channel exponent applied before the grade's ramp.
     gamma_red:
       Scalar: 1.0

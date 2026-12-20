@@ -20,6 +20,9 @@ pub(crate) mod shader_bindings;
 #[cfg(any(test, all(debug_assertions, not(target_arch = "wasm32"))))]
 pub mod shader_hot_reload;
 
+/// A panorama's diffuse and specular light, as the lit shaders sample it.
+pub(crate) mod environment_textures;
+
 /// A texture's texels, in a buffer a shader indexes instead of sampling.
 pub(crate) mod texel_buffer;
 

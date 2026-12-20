@@ -53,9 +53,8 @@ use std::collections::BTreeMap;
 
 // External crates
 use pill_engine::{AssetGuid, AssetManager, Handle};
-use pill_rendering::{
-    Material, MaterialParameter, PassKind, PassTarget, RenderPass, Shader, Texture,
-};
+pub use pill_rendering::{sky_material, EQUIRECT_SHADER_PATH, SKY_SLOT};
+use pill_rendering::{Material, MaterialParameter, PassKind, PassTarget, RenderPass, Shader};
 
 // Current crate
 use crate::pipelines::{import_material, ShaderSourceRecord};
@@ -67,10 +66,6 @@ pub use crate::{
 // =============================================================================
 // Constants
 // =============================================================================
-
-/// The asset name of the sky shader that samples an equirectangular
-/// panorama. It is the path the shader's `.hlsl` source is imported under.
-pub const EQUIRECT_SHADER_PATH: &str = "shaders/sky/sky_equirect_fragment.hlsl";
 
 /// The guid the equirect sky shader is stored under, so a sky material file
 /// can name it.
@@ -88,9 +83,6 @@ pub const CUBEMAP_SHADER_PATH: &str = "shaders/sky/sky_cubemap_fragment.hlsl";
 /// The guid the cubemap sky shader is stored under. See
 /// [`EQUIRECT_SHADER_GUID`] for how each of the two is derived.
 pub const CUBEMAP_SHADER_GUID: AssetGuid = AssetGuid::from_name("pill.sky.shader.cubemap");
-
-/// The texture slot both sky shaders read the sky from.
-pub const SKY_SLOT: &str = "sky";
 
 /// The material file this crate ships as a sky to start from, relative to its
 /// `res/`.
@@ -184,34 +176,6 @@ pub fn create_default_assets(
     let (equirect_shader, cubemap_shader) = install_shaders(assets)?;
     let default_sky_material = import_material(assets, DEFAULT_SKY_MATERIAL_PATH)?;
     Ok((equirect_shader, cubemap_shader, default_sky_material))
-}
-
-/// Builds the material a sky draws through.
-///
-/// `shader` is one of the two sky shaders — equirect for a panorama,
-/// cubemap for a cubemap image — and `texture` is the image bound in
-/// [`SKY_SLOT`]. `exposure` multiplies the image's radiance, `tint` is a linear
-/// RGB colour multiplied into it, and `rotation_degrees` turns the image about
-/// the vertical axis.
-///
-/// The result is an ordinary [`Material`]: a project can store it under a name
-/// of its own, edit it like any other, or author the same value as a
-/// `.material` file.
-pub fn sky_material(
-    name: impl Into<String>,
-    shader: Handle<Shader>,
-    texture: Handle<Texture>,
-    exposure: f32,
-    tint: [f32; 3],
-    rotation_degrees: f32,
-) -> Material {
-    Material::builder(name)
-        .shader(&shader)
-        .texture(SKY_SLOT, &texture)
-        .color_parameter("sky_tint", tint)
-        .scalar_parameter("sky_exposure", exposure)
-        .scalar_parameter("sky_rotation", rotation_degrees)
-        .build()
 }
 
 /// Returns the neutral values of a sky material's parameters: a white tint,

@@ -49,6 +49,9 @@ pub(crate) mod readback;
 /// The clamp-to-edge samplers the renderer's sampling passes share.
 pub(crate) mod sampler;
 
+/// One frame of the main window, written to a PNG.
+pub(crate) mod screenshot;
+
 /// Texture uploads through reused staging memory, and mip chains drawn on the
 /// GPU.
 pub(crate) mod texture_uploader;

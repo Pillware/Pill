@@ -3,7 +3,7 @@
 // Written by pill_shader_translator: regenerate it, never edit it.
 
 // External crates
-use pill_shader_runtime::{BindingKind, Mat3, Mat4, ShaderBinding, ShaderInfo, Texture2d, Vec2, Vec3, Vec4, clamp_scalar, dot, exp, length, mix, normalize};
+use pill_shader_runtime::{BindingKind, Mat3, Mat4, ShaderBinding, ShaderInfo, Texture2d, Vec2, Vec3, Vec4, clamp_scalar, dot, exp, length, min, mix, normalize};
 
 /// The `CameraParams_std140_0` struct.
 #[repr(C)]
@@ -272,6 +272,14 @@ pub fn apply_fog_0(
     return mix(color_1, fog_0.color_0, fog_factor_0);
 }
 
+/// The storable_light_0 function.
+#[allow(clippy::all, unused)]
+pub fn storable_light_0(
+    light_0: Vec3,
+) -> Vec3 {
+    return min(light_0, Vec3::new(65504.0_f32, 65504.0_f32, 65504.0_f32));
+}
+
 /// The fragment function.
 #[allow(clippy::all, unused)]
 pub fn fragment(
@@ -285,17 +293,17 @@ pub fn fragment(
 ) -> PixelOutput_0 {
     let mut result_0: PixelOutput_0 = Default::default();
     let mut light_index_0: u32 = 0_u32;
-    let mut light_0: Vec3 = Default::default();
+    let mut light_1: Vec3 = Default::default();
     let mut directional_1: DirectionalLightData_std140_0 = Default::default();
     let mut diffuse_0: f32 = Default::default();
     let mut band_0: i32 = Default::default();
-    let mut light_1: Vec3 = Default::default();
+    let mut light_2: Vec3 = Default::default();
     let mut light_index_1: u32 = Default::default();
     let sampled_0 = color_texture_0.sample_nearest(input.vertex_texture_coords_0);
     let albedo_0 = (Vec3::new(sampled_0.x, sampled_0.y, sampled_0.z) * Vec3::new(material_0.base_color_0.x, material_0.base_color_0.y, material_0.base_color_0.z));
     let _s3 = (Vec3::new(lights_0.ambient_0.x, lights_0.ambient_0.y, lights_0.ambient_0.z) * Vec3::new(lights_0.ambient_0.w, lights_0.ambient_0.w, lights_0.ambient_0.w));
     let _s4 = lights_0.counts_0[0];
-    light_0 = _s3;
+    light_1 = _s3;
     loop {
             if (light_index_0 < _s4) {
             } else {
@@ -304,14 +312,15 @@ pub fn fragment(
             directional_1 = lights_0.directional_0.data_0.get(light_index_0 as usize).copied().unwrap_or_default();
             diffuse_0 = builtin_diffuse_0(input.TBN_normal_0, directional_1.direction_0);
             band_0 = ((diffuse_0 * 4.0_f32).min(3.0_f32) as i32);
-            light_1 = (light_0 + ((directional_1.colour_0 * Vec3::new(directional_1.intensity_0, directional_1.intensity_0, directional_1.intensity_0)) * Vec3::new([0.15_f32, 0.35_f32, 0.65_f32, 1.0_f32].get(band_0 as usize).copied().unwrap_or_default(), [0.15_f32, 0.35_f32, 0.65_f32, 1.0_f32].get(band_0 as usize).copied().unwrap_or_default(), [0.15_f32, 0.35_f32, 0.65_f32, 1.0_f32].get(band_0 as usize).copied().unwrap_or_default())));
+            light_2 = (light_1 + ((directional_1.colour_0 * Vec3::new(directional_1.intensity_0, directional_1.intensity_0, directional_1.intensity_0)) * Vec3::new([0.15_f32, 0.35_f32, 0.65_f32, 1.0_f32].get(band_0 as usize).copied().unwrap_or_default(), [0.15_f32, 0.35_f32, 0.65_f32, 1.0_f32].get(band_0 as usize).copied().unwrap_or_default(), [0.15_f32, 0.35_f32, 0.65_f32, 1.0_f32].get(band_0 as usize).copied().unwrap_or_default())));
             light_index_1 = (light_index_0 + 1_u32);
             light_index_0 = light_index_1;
-            light_0 = light_1;
+            light_1 = light_2;
     }
-    let colour_1 = apply_fog_0((albedo_0 * light_0), input.world_position_1, camera_0, fog_0);
-    let _s6 = Vec4::new(colour_1.x, colour_1.y, colour_1.z, sampled_0.w);
-    result_0.output_0 = _s6;
+    let colour_1 = apply_fog_0((albedo_0 * light_1), input.world_position_1, camera_0, fog_0);
+    let _s6 = storable_light_0(colour_1);
+    let _s7 = Vec4::new(_s6.x, _s6.y, _s6.z, sampled_0.w);
+    result_0.output_0 = _s7;
     return result_0;
 }
 
