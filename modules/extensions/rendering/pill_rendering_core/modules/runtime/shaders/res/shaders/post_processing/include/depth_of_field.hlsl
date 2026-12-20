@@ -1,14 +1,15 @@
 // What the steps of the depth of field share.
+#include "view_distance.hlsl"
+
+// `squeeze` is the width of a far highlight next to its height, `near_cut` how blurred (0 to 1) a
+// surface has to be to count as near, and `near_spread` is in pixels of the near layer.
 struct DepthOfFieldParams
 {
     float4 distance_unpack;
     float  focus_distance;
     float  focus_scale;
-    // The width of a far highlight next to its height.
     float  squeeze;
-    // How blurred a near surface has to be to count as near at all, from 0 to 1.
     float  near_cut;
-    // The spread of the near blur, in pixels of its texture.
     float  near_spread;
 };
 
@@ -25,11 +26,6 @@ float blur_at(float distance)
 {
     float blur = (1.0 / params.focus_distance - 1.0 / max(distance, 1e-4)) * params.focus_scale;
     return clamp(blur, -1.0, 1.0);
-}
-
-int2 texel_at(float2 place, float2 size)
-{
-    return int2(clamp(place * size, float2(0.0, 0.0), size - 1.0));
 }
 
 static const int BLUR_SIDE = 12;

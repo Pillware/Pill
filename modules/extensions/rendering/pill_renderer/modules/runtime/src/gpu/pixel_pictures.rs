@@ -111,6 +111,7 @@ fn picture_pipeline(
         target_formats: vec![format],
         depth_format: wgpu::TextureFormat::Depth32Float,
         depth_bias: DepthBias::default(),
+        clamp_depth: false,
     };
     source.compile(device)
 }

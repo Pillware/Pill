@@ -75,48 +75,63 @@ pub struct TonemapSettings {
 }
 
 impl TonemapSettings {
-    /// What `tonemap_fragment.hlsl` reads, in its order.
-    fn values(&self) -> [[f32; 4]; 10] {
+    fn values(&self) -> TonemapValues {
         let exposure = self.exposure;
-        let numbers = match self.curve {
+        match self.curve {
             TonemapCurve::PbrNeutral {
-                highlight_start: start,
-                highlight_desaturation: desaturation,
-            } => [
-                start,
-                desaturation,
+                highlight_start,
+                highlight_desaturation,
+            } => TonemapValues {
+                highlight_start,
+                highlight_desaturation,
                 exposure,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-            ],
-            TonemapCurve::Reinhard { white_point } => [
-                0.0,
-                0.0,
+                ..Default::default()
+            },
+            TonemapCurve::Reinhard { white_point } => TonemapValues {
                 exposure,
-                1.0,
+                curve: 1.0,
                 white_point,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-            ],
+                ..Default::default()
+            },
             TonemapCurve::Lottes {
                 contrast,
                 shoulder,
                 brightest,
                 middle_in,
                 middle_out,
-            } => [
-                0.0, 0.0, exposure, 2.0, 0.0, contrast, shoulder, brightest, middle_in, middle_out,
-            ],
-        };
-        numbers.map(value)
+            } => TonemapValues {
+                exposure,
+                curve: 2.0,
+                contrast,
+                shoulder,
+                brightest,
+                middle_in,
+                middle_out,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// What `tonemap_fragment.hlsl` reads, in its order.
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct TonemapValues {
+    highlight_start: f32,
+    highlight_desaturation: f32,
+    exposure: f32,
+    curve: f32,
+    white_point: f32,
+    contrast: f32,
+    shoulder: f32,
+    brightest: f32,
+    middle_in: f32,
+    middle_out: f32,
+}
+
+impl TonemapValues {
+    fn slots(self) -> [[f32; 4]; 10] {
+        bytemuck::cast::<Self, [f32; 10]>(self).map(value)
     }
 }
 
@@ -148,7 +163,7 @@ impl Pass for TonemapPass {
         let sampler = ctx.gpu.create_sampler(SamplerDescriptor::default())?;
         Ok(TonemapGpu {
             pipeline,
-            values: ctx.values(pipeline, &self.settings.values())?,
+            values: ctx.values(pipeline, &self.settings.values().slots())?,
             textures: ctx.textures(pipeline, &[(lit, sampler)])?,
         })
     }

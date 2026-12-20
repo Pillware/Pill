@@ -10,14 +10,13 @@
 // What a dielectric of index of refraction 1.5 reflects when it faces the camera.
 static const float DIELECTRIC_REFLECTANCE = 0.04;
 
-// One `float4` per slot, the engine's packing: a scalar lives at `.x`.
+// Each value takes a `float4`, a scalar in x. `exposure` is in stops, and `curve` is 0 for PBR
+// Neutral, 1 for Reinhard and 2 for Lottes, which own the values after it.
 struct MaterialParams
 {
     float4 highlight_start;
     float4 highlight_desaturation;
-    // In stops: each one doubles the light.
     float4 exposure;
-    // 0 = PBR Neutral, 1 = Reinhard, 2 = Lottes. The values below belong to the last two.
     float4 curve;
     float4 white_point;
     float4 contrast;
@@ -46,8 +45,7 @@ struct PixelOutput
     [[vk::location(0)]] float4 output : SV_TARGET0;
 };
 
-// Khronos PBR Neutral: shows a surface's base colour as it was authored and only bends highlights
-// down, without changing their hue.
+// Khronos PBR Neutral: keeps a surface's base colour and only bends highlights down.
 // Specification: https://github.com/KhronosGroup/ToneMapping/tree/main/PBR_Neutral
 float3 pbr_neutral(float3 colour, float highlight_start, float desaturation)
 {

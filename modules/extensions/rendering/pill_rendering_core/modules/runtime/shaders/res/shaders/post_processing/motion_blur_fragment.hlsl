@@ -2,15 +2,14 @@
 // (McGuire et al., "A Reconstruction Filter for Plausible Motion Blur", 2012, without its tiles).
 #include "view_distance.hlsl"
 
+// `strength` is the share of the frame the shutter is open. Motion under `slowest` pixels stays
+// sharp. A sample counts less by `depth_softness` for every unit it is nearer or farther.
 struct MotionBlurParams
 {
     float4 distance_unpack;
-    // The share of the frame the shutter is open.
     float  strength;
-    // In pixels: slower ones stay sharp, and faster ones blur no further than the largest.
     float  slowest;
     float  fastest;
-    // How much less a sample counts for every unit it is nearer or farther.
     float  depth_softness;
     float  samples;
 };
@@ -37,8 +36,8 @@ struct PixelInput
 
 float distance_at(float2 place, float2 size)
 {
-    int2 texel = int2(clamp(place * size, float2(0.0, 0.0), size - 1.0));
-    return view_distance(params.distance_unpack, depth_texture.Load(int3(texel, 0)));
+    float depth = depth_texture.Load(int3(texel_at(place, size), 0));
+    return view_distance(params.distance_unpack, depth);
 }
 
 [shader("fragment")]

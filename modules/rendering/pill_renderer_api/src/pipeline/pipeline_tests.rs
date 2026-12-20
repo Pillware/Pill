@@ -13,7 +13,7 @@ use pill_engine::{AssetManager, World};
 
 // Current crate
 use super::*;
-use crate::{AssetKey, CameraComponent, RenderViewport};
+use crate::{AssetKey, CameraComponent, RenderViewport, Role};
 
 const SURFACE_COLOR: TextureId = TextureId::from_raw(1);
 const SURFACE_DEPTH: TextureId = TextureId::from_raw(2);
@@ -74,6 +74,14 @@ impl Gpu for NotingGpu {
         self.refused
             .extend(self.compile_error.map(|error| (id, error)));
         Ok(id)
+    }
+
+    fn can_clamp_depth(&self) -> bool {
+        false
+    }
+
+    fn is_traced(&self, _role: Role) -> bool {
+        false
     }
 
     fn create_compute_pipeline(&mut self, _shader: &AssetFile) -> Result<PipelineId> {

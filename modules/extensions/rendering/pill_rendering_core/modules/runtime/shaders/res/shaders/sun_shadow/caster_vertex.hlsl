@@ -12,11 +12,8 @@ struct VertexInput
 [shader("vertex")]
 float4 vs_main(VertexInput input) : SV_POSITION
 {
-    float4 position = float4(input.vertex_position, 1.0);
-    float3 world_position = float3(
-        dot(input.model_row_0, position),
-        dot(input.model_row_1, position),
-        dot(input.model_row_2, position)
+    float4 world_position = instance_to_world(
+        input.model_row_0, input.model_row_1, input.model_row_2, input.vertex_position
     );
-    return mul(camera.camera_view_projection, float4(world_position, 1.0));
+    return mul(camera.camera_view_projection, world_position);
 }

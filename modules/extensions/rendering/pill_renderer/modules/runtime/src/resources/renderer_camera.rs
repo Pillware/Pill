@@ -306,8 +306,7 @@ impl RendererCamera {
                 ),
             ],
             &sky_parameters_uniform_buffer,
-            &environment_stand_in,
-            &environment_sampler,
+            (&environment_stand_in, &environment_sampler),
             (&prepared_light_stand_in, &shadow_sampler),
         );
 
@@ -562,18 +561,38 @@ impl RendererCamera {
         &self.lit_bind_group.insert(built).1
     }
 
-    /// The bind group of another view, whose camera values `values` holds, with no light in it.
+    /// The bind group of another view, whose camera values `values` holds. Everything else in it
+    /// is a stand-in, so it keeps none of this surface's buffers and textures alive.
     pub(crate) fn bind_group_of_view(
         &self,
         device: &wgpu::Device,
         values: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        self.build_bind_group(device, values, &self.prepared_light_stand_in)
+        let zeros = &self.prepared_light_stand_in.sun_values;
+        let traced = [
+            Role::ShadowVisibility,
+            Role::ReflectionColour,
+            Role::AmbientOcclusion,
+            Role::IndirectDiffuse,
+        ];
+        Self::create_bind_group(
+            device,
+            &self.bind_group_layout,
+            values,
+            traced.map(|role| (role, zeros, zeros)),
+            zeros,
+            (&self.environment_stand_in, &self.environment_sampler),
+            (&self.prepared_light_stand_in, &self.shadow_sampler),
+        )
     }
 
     fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
         self.lit_bind_group = None;
-        self.bind_group = self.bind_group_of_view(device, &self.parameters_uniform_buffer);
+        self.bind_group = self.build_bind_group(
+            device,
+            &self.parameters_uniform_buffer,
+            &self.prepared_light_stand_in,
+        );
     }
 
     /// The bind group with whatever the ray tracing bindings currently point at, or their
@@ -631,8 +650,7 @@ impl RendererCamera {
                 ),
             ],
             &self.sky_parameters_uniform_buffer,
-            environment,
-            &self.environment_sampler,
+            (environment, &self.environment_sampler),
             (light, &self.shadow_sampler),
         )
     }
@@ -644,8 +662,7 @@ impl RendererCamera {
         parameters_uniform_buffer: &wgpu::Buffer,
         role_bindings: [(Role, &wgpu::Buffer, &wgpu::Buffer); 4],
         sky_parameters: &wgpu::Buffer,
-        environment: &EnvironmentTextures,
-        environment_sampler: &wgpu::Sampler,
+        (environment, environment_sampler): (&EnvironmentTextures, &wgpu::Sampler),
         (light, shadow_sampler): (&PreparedLightBindings, &wgpu::Sampler),
     ) -> wgpu::BindGroup {
         let mut bind_group_entries = vec![wgpu::BindGroupEntry {
@@ -692,7 +709,10 @@ impl RendererCamera {
             binding: roles::SUN_SHADOW_SAMPLER_BINDING,
             resource: wgpu::BindingResource::Sampler(shadow_sampler),
         });
-        for (binding, buffer) in roles::CLUSTERED_LIGHT_BINDINGS.into_iter().zip(&light.clusters) {
+        for (binding, buffer) in roles::CLUSTERED_LIGHT_BINDINGS
+            .into_iter()
+            .zip(&light.clusters)
+        {
             bind_group_entries.push(wgpu::BindGroupEntry {
                 binding,
                 resource: buffer.as_entire_binding(),

@@ -26,7 +26,10 @@ float4 fs_main(PixelInput input) : SV_TARGET0
         int2 texel = clamp(first + int2(index % BLOCK, index / BLOCK), int2(0, 0), last_texel);
         float near = -blur_at(distance_texture.Load(int3(texel, 0)).r);
         float part = smoothstep(params.near_cut - CUT_WIDTH, params.near_cut, near);
-        sum += float4(color_texture.Load(int3(texel, 0)).rgb * part, part);
+        if (part > 0.0)
+        {
+            sum += float4(color_texture.Load(int3(texel, 0)).rgb * part, part);
+        }
     }
     return sum / float(BLOCK * BLOCK);
 }

@@ -718,6 +718,15 @@ impl Gpu for Renderer {
         }))
     }
 
+    fn can_clamp_depth(&self) -> bool {
+        self.state.can_clamp_depth
+    }
+
+    fn is_traced(&self, role: Role) -> bool {
+        let recording = self.recording.as_ref();
+        recording.is_some_and(|recording| recording.roles.iter().any(|(traced, _)| *traced == role))
+    }
+
     fn shader_key(&self, shader: &ShaderFile) -> Option<AssetKey> {
         let storage = &self.state.renderer_resource_storage;
         let (_, built) = find_shader(storage, &ShaderSource::File(shader.clone()))?;

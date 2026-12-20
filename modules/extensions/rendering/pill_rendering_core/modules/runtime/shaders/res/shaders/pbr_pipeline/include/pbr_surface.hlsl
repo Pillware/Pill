@@ -403,7 +403,7 @@ float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
         );
         contribution *= shadow_visibility(input.sv_position, light_index);
         // A traced shadow is the better one, so the map stands in only without it.
-        if (shadow.enabled == 0u)
+        if (shadow.enabled == 0u && any(contribution > 0.0))
         {
             contribution *= sun_shadow_visibility(
                 light_index, input.world_position, input.TBN_normal, light.direction

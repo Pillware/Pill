@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 // External crates
 use pill_assets::gltf_scene::{Scene, SceneMaterial};
 use pill_engine::{pill_project, AssetLoader, AssetManager, Engine, Handle, World};
-use pill_rendering::gltf::{glowing_meshes, GltfImport};
+use pill_rendering::gltf::{self, GltfImport};
 use pill_rendering::{
     sky_material, AmbientLightComponent, CameraComponent, DirectionalLightComponent, Material,
     Mesh, MeshRendererComponent, PointLightComponent, Shader, SkyComponent, Texture, TextureType,
@@ -91,7 +91,7 @@ struct DecodedBistro {
     materials: Vec<SceneMaterial>,
     meshes: std::vec::IntoIter<(Mesh, usize)>,
     mesh_count: usize,
-    lamps: Vec<([f32; 3], PointLightComponent)>,
+    lamps: Vec<(TransformComponent, PointLightComponent)>,
     texture_handles: Vec<Handle<Texture>>,
     material_handles: Vec<Handle<Material>>,
     mesh_handles: Vec<(Handle<Mesh>, usize)>,
@@ -125,7 +125,7 @@ fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
         normal_green_points_down: true,
         cutout_shader: None,
     };
-    let lamps = lamps_of(&scene)?;
+    let lamps = gltf::lamps(&scene, lamp_power)?;
     let triangles: usize = scene.meshes.iter().map(|mesh| mesh.indices.len() / 3).sum();
 
     let Scene {
@@ -214,7 +214,10 @@ impl DecodedBistro {
             return Ok(false);
         }
         spawn_lights(world, self.has_sky)?;
-        spawn_lamps(world, &self.lamps)?;
+        for (place, light) in &self.lamps {
+            let lamp = world.create_entity().with(*place).with(*light).build();
+            lamp.map_err(|error| error.to_string())?;
+        }
         rail::insert_state(world);
         fly::insert_state(world);
         if let Some(at_seconds) = self.swap_at_seconds {
@@ -249,35 +252,13 @@ impl DecodedBistro {
     }
 }
 
-/// A point light in each mesh that glows.
-fn lamps_of(scene: &Scene) -> Result<Vec<([f32; 3], PointLightComponent)>, String> {
-    let lamps = glowing_meshes(scene)?.into_iter().map(|mesh| {
-        let name = &scene.materials[mesh.material].name;
-        let is_small = name.contains("StringLights") || name.contains("Shopsign");
-        let (intensity, range) = if is_small { SMALL_LAMP } else { LAMP };
-        let light = PointLightComponent {
-            color: mesh.color,
-            intensity,
-            range,
-        };
-        (mesh.position, light)
-    });
-    Ok(lamps.collect())
-}
-
-fn spawn_lamps(
-    world: &mut World,
-    lamps: &[([f32; 3], PointLightComponent)],
-) -> Result<(), String> {
-    for (position, light) in lamps {
-        let place = TransformComponent {
-            translation: *position,
-            ..Default::default()
-        };
-        let lamp = world.create_entity().with(place).with(*light);
-        lamp.build().map_err(|error| error.to_string())?;
+/// Intensity and range of the lamp in a mesh of this material.
+fn lamp_power(material: &str) -> (f32, f32) {
+    if material.contains("StringLights") || material.contains("Shopsign") {
+        SMALL_LAMP
+    } else {
+        LAMP
     }
-    Ok(())
 }
 
 /// The RGBA8 bytes of `texture`'s level 0.

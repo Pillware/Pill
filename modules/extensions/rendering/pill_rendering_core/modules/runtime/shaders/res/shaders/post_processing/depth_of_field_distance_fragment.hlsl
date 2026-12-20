@@ -1,6 +1,5 @@
 // Distances from the camera instead of depths, so the steps after this one read them plainly.
 #include "depth_of_field.hlsl"
-#include "view_distance.hlsl"
 
 [[vk::binding(0, 3)]]
 [Depth] DepthTexture2D depth_texture;

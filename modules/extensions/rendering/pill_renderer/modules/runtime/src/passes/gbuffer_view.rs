@@ -110,6 +110,7 @@ impl Pass for GBufferViewPass {
             target_formats: vec![recording.color_format],
             depth_format: renderer.state.depth_format,
             depth_bias: DepthBias::default(),
+            clamp_depth: false,
         };
         Ok(GBufferViewGpu {
             layout,

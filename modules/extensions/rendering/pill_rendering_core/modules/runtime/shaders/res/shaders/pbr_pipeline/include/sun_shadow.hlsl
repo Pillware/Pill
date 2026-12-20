@@ -1,12 +1,13 @@
-// The shadow map of one directional light. `SunShadowPass` draws it and fills these values;
-// `distance` is 0 while there is no shadow.
+// The shadow map of one directional light. `SunShadowPass` draws it and fills these values.
+// `distance` is 0 while there is no shadow, and `forward` is 0 in a view with perspective.
 struct SunShadowParams
 {
     column_major float4x4 view_projection;
-    float normal_offset;
-    float distance;
-    float map_size;
-    uint  light_index;
+    float3 forward;
+    float  distance;
+    float  normal_offset;
+    float  map_size;
+    uint   light_index;
 };
 
 [[vk::binding(14, 1)]]
@@ -57,6 +58,14 @@ float sun_shadow_visibility(
     {
         return 1.0;
     }
+    // Perspective shows shadows up to a distance from the eye, any other view up to a depth.
+    float3 from_eye = world_position - camera.camera_position;
+    float away = any(sun_shadow.forward != 0.0) ? dot(from_eye, sun_shadow.forward) : length(from_eye);
+    float fade = saturate((away / sun_shadow.distance - 1.0 + SUN_SHADOW_FADE) / SUN_SHADOW_FADE);
+    if (fade >= 1.0)
+    {
+        return 1.0;
+    }
     float side = dot(surface_normal, to_light) < 0.0 ? -1.0 : 1.0;
     float3 moved = world_position + surface_normal * (side * sun_shadow.normal_offset);
     float3 position = mul(sun_shadow.view_projection, float4(moved, 1.0)).xyz;
@@ -65,7 +74,5 @@ float sun_shadow_visibility(
     {
         return 1.0;
     }
-    float away = length(world_position - camera.camera_position) / sun_shadow.distance;
-    float fade = saturate((away - 1.0 + SUN_SHADOW_FADE) / SUN_SHADOW_FADE);
     return lerp(filtered_sun_shadow(uv, position.z), 1.0, fade);
 }

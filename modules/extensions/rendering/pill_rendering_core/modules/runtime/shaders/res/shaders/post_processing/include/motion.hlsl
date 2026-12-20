@@ -1,10 +1,11 @@
 // How far what a pixel shows moved since the frame before, in texture coordinates of the target.
+
+// `last_from_clip` leads from this frame's clip space to the last one's. `viewport` is the part of
+// the target the camera fills, in pixels: its corner, then its size.
 struct MotionParams
 {
-    // From this frame's clip space to the one of the frame before.
     column_major float4x4 last_from_clip;
     column_major float4x4 last_view_projection;
-    // The part of the target the camera fills, in pixels: its corner, then its size.
     float4 viewport;
 };
 

@@ -738,6 +738,7 @@ pub struct SharedGpuState {
     /// pass's depth attachment.
     pub(crate) depth_format: wgpu::TextureFormat,
     pub(crate) can_draw_packed_light: bool,
+    pub(crate) can_clamp_depth: bool,
     /// GPU timestamps and pipeline statistics, when `engine.gpu_profiling`
     /// asked for them and the device has the features.
     gpu_profiler: Option<GpuProfiler>,
@@ -854,23 +855,17 @@ impl SharedGpuState {
         // renders into it declares the same one, so the constant is the only
         // place the format is written.
         let depth_format = RendererTexture::DEPTH_FORMAT;
-        let can_draw_packed_light = device
-            .features()
-            .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE);
+        let features = device.features();
+        let can_draw_packed_light = features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE);
+        let can_clamp_depth = features.contains(wgpu::Features::DEPTH_CLIP_CONTROL);
         let surface_format = surface.render_format();
         let depth_texture =
             RendererTexture::new_depth_texture(&device, surface.size(), "depth_texture")?;
+        let [grid, lamps, cells, indices] = roles::CLUSTERED_LIGHT_BINDINGS;
         // Built inside the error-capture wrapper, like every other object
         // created here: without it, a refused layout would reach wgpu's
         // uncaptured-error handler and take the host down before a
         // `RendererError` could explain it.
-        let cluster_entry = |place: usize| {
-            let binding = roles::CLUSTERED_LIGHT_BINDINGS[place];
-            match place {
-                0 => uniform_buffer_entry(binding, wgpu::ShaderStages::FRAGMENT),
-                _ => storage_buffer_entry(binding, wgpu::ShaderStages::FRAGMENT, true),
-            }
-        };
         let camera_bind_group_layout = try_run_gpu_work_capturing_errors(&device, || {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("camera_parameters_bind_group_layout"),
@@ -938,10 +933,10 @@ impl SharedGpuState {
                         wgpu::ShaderStages::FRAGMENT,
                         wgpu::SamplerBindingType::Comparison,
                     ),
-                    cluster_entry(0),
-                    cluster_entry(1),
-                    cluster_entry(2),
-                    cluster_entry(3),
+                    uniform_buffer_entry(grid, wgpu::ShaderStages::FRAGMENT),
+                    storage_buffer_entry(lamps, wgpu::ShaderStages::FRAGMENT, true),
+                    storage_buffer_entry(cells, wgpu::ShaderStages::FRAGMENT, true),
+                    storage_buffer_entry(indices, wgpu::ShaderStages::FRAGMENT, true),
                 ],
             })
         })
@@ -1016,6 +1011,7 @@ impl SharedGpuState {
             queue,
             depth_format,
             can_draw_packed_light,
+            can_clamp_depth,
             gpu_profiler,
             frames_since_gpu_report: 0,
             render_graph_capture_frames_remaining,

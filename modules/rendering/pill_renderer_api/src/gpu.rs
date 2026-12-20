@@ -11,7 +11,7 @@ pub use pill_engine::asset_store::AssetScope;
 
 // Current crate
 use crate::error::Result;
-use crate::{AssetKey, CullMode, RenderViewport};
+use crate::{AssetKey, CullMode, RenderViewport, Role};
 
 macro_rules! define_gpu_ids {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
@@ -190,8 +190,8 @@ pub struct DepthBias {
     pub slope: f32,
 }
 
-/// What a render pipeline is compiled from. `depth_bindings` names the textures and samplers of
-/// group 3 that read depth, and `depth_format` is `None` for the surface's own depth buffer.
+/// `depth_bindings` are those of group 3 that read depth. `depth_format` is `None` for the surface's
+/// own. `clamp_depth` draws what is outside the depth range at its ends ([`Gpu::can_clamp_depth`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderPipelineDescriptor {
     pub shader: ShaderSource,
@@ -202,6 +202,7 @@ pub struct RenderPipelineDescriptor {
     pub depth: DepthUse,
     pub depth_format: Option<TextureFormat>,
     pub depth_bias: DepthBias,
+    pub clamp_depth: bool,
     pub cull: CullMode,
     pub depth_bindings: Vec<u32>,
 }
@@ -218,6 +219,7 @@ impl RenderPipelineDescriptor {
             depth: DepthUse::Ignore,
             depth_format: None,
             depth_bias: DepthBias::default(),
+            clamp_depth: false,
             cull: CullMode::None,
             depth_bindings: Vec::new(),
         }
@@ -441,6 +443,12 @@ pub trait Gpu: Any {
     ) -> Result<Box<dyn RenderPass + 'a>>;
 
     fn begin_compute_pass<'a>(&'a mut self, label: &str) -> Result<Box<dyn ComputePass + 'a>>;
+
+    /// Whether a pipeline may set [`RenderPipelineDescriptor::clamp_depth`].
+    fn can_clamp_depth(&self) -> bool;
+
+    /// Whether ray tracing made this role's values for the surface that draws now.
+    fn is_traced(&self, role: Role) -> bool;
 
     /// The shader asset cooked from this fragment file, once the asset manager holds it.
     fn shader_key(&self, shader: &ShaderFile) -> Option<AssetKey>;

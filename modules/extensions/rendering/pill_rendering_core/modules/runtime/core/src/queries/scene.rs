@@ -120,6 +120,10 @@ impl SceneQuery {
         let mut draws = Vec::with_capacity(self.scene.bin_count());
         let mut runs = Vec::new();
         for bin in self.scene.bins() {
+            let ranges = slots_of(bin);
+            if ranges.iter().all(Range::is_empty) {
+                continue;
+            }
             let Some(mesh) = gpu.mesh(bin.key.mesh) else {
                 continue;
             };
@@ -127,7 +131,7 @@ impl SceneQuery {
             let Some(material) = built.or_else(|| gpu.default_material()) else {
                 continue;
             };
-            for slots in slots_of(bin) {
+            for slots in ranges {
                 if slots.is_empty() {
                     continue;
                 }

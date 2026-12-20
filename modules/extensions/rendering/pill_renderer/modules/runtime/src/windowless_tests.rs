@@ -5,10 +5,11 @@
 use std::f32::consts::{PI, TAU};
 
 // External crates
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use pill_engine::{
     trait_type_map::TraitAccessible, Asset, AssetManager, Component, Engine, Handle, World,
 };
+use pill_renderer_api::pipeline::{set_pipeline, Pipeline};
 use pill_renderer_api::{
     CameraBinding, FrameOutcome, PillRenderer, RenderFrame, SurfaceCameras, SurfaceId,
 };
@@ -17,6 +18,7 @@ use pill_rendering::{
     MeshRendererComponent, MeshVertex, Shader, SkyComponent, Texture, TextureType,
     TransformComponent,
 };
+use pill_rendering_core::camera::CameraParameters;
 use pill_rendering_shaders::pipelines::{
     pbr_pipeline,
     sky::{sky_material, EQUIRECT_SHADER_PATH},
@@ -76,13 +78,28 @@ impl Stage {
     }
 
     /// Runs the systems once and draws a frame.
-    pub(crate) fn draw(&mut self) -> FrameOutcome {
+    /// A frame that is not drawn, as one the GPU has no time for.
+    pub(crate) fn skip(&mut self) {
         self.engine.process_frame().expect("the systems run");
+        let world = self.engine.world();
+        let assets = world.get_resource::<AssetManager>().expect("registered");
+        self.renderer.sync_scene(world, assets);
+    }
+
+    pub(crate) fn draw(&mut self) -> FrameOutcome {
+        self.skip();
         let world = self.engine.world();
         let frame = world.get_resource::<RenderFrame>().expect("inserted");
         let assets = world.get_resource::<AssetManager>().expect("registered");
-        self.renderer.sync_scene(world, assets);
         self.renderer.render(frame, assets).expect("a drawn frame")
+    }
+
+    /// The first surface as this pipeline draws it once everything is loaded, saved too.
+    pub(crate) fn picture_of(&mut self, name: &str, pipeline: Pipeline) -> Picture {
+        set_pipeline(self.world(), pipeline).expect("a valid pipeline");
+        let picture = self.settled_picture(SurfaceId::PRIMARY);
+        picture.save(name);
+        picture
     }
 
     /// Draws until every asset is on the GPU, and returns the image drawn after that.
@@ -290,12 +307,25 @@ pub(crate) fn show_on_second_surface(stage: &mut Stage) {
 
 /// A place to stand, turned toward the middle of the world.
 pub(crate) fn looking_from(position: Vec3) -> TransformComponent {
-    let view = glam::camera::rh::view::look_at_mat4(position, Vec3::ZERO, Vec3::Y);
+    looking_at(position, Vec3::ZERO)
+}
+
+pub(crate) fn looking_at(position: Vec3, target: Vec3) -> TransformComponent {
+    let view = glam::camera::rh::view::look_at_mat4(position, target, Vec3::Y);
     TransformComponent {
         translation: position.to_array(),
         rotation: Quat::from_mat4(&view.inverse()).to_array(),
         ..Default::default()
     }
+}
+
+/// Where a camera at this place sees a point, in pixels of the first surface.
+pub(crate) fn pixel_of(eye: TransformComponent, point: Vec3) -> Vec2 {
+    let mut camera = CameraParameters::new();
+    let aspect_ratio = SIZE.0 as f32 / SIZE.1 as f32;
+    camera.update_from_components(&CameraComponent::default(), &eye, aspect_ratio);
+    let place = camera.view_projection_matrix.project_point3(point);
+    Vec2::new(place.x * 0.5 + 0.5, 0.5 - place.y * 0.5) * Vec2::new(SIZE.0 as f32, SIZE.1 as f32)
 }
 
 /// The World's assets.

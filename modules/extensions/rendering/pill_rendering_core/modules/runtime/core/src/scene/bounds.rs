@@ -5,6 +5,9 @@
 //! - Fold a mesh's vertex positions into its box ([`Aabb::of_points`]).
 //! - Move a box into the world by one model matrix ([`Aabb::transformed`]).
 
+// External crates
+use glam::{Vec3, Vec4};
+
 // =============================================================================
 // Aabb
 // =============================================================================
@@ -31,6 +34,16 @@ impl Aabb {
             min: std::array::from_fn(|axis| bounds.min[axis].min(point[axis])),
             max: std::array::from_fn(|axis| bounds.max[axis].max(point[axis])),
         })
+    }
+
+    /// The largest distance any point of the box has from a plane, along the plane's normal. It is
+    /// NaN for an empty box.
+    #[inline]
+    pub fn farthest_along(&self, plane: Vec4) -> f32 {
+        let (min, max) = (Vec3::from(self.min), Vec3::from(self.max));
+        let (center, extent) = ((min + max) * 0.5, (max - min) * 0.5);
+        let normal = plane.truncate();
+        normal.dot(center) + normal.abs().dot(extent) + plane.w
     }
 
     /// Whether the box holds no point.

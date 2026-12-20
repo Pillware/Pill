@@ -11,7 +11,11 @@ use pill_assets::gltf_scene::{
 use pill_engine::Handle;
 
 // Current crate
-use crate::{Material, Mesh, MeshVertex, Shader, TexelSource, Texture, TextureType};
+use crate::color_space::srgb_to_linear_table;
+use crate::{
+    Material, Mesh, MeshVertex, PointLightComponent, Shader, TexelSource, Texture, TextureType,
+    TransformComponent,
+};
 
 /// How a glTF scene becomes assets. A `max_texture_edge` of 0 keeps textures as stored, and without
 /// `cutout_shader` ([`crate::CUTOUT_SHADER_GUID`]) materials with holes or two sides are solid.
@@ -118,37 +122,39 @@ pub fn texture_slots(material: &SceneMaterial) -> [(&'static str, Option<usize>)
     ]
 }
 
-/// A mesh whose material gives off light of its own, so a lamp can stand in its place.
-pub struct GlowingMesh {
-    /// The mean of its vertices.
-    pub position: [f32; 3],
-    /// Linear RGB, its brightest channel at 1.
-    pub color: [f32; 3],
-    /// The index of its material.
-    pub material: usize,
-}
-
-/// Every mesh of `scene` that glows. Decodes the textures they glow through.
-pub fn glowing_meshes(scene: &Scene) -> Result<Vec<GlowingMesh>, String> {
+/// A lamp in the middle of every mesh of `scene` that gives off light of its own, in the colour
+/// it glows in. `power` gives the intensity and range for a material's name.
+pub fn lamps(
+    scene: &Scene,
+    power: impl Fn(&str) -> (f32, f32),
+) -> Result<Vec<(TransformComponent, PointLightComponent)>, String> {
     let colors = scene
         .materials
         .iter()
         .map(|material| glow_color(material, &scene.textures))
         .collect::<Result<Vec<_>, String>>()?;
     let glowing = scene.meshes.iter().filter_map(|mesh| {
+        let color = colors[mesh.material]?;
         let positions = mesh.vertices.iter();
         let sum: glam::Vec3 = positions
             .map(|vertex| glam::Vec3::from(vertex.position))
             .sum();
-        Some(GlowingMesh {
-            position: (sum / mesh.vertices.len().max(1) as f32).to_array(),
-            color: colors[mesh.material]?,
-            material: mesh.material,
-        })
+        let place = TransformComponent {
+            translation: (sum / mesh.vertices.len().max(1) as f32).to_array(),
+            ..Default::default()
+        };
+        let (intensity, range) = power(&scene.materials[mesh.material].name);
+        let light = PointLightComponent {
+            color,
+            intensity,
+            range,
+        };
+        Some((place, light))
     });
     Ok(glowing.collect())
 }
 
+/// The linear colour a material glows in, its brightest channel at 1.
 fn glow_color(
     material: &SceneMaterial,
     textures: &[SceneTexture],
@@ -168,7 +174,7 @@ fn glow_color(
 
 /// The linear mean of sRGB texels.
 fn mean_color(rgba: &[u8]) -> glam::Vec3 {
-    let linear: [f64; 256] = std::array::from_fn(|level| (level as f64 / 255.0).powf(2.2));
+    let linear = srgb_to_linear_table::<256>().map(f64::from);
     let texels = rgba.as_chunks::<4>().0;
     let sum = texels.iter().fold([0.0; 3], |sum, texel| {
         std::array::from_fn(|channel| sum[channel] + linear[usize::from(texel[channel])])
@@ -287,17 +293,8 @@ mod tests {
             ..Default::default()
         };
         let mut material = SceneMaterial {
-            name: "material".to_string(),
-            base_color: None,
-            normal: None,
-            metallic_roughness: None,
-            emissive: None,
             base_color_factor: [1.0, 1.0, 1.0, 0.5],
-            metallic: 0.0,
-            roughness: 1.0,
-            emissive_factor: [0.0; 3],
-            alpha_mode: AlphaMode::Opaque,
-            double_sided: false,
+            ..Default::default()
         };
         let solid = import.material(&material, |_| None);
         assert_eq!(solid.shader, Handle::INVALID);
@@ -322,35 +319,28 @@ mod tests {
 
     #[test]
     fn glowing_mesh_is_a_lamp_in_its_middle_in_its_own_colour() {
-        let material = |emissive_factor| SceneMaterial {
-            name: "material".to_string(),
-            base_color: None,
-            normal: None,
-            metallic_roughness: None,
-            emissive: None,
-            base_color_factor: [1.0; 4],
-            metallic: 0.0,
-            roughness: 1.0,
-            emissive_factor,
-            alpha_mode: AlphaMode::Opaque,
-            double_sided: false,
-        };
-        let glowing = SceneMesh {
-            material: 1,
-            ..triangle([[0.0; 2]; 3])
+        let glowing = SceneMaterial {
+            emissive_factor: [2.0, 1.0, 0.0],
+            ..Default::default()
         };
         let scene = Scene {
-            meshes: vec![triangle([[0.0; 2]; 3]), glowing],
-            materials: vec![material([0.0; 3]), material([2.0, 1.0, 0.0])],
+            meshes: vec![
+                triangle([[0.0; 2]; 3]),
+                SceneMesh {
+                    material: 1,
+                    ..triangle([[0.0; 2]; 3])
+                },
+            ],
+            materials: vec![SceneMaterial::default(), glowing],
             textures: Vec::new(),
         };
-        let lamps = glowing_meshes(&scene).expect("no texture to decode");
-        let [lamp] = lamps.as_slice() else {
+        let lamps = lamps(&scene, |_| (24.0, 12.0)).expect("no texture to decode");
+        let [(place, light)] = lamps.as_slice() else {
             panic!("{} lamps", lamps.len());
         };
-        assert_eq!(lamp.color, [1.0, 0.5, 0.0]);
-        assert_eq!(lamp.position, [1.0 / 3.0, 1.0 / 3.0, 0.0]);
-        assert_eq!(lamp.material, 1);
+        assert_eq!(place.translation, [1.0 / 3.0, 1.0 / 3.0, 0.0]);
+        assert_eq!(light.color, [1.0, 0.5, 0.0]);
+        assert_eq!((light.intensity, light.range), (24.0, 12.0));
 
         let half_red = [[255, 0, 0, 255], [0, 0, 0, 255]].concat();
         assert_eq!(mean_color(&half_red), glam::Vec3::new(0.5, 0.0, 0.0));

@@ -6,22 +6,21 @@ use glam::{Quat, Vec3};
 use pill_engine::Handle;
 use pill_renderer_api::error::Result;
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo};
-use pill_renderer_api::pipeline::{set_pipeline, Pipeline};
-use pill_renderer_api::SurfaceId;
+use pill_renderer_api::pipeline::Pipeline;
 use pill_rendering::{
     CameraComponent, DirectionalLightComponent, Material, MaterialParameter, MaterialTexture, Mesh,
     MeshRendererComponent, PointLightComponent, Shader, SpotLightComponent, TextureType,
     TransformComponent,
 };
-use pill_rendering_core::camera::CameraParameters;
+use pill_rendering_core::camera::look_at_transform;
 use pill_rendering_core::passes::*;
 use pill_rendering_core::queries::{LampQuery, SceneQuery};
 use pill_rendering_shaders::pipelines::pbr_pipeline;
 
 // Current crate
 use crate::windowless_tests::{
-    add, assets, floor_mesh, looking_from, pbr_material, spawn, spawn_mesh, texture_from, vertex,
-    Picture, Stage, SIZE,
+    add, assets, floor_mesh, looking_from, pbr_material, pixel_of, spawn, spawn_mesh, texture_from,
+    vertex, Picture, Stage,
 };
 
 const EYE: Vec3 = Vec3::new(0.0, 4.0, 5.0);
@@ -139,10 +138,7 @@ fn floor_stage() -> Option<Stage> {
 }
 
 fn add_sun(stage: &mut Stage, casts_shadows: bool) {
-    let turned = TransformComponent {
-        rotation: Quat::from_rotation_arc(Vec3::NEG_Z, SUN.normalize()).to_array(),
-        ..Default::default()
-    };
+    let turned = look_at_transform(Vec3::ZERO, SUN);
     let sun = DirectionalLightComponent {
         color: [1.0; 3],
         intensity: 2.0,
@@ -153,6 +149,10 @@ fn add_sun(stage: &mut Stage, casts_shadows: bool) {
 
 /// A card of one by one, 1 above the floor. Its picture runs from 0 to 1 along x and z.
 fn add_card(stage: &mut Stage, material: Handle<Material>, rotation: Quat) {
+    add_card_at(stage, Vec3::Y, material, rotation);
+}
+
+fn add_card_at(stage: &mut Stage, place: Vec3, material: Handle<Material>, rotation: Quat) {
     let corners = [(-0.5, -0.5), (-0.5, 0.5), (0.5, 0.5), (0.5, -0.5)];
     let vertices = corners.map(|(x, z)| {
         let picture = [x + 0.5, z + 0.5];
@@ -162,7 +162,7 @@ fn add_card(stage: &mut Stage, material: Handle<Material>, rotation: Quat) {
     let world = stage.world();
     let card = add(world, card);
     let placed = TransformComponent {
-        translation: [0.0, 1.0, 0.0],
+        translation: place.to_array(),
         rotation: rotation.to_array(),
         ..Default::default()
     };
@@ -200,26 +200,10 @@ fn cutout_material(stage: &mut Stage, cutoff: f32, double_sided: f32) -> Handle<
     add(world, material)
 }
 
-fn draw(stage: &mut Stage, name: &str, pipeline: Pipeline) -> Picture {
-    set_pipeline(stage.world(), pipeline).expect("a valid pipeline");
-    let picture = stage.settled_picture(SurfaceId::PRIMARY);
-    picture.save(name);
-    picture
-}
-
 /// The red of the pixel that shows this point of the world.
 fn red_at(picture: &Picture, point: Vec3) -> u8 {
-    let mut camera = CameraParameters::new();
-    let aspect_ratio = SIZE.0 as f32 / SIZE.1 as f32;
-    camera.update_from_components(
-        &CameraComponent::default(),
-        &looking_from(EYE),
-        aspect_ratio,
-    );
-    let place = camera.view_projection_matrix.project_point3(point);
-    let x = (place.x * 0.5 + 0.5) * SIZE.0 as f32;
-    let y = (0.5 - place.y * 0.5) * SIZE.1 as f32;
-    picture.pixel(x as u32, y as u32)[0]
+    let at = pixel_of(looking_from(EYE), point);
+    picture.pixel(at.x as u32, at.y as u32)[0]
 }
 
 /// Where the sun's light that passes the card at this point meets the floor.
@@ -229,32 +213,96 @@ fn behind_card(x: f32, z: f32) -> Vec3 {
 
 #[test]
 fn sun_shadow_lies_where_the_light_puts_it() {
-    let Some(mut stage) = floor_stage() else {
-        return;
-    };
-    add_sun(&mut stage, true);
-    let material = solid_material(&mut stage);
-    add_card(&mut stage, material, Quat::IDENTITY);
+    for (clamps_depth, name) in [(true, "sun_on"), (false, "sun_on_unclamped")] {
+        let Some(mut stage) = floor_stage() else {
+            return;
+        };
+        stage.renderer.state.can_clamp_depth &= clamps_depth;
+        add_sun(&mut stage, true);
+        let material = solid_material(&mut stage);
+        add_card(&mut stage, material, Quat::IDENTITY);
 
-    let lit = draw(&mut stage, "sun_off", meshes_pipeline(None));
-    let settings = SunShadowSettings {
-        distance: 10.0,
+        let lit = stage.picture_of("sun_off", meshes_pipeline(None));
+        let settings = SunShadowSettings {
+            distance: 10.0,
+            ..Default::default()
+        };
+        let shaded = stage.picture_of(name, meshes_pipeline(Some(settings)));
+
+        for (x, z) in [(0.0, 0.0), (0.4, 0.4), (-0.4, 0.4)] {
+            let place = behind_card(x, z);
+            assert!(red_at(&lit, place) > 100);
+            assert_eq!(red_at(&shaded, place), 0, "{place}");
+        }
+        for (x, z) in [(0.6, 0.0), (-0.6, 0.0), (0.0, 0.6)] {
+            let place = behind_card(x, z);
+            assert_eq!(red_at(&shaded, place), red_at(&lit, place), "{place}");
+        }
+        // The card and the floor do not shade themselves.
+        let shaded_pixels = lit.different_pixels(&shaded);
+        assert!((200..4000).contains(&shaded_pixels), "{shaded_pixels}");
+    }
+}
+
+/// A floor 10 km wide, with the sun and a card at this place above it.
+fn wide_stage(place: Vec3, camera: CameraComponent) -> Option<Stage> {
+    let mut stage = Stage::new()?;
+    let world = stage.world();
+    let floor = add(world, floor_mesh());
+    let white = pbr_material(world, [0.8; 3], 1.0, 0.0, [0.0; 3]);
+    let white = add(world, white);
+    let renderer = MeshRendererComponent::builder()
+        .mesh(&floor)
+        .material(&white)
+        .build();
+    let wide = TransformComponent {
+        scale: [1250.0; 3],
         ..Default::default()
     };
-    let shaded = draw(&mut stage, "sun_on", meshes_pipeline(Some(settings)));
+    spawn(world, wide, renderer);
+    spawn(world, looking_from(EYE), camera);
+    add_sun(&mut stage, true);
+    let material = solid_material(&mut stage);
+    add_card_at(&mut stage, place, material, Quat::IDENTITY);
+    Some(stage)
+}
 
-    for (x, z) in [(0.0, 0.0), (0.4, 0.4), (-0.4, 0.4)] {
-        let place = behind_card(x, z);
-        assert!(red_at(&lit, place) > 100);
-        assert_eq!(red_at(&shaded, place), 0, "{place}");
+#[test]
+fn low_card_on_a_wide_floor_still_throws_its_shadow() {
+    let low = Vec3::new(0.0, 0.15, 0.0);
+    let Some(mut stage) = wide_stage(low, CameraComponent::default()) else {
+        return;
+    };
+    if !stage.renderer.state.can_clamp_depth {
+        return;
     }
-    for (x, z) in [(0.6, 0.0), (-0.6, 0.0), (0.0, 0.6)] {
-        let place = behind_card(x, z);
-        assert_eq!(red_at(&shaded, place), red_at(&lit, place), "{place}");
+    let settings = SunShadowSettings::default();
+    let picture = stage.picture_of("sun_low", meshes_pipeline(Some(settings)));
+    // The shadow comes 7 cm out from under the card.
+    let red = |x: f32| red_at(&picture, Vec3::new(x, 0.0, 0.0));
+    assert!(red(0.53) + 40 < red(0.68), "{} {}", red(0.53), red(0.68));
+}
+
+#[test]
+fn orthographic_view_shows_shadows_as_wide_as_it_is() {
+    let camera = CameraComponent {
+        orthographic: true,
+        orthographic_height: 30.0,
+        ..Default::default()
+    };
+    for (aside, distance, is_shown) in [(12.0, 10.0, true), (0.0, 10.0, true), (0.0, 4.0, false)] {
+        let Some(mut stage) = wide_stage(Vec3::new(aside, 1.0, 0.0), camera) else {
+            return;
+        };
+        let lit = stage.picture_of("sun_flat_off", meshes_pipeline(None));
+        let settings = SunShadowSettings {
+            distance,
+            ..Default::default()
+        };
+        let shaded = stage.picture_of("sun_flat_on", meshes_pipeline(Some(settings)));
+        let changed = lit.different_pixels(&shaded);
+        assert_eq!(changed > 0, is_shown, "{changed} at {aside} to {distance}");
     }
-    // The card and the floor do not shade themselves.
-    let shaded_pixels = lit.different_pixels(&shaded);
-    assert!((200..4000).contains(&shaded_pixels), "{shaded_pixels}");
 }
 
 #[test]
@@ -266,12 +314,12 @@ fn sun_shadow_ends_at_its_distance() {
     let material = solid_material(&mut stage);
     add_card(&mut stage, material, Quat::IDENTITY);
 
-    let lit = draw(&mut stage, "sun_far_off", meshes_pipeline(None));
+    let lit = stage.picture_of("sun_far_off", meshes_pipeline(None));
     let near = SunShadowSettings {
         distance: 3.0,
         ..Default::default()
     };
-    let shaded = draw(&mut stage, "sun_far_on", meshes_pipeline(Some(near)));
+    let shaded = stage.picture_of("sun_far_on", meshes_pipeline(Some(near)));
 
     assert_eq!(lit.different_pixels(&shaded), 0);
 }
@@ -285,9 +333,9 @@ fn light_without_shadows_draws_as_if_there_were_no_map() {
     let material = solid_material(&mut stage);
     add_card(&mut stage, material, Quat::IDENTITY);
 
-    let without = draw(&mut stage, "sun_none_off", meshes_pipeline(None));
+    let without = stage.picture_of("sun_none_off", meshes_pipeline(None));
     let settings = SunShadowSettings::default();
-    let with = draw(&mut stage, "sun_none_on", meshes_pipeline(Some(settings)));
+    let with = stage.picture_of("sun_none_on", meshes_pipeline(Some(settings)));
 
     assert_eq!(without.different_pixels(&with), 0);
 }
@@ -302,7 +350,7 @@ fn cutout_material_has_holes_and_so_has_its_shadow() {
     add_card(&mut stage, material, Quat::IDENTITY);
 
     let settings = SunShadowSettings::default();
-    let picture = draw(&mut stage, "cutout", meshes_pipeline(Some(settings)));
+    let picture = stage.picture_of("cutout", meshes_pipeline(Some(settings)));
 
     assert_eq!(red_at(&picture, behind_card(0.25, 0.0)), 0);
     assert!(red_at(&picture, behind_card(-0.25, 0.0)) > 100);
@@ -318,7 +366,7 @@ fn back_of_a_card_shows_when_it_has_two_sides() {
             let material = cutout_material(&mut stage, 0.0, double_sided);
             add_card(&mut stage, material, rotation);
         }
-        Some(draw(&mut stage, name, meshes_pipeline(None)))
+        Some(stage.picture_of(name, meshes_pipeline(None)))
     };
     let Some(empty) = picture("sides_none", None) else {
         return;
@@ -357,11 +405,7 @@ fn point_light_ends_at_its_range() {
     let (place, lamp) = lamp_over_floor();
     spawn(stage.world(), place, lamp);
 
-    let picture = draw(
-        &mut stage,
-        "point",
-        meshes_pipeline_with(None, Lamps::Clustered),
-    );
+    let picture = stage.picture_of("point", meshes_pipeline_with(None, Lamps::Clustered));
 
     let at = |x: f32| red_at(&picture, Vec3::new(x, 0.0, 0.0));
     let [under, aside, edge] = [0.0, 0.6, 0.9].map(at);
@@ -380,8 +424,8 @@ fn spot_light_ends_at_its_cone() {
     };
     let (place, lamp) = lamp_over_floor();
     let turned = TransformComponent {
-        rotation: Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::NEG_Y).to_array(),
-        ..place
+        translation: place.translation,
+        ..look_at_transform(Vec3::ZERO, Vec3::NEG_Y)
     };
     let spot = SpotLightComponent {
         color: lamp.color,
@@ -392,11 +436,7 @@ fn spot_light_ends_at_its_cone() {
     };
     spawn(stage.world(), turned, spot);
 
-    let picture = draw(
-        &mut stage,
-        "spot",
-        meshes_pipeline_with(None, Lamps::Clustered),
-    );
+    let picture = stage.picture_of("spot", meshes_pipeline_with(None, Lamps::Clustered));
 
     // The cone meets the floor in circles of radius 0.36 and 0.70.
     let at = |x: f32| red_at(&picture, Vec3::new(x, 0.0, 0.0));
@@ -440,14 +480,10 @@ fn clustered_lamps_light_what_testing_every_lamp_does() {
         }
     }
 
-    let clustered = draw(
-        &mut stage,
-        "lamps",
-        meshes_pipeline_with(None, Lamps::Clustered),
-    );
+    let clustered = stage.picture_of("lamps", meshes_pipeline_with(None, Lamps::Clustered));
     let tested = meshes_pipeline_with(None, Lamps::Tested(count));
-    let tested = draw(&mut stage, "lamps_tested", tested);
-    let off = draw(&mut stage, "lamps_off", meshes_pipeline(None));
+    let tested = stage.picture_of("lamps_tested", tested);
+    let off = stage.picture_of("lamps_off", meshes_pipeline(None));
 
     assert!(clustered.different_pixels(&off) > 10_000);
     assert_eq!(clustered.different_pixels(&tested), 0);
@@ -465,9 +501,9 @@ fn scene_without_lamps_draws_as_if_there_was_no_lamp_pass() {
     };
     spawn(stage.world(), TransformComponent::default(), dark);
 
-    let without = draw(&mut stage, "no_lamps_off", meshes_pipeline(None));
+    let without = stage.picture_of("no_lamps_off", meshes_pipeline(None));
     let with = meshes_pipeline_with(None, Lamps::Clustered);
-    let with = draw(&mut stage, "no_lamps_on", with);
+    let with = stage.picture_of("no_lamps_on", with);
 
     assert_eq!(without.different_pixels(&with), 0);
 }

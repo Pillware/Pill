@@ -119,6 +119,7 @@ impl SceneData {
             self.sync.restore_epoch = world.restore_epoch();
         }
         self.remember_matrices();
+        self.syncs += 1;
         let registry = world.component_registry();
         let (Some(transform_bit), Some(renderer_bit)) = (
             registry.get_bit(&ComponentId::of::<TransformComponent>()),

@@ -276,7 +276,7 @@ pub fn parse(bytes: &[u8], mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, Str
                 Some(material) if material < document.materials.len() => material,
                 Some(material) => return Err(format!("mesh {mesh_index}: material {material} out of range")),
                 None => *default_material.get_or_insert_with(|| {
-                    materials.push(glTF_default_material());
+                    materials.push(SceneMaterial::default());
                     materials.len() - 1
                 }),
             };
@@ -303,20 +303,21 @@ pub fn parse(bytes: &[u8], mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, Str
 }
 
 /// The material glTF prescribes for a primitive that names none.
-#[allow(non_snake_case)]
-fn glTF_default_material() -> SceneMaterial {
-    SceneMaterial {
-        name: "material_default".to_string(),
-        base_color: None,
-        normal: None,
-        metallic_roughness: None,
-        emissive: None,
-        base_color_factor: [1.0; 4],
-        metallic: 1.0,
-        roughness: 1.0,
-        emissive_factor: [0.0; 3],
-        alpha_mode: AlphaMode::Opaque,
-        double_sided: false,
+impl Default for SceneMaterial {
+    fn default() -> Self {
+        Self {
+            name: "material_default".to_string(),
+            base_color: None,
+            normal: None,
+            metallic_roughness: None,
+            emissive: None,
+            base_color_factor: [1.0; 4],
+            metallic: 1.0,
+            roughness: 1.0,
+            emissive_factor: [0.0; 3],
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+        }
     }
 }
 
