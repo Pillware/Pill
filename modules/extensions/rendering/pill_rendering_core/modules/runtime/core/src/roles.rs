@@ -50,6 +50,17 @@ pub const ENVIRONMENT_SPECULAR_BINDING: u32 = 12;
 /// The binding the sampler of both light panoramas occupies.
 pub const ENVIRONMENT_SAMPLER_BINDING: u32 = 13;
 
+/// The bindings of the sun's shadow map: how to read it, the map and its comparison sampler.
+pub const SUN_SHADOW_PARAMETERS_BINDING: u32 = 14;
+/// See [`SUN_SHADOW_PARAMETERS_BINDING`].
+pub const SUN_SHADOW_MAP_BINDING: u32 = 15;
+/// See [`SUN_SHADOW_PARAMETERS_BINDING`].
+pub const SUN_SHADOW_SAMPLER_BINDING: u32 = 16;
+
+/// The bindings of the point and spot lights: the grid, the lights, the grid's cells and the
+/// indices of the lights that reach them.
+pub const CLUSTERED_LIGHT_BINDINGS: [u32; 4] = [17, 18, 19, 20];
+
 /// The roles this contract binds in the camera group, each with the two
 /// bindings it occupies, in binding order.
 ///
@@ -215,7 +226,11 @@ mod tests {
             ENVIRONMENT_DIFFUSE_BINDING,
             ENVIRONMENT_SPECULAR_BINDING,
             ENVIRONMENT_SAMPLER_BINDING,
+            SUN_SHADOW_PARAMETERS_BINDING,
+            SUN_SHADOW_MAP_BINDING,
+            SUN_SHADOW_SAMPLER_BINDING,
         ]);
+        claimed_bindings.extend(CLUSTERED_LIGHT_BINDINGS);
         let mut sorted_bindings = claimed_bindings.clone();
         sorted_bindings.sort_unstable();
         sorted_bindings.dedup();

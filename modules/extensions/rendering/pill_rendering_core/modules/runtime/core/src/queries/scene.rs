@@ -85,8 +85,12 @@ impl WorldQuery for SceneQuery {
 impl SceneQuery {
     /// The draws a view can see. A mesh that is not on the GPU yet is left out.
     pub fn draws(&self, gpu: &dyn Gpu, view: &View) -> Vec<SceneDraw> {
+        self.draws_in(gpu, &ViewFrustum::of_view(view))
+    }
+
+    /// [`Self::draws`] for a view that is not a surface's, such as a light's.
+    pub fn draws_in(&self, gpu: &dyn Gpu, frustum: &ViewFrustum) -> Vec<SceneDraw> {
         let _zone = pill_core::profile_scope!("scene query: draws");
-        let frustum = ViewFrustum::of_view(view);
         let mut draws = Vec::with_capacity(self.scene.bin_count());
         let mut runs = Vec::new();
         for bin in self.scene.bins() {
@@ -105,7 +109,7 @@ impl SceneQuery {
                     runs.clear();
                     runs.push(slots);
                 } else {
-                    find_visible_runs(self.scene.bounds(), &frustum, slots, &mut runs);
+                    find_visible_runs(self.scene.bounds(), frustum, slots, &mut runs);
                 }
                 for instances in runs.drain(..) {
                     add_draw(&mut draws, mesh, material, instances);

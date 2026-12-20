@@ -430,6 +430,56 @@ impl Gpu for Renderer {
         Ok(self.keep_bind_group(bind_group))
     }
 
+    fn create_camera(&mut self, values: BufferId) -> Result<BindGroupId> {
+        let recording = self.recording.as_ref().ok_or_else(not_drawing)?;
+        let storage = &self.state.renderer_resource_storage;
+        let camera = storage.camera(recording.camera)?;
+        let values = self.objects.buffer(storage, values)?;
+        let device = &self.state.device;
+        let bind_group = created(device, "camera of a view", || {
+            camera.bind_group_of_view(device, values)
+        })?;
+        Ok(self.keep_bind_group(bind_group))
+    }
+
+    fn light_meshes(&mut self, light: &PreparedLight) -> Result<()> {
+        let Self {
+            state,
+            objects,
+            recording,
+            ..
+        } = self;
+        let recording = recording.as_mut().ok_or_else(not_drawing)?;
+        let storage = &state.renderer_resource_storage;
+        let mut bindings = storage
+            .camera(recording.camera)?
+            .prepared_light_stand_in()
+            .clone();
+        if let Some(sun) = light.sun_shadow {
+            let map = objects.texture(sun.map).ok_or_else(|| released("texture"))?;
+            bindings.sun_map = map.view.clone();
+            bindings.sun_values = objects.buffer(storage, sun.values)?.clone();
+        }
+        if let Some(clusters) = light.clusters {
+            let ids = [
+                clusters.grid,
+                clusters.lights,
+                clusters.cells,
+                clusters.indices,
+            ];
+            for (binding, id) in bindings.clusters.iter_mut().zip(ids) {
+                *binding = objects.buffer(storage, id)?.clone();
+            }
+        }
+        let cameras = &mut state.renderer_resource_storage.cameras;
+        let camera = cameras.get_mut(recording.camera);
+        let camera = camera.ok_or(RendererError::RendererResourceNotFound)?;
+        recording.camera_bind_group = camera
+            .bind_prepared_light(&state.device, &bindings)
+            .clone();
+        Ok(())
+    }
+
     fn release(&mut self, object: GpuObject) {
         self.objects.scope.released.push(object);
         match object {

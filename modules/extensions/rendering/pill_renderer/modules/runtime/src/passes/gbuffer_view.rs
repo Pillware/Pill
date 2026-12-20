@@ -3,7 +3,7 @@
 
 // External crates
 use pill_renderer_api::editor::GBufferDebugView;
-use pill_renderer_api::gpu::{DepthUse, VertexInput};
+use pill_renderer_api::gpu::{DepthBias, DepthUse, VertexInput};
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo, PixelBuffer, Target};
 use pill_renderer_api::CullMode;
 use pill_rendering_shaders::FULLSCREEN_VERTEX;
@@ -109,6 +109,7 @@ impl Pass for GBufferViewPass {
             blend: false,
             target_formats: vec![recording.color_format],
             depth_format: renderer.state.depth_format,
+            depth_bias: DepthBias::default(),
         };
         Ok(GBufferViewGpu {
             layout,

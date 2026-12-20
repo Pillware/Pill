@@ -11,6 +11,8 @@
 //!   frame, and report an unusable projection input once per change.
 //! - Point the shadow, reflection and indirect bindings at the buffers a pass
 //!   wrote, or at a stand-in when the pass did not run.
+//! - Build the bind group with the sun's shadow map and the clustered lights in
+//!   it ([`RendererCamera::bind_prepared_light`]).
 //!
 //! # Design
 //!
@@ -38,6 +40,7 @@ use wgpu::util::DeviceExt;
 
 // Current crate
 use crate::components::{CameraComponent, TransformComponent};
+use crate::gpu::texture::create_texture_with_view;
 use crate::gpu::uniform_buffer::create_uniform_buffer_with_contents;
 use crate::resources::environment_textures::{environment_sampler, EnvironmentTextures};
 
@@ -54,6 +57,60 @@ use pill_rendering_core::roles;
 // =============================================================================
 
 pill_core::define_slot_key!(RendererCameraHandle);
+
+// =============================================================================
+// PreparedLightBindings
+// =============================================================================
+
+/// What the sun-shadow and clustered-light bindings point at.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PreparedLightBindings {
+    pub(crate) sun_values: wgpu::Buffer,
+    pub(crate) sun_map: wgpu::TextureView,
+    /// In the order of [`roles::CLUSTERED_LIGHT_BINDINGS`].
+    pub(crate) clusters: [wgpu::Buffer; 4],
+}
+
+impl PreparedLightBindings {
+    /// Zeros, which say that no shadow map and no light was prepared. Each buffer holds at least
+    /// one element of what the shaders declare.
+    fn stand_in(device: &wgpu::Device) -> Self {
+        const ELEMENT_BYTES: u64 = 256;
+        let zeros = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("prepared light stand-in"),
+                size: ELEMENT_BYTES,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let (_, sun_map) = create_texture_with_view(
+            device,
+            "sun shadow stand-in",
+            (1, 1),
+            wgpu::TextureFormat::Depth16Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let cluster = zeros(wgpu::BufferUsages::STORAGE);
+        Self {
+            sun_values: zeros(wgpu::BufferUsages::UNIFORM),
+            sun_map,
+            clusters: [(); 4].map(|()| cluster.clone()),
+        }
+    }
+}
+
+/// Reads a shadow map: 1 where the compared depth is not behind the stored one, blended between
+/// the four texels around.
+fn shadow_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("shadow sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        compare: Some(wgpu::CompareFunction::LessEqual),
+        ..Default::default()
+    })
+}
 
 // =============================================================================
 // RendererCamera
@@ -133,6 +190,10 @@ pub struct RendererCamera {
     environment: Option<EnvironmentTextures>,
     environment_stand_in: EnvironmentTextures,
     environment_sampler: wgpu::Sampler,
+    prepared_light_stand_in: PreparedLightBindings,
+    shadow_sampler: wgpu::Sampler,
+    /// `bind_group` with prepared light in it, and that light.
+    lit_bind_group: Option<(PreparedLightBindings, wgpu::BindGroup)>,
     /// Whether the last update already found unusable projection values and
     /// warned about them. It keeps that warning to once per change instead of
     /// once per frame, and clears when the values become usable.
@@ -225,6 +286,8 @@ impl RendererCamera {
         );
         let environment_stand_in = EnvironmentTextures::black(device);
         let environment_sampler = environment_sampler(device);
+        let prepared_light_stand_in = PreparedLightBindings::stand_in(device);
+        let shadow_sampler = shadow_sampler(device);
 
         let bind_group = Self::create_bind_group(
             device,
@@ -255,6 +318,7 @@ impl RendererCamera {
             &sky_parameters_uniform_buffer,
             &environment_stand_in,
             &environment_sampler,
+            (&prepared_light_stand_in, &shadow_sampler),
         );
 
         Self {
@@ -282,6 +346,9 @@ impl RendererCamera {
             environment: None,
             environment_stand_in,
             environment_sampler,
+            prepared_light_stand_in,
+            shadow_sampler,
+            lit_bind_group: None,
             unusable_projection_reported: false,
         }
     }
@@ -482,9 +549,52 @@ impl RendererCamera {
         }
     }
 
-    /// Rebuilds the bind group from whatever the ray tracing bindings
-    /// currently point at, falling back to their stand-ins.
+    /// The stand-ins, for what a pass did not prepare.
+    pub(crate) fn prepared_light_stand_in(&self) -> &PreparedLightBindings {
+        &self.prepared_light_stand_in
+    }
+
+    /// The bind group with `light` in it, built again only when it or another binding changed.
+    /// [`Self::bind_group`] stays without it, because the pass that draws the shadow map binds
+    /// that one and may not read what it draws into.
+    pub(crate) fn bind_prepared_light(
+        &mut self,
+        device: &wgpu::Device,
+        light: &PreparedLightBindings,
+    ) -> &wgpu::BindGroup {
+        let is_current = matches!(&self.lit_bind_group, Some((bound, _)) if bound == light);
+        let built = match self.lit_bind_group.take() {
+            Some(built) if is_current => built,
+            _ => (
+                light.clone(),
+                self.build_bind_group(device, &self.parameters_uniform_buffer, light),
+            ),
+        };
+        &self.lit_bind_group.insert(built).1
+    }
+
+    /// The bind group of another view, whose camera values `values` holds, with no light in it.
+    pub(crate) fn bind_group_of_view(
+        &self,
+        device: &wgpu::Device,
+        values: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.build_bind_group(device, values, &self.prepared_light_stand_in)
+    }
+
     fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
+        self.lit_bind_group = None;
+        self.bind_group = self.bind_group_of_view(device, &self.parameters_uniform_buffer);
+    }
+
+    /// The bind group with whatever the ray tracing bindings currently point at, or their
+    /// stand-ins.
+    fn build_bind_group(
+        &self,
+        device: &wgpu::Device,
+        camera_values: &wgpu::Buffer,
+        light: &PreparedLightBindings,
+    ) -> wgpu::BindGroup {
         let shadow_mask = self
             .shadow_mask_buffer
             .as_ref()
@@ -505,10 +615,10 @@ impl RendererCamera {
             .environment
             .as_ref()
             .unwrap_or(&self.environment_stand_in);
-        self.bind_group = Self::create_bind_group(
+        Self::create_bind_group(
             device,
             &self.bind_group_layout,
-            &self.parameters_uniform_buffer,
+            camera_values,
             [
                 (
                     Role::ShadowVisibility,
@@ -534,7 +644,8 @@ impl RendererCamera {
             &self.sky_parameters_uniform_buffer,
             environment,
             &self.environment_sampler,
-        );
+            (light, &self.shadow_sampler),
+        )
     }
 
     /// The bind group of the lit shaders, in the order of the contract's role table.
@@ -546,6 +657,7 @@ impl RendererCamera {
         sky_parameters: &wgpu::Buffer,
         environment: &EnvironmentTextures,
         environment_sampler: &wgpu::Sampler,
+        (light, shadow_sampler): (&PreparedLightBindings, &wgpu::Sampler),
     ) -> wgpu::BindGroup {
         let mut bind_group_entries = vec![wgpu::BindGroupEntry {
             binding: roles::CAMERA_VALUES_BINDING,
@@ -579,6 +691,24 @@ impl RendererCamera {
             binding: roles::ENVIRONMENT_SAMPLER_BINDING,
             resource: wgpu::BindingResource::Sampler(environment_sampler),
         });
+        bind_group_entries.push(wgpu::BindGroupEntry {
+            binding: roles::SUN_SHADOW_PARAMETERS_BINDING,
+            resource: light.sun_values.as_entire_binding(),
+        });
+        bind_group_entries.push(wgpu::BindGroupEntry {
+            binding: roles::SUN_SHADOW_MAP_BINDING,
+            resource: wgpu::BindingResource::TextureView(&light.sun_map),
+        });
+        bind_group_entries.push(wgpu::BindGroupEntry {
+            binding: roles::SUN_SHADOW_SAMPLER_BINDING,
+            resource: wgpu::BindingResource::Sampler(shadow_sampler),
+        });
+        for (binding, buffer) in roles::CLUSTERED_LIGHT_BINDINGS.into_iter().zip(&light.clusters) {
+            bind_group_entries.push(wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            });
+        }
         bind_group_entries.sort_by_key(|entry| entry.binding);
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             layout: bind_group_layout,

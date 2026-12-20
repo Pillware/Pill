@@ -81,6 +81,9 @@ struct PbrSurface
 
 static const float PI = 3.14159265359;
 
+// How far a shaded normal faces the camera at least.
+static const float MIN_NORMAL_DOT_VIEW = 0.02;
+
 // How far the shadow mask is filtered, in texels: the half-width of the window
 // the penumbra is averaged over, and how many taps each side samples it with.
 
@@ -168,6 +171,8 @@ float shadow_visibility(float4 sv_position, uint channel)
     }
     return shadow_bilinear(sv_position.xy - 0.5, channel);
 }
+
+#include "sun_shadow.hlsl"
 
 // Ray traced reflection state of the surface being shaded.
 struct ReflectionParams
@@ -376,6 +381,9 @@ float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
     );
     float3 N = normalize(mul(surface.tangent_normal, TBN_matrix));
     float3 V = normalize(camera.camera_position - input.world_position);
+    // A normal map can turn the normal of a visible pixel away from the camera. Such a pixel
+    // has no valid reflection, so its normal is tilted back until it faces the camera.
+    N = normalize(N + V * max(MIN_NORMAL_DOT_VIEW - dot(N, V), 0.0));
 
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), surface.albedo, surface.metallic);
 
@@ -392,6 +400,13 @@ float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
             -light.direction, light.colour, light.intensity
         );
         contribution *= shadow_visibility(input.sv_position, light_index);
+        // A traced shadow is the better one, so the map stands in only without it.
+        if (shadow.enabled == 0u)
+        {
+            contribution *= sun_shadow_visibility(
+                light_index, input.world_position, input.TBN_normal, light.direction
+            );
+        }
         direct += contribution;
     }
 

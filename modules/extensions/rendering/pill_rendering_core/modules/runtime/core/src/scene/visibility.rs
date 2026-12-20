@@ -59,6 +59,12 @@ impl ViewFrustum {
         }
     }
 
+    /// The same frustum, open toward the eye.
+    pub fn without_near_plane(mut self) -> Self {
+        self.planes[4] = Vec4::ZERO;
+        self
+    }
+
     /// What a surface's camera sees through its viewport.
     pub fn of_view(view: &View) -> Self {
         let mut parameters = CameraParameters::new();

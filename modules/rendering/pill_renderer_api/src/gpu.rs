@@ -112,6 +112,7 @@ pub const fn game_shader(vertex: &'static str, fragment: &'static str) -> Shader
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextureFormat {
     R8Unorm,
+    R16Float,
     R32Float,
     R32Uint,
     Rg16Float,
@@ -123,7 +124,15 @@ pub enum TextureFormat {
     Rgb10a2Unorm,
     Rgba16Float,
     Rgba32Float,
+    Depth16Unorm,
     Depth32Float,
+}
+
+impl TextureFormat {
+    /// Whether a texture of it is tested against instead of drawn into.
+    pub const fn is_depth(self) -> bool {
+        matches!(self, Self::Depth16Unorm | Self::Depth32Float)
+    }
 }
 
 /// Where a pipeline's shader comes from.
@@ -151,12 +160,15 @@ pub enum VertexInput {
 }
 
 /// Who fills bind groups 2 and 3. Groups 0 and 1 are always the engine's and the camera's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Bindings {
     /// The pass, in the layout its shader files declare.
     Pass,
     /// Each drawn material; its shader is an asset named by the fragment file's path.
     Material,
+    /// Each drawn material of the shader asset with this fragment file. The pipeline's own shader
+    /// declares what it reads of them as that file does.
+    MaterialOf(AssetFile),
 }
 
 /// How a pipeline treats the depth buffer. A pixel passes at less or equal depth.
@@ -167,9 +179,17 @@ pub enum DepthUse {
     TestAndWrite,
 }
 
+/// How far drawn depth is pushed away: in the format's smallest steps, and times the slope.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DepthBias {
+    pub constant: i32,
+    pub slope: f32,
+}
+
 /// Everything a render pipeline is compiled from. Equal descriptors share one pipeline.
 /// `depth_bindings` names the textures and samplers of group 3 that read a depth buffer.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// `depth_format` is `None` for the surface's own depth buffer.
+#[derive(Clone, Debug, PartialEq)]
 pub struct RenderPipelineDescriptor {
     pub shader: ShaderSource,
     pub vertex_input: VertexInput,
@@ -177,6 +197,8 @@ pub struct RenderPipelineDescriptor {
     pub color_formats: Vec<TextureFormat>,
     pub blend: bool,
     pub depth: DepthUse,
+    pub depth_format: Option<TextureFormat>,
+    pub depth_bias: DepthBias,
     pub cull: CullMode,
     pub depth_bindings: Vec<u32>,
 }
@@ -191,6 +213,8 @@ impl RenderPipelineDescriptor {
             color_formats: vec![color_format],
             blend: false,
             depth: DepthUse::Ignore,
+            depth_format: None,
+            depth_bias: DepthBias::default(),
             cull: CullMode::None,
             depth_bindings: Vec::new(),
         }
@@ -204,6 +228,20 @@ impl RenderPipelineDescriptor {
             depth: DepthUse::TestAndWrite,
             cull: CullMode::Back,
             ..Self::fullscreen(shader, color_format)
+        }
+    }
+
+    /// Meshes into a depth texture alone, such as a light's shadow map.
+    pub fn depth_only(
+        shader: impl Into<ShaderSource>,
+        bindings: Bindings,
+        depth_format: TextureFormat,
+    ) -> Self {
+        Self {
+            bindings,
+            color_formats: Vec::new(),
+            depth_format: Some(depth_format),
+            ..Self::meshes(shader, depth_format)
         }
     }
 }
@@ -247,6 +285,30 @@ pub struct TextureDescriptor<'a> {
 pub struct SamplerDescriptor {
     pub nearest: bool,
     pub repeat: bool,
+}
+
+/// The shadow map of one directional light, and the uniform buffer that says how to read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SunShadowMap {
+    pub values: BufferId,
+    pub map: TextureId,
+}
+
+/// The point and spot lights, sorted into the cells of a grid over the view. Storage buffers: the
+/// grid's size, every light, each cell's part of `indices`, and the lights it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClusteredLights {
+    pub grid: BufferId,
+    pub lights: BufferId,
+    pub cells: BufferId,
+    pub indices: BufferId,
+}
+
+/// Light that passes prepared for the lit shaders. What is left out changes no pixel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreparedLight {
+    pub sun_shadow: Option<SunShadowMap>,
+    pub clusters: Option<ClusteredLights>,
 }
 
 /// One entry of a bind group; its place in the list is its binding number.
@@ -342,6 +404,13 @@ pub trait Gpu: Any {
         group: u32,
         bindings: &[Binding],
     ) -> Result<BindGroupId>;
+
+    /// Bind group 1 for a view other than the surface's, whose `CameraParams` this uniform buffer
+    /// holds. A shader that reads light from it finds none.
+    fn create_camera(&mut self, values: BufferId) -> Result<BindGroupId>;
+
+    /// Has every later render pass of this surface read this light at bind group 1.
+    fn light_meshes(&mut self, light: &PreparedLight) -> Result<()>;
 
     /// Frees an object its pass or query made. What they never free goes when they are rebuilt.
     fn release(&mut self, object: GpuObject);

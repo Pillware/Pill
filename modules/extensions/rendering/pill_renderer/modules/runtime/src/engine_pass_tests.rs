@@ -33,7 +33,10 @@ fn lit_pipeline() -> Pipeline {
     let scene = pipeline.query(SceneQuery::default());
     let (color, depth) = (pipeline.surface(), pipeline.depth());
     pipeline.pass(OpaquePass {
-        inputs: OpaqueInputs { scene },
+        inputs: OpaqueInputs {
+            scene,
+            sun_shadow: None,
+        },
         outputs: OpaqueOutputs { color, depth },
     });
     pipeline.pass(SkyPass {
@@ -578,9 +581,12 @@ fn add_own_stage_spheres(world: &mut World) {
     let mut discarding = shipped;
     discarding.name = "test.discarding".to_owned();
     let end = discarding.fragment_wgsl.rfind("    return ");
-    let cut = "    if (_S57.vertex_texture_coords_1.y < 0.5) { discard; }\n";
+    let entry = discarding.fragment_wgsl.split("fn fs_main(").nth(1);
+    let input = entry.and_then(|entry| entry.split(':').next());
+    let input = input.expect("a fragment stage takes its input").trim();
+    let cut = format!("    if ({input}.vertex_texture_coords_1.y < 0.5) {{ discard; }}\n");
     let end = end.expect("a fragment stage returns");
-    discarding.fragment_wgsl.insert_str(end, cut);
+    discarding.fragment_wgsl.insert_str(end, &cut);
 
     for (shader, x) in [(own_vertex, -1.2), (discarding, 1.2)] {
         let assets = world.get_resource_mut::<AssetManager>().expect("a store");

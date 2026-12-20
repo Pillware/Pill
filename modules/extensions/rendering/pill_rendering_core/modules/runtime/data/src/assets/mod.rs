@@ -46,7 +46,7 @@ pub use pill_renderer_api::frame::{CullMode, MaterialParameter, PassKind, PassTa
 pub use image_decode::{decode_image, decode_rgba8, DecodedImage};
 pub use material::{
     identity_material_parameters, new_material_parameters, Material, MaterialBuilder,
-    MaterialDocument, MaterialTexture, DEFAULT_MATERIAL_PATH,
+    MaterialDocument, MaterialTexture, CUTOUT_SHADER_GUID, DEFAULT_MATERIAL_PATH,
 };
 pub use mesh::{Mesh, MeshImportSettings, MeshVertex};
 pub use post_process_profile::{
