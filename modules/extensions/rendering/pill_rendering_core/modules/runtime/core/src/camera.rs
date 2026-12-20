@@ -324,6 +324,17 @@ pub fn sanitize_projection_inputs(
     )
 }
 
+/// How a shader turns a depth buffer's value into a distance from the camera's plane:
+/// `(x + y * depth) / (z + w * depth)`.
+pub fn distance_from_depth(camera_component: &CameraComponent) -> [f32; 4] {
+    let (_, near, far, _) = sanitize_projection_inputs(camera_component);
+    if camera_component.orthographic {
+        [near, far - near, 1.0, 0.0]
+    } else {
+        [near * far, 0.0, far, near - far]
+    }
+}
+
 // =============================================================================
 // Tests
 // =============================================================================

@@ -17,6 +17,8 @@ const LIGHT: TextureFormat = TextureFormat::Rgba16Float;
 pub struct PipelineOptions {
     pub cluster: ClusterLightsSettings,
     pub sun_shadow: Option<SunShadowSettings>,
+    pub depth_of_field: Option<DepthOfFieldSettings>,
+    pub motion_blur: Option<MotionBlurSettings>,
     pub bloom: BloomSettings,
     pub tonemap: TonemapSettings,
     pub fxaa: Option<FxaaSettings>,
@@ -28,6 +30,8 @@ impl Default for PipelineOptions {
         Self {
             cluster: ClusterLightsSettings::default(),
             sun_shadow: Some(SunShadowSettings::default()),
+            depth_of_field: None,
+            motion_blur: None,
             bloom: BloomSettings::default(),
             tonemap: TonemapSettings::default(),
             fxaa: None,
@@ -44,12 +48,15 @@ pub fn default_pipeline() -> Pipeline {
 /// What lights the scene, then meshes and sky, then the picture's way down to the surface.
 pub fn engine_pipeline(options: PipelineOptions) -> Pipeline {
     let mut pipeline = Pipeline::new("default");
-    let scene = pipeline.query(SceneQuery::default());
+    let scene = pipeline.query(match options.motion_blur {
+        Some(_) => SceneQuery::with_last_matrices(),
+        None => SceneQuery::default(),
+    });
     let lamps = pipeline.query(LampQuery::default());
     let clusters = ClusterLightsOutputs::add(&mut pipeline);
     let depth = pipeline.depth();
     let surface = pipeline.surface();
-    let hdr = pipeline.target("hdr", LIGHT);
+    let mut hdr = pipeline.target("hdr", LIGHT);
     let lit = pipeline.target("lit", LIGHT);
     let mut ldr = pipeline.target("ldr", LIGHT);
 
@@ -79,6 +86,33 @@ pub fn engine_pipeline(options: PipelineOptions) -> Pipeline {
         inputs: SkyInputs { depth },
         outputs: SkyOutputs { color: hdr },
     });
+    if let Some(settings) = options.depth_of_field {
+        let focused = pipeline.target("focused", LIGHT);
+        pipeline.pass(DepthOfFieldPass {
+            inputs: DepthOfFieldInputs { color: hdr, depth },
+            outputs: DepthOfFieldOutputs { focused },
+            settings,
+        });
+        hdr = focused;
+    }
+    if let Some(settings) = options.motion_blur {
+        let motion = pipeline.target("motion", TextureFormat::Rg16Float);
+        let blurred = pipeline.target("blurred", LIGHT);
+        pipeline.pass(MotionPass {
+            inputs: MotionInputs { scene, depth },
+            outputs: MotionOutputs { motion },
+        });
+        pipeline.pass(MotionBlurPass {
+            inputs: MotionBlurInputs {
+                color: hdr,
+                motion,
+                depth,
+            },
+            outputs: MotionBlurOutputs { blurred },
+            settings,
+        });
+        hdr = blurred;
+    }
     pipeline.pass(BloomPass {
         inputs: BloomInputs { hdr },
         outputs: BloomOutputs { lit },
@@ -117,6 +151,8 @@ mod tests {
             ..Default::default()
         };
         let everything_on = PipelineOptions {
+            depth_of_field: Some(DepthOfFieldSettings::default()),
+            motion_blur: Some(MotionBlurSettings::default()),
             fxaa: Some(FxaaSettings::default()),
             ..Default::default()
         };
