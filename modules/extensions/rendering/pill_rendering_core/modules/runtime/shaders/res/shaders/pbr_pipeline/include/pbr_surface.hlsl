@@ -32,15 +32,6 @@
 
 #include "lit_common.hlsl"
 
-// The scene's sky, when it has one: the panorama a sky pass draws behind the
-// scene, kept as texels so a lit surface can read the part of it it faces. The
-// buffer holds the image's own `Rgba16Float` values, two `u32`s per texel,
-// because it is uploaded once for the ray tracing path as well and that path has
-// no sampler to give. A frame with no sky binds one zeroed texel and a zero
-// size, and the flat ambient term answers instead.
-[[vk::binding(5, 1)]]
-StructuredBuffer<uint2> sky_texels;
-
 struct SkyLight
 {
     // x = exposure, yzw = the tint the sky pass draws it with.
@@ -56,66 +47,23 @@ struct SkyLight
 [[vk::binding(6, 1)]]
 ConstantBuffer<SkyLight> sky;
 
-static const float SKY_PI = 3.14159265359;
+// The sky's light, laid out like its panorama: gathered around each normal, and around each
+// mirrored direction, from mirror-smooth at level 0 to fully rough. Black with no sky.
+[[vk::binding(11, 1)]]
+Texture2D environment_diffuse;
 
-// One texel of the panorama, decoded from the two 16-bit halves each channel
-// takes in an `Rgba16Float` image.
-float3 sky_texel_at(uint2 texel)
+[[vk::binding(12, 1)]]
+Texture2D environment_specular;
+
+[[vk::binding(13, 1)]]
+SamplerState environment_sampler;
+
+// The last level of `environment_specular`: `SPECULAR_LEVEL_COUNT - 1` in Rust.
+static const float ENVIRONMENT_LAST_LEVEL = 5.0;
+
+float2 environment_uv(float3 direction)
 {
-    uint2 size = uint2(sky.size_and_rotation.xy);
-    texel = min(texel, size - 1);
-    uint2 bits = sky_texels[texel.y * size.x + texel.x];
-    return float3(
-        f16tof32(bits.x & 0x0000FFFF),
-        f16tof32(bits.x >> 16),
-        f16tof32(bits.y & 0x0000FFFF)
-    );
-}
-
-// The sky's radiance along a direction, read the way the sky pass reads it:
-// the panorama turned by the sky's rotation, sampled bilinearly, then scaled by
-// its exposure and tint. The rule is the one `equirect_footprint` states in Rust
-// and `reflection_raygen.hlsl` repeats: columns wrap around the seam, rows clamp
-// at the poles.
-float3 panorama_radiance(float3 direction)
-{
-    float angle = radians(sky.size_and_rotation.z);
-    float cosine = cos(angle);
-    float sine = sin(angle);
-    float3 turned = normalize(float3(
-        cosine * direction.x + sine * direction.z,
-        direction.y,
-        -sine * direction.x + cosine * direction.z
-    ));
-
-    float u = 0.5 + atan2(turned.x, -turned.z) / (2.0 * SKY_PI);
-    float v = 0.5 - asin(clamp(turned.y, -1.0, 1.0)) / SKY_PI;
-
-    float2 size = sky.size_and_rotation.xy;
-    float2 position = float2(u * size.x - 0.5, v * size.y - 0.5);
-    float2 base = floor(position);
-    float2 fraction = position - base;
-    int width = (int)size.x;
-    int height = (int)size.y;
-    int left = (int)base.x;
-    left = left < 0 ? left + width : left;
-    int right = left + 1 >= width ? left + 1 - width : left + 1;
-    int top = clamp((int)base.y, 0, height - 1);
-    int bottom = min(top + 1, height - 1);
-
-    float3 upper = lerp(
-        sky_texel_at(uint2(left, top)),
-        sky_texel_at(uint2(right, top)),
-        fraction.x
-    );
-    float3 lower = lerp(
-        sky_texel_at(uint2(left, bottom)),
-        sky_texel_at(uint2(right, bottom)),
-        fraction.x
-    );
-    return lerp(upper, lower, fraction.y)
-        * sky.exposure_and_tint.x
-        * sky.exposure_and_tint.yzw;
+    return equirect_uv(turn_sky(direction, sky.size_and_rotation.z));
 }
 
 // What shading needs to know about a surface, resolved from a material.
@@ -351,7 +299,8 @@ float distribution_ggx(float3 N, float3 H, float roughness)
 // Filament's height-correlated Smith-GGX: includes the 1/(4*NoV*NoL) term.
 float visibility_smith_ggx(float NoV, float NoL, float roughness)
 {
-    float a2   = roughness * roughness;
+    float a    = roughness * roughness;
+    float a2   = a * a;
     float GGXV = NoL * sqrt(NoV * NoV * (1.0 - a2) + a2);
     float GGXL = NoV * sqrt(NoL * NoL * (1.0 - a2) + a2);
     return 0.5 / (GGXV + GGXL + 1e-7);
@@ -364,7 +313,7 @@ float3 fresnel_schlick(float cos_theta, float3 F0)
 
 // Karis' analytic environment BRDF: the split-sum scale and bias for a
 // prefiltered reflection, so a rough surface shows the reflection weighted by
-// its roughness and Fresnel.
+// its roughness and Fresnel. The rest of the light is what reaches the diffuse.
 float3 environment_brdf(float n_dot_v, float roughness, float3 F0)
 {
     float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
@@ -414,9 +363,8 @@ float3 accumulate_light(
 //
 // Every directional light the frame carries is accumulated, each multiplied by
 // its own visibility channel in the traced shadow mask. Ambient is the block's
-// flat term, replaced by the part of the sky each surface faces when the scene
-// stands in one. The result is already fogged, so an entry point returns it as
-// is.
+// flat term, plus the light of the sky when the scene stands in one. The result
+// is already fogged, so an entry point returns it as is.
 float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
 {
     // Tangent space to world: the TBN rows are T, B, N, so a row vector times
@@ -447,21 +395,34 @@ float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
         direct += contribution;
     }
 
-    // Ambient: the scene's declared fill, and the sky when it stands in one.
-    // The sky's average is already part of that fill, so it is taken back out
-    // and the panorama along the normal - divided by pi, as the average was -
-    // stands in its place. A surface facing the studio's lamp is lit by it, and
-    // one facing the dark corner is not.
-    float3 ambient_light = lights.ambient.rgb * lights.ambient.a;
+    // Ambient: the scene's declared fill. The sky's average is already part of it, so it is
+    // taken back out where the sky's own light stands in its place.
+    float3 diffuse_light = lights.ambient.rgb * lights.ambient.a;
+    float3 specular_light = diffuse_light;
     if (sky.size_and_rotation.w >= 0.5)
     {
-        ambient_light = max(ambient_light - sky.irradiance.rgb, float3(0.0, 0.0, 0.0))
-            + panorama_radiance(N) / SKY_PI;
+        float3 fill = max(diffuse_light - sky.irradiance.rgb, float3(0.0, 0.0, 0.0));
+        float3 scale = sky.exposure_and_tint.x * sky.exposure_and_tint.yzw;
+        // A traced role replaces its half of the sky light below, so only the other is read.
+        if (indirect_diffuse.enabled == 0u)
+        {
+            diffuse_light = fill + scale * environment_diffuse.SampleLevel(
+                environment_sampler, environment_uv(N), 0.0
+            ).rgb;
+        }
+        if (reflection.enabled == 0u)
+        {
+            specular_light = fill + scale * environment_specular.SampleLevel(
+                environment_sampler,
+                environment_uv(reflect(-V, N)),
+                surface.roughness * ENVIRONMENT_LAST_LEVEL
+            ).rgb;
+        }
     }
-    // The ambient specular: a metal has no diffuse term. While the traced
-    // reflection stands in for it, ambient specular is dropped so the specular
-    // is not counted twice; otherwise sky visibility darkens it.
-    float3 ambient_specular = F0 * ambient_light;
+    float3 reflectance = environment_brdf(max(dot(N, V), 1e-4), surface.roughness, F0);
+    // A traced reflection stands in for the ambient specular; without one, sky visibility
+    // darkens it.
+    float3 ambient_specular = reflectance * specular_light;
     if (reflection.enabled != 0u)
     {
         ambient_specular = float3(0.0, 0.0, 0.0);
@@ -482,17 +443,17 @@ float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
     }
     else
     {
-        ambient_diffuse = surface.albedo * ambient_light * (1.0 - surface.metallic);
+        ambient_diffuse = surface.albedo
+            * diffuse_light
+            * (float3(1.0, 1.0, 1.0) - reflectance)
+            * (1.0 - surface.metallic);
     }
     float3 indirect = ambient_specular + ambient_diffuse;
 
     float3 color = indirect + direct + surface.emissive;
 
-    // The ray traced reflection stands in for the specular the rig cannot
-    // gather. The blend uses an analytic environment BRDF (Karis' fit), so a
-    // rough surface's reflection is weighted by its roughness and Fresnel.
-    float3 reflected = reflected_colour(input.sv_position);
-    color += reflected * environment_brdf(max(dot(N, V), 1e-4), surface.roughness, F0);
+    // The ray traced reflection stands in for the ambient specular where it ran.
+    color += reflected_colour(input.sv_position) * reflectance;
 
-    return apply_fog(color, input.world_position);
+    return storable_light(apply_fog(color, input.world_position));
 }

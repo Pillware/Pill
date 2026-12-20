@@ -310,14 +310,8 @@ impl IndirectDiffuseBlock {
 // SkyBlock
 // =============================================================================
 
-/// The scene's sky as the shaders read it, laid out as `pbr_surface.hlsl` and
-/// `reflection_raygen.hlsl` both declare it: three 16-byte vectors.
-///
-/// One block serves both. The lit shader reads the panorama along the surface
-/// normal and takes the average back out of the ambient term; the ray
-/// generation stage reads it along a reflected ray and ignores the average,
-/// because a reflection is added on top of the surface's shading rather than
-/// lighting it.
+/// The scene's sky as `pbr_surface.hlsl` and `traced_common.hlsl` declare it. Only the lit
+/// shader reads the average, to take it out of the ambient fill.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SkyBlock {

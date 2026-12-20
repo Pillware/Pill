@@ -19,10 +19,7 @@ SamplerState sky_sampler;
 PixelOutput fs_main(PixelInput input)
 {
     float3 direction = sky_direction(input.clip_position);
-    float2 uv = float2(
-        0.5 + atan2(direction.x, -direction.z) / (2.0 * SKY_PI),
-        0.5 - asin(clamp(direction.y, -1.0, 1.0)) / SKY_PI
-    );
+    float2 uv = equirect_uv(direction);
 
     // Level 0 explicitly: the uv jumps by a whole turn across the panorama's
     // seam, and an implicit level would read that jump as extreme minification.

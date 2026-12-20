@@ -28,9 +28,10 @@ use crate::{
     error::{try_run_gpu_work_capturing_errors, RendererError, Result},
     gpu::texture_uploader::TextureUploader,
     resources::{
-        texel_buffer::TexelBuffer, EngineParameters, RendererCamera, RendererCameraHandle,
-        RendererMaterial, RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
-        RendererShaderHandle, RendererTexture, RendererTextureHandle,
+        environment_textures::EnvironmentTextures, texel_buffer::TexelBuffer, EngineParameters,
+        RendererCamera, RendererCameraHandle, RendererMaterial, RendererMaterialHandle,
+        RendererMesh, RendererMeshHandle, RendererShader, RendererShaderHandle, RendererTexture,
+        RendererTextureHandle,
     },
 };
 
@@ -69,14 +70,8 @@ pub struct RendererResourceStorage {
     pub(crate) materials: SlotMap<RendererMaterialHandle, RendererMaterial>,
     /// Uploaded textures, each with its view and sampler.
     pub(crate) textures: SlotMap<RendererTextureHandle, RendererTexture>,
-    /// The texels of every texture a consumer reads by index, by asset key.
-    ///
-    /// A shader that reads an image without a sampler - the ray tracing pass,
-    /// which builds its descriptor set by hand, and the lit shaders' sky block -
-    /// reads these instead: the texels are the ones the texture upload already
-    /// holds. Which textures get an entry is
-    /// [`RenderingResourcesManager::upload_texel_buffer`]'s decision.
     pub(crate) texel_buffers: HashMap<u64, TexelBuffer>,
+    pub(crate) environments: HashMap<u64, EnvironmentTextures>,
     /// Mesh vertex and index buffers, ready to draw.
     pub(crate) meshes: SlotMap<RendererMeshHandle, RendererMesh>,
     /// Camera uniform buffers and the bind groups that carry them.
@@ -117,6 +112,7 @@ impl RendererResourceStorage {
                 INITIAL_TEXTURE_CAPACITY,
             ),
             texel_buffers: HashMap::new(),
+            environments: HashMap::new(),
             materials: SlotMap::<RendererMaterialHandle, RendererMaterial>::with_capacity_and_key(
                 INITIAL_MATERIAL_CAPACITY,
             ),

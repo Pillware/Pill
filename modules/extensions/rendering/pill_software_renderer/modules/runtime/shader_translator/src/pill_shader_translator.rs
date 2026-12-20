@@ -1548,6 +1548,8 @@ impl<'a, 'i> Walk<'a, 'i> {
                 };
                 return Ok(format!("{first}.{method_name}({second})"));
             }
+            naga::MathFunction::Min => "min",
+            naga::MathFunction::Max => "max",
             naga::MathFunction::Clamp => {
                 let third = match arg2 {
                     Some(handle) => self.expression(handle)?,

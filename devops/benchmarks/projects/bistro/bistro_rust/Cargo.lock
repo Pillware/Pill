@@ -867,6 +867,7 @@ dependencies = [
  "glam",
  "half",
  "indexmap",
+ "pill_assets",
  "pill_core",
  "pill_core_macros",
  "pill_engine",

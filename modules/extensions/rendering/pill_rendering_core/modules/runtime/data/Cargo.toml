@@ -36,3 +36,9 @@ zune-jpeg = "0.5"
 # Equirect and cubemap texels are packed to `f16` because they upload as `Rgba16Float`.
 half = "2"
 tobj = "3"
+# glTF files as plain CPU data, for the `gltf` feature.
+pill_assets = { path = "../../../../../../assets/pill_assets", features = ["gltf_scene"], optional = true }
+
+[features]
+# `pill_rendering::gltf`: glTF scene data → engine assets.
+gltf = ["dep:pill_assets"]
