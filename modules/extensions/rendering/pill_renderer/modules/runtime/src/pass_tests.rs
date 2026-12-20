@@ -245,6 +245,7 @@ fn a_pass_samples_the_depth_buffer() {
         inputs: OpaqueInputs {
             scene,
             sun_shadow: None,
+            lamps: None,
         },
         outputs: OpaqueOutputs {
             color: surface,

@@ -42,12 +42,8 @@ pub struct DirectionalLightComponent {
     pub color: [f32; 3],
     /// Brightness of the light, multiplied into each colour channel.
     pub intensity: f32,
-    /// Whether the light casts shadows.
-    ///
-    /// The value travels into the light block as `casts_shadows`. A renderer
-    /// that traces rays gives every casting directional light its own channel
-    /// in the shadow mask. One that does not draws a shadow map for the first
-    /// casting light. A light with this off reads as fully lit.
+    /// Whether the light casts shadows. A renderer that traces rays traces them for each such
+    /// light; one that does not draws a shadow map for the first.
     pub casts_shadows: bool,
 }
 

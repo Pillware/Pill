@@ -4,16 +4,19 @@
 // External crates
 use glam::{Quat, Vec3};
 use pill_engine::Handle;
+use pill_renderer_api::error::Result;
 use pill_renderer_api::gpu::{BufferUsage, TextureFormat};
+use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo};
 use pill_renderer_api::pipeline::{set_pipeline, Pipeline};
 use pill_renderer_api::SurfaceId;
 use pill_rendering::{
     CameraComponent, DirectionalLightComponent, Material, MaterialParameter, MaterialTexture, Mesh,
-    MeshRendererComponent, Shader, TextureType, TransformComponent,
+    MeshRendererComponent, PointLightComponent, Shader, SpotLightComponent, TextureType,
+    TransformComponent,
 };
 use pill_rendering_core::camera::CameraParameters;
 use pill_rendering_core::passes::*;
-use pill_rendering_core::queries::SceneQuery;
+use pill_rendering_core::queries::{LampQuery, SceneQuery};
 use pill_rendering_shaders::pipelines::pbr_pipeline;
 
 // Current crate
@@ -29,6 +32,19 @@ const SUN: Vec3 = Vec3::new(0.5, -1.0, 0.0);
 
 /// Meshes alone, straight to the surface.
 fn meshes_pipeline(sun_shadow: Option<SunShadowSettings>) -> Pipeline {
+    meshes_pipeline_with(sun_shadow, Lamps::Off)
+}
+
+/// Whether the meshes are lit by lamps, and how a pixel finds those that reach it.
+#[derive(Clone, Copy, PartialEq)]
+enum Lamps {
+    Off,
+    Clustered,
+    /// Every pixel tests this many lamps.
+    Tested(u32),
+}
+
+fn meshes_pipeline_with(sun_shadow: Option<SunShadowSettings>, lit_by: Lamps) -> Pipeline {
     let mut pipeline = Pipeline::new("meshes");
     let scene = pipeline.query(SceneQuery::default());
     let outputs = SunShadowOutputs {
@@ -42,15 +58,71 @@ fn meshes_pipeline(sun_shadow: Option<SunShadowSettings>) -> Pipeline {
             settings,
         });
     }
+    let lamps = pipeline.query(LampQuery::default());
+    let clusters = ClusterLightsOutputs::add(&mut pipeline);
+    if lit_by != Lamps::Off {
+        pipeline.pass(ClusterLightsPass {
+            inputs: ClusterLightsInputs { lamps },
+            outputs: clusters,
+            settings: ClusterLightsSettings::default(),
+        });
+    }
+    if let Lamps::Tested(lamps) = lit_by {
+        pipeline.pass(OneCellPass { lamps, clusters });
+    }
     let (color, depth) = (pipeline.surface(), pipeline.depth());
     pipeline.pass(OpaquePass {
         inputs: OpaqueInputs {
             scene,
             sun_shadow: sun_shadow.map(|_| outputs),
+            lamps: (lit_by != Lamps::Off).then_some(clusters),
         },
         outputs: OpaqueOutputs { color, depth },
     });
     pipeline
+}
+
+/// Replaces the grid by one cell that names every lamp.
+struct OneCellPass {
+    lamps: u32,
+    clusters: ClusterLightsOutputs,
+}
+
+impl Pass for OneCellPass {
+    type Gpu = ();
+
+    fn io(&self, io: &mut PassIo) {
+        for buffer in [
+            self.clusters.grid,
+            self.clusters.cells,
+            self.clusters.indices,
+        ] {
+            io.write(buffer);
+        }
+    }
+
+    fn init(&self, _ctx: &mut InitContext<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn draw(&mut self, _gpu: &mut (), frame: &mut FrameContext<'_>) -> Result<()> {
+        let one = 1.0_f32.to_bits();
+        let huge = 1.0e6_f32.to_bits();
+        // The axis and distance, the origin, tile size and slice scale, then the counts.
+        let grid = [0, 0, one, one, 0, 0, huge, 0, 1, 1, 1, self.lamps];
+        let cell = [0, self.lamps];
+        let every: Vec<u16> = (0..self.lamps.next_multiple_of(2) as u16).collect();
+        let writes = [
+            (self.clusters.grid, bytemuck::cast_slice(&grid)),
+            (self.clusters.cells, bytemuck::cast_slice(&cell)),
+            (self.clusters.indices, bytemuck::cast_slice(&every)),
+        ];
+        for (buffer, bytes) in writes {
+            let buffer = frame.buffer(buffer)?;
+            frame.gpu.write_buffer(buffer, 0, bytes);
+        }
+        Ok(())
+    }
 }
 
 /// A white floor seen from [`EYE`].
@@ -260,4 +332,141 @@ fn back_of_a_card_shows_when_it_has_two_sides() {
     // Its back takes the light as its front does.
     let card = Vec3::new(0.25, 1.0, 0.0);
     assert!(red_at(&two, card).abs_diff(red_at(&front, card)) <= 1);
+}
+
+/// A red lamp 1 above the floor, whose light ends 1.5 away from it.
+fn lamp_over_floor() -> (TransformComponent, PointLightComponent) {
+    let place = TransformComponent {
+        translation: [0.0, 1.0, 0.0],
+        ..Default::default()
+    };
+    let lamp = PointLightComponent {
+        color: [1.0, 0.0, 0.0],
+        intensity: 4.0,
+        range: 1.5,
+    };
+    (place, lamp)
+}
+
+#[test]
+fn point_light_ends_at_its_range() {
+    let Some(mut stage) = floor_stage() else {
+        return;
+    };
+    let (place, lamp) = lamp_over_floor();
+    spawn(stage.world(), place, lamp);
+
+    let picture = draw(
+        &mut stage,
+        "point",
+        meshes_pipeline_with(None, Lamps::Clustered),
+    );
+
+    let at = |x: f32| red_at(&picture, Vec3::new(x, 0.0, 0.0));
+    let [under, aside, edge] = [0.0, 0.6, 0.9].map(at);
+    assert!(
+        under > aside && aside > edge && edge > 0,
+        "{under} {aside} {edge}"
+    );
+    assert_eq!((at(1.2), at(-1.2), at(3.0)), (0, 0, 0));
+    assert_eq!(at(0.6).abs_diff(at(-0.6)), 0);
+}
+
+#[test]
+fn spot_light_ends_at_its_cone() {
+    let Some(mut stage) = floor_stage() else {
+        return;
+    };
+    let (place, lamp) = lamp_over_floor();
+    let turned = TransformComponent {
+        rotation: Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::NEG_Y).to_array(),
+        ..place
+    };
+    let spot = SpotLightComponent {
+        color: lamp.color,
+        intensity: lamp.intensity,
+        range: 10.0,
+        inner_angle: 20.0,
+        outer_angle: 35.0,
+    };
+    spawn(stage.world(), turned, spot);
+
+    let picture = draw(
+        &mut stage,
+        "spot",
+        meshes_pipeline_with(None, Lamps::Clustered),
+    );
+
+    // The cone meets the floor in circles of radius 0.36 and 0.70.
+    let at = |x: f32| red_at(&picture, Vec3::new(x, 0.0, 0.0));
+    let [middle, inner, between] = [0.0, 0.3, 0.6].map(at);
+    assert!(
+        middle >= inner && inner > between && between > 0,
+        "{middle} {inner} {between}"
+    );
+    assert_eq!((at(0.8), at(-0.8)), (0, 0));
+}
+
+#[test]
+fn clustered_lamps_light_what_testing_every_lamp_does() {
+    let Some(mut stage) = floor_stage() else {
+        return;
+    };
+    let count = 200;
+    for index in 0..count {
+        let (column, row) = ((index % 20) as f32, (index / 20) as f32);
+        let place = TransformComponent {
+            translation: [column * 0.4 - 3.8, 0.2, row * 0.8 - 3.6],
+            rotation: Quat::from_rotation_x(-1.0).to_array(),
+            ..Default::default()
+        };
+        let color = [column / 20.0, 0.3, row / 10.0];
+        if index % 2 == 0 {
+            let lamp = PointLightComponent {
+                color,
+                intensity: 0.1,
+                range: 0.7,
+            };
+            spawn(stage.world(), place, lamp);
+        } else {
+            let lamp = SpotLightComponent {
+                color,
+                intensity: 0.2,
+                range: 0.9,
+                ..Default::default()
+            };
+            spawn(stage.world(), place, lamp);
+        }
+    }
+
+    let clustered = draw(
+        &mut stage,
+        "lamps",
+        meshes_pipeline_with(None, Lamps::Clustered),
+    );
+    let tested = meshes_pipeline_with(None, Lamps::Tested(count));
+    let tested = draw(&mut stage, "lamps_tested", tested);
+    let off = draw(&mut stage, "lamps_off", meshes_pipeline(None));
+
+    assert!(clustered.different_pixels(&off) > 10_000);
+    assert_eq!(clustered.different_pixels(&tested), 0);
+}
+
+#[test]
+fn scene_without_lamps_draws_as_if_there_was_no_lamp_pass() {
+    let Some(mut stage) = floor_stage() else {
+        return;
+    };
+    add_sun(&mut stage, false);
+    let dark = PointLightComponent {
+        intensity: 0.0,
+        ..Default::default()
+    };
+    spawn(stage.world(), TransformComponent::default(), dark);
+
+    let without = draw(&mut stage, "no_lamps_off", meshes_pipeline(None));
+    let with = meshes_pipeline_with(None, Lamps::Clustered);
+    let with = draw(&mut stage, "no_lamps_on", with);
+
+    assert_eq!(without.different_pixels(&with), 0);
 }

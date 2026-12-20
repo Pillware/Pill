@@ -52,6 +52,7 @@ const REQUIRED_RESOURCE_FILES: &[&str] = &[
     "shaders/common_shaders/gbuffer_prepass_fragment.hlsl",
     "shaders/common_shaders/include/common.hlsl",
     "shaders/common_shaders/include/lit_common.hlsl",
+    "shaders/pbr_pipeline/include/clustered_lights.hlsl",
     "shaders/pbr_pipeline/include/pbr_material.hlsl",
     "shaders/pbr_pipeline/include/pbr_stage.hlsl",
     "shaders/pbr_pipeline/include/pbr_surface.hlsl",

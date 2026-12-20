@@ -34,7 +34,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 // External crates
 use pill_core::telemetry::telemetry_target;
 use pill_core::warn;
-use pill_engine::{system, AssetManager, Entity, Handle, Query, Res, ResMut, SystemError};
+use pill_engine::{
+    system, AssetManager, Component, Entity, Handle, Query, Res, ResMut, SystemError,
+};
 pub use pill_renderer_api::frame::{
     CullMode, PassKind, PassTarget, RenderFrame, RenderInstance, ResolvedPass,
 };
@@ -47,7 +49,8 @@ use pill_rendering_shaders::pipelines::sky;
 use crate::{
     components::{
         AmbientLightComponent, CameraComponent, DirectionalLightComponent, FogColor, FogComponent,
-        PostProcessingComponent, SkyComponent, TransformComponent,
+        PointLightComponent, PostProcessingComponent, SkyComponent, SpotLightComponent,
+        TransformComponent,
     },
     resources::RenderingManager,
 };
@@ -227,13 +230,17 @@ type RenderingSystemExtraResources<'w> = (
 // Free Functions
 // =============================================================================
 
-/// The shared names of the components this renderer's frame system reads,
-/// taken from `pill_rendering_core`.
-///
-/// The names come from the component types themselves rather than from string
-/// literals, so they cannot drift from the types. The list names every
-/// component the system's queries read.
-pub(crate) use pill_rendering_core::frame::consumed_component_names;
+/// The shared names of the components this renderer reads: those every renderer does, and the
+/// lamps.
+pub(crate) fn consumed_component_names() -> Vec<String> {
+    let mut names = pill_rendering_core::frame::consumed_component_names();
+    let lamps = [
+        PointLightComponent::shared_name(),
+        SpotLightComponent::shared_name(),
+    ];
+    names.extend(lamps.into_iter().flatten().map(str::to_owned));
+    names
+}
 
 /// The light a sky gives the scene: the panorama's average radiance, scaled by
 /// the sky's exposure and tint, and divided by pi.

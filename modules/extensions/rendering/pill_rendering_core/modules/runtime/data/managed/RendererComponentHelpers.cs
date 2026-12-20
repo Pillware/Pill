@@ -152,6 +152,52 @@ namespace pill_rendering
         }
     }
 
+    /// <summary>Conveniences over the generated <c>PointLightComponent</c> mirror.</summary>
+    public partial struct PointLightComponent
+    {
+        /// <summary>Light colour, linear RGB.</summary>
+        public Vector3 Color
+        {
+            readonly get => new(Color0, Color1, Color2);
+            set => (Color0, Color1, Color2) = (value.X, value.Y, value.Z);
+        }
+
+        /// <summary>A light that reaches <paramref name="range"/> metres in every direction.</summary>
+        public static PointLightComponent From(Vector3 color, float intensity, float range)
+        {
+            var light = default(PointLightComponent);
+            light.Color = color;
+            light.Intensity = intensity;
+            light.Range = range;
+            return light;
+        }
+    }
+
+    /// <summary>Conveniences over the generated <c>SpotLightComponent</c> mirror.</summary>
+    public partial struct SpotLightComponent
+    {
+        /// <summary>Light colour, linear RGB.</summary>
+        public Vector3 Color
+        {
+            readonly get => new(Color0, Color1, Color2);
+            set => (Color0, Color1, Color2) = (value.X, value.Y, value.Z);
+        }
+
+        /// <summary>A cone of light, fully lit up to <paramref name="innerAngle"/> degrees from its
+        /// axis and dark past <paramref name="outerAngle"/>.</summary>
+        public static SpotLightComponent From(
+            Vector3 color, float intensity, float range, float innerAngle, float outerAngle)
+        {
+            var light = default(SpotLightComponent);
+            light.Color = color;
+            light.Intensity = intensity;
+            light.Range = range;
+            light.InnerAngle = innerAngle;
+            light.OuterAngle = outerAngle;
+            return light;
+        }
+    }
+
     /// <summary>Conveniences over the generated <c>AmbientLightComponent</c> mirror.</summary>
     public partial struct AmbientLightComponent
     {

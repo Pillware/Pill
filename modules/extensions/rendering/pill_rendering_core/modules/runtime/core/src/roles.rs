@@ -57,8 +57,8 @@ pub const SUN_SHADOW_MAP_BINDING: u32 = 15;
 /// See [`SUN_SHADOW_PARAMETERS_BINDING`].
 pub const SUN_SHADOW_SAMPLER_BINDING: u32 = 16;
 
-/// The bindings of the point and spot lights: the grid, the lights, the grid's cells and the
-/// indices of the lights that reach them.
+/// The bindings of the point and spot lights: the grid's values, the lights, the grid's cells and
+/// the indices of the lights that reach them.
 pub const CLUSTERED_LIGHT_BINDINGS: [u32; 4] = [17, 18, 19, 20];
 
 /// The roles this contract binds in the camera group, each with the two

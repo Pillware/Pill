@@ -290,12 +290,14 @@ pub(crate) fn looking_from(position: Vec3) -> TransformComponent {
     }
 }
 
+/// The World's assets.
 pub(crate) fn assets(world: &mut World) -> &mut AssetManager {
     world
         .get_resource_mut::<AssetManager>()
         .expect("registered")
 }
 
+/// Adds an asset of any type.
 pub(crate) fn add<T>(world: &mut World, asset: T) -> Handle<T>
 where
     T: Asset + TraitAccessible<dyn Asset>,
@@ -303,6 +305,7 @@ where
     assets(world).add(asset)
 }
 
+/// Makes an entity of one component at a place.
 pub(crate) fn spawn(world: &mut World, transform: TransformComponent, component: impl Component) {
     world
         .create_entity()
@@ -330,6 +333,7 @@ pub(crate) fn spawn_mesh(
     spawn(world, transform, renderer);
 }
 
+/// A material of the PBR shader, without pictures.
 pub(crate) fn pbr_material(
     world: &mut World,
     base: [f32; 3],
@@ -375,6 +379,7 @@ fn sphere_mesh() -> Mesh {
     Mesh::from_data("test.sphere", vertices, indices)
 }
 
+/// Eight by eight, facing up.
 pub(crate) fn floor_mesh() -> Mesh {
     let corners = [(-4.0, -4.0), (-4.0, 4.0), (4.0, 4.0), (4.0, -4.0)];
     let vertices = corners
@@ -383,6 +388,7 @@ pub(crate) fn floor_mesh() -> Mesh {
     Mesh::from_data("test.floor", vertices, vec![0, 1, 2, 0, 2, 3])
 }
 
+/// A vertex whose tangent basis is right-handed.
 pub(crate) fn vertex(
     position: Vec3,
     texture_coordinates: [f32; 2],
@@ -417,6 +423,7 @@ fn bump_texture() -> Texture {
     })
 }
 
+/// A picture of 64 by 64, one texel at a time.
 pub(crate) fn texture_from(
     name: &str,
     texture_type: TextureType,

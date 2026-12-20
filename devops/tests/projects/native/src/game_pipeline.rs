@@ -29,6 +29,7 @@ pub fn game_pipeline() -> Pipeline {
         inputs: OpaqueInputs {
             scene,
             sun_shadow: None,
+            lamps: None,
         },
         outputs: OpaqueOutputs { color: hdr, depth },
     });
