@@ -6,9 +6,12 @@ This agreement is between the organization named below (the **Organization**)
 and Mateusz Szymoński, residing in Poland, contact@pillengine.org, or the
 organization that takes Mateusz Szymoński's place under section 5 of the
 [Individual CLA](CLA.md) (the **Licensor**). It is for organizations whose
-employees or contractors contribute to the **Pill Engine Project** (the
-open-source effort that develops the **Pill Engine** software). Terms such
-as Contribution have the meaning given in the Individual CLA.
+employees or contractors contribute to the **Pill Engine Project** (also
+referred to as the **Pill Project**), the open-source effort that develops
+the **Pill Engine** software: its official repositories, releases,
+documentation, community and governance. The Pill Engine Project is not a
+separate legal entity; the Licensor is the party to this agreement. Terms
+such as Contribution have the meaning given in the Individual CLA.
 
 **Summary:** the Organization keeps its copyright, gives the Licensor the
 same license as the [Individual CLA](CLA.md), and names the people who may

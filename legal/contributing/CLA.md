@@ -4,9 +4,13 @@
 
 This agreement is between you (the **Contributor**) and Mateusz Szymoński,
 residing in Poland, contact@pillengine.org, who leads the **Pill Engine
-Project** (the open-source effort that develops the **Pill Engine**
-software), or the organization that takes their place under section 5 (the
+Project**, or the organization that takes their place under section 5 (the
 **Licensor**).
+
+The **Pill Engine Project** (also referred to as the **Pill Project**) is the
+open-source effort that develops the **Pill Engine** software: its official
+repositories, releases, documentation, community and governance. It is not a
+separate legal entity; the Licensor is the party to this agreement.
 
 **Summary:** you keep your copyright. You give the Licensor a broad, free,
 non-exclusive license, so your contribution can be offered under any of
