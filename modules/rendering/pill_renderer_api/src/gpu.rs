@@ -108,7 +108,8 @@ pub const fn game_shader(vertex: &'static str, fragment: &'static str) -> Shader
     ShaderFile::new(AssetFile::game(vertex), AssetFile::game(fragment))
 }
 
-/// The texel formats passes use.
+/// The texel formats passes use. On a device that cannot draw into `Rg11b10Ufloat`, such a
+/// target is an `Rgba16Float` one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextureFormat {
     R8Unorm,
@@ -122,6 +123,7 @@ pub enum TextureFormat {
     Bgra8Unorm,
     Bgra8UnormSrgb,
     Rgb10a2Unorm,
+    Rg11b10Ufloat,
     Rgba16Float,
     Rgba32Float,
     Depth16Unorm,

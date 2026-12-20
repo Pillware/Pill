@@ -287,6 +287,14 @@ fn assert_same(name: &str, files: &[Picture; 2], passes: &[Picture; 2]) {
     }
 }
 
+/// A stage of a device that cannot draw into the format of `hdr`, so the pipeline's targets
+/// hold what those between files do.
+fn stage_without_packed_light() -> Option<Stage> {
+    let mut stage = stage()?;
+    stage.renderer.state.can_draw_packed_light = false;
+    Some(stage)
+}
+
 fn stage() -> Option<Stage> {
     let mut stage = Stage::new()?;
     build_scene(stage.world());
@@ -314,7 +322,7 @@ fn opaque_and_sky_draw_what_their_files_draw() {
 
 #[test]
 fn the_default_pipeline_draws_what_the_same_passes_as_files_draw() {
-    let Some(mut stage) = stage() else {
+    let Some(mut stage) = stage_without_packed_light() else {
         return;
     };
     let assets = stage.world().get_resource_mut::<AssetManager>();
@@ -346,8 +354,22 @@ fn the_default_pipeline_draws_what_the_same_passes_as_files_draw() {
 }
 
 #[test]
+fn packed_light_stays_close_to_half_floats() {
+    let (Some(mut packed), Some(mut half)) = (stage(), stage_without_packed_light()) else {
+        return;
+    };
+    let packed = pictures(&mut packed);
+    let half = pictures(&mut half);
+    save("packed_light", &packed);
+    for (packed, half) in packed.iter().zip(&half) {
+        let farthest = packed.farthest_level(half);
+        assert!(farthest <= 5, "{farthest}");
+    }
+}
+
+#[test]
 fn files_read_the_targets_of_a_resized_surface() {
-    let Some(mut stage) = stage() else {
+    let Some(mut stage) = stage_without_packed_light() else {
         return;
     };
     let assets = stage.world().get_resource_mut::<AssetManager>();

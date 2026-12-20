@@ -9,8 +9,11 @@ use pill_renderer_api::pipeline::Pipeline;
 use crate::passes::*;
 use crate::queries::{LampQuery, SceneQuery};
 
-/// What the passes hand to each other. Values above 1 are light a display cannot show.
-const LIGHT: TextureFormat = TextureFormat::Rgba16Float;
+/// Light, up to far more than a display can show.
+const LIGHT: TextureFormat = TextureFormat::Rg11b10Ufloat;
+
+/// The picture a display can show, still linear, so its dark levels need more digits.
+const PICTURE: TextureFormat = TextureFormat::Rgba16Float;
 
 /// What [`engine_pipeline`] draws with. `None` leaves the pass out.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,7 +61,7 @@ pub fn engine_pipeline(options: PipelineOptions) -> Pipeline {
     let surface = pipeline.surface();
     let mut hdr = pipeline.target("hdr", LIGHT);
     let lit = pipeline.target("lit", LIGHT);
-    let mut ldr = pipeline.target("ldr", LIGHT);
+    let mut ldr = pipeline.target("ldr", PICTURE);
 
     pipeline.pass(ClusterLightsPass {
         inputs: ClusterLightsInputs { lamps },
@@ -124,7 +127,7 @@ pub fn engine_pipeline(options: PipelineOptions) -> Pipeline {
         settings: options.tonemap,
     });
     if let Some(settings) = options.fxaa {
-        let smooth = pipeline.target("smooth", LIGHT);
+        let smooth = pipeline.target("smooth", PICTURE);
         pipeline.pass(FxaaPass {
             inputs: FxaaInputs { ldr },
             outputs: FxaaOutputs { smooth },
