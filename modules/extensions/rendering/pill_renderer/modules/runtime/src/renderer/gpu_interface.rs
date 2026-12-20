@@ -320,12 +320,20 @@ impl Gpu for Renderer {
                 }
             };
         let device = &self.state.device;
+        let format = match (descriptor.usage, descriptor.format) {
+            (TextureUsage::RenderTarget, TextureFormat::Rg11b10Ufloat)
+                if !self.state.can_draw_packed_light =>
+            {
+                TextureFormat::Rgba16Float
+            }
+            (_, format) => format,
+        };
         let (texture, view) = created(device, descriptor.label, || {
             create_texture_with_view(
                 device,
                 descriptor.label,
                 descriptor.size,
-                to_wgpu_format(descriptor.format),
+                to_wgpu_format(format),
                 usage,
             )
         })?;
@@ -393,9 +401,14 @@ impl Gpu for Renderer {
         group: u32,
         bindings: &[Binding],
     ) -> Result<BindGroupId> {
+        let handle =
+            PassObjects::pipeline_handle(pipeline).ok_or_else(|| RendererError::Other {
+                detail: "a shader asset's own pipeline takes its material's groups".to_owned(),
+            })?;
+        let pipelines = &self.objects.pipelines;
         let storage = &self.state.renderer_resource_storage;
         let mut entries = Vec::with_capacity(bindings.len());
-        for (index, binding) in bindings.iter().enumerate() {
+        for (place, binding) in bindings.iter().enumerate() {
             let resource = match binding {
                 Binding::Buffer(buffer) => {
                     self.objects.buffer(storage, *buffer)?.as_entire_binding()
@@ -410,15 +423,11 @@ impl Gpu for Renderer {
                 ),
             };
             entries.push(wgpu::BindGroupEntry {
-                binding: index as u32,
+                binding: pipelines.binding_number(handle, group, place),
                 resource,
             });
         }
-        let handle =
-            PassObjects::pipeline_handle(pipeline).ok_or_else(|| RendererError::Other {
-                detail: "a shader asset's own pipeline takes its material's groups".to_owned(),
-            })?;
-        let layout = self.objects.pipelines.layout(handle, group)?;
+        let layout = pipelines.layout(handle, group)?;
         let device = &self.state.device;
         let bind_group = created(device, &format!("bind group {group}"), || {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -428,6 +437,56 @@ impl Gpu for Renderer {
             })
         })?;
         Ok(self.keep_bind_group(bind_group))
+    }
+
+    fn create_camera(&mut self, values: BufferId) -> Result<BindGroupId> {
+        let recording = self.recording.as_ref().ok_or_else(not_drawing)?;
+        let storage = &self.state.renderer_resource_storage;
+        let camera = storage.camera(recording.camera)?;
+        let values = self.objects.buffer(storage, values)?;
+        let device = &self.state.device;
+        let bind_group = created(device, "camera of a view", || {
+            camera.bind_group_of_view(device, values)
+        })?;
+        Ok(self.keep_bind_group(bind_group))
+    }
+
+    fn light_meshes(&mut self, light: &PreparedLight) -> Result<()> {
+        let Self {
+            state,
+            objects,
+            recording,
+            ..
+        } = self;
+        let recording = recording.as_mut().ok_or_else(not_drawing)?;
+        let storage = &state.renderer_resource_storage;
+        let mut bindings = storage
+            .camera(recording.camera)?
+            .prepared_light_stand_in()
+            .clone();
+        if let Some(sun) = light.sun_shadow {
+            let map = objects.texture(sun.map).ok_or_else(|| released("texture"))?;
+            bindings.sun_map = map.view.clone();
+            bindings.sun_values = objects.buffer(storage, sun.values)?.clone();
+        }
+        if let Some(clusters) = light.clusters {
+            let ids = [
+                clusters.grid,
+                clusters.lights,
+                clusters.cells,
+                clusters.indices,
+            ];
+            for (binding, id) in bindings.clusters.iter_mut().zip(ids) {
+                *binding = objects.buffer(storage, id)?.clone();
+            }
+        }
+        let cameras = &mut state.renderer_resource_storage.cameras;
+        let camera = cameras.get_mut(recording.camera);
+        let camera = camera.ok_or(RendererError::RendererResourceNotFound)?;
+        recording.camera_bind_group = camera
+            .bind_prepared_light(&state.device, &bindings)
+            .clone();
+        Ok(())
     }
 
     fn release(&mut self, object: GpuObject) {
@@ -658,6 +717,15 @@ impl Gpu for Renderer {
             recorded: Recording::running_pass(&mut recording.passes),
             drawable: false,
         }))
+    }
+
+    fn can_clamp_depth(&self) -> bool {
+        self.state.can_clamp_depth
+    }
+
+    fn is_traced(&self, role: Role) -> bool {
+        let recording = self.recording.as_ref();
+        recording.is_some_and(|recording| recording.roles.iter().any(|(traced, _)| *traced == role))
     }
 
     fn shader_key(&self, shader: &ShaderFile) -> Option<AssetKey> {

@@ -55,7 +55,7 @@ struct DirectionalLightData
 
     // Linear RGB colour the light emits.
     float3 colour;
-    // 1 when the ray traced shadow pass honours this light, 0 when it does not.
+    // 1 when the light casts shadows, 0 when it does not.
     float  casts_shadows;
 };
 
@@ -123,4 +123,11 @@ float2 fullscreen_triangle_corner(uint vertex_index)
         float2(-1.0,  1.0)
     };
     return corners[vertex_index];
+}
+
+// A mesh's point in the world, by the rows of its instance's matrix.
+float4 instance_to_world(float4 row_0, float4 row_1, float4 row_2, float3 position)
+{
+    float4 point = float4(position, 1.0);
+    return float4(dot(row_0, point), dot(row_1, point), dot(row_2, point), 1.0);
 }

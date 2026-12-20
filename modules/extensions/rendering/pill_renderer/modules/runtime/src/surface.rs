@@ -251,6 +251,7 @@ impl Surface {
                 adapter.features(),
             )]);
         let mut wanted_features = wgpu::Features::DEPTH_CLIP_CONTROL
+            | wgpu::Features::RG11B10UFLOAT_RENDERABLE
             | provider_host.device_requirements().device_features;
         // Added only when GPU profiling was asked for: the query features
         // change nothing until a query is recorded, and the renderer asks the

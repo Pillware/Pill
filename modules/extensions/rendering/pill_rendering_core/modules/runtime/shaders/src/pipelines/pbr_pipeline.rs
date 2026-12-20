@@ -9,23 +9,36 @@ use pill_engine::{AssetGuid, AssetManager, Handle};
 use pill_rendering::{MaterialParameter, Shader};
 
 // Current crate
-use crate::pipelines::{import_material, post_processing, sky, ShaderSourceRecord};
-pub use crate::{DEFAULT_VERTEX, PBR_FRAGMENT};
+use crate::pipelines::{
+    create_shader_from_file, import_material, post_processing, sky, ShaderSourceRecord,
+};
+pub use crate::{DEFAULT_VERTEX, PBR_CUTOUT_FRAGMENT, PBR_FRAGMENT};
+pub use pill_rendering::CUTOUT_SHADER_GUID;
 
 // =============================================================================
 // Constants
 // =============================================================================
 
 /// The shader assets [`install`] creates, and the files each is built from.
-pub const SHADER_SOURCES: &[ShaderSourceRecord] = &[ShaderSourceRecord {
-    shader_asset_name: SHADER_PATH,
-    vertex_path: DEFAULT_VERTEX.relative_path,
-    fragment_path: PBR_FRAGMENT.relative_path,
-}];
+pub const SHADER_SOURCES: &[ShaderSourceRecord] = &[
+    ShaderSourceRecord {
+        shader_asset_name: SHADER_PATH,
+        vertex_path: DEFAULT_VERTEX.relative_path,
+        fragment_path: PBR_FRAGMENT.relative_path,
+    },
+    ShaderSourceRecord {
+        shader_asset_name: CUTOUT_SHADER_PATH,
+        vertex_path: DEFAULT_VERTEX.relative_path,
+        fragment_path: PBR_CUTOUT_FRAGMENT.relative_path,
+    },
+];
 
 /// The lit shader. This is the path its `.hlsl` source is imported under, and
 /// an imported asset is named by the path it came from.
 pub const SHADER_PATH: &str = "shaders/pbr_pipeline/pbr_fragment.hlsl";
+
+/// The lit shader of a material with holes or two sides, stored under [`CUTOUT_SHADER_GUID`].
+pub const CUTOUT_SHADER_PATH: &str = "shaders/pbr_pipeline/pbr_cutout_fragment.hlsl";
 
 /// The guid the PBR shader is stored under, so a material file can name it.
 pub const SHADER_GUID: AssetGuid = AssetGuid::from_name(SHADER_GUID_NAME);
@@ -55,6 +68,7 @@ pub fn neutral_parameters() -> BTreeMap<String, MaterialParameter> {
 /// first, because a material file names its shader by guid.
 pub fn install(assets: &mut AssetManager) -> Result<(), Box<dyn std::error::Error>> {
     install_pbr_shader(assets)?;
+    create_shader_from_file(assets, CUTOUT_SHADER_PATH, CUTOUT_SHADER_GUID)?;
     sky::create_default_assets(assets)?;
     import_material(assets, DEFAULT_MATERIAL_PATH)?;
     post_processing::install(assets)?;
@@ -65,7 +79,7 @@ pub fn install(assets: &mut AssetManager) -> Result<(), Box<dyn std::error::Erro
 fn install_pbr_shader(
     assets: &mut AssetManager,
 ) -> Result<Handle<Shader>, Box<dyn std::error::Error>> {
-    crate::pipelines::create_shader_from_file(assets, SHADER_PATH, SHADER_GUID)
+    create_shader_from_file(assets, SHADER_PATH, SHADER_GUID)
 }
 
 // =============================================================================
@@ -113,26 +127,30 @@ mod tests {
         assert_eq!(assets.iter::<Material>().count(), materials);
     }
 
-    /// The meta beside the shader source carries the guid the materials that
-    /// draw through it name, so a material that names the shader resolves it.
+    /// The meta beside each shader source carries the guid materials name it by.
     #[test]
-    fn the_shader_file_carries_the_guid_its_materials_name() {
-        let meta_text = std::fs::read_to_string(
-            crate::resources_directory().join(format!("{SHADER_PATH}.meta")),
-        )
-        .expect("the shipped meta is in the shader crate");
-        let meta_document =
-            pill_engine::asset_document::parse(meta_text.as_bytes()).expect("the meta parses");
-        assert_eq!(
-            meta_document["guid"].as_str(),
-            Some(SHADER_GUID.to_string().as_str()),
-            "`{SHADER_PATH}.meta` must carry the guid every material names"
-        );
-        assert_eq!(
-            meta_document["asset_type"].as_str(),
-            Some(<Shader as pill_engine::ImportedAsset>::metadata_type_name()),
-            "the meta must describe a shader"
-        );
+    fn the_shader_files_carry_the_guids_their_materials_name() {
+        for (path, guid) in [
+            (SHADER_PATH, SHADER_GUID),
+            (CUTOUT_SHADER_PATH, CUTOUT_SHADER_GUID),
+        ] {
+            let meta_text = std::fs::read_to_string(
+                crate::resources_directory().join(format!("{path}.meta")),
+            )
+            .expect("the shipped meta is in the shader crate");
+            let meta_document =
+                pill_engine::asset_document::parse(meta_text.as_bytes()).expect("the meta parses");
+            assert_eq!(
+                meta_document["guid"].as_str(),
+                Some(guid.to_string().as_str()),
+                "`{path}.meta` must carry the guid every material names"
+            );
+            assert_eq!(
+                meta_document["asset_type"].as_str(),
+                Some(<Shader as pill_engine::ImportedAsset>::metadata_type_name()),
+                "the meta must describe a shader"
+            );
+        }
     }
 
     /// The cooked fragment keeps the shading as a function of its own and its

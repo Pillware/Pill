@@ -2,9 +2,6 @@
 //!
 //! # Responsibilities
 //!
-//! - Declare this renderer's own components, one per submodule: the mesh
-//!   renderer, the two lights, the sky, the post-processing profile and the
-//!   fog.
 //! - Re-export the scene types every renderer shares - the camera component and
 //!   the viewport rectangle from the renderer contract, the transform component
 //!   from the engine - so a game imports them all from here.
@@ -31,8 +28,10 @@ mod ambient_light;
 mod directional_light;
 mod fog;
 mod mesh_renderer;
+mod point_light;
 mod post_processing_component;
 mod sky_component;
+mod spot_light;
 
 // External crates
 pub use pill_engine::common_components::TransformComponent;
@@ -44,27 +43,24 @@ pub use ambient_light::AmbientLightComponent;
 pub use directional_light::DirectionalLightComponent;
 pub use fog::{FogColor, FogColorSource, FogComponent};
 pub use mesh_renderer::{MeshRendererComponent, MeshRendererComponentBuilder};
+pub use point_light::PointLightComponent;
 pub use post_processing_component::PostProcessingComponent;
 pub use sky_component::{sky_material, SkyComponent, EQUIRECT_SHADER_PATH, SKY_SLOT};
+pub use spot_light::SpotLightComponent;
 
 // =============================================================================
 // Free Functions
 // =============================================================================
 
-/// Registers the renderer's scene components with the world, field layouts
-/// included.
-///
-/// The transform and the camera are registered first, through
-/// [`register_contract_components`](pill_renderer_api::components::register_contract_components).
-/// The mesh renderer and the two lights follow, through the
-/// `__pill_register_*` functions their `PillComponent` derives generate. Those
-/// registrations give the C# mirror codegen and the editor each field's name
-/// and offset. Without one, neither of them can see a field.
+/// Registers the renderer's scene components with the world, with their field layouts, which the
+/// C# mirror and the editor need to see a field.
 pub fn register_components(world: &mut World) {
     pill_renderer_api::components::register_contract_components(world);
     mesh_renderer::register(world);
     directional_light::register(world);
     ambient_light::register(world);
+    point_light::register(world);
+    spot_light::register(world);
     sky_component::register(world);
     post_processing_component::register(world);
     fog::register(world);
@@ -104,6 +100,14 @@ mod tests {
             (
                 "AmbientLightComponent",
                 ComponentId::of::<AmbientLightComponent>(),
+            ),
+            (
+                "PointLightComponent",
+                ComponentId::of::<PointLightComponent>(),
+            ),
+            (
+                "SpotLightComponent",
+                ComponentId::of::<SpotLightComponent>(),
             ),
             ("FogComponent", ComponentId::of::<FogComponent>()),
             (
@@ -150,6 +154,14 @@ mod tests {
             count_component_fields(ComponentId::of::<AmbientLightComponent>()),
             2
         );
+        assert_eq!(
+            count_component_fields(ComponentId::of::<PointLightComponent>()),
+            3
+        );
+        assert_eq!(
+            count_component_fields(ComponentId::of::<SpotLightComponent>()),
+            5
+        );
         assert_eq!(count_component_fields(ComponentId::of::<FogComponent>()), 3);
     }
 
@@ -190,6 +202,14 @@ mod tests {
             registered_schema_hash_of_component(ComponentId::of::<AmbientLightComponent>())
         );
         assert_eq!(
+            PointLightComponent::declared_schema_hash(),
+            registered_schema_hash_of_component(ComponentId::of::<PointLightComponent>())
+        );
+        assert_eq!(
+            SpotLightComponent::declared_schema_hash(),
+            registered_schema_hash_of_component(ComponentId::of::<SpotLightComponent>())
+        );
+        assert_eq!(
             FogComponent::declared_schema_hash(),
             registered_schema_hash_of_component(ComponentId::of::<FogComponent>())
         );
@@ -222,6 +242,14 @@ mod tests {
         assert_eq!(
             AmbientLightComponent::shared_name(),
             Some("pill_rendering::AmbientLightComponent")
+        );
+        assert_eq!(
+            PointLightComponent::shared_name(),
+            Some("pill_rendering::PointLightComponent")
+        );
+        assert_eq!(
+            SpotLightComponent::shared_name(),
+            Some("pill_rendering::SpotLightComponent")
         );
         assert_eq!(
             SkyComponent::shared_name(),
@@ -273,7 +301,9 @@ mod tests {
         );
         // Fog is new under this name: no stored scene names it anything else.
         assert!(FogComponent::former_shared_names().is_empty());
-        // The post-processing component is new too.
+        // So are the point light, the spot light and the post-processing component.
+        assert!(PointLightComponent::former_shared_names().is_empty());
+        assert!(SpotLightComponent::former_shared_names().is_empty());
         assert!(PostProcessingComponent::former_shared_names().is_empty());
     }
 }

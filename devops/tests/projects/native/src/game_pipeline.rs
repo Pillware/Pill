@@ -26,7 +26,11 @@ pub fn game_pipeline() -> Pipeline {
     let raycast = pipeline.scaled_target("raycast", TextureFormat::Rgba8UnormSrgb, 4);
 
     pipeline.pass(OpaquePass {
-        inputs: OpaqueInputs { scene },
+        inputs: OpaqueInputs {
+            scene,
+            sun_shadow: None,
+            lamps: None,
+        },
         outputs: OpaqueOutputs { color: hdr, depth },
     });
     pipeline.pass(SkyPass {

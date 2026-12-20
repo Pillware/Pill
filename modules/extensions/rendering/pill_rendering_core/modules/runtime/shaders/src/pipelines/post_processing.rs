@@ -155,6 +155,8 @@ mod tests {
             (BLOOM_COMPOSITE_MATERIAL, "strength", 0.04),
             (TONEMAP_MATERIAL, "highlight_start", 0.8),
             (TONEMAP_MATERIAL, "highlight_desaturation", 0.15),
+            (TONEMAP_MATERIAL, "exposure", 0.0),
+            (TONEMAP_MATERIAL, "curve", 0.0),
             (LENS_MATERIAL, "barrel_k1", 0.0),
             (LENS_MATERIAL, "vignette_strength", 0.0),
             (LENS_MATERIAL, "chromatic_aberration", 0.0),

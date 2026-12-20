@@ -15,4 +15,7 @@ pill_core = { path = "../../../../../modules/engine/pill_core" }
 # Renderer data only (components, assets, pipelines); the GPU renderer is the host's.
 # `default-features = false` keeps its module exports out of this project's DLL.
 pill_rendering = { path = "../../../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/data", default-features = false, features = ["gltf"] }
+# The engine's pipeline and its settings, which the project's keys change.
+pill_rendering_core = { path = "../../../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/core" }
+pill_renderer_api = { path = "../../../../../modules/rendering/pill_renderer_api" }
 pill_assets = { path = "../../../../../modules/assets/pill_assets", features = ["gltf_scene"] }

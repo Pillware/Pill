@@ -9,6 +9,8 @@ python3 devops/benchmarks/pill-mark.py run flythrough --project devops/benchmark
 ```
 
 - Fly camera: WASD moves, Q/E sink and rise, left Shift goes 4 times faster, a mouse drag or a two-finger touchpad swipe looks around. Moving or looking ends the ride. Off when `OPEN_WORLD_RIDE_SECONDS` is set, as PillMark does.
+- Keys: K sun shadow, F depth of field, M motion blur, X FXAA. Shadow and FXAA start on.
+- Each of the 102 meshes that glow has a point light in its colour. They cast no shadows.
 - The report has frame time plus each GPU pass's p50/p95 (`renderer.gpu_pass_ms{pass}`). Every frame's per-pass GPU ms is in the run folder's `ride_N.metrics.jsonl`.
 - `--profile development-optimized`: under `dev` the scene load takes about 200 s, longer than the ride timeout.
 - Assets (546 MB) go to `local/assets/bistro/`, which is gitignored. `PILL_BISTRO_DIR` overrides the folder.

@@ -356,6 +356,28 @@ mod tests {
         assert!(report.rebuilt_outputs.contains(&wgsl_output));
     }
 
+    #[test]
+    fn every_marked_function_of_a_source_is_cooked() {
+        let (project_root, _) = create_cook_tree(
+            "several_entries",
+            "[[vk::binding(0, 3)]] Texture2D<float4> picture;\n\
+             [shader(\"fragment\")]\n\
+             float4 fs_first() : SV_TARGET { return picture.Load(int3(0, 0, 0)); }\n\
+             [shader(\"fragment\")]\n\
+             float4 fs_second() : SV_TARGET { return float4(1.0, 1.0, 1.0, 1.0); }\n",
+            None,
+            "",
+        );
+
+        cook_shader_tree(&project_root).expect("both functions compile");
+
+        let cooked_wgsl = fs::read_to_string(project_root.join("shaders/probe_fragment.wgsl"))
+            .expect("one output beside the source");
+        for entry_point in ["fs_first", "fs_second"] {
+            assert!(cooked_wgsl.contains(&format!("fn {entry_point}(")));
+        }
+    }
+
     /// A ray tracing source cooks to SPIR-V and a raster source in the same
     /// directory still cooks to WGSL, because the two rules split the tree by
     /// file name.
