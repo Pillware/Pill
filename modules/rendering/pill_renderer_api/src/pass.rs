@@ -91,7 +91,7 @@ impl Target {
     pub(crate) const DEPTH: Self = Self(1);
 }
 
-/// Names a storage buffer of one pipeline that holds a value for every pixel. Each surface has
+/// Names a buffer of one pipeline, most often one with a value for every pixel. Each surface has
 /// its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PixelBuffer(pub(crate) usize);

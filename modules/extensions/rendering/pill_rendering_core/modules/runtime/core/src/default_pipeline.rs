@@ -2,7 +2,7 @@
 //! - Builds the pipeline the engine draws with when a game sets none.
 
 // External crates
-use pill_renderer_api::gpu::TextureFormat;
+use pill_renderer_api::gpu::{BufferUsage, TextureFormat};
 use pill_renderer_api::pipeline::Pipeline;
 
 // Current crate
@@ -12,7 +12,11 @@ use crate::queries::SceneQuery;
 /// What the passes hand to each other. Values above 1 are light a display cannot show.
 const LIGHT: TextureFormat = TextureFormat::Rgba16Float;
 
-/// Meshes and sky into `hdr`, then bloom, tonemap and lens down to the surface.
+/// The sun's shadow map: its format, and how many texels it has along each side.
+const SHADOW: TextureFormat = TextureFormat::Depth16Unorm;
+const SHADOW_SIZE: u32 = 2048;
+
+/// The sun's shadow, then meshes and sky into `hdr`, then bloom, tonemap and lens down to the surface.
 pub fn default_pipeline() -> Pipeline {
     let mut pipeline = Pipeline::new("default");
     let scene = pipeline.query(SceneQuery::default());
@@ -22,8 +26,25 @@ pub fn default_pipeline() -> Pipeline {
     let lit = pipeline.target("lit", LIGHT);
     let ldr = pipeline.target("ldr", LIGHT);
 
+    let sun_shadow = SunShadowOutputs {
+        map: pipeline.fixed_target("sun_shadow", SHADOW, (SHADOW_SIZE, SHADOW_SIZE)),
+        values: pipeline.fixed_buffer(
+            "sun_shadow_values",
+            SUN_SHADOW_VALUES_SIZE,
+            BufferUsage::Uniform,
+        ),
+    };
+
+    pipeline.pass(SunShadowPass {
+        inputs: SunShadowInputs { scene },
+        outputs: sun_shadow,
+        settings: SunShadowSettings::default(),
+    });
     pipeline.pass(OpaquePass {
-        inputs: OpaqueInputs { scene },
+        inputs: OpaqueInputs {
+            scene,
+            sun_shadow: Some(sun_shadow),
+        },
         outputs: OpaqueOutputs { color: hdr, depth },
     });
     pipeline.pass(SkyPass {

@@ -2,7 +2,7 @@
 //! - Draws a picture made on the CPU over a whole target, whatever its size and format.
 
 // External crates
-use pill_renderer_api::gpu::{DepthUse, VertexInput};
+use pill_renderer_api::gpu::{DepthBias, DepthUse, VertexInput};
 use pill_renderer_api::CullMode;
 use pill_rendering_shaders::FULLSCREEN_VERTEX;
 
@@ -110,6 +110,7 @@ fn picture_pipeline(
         blend: false,
         target_formats: vec![format],
         depth_format: wgpu::TextureFormat::Depth32Float,
+        depth_bias: DepthBias::default(),
     };
     source.compile(device)
 }

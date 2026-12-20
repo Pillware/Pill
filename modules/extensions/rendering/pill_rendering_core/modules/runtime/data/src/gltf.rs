@@ -5,19 +5,21 @@
 use std::sync::Arc;
 
 // External crates
-use pill_assets::gltf_scene::{SceneMaterial, SceneMesh, SceneTexture, TextureKind};
+use pill_assets::gltf_scene::{AlphaMode, SceneMaterial, SceneMesh, SceneTexture, TextureKind};
 use pill_engine::Handle;
 
 // Current crate
-use crate::{Material, Mesh, MeshVertex, TexelSource, Texture, TextureType};
+use crate::{Material, Mesh, MeshVertex, Shader, TexelSource, Texture, TextureType};
 
 /// How a glTF scene becomes assets: the prefix of their names, the longest texture edge (0 = as
-/// stored), and whether normal maps hold green down the image, where glTF has it up.
+/// stored), whether normal maps hold green down the image, where glTF has it up, and the shader of
+/// materials with holes or two sides ([`crate::CUTOUT_SHADER_GUID`]). Without it they are solid.
 #[derive(Clone, Debug, Default)]
 pub struct GltfImport {
     pub name_prefix: String,
     pub max_texture_edge: u32,
     pub normal_green_points_down: bool,
+    pub cutout_shader: Option<Handle<Shader>>,
 }
 
 impl GltfImport {
@@ -79,12 +81,24 @@ impl GltfImport {
         material: &SceneMaterial,
         texture_handle: impl Fn(usize) -> Option<Handle<Texture>>,
     ) -> Material {
-        let [red, green, blue, _] = material.base_color_factor;
+        let [red, green, blue, alpha] = material.base_color_factor;
         let mut builder = Material::builder(format!("{}{}", self.name_prefix, material.name))
             .color_parameter("pbr_base", [red, green, blue])
             .scalar_parameter("pbr_roughness", material.roughness)
             .scalar_parameter("pbr_metallic", material.metallic)
             .color_parameter("pbr_emissive", material.emissive_factor);
+        let cutoff = match material.alpha_mode {
+            // The shader reads the texture's alpha alone.
+            AlphaMode::Mask(cutoff) => cutoff / alpha.max(f32::EPSILON),
+            AlphaMode::Opaque | AlphaMode::Blend => 0.0,
+        };
+        let needs_cutout = cutoff > 0.0 || material.double_sided;
+        if let Some(shader) = self.cutout_shader.filter(|_| needs_cutout) {
+            builder = builder
+                .shader(&shader)
+                .scalar_parameter("pbr_alpha_cutoff", cutoff)
+                .scalar_parameter("pbr_double_sided", f32::from(material.double_sided));
+        }
         for (slot, texture) in texture_slots(material) {
             if let Some(handle) = texture.and_then(&texture_handle) {
                 builder = builder.texture(slot, &handle);
@@ -201,6 +215,51 @@ mod tests {
         let mesh = GltfImport::default().mesh(triangle([[0.0, 1.0], [1.0, 1.0], [0.0, 0.0]]));
         assert_eq!(mesh.vertices[0].tangent, [1.0, 0.0, 0.0]);
         assert_eq!(mesh.vertices[0].bitangent, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn material_with_holes_or_two_sides_gets_the_cutout_shader() {
+        let mut assets = pill_engine::AssetManager::new();
+        let shader = Shader::new("cutout")
+            .with_wgsl("vertex", "fragment")
+            .build()
+            .expect("both stages set");
+        let import = GltfImport {
+            cutout_shader: Some(assets.add(shader)),
+            ..Default::default()
+        };
+        let mut material = SceneMaterial {
+            name: "material".to_string(),
+            base_color: None,
+            normal: None,
+            metallic_roughness: None,
+            emissive: None,
+            base_color_factor: [1.0, 1.0, 1.0, 0.5],
+            metallic: 0.0,
+            roughness: 1.0,
+            emissive_factor: [0.0; 3],
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+        };
+        let solid = import.material(&material, |_| None);
+        assert_eq!(solid.shader, Handle::INVALID);
+
+        for (alpha_mode, double_sided, cutoff) in [
+            (AlphaMode::Opaque, true, 0.0),
+            (AlphaMode::Mask(0.2), false, 0.4),
+        ] {
+            material.alpha_mode = alpha_mode;
+            material.double_sided = double_sided;
+            let built = import.material(&material, |_| None);
+            assert_eq!(Some(built.shader), import.cutout_shader);
+            for (name, value) in [
+                ("pbr_alpha_cutoff", cutoff),
+                ("pbr_double_sided", f32::from(double_sided)),
+            ] {
+                let expected = crate::MaterialParameter::Scalar(value);
+                assert_eq!(built.parameters.get(name), Some(&expected), "{name}");
+            }
+        }
     }
 
     #[test]

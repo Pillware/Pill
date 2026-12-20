@@ -280,7 +280,8 @@ pub(crate) fn show_on_second_surface(stage: &mut Stage) {
     stage.world().insert_resource(cameras);
 }
 
-fn looking_from(position: Vec3) -> TransformComponent {
+/// A place to stand, turned toward the middle of the world.
+pub(crate) fn looking_from(position: Vec3) -> TransformComponent {
     let view = glam::camera::rh::view::look_at_mat4(position, Vec3::ZERO, Vec3::Y);
     TransformComponent {
         translation: position.to_array(),
@@ -289,20 +290,20 @@ fn looking_from(position: Vec3) -> TransformComponent {
     }
 }
 
-fn assets(world: &mut World) -> &mut AssetManager {
+pub(crate) fn assets(world: &mut World) -> &mut AssetManager {
     world
         .get_resource_mut::<AssetManager>()
         .expect("registered")
 }
 
-fn add<T>(world: &mut World, asset: T) -> Handle<T>
+pub(crate) fn add<T>(world: &mut World, asset: T) -> Handle<T>
 where
     T: Asset + TraitAccessible<dyn Asset>,
 {
     assets(world).add(asset)
 }
 
-fn spawn(world: &mut World, transform: TransformComponent, component: impl Component) {
+pub(crate) fn spawn(world: &mut World, transform: TransformComponent, component: impl Component) {
     world
         .create_entity()
         .with(transform)
@@ -329,7 +330,7 @@ pub(crate) fn spawn_mesh(
     spawn(world, transform, renderer);
 }
 
-fn pbr_material(
+pub(crate) fn pbr_material(
     world: &mut World,
     base: [f32; 3],
     roughness: f32,
@@ -374,7 +375,7 @@ fn sphere_mesh() -> Mesh {
     Mesh::from_data("test.sphere", vertices, indices)
 }
 
-fn floor_mesh() -> Mesh {
+pub(crate) fn floor_mesh() -> Mesh {
     let corners = [(-4.0, -4.0), (-4.0, 4.0), (4.0, 4.0), (4.0, -4.0)];
     let vertices = corners
         .map(|(x, z)| vertex(Vec3::new(x, 0.0, z), [x, z], Vec3::Y, Vec3::X))
@@ -382,7 +383,7 @@ fn floor_mesh() -> Mesh {
     Mesh::from_data("test.floor", vertices, vec![0, 1, 2, 0, 2, 3])
 }
 
-fn vertex(
+pub(crate) fn vertex(
     position: Vec3,
     texture_coordinates: [f32; 2],
     normal: Vec3,
@@ -416,7 +417,7 @@ fn bump_texture() -> Texture {
     })
 }
 
-fn texture_from(
+pub(crate) fn texture_from(
     name: &str,
     texture_type: TextureType,
     texel: impl Fn(u32, u32) -> [u8; 4],

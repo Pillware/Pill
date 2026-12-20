@@ -52,7 +52,12 @@ const REQUIRED_RESOURCE_FILES: &[&str] = &[
     "shaders/common_shaders/gbuffer_prepass_fragment.hlsl",
     "shaders/common_shaders/include/common.hlsl",
     "shaders/common_shaders/include/lit_common.hlsl",
+    "shaders/pbr_pipeline/include/pbr_material.hlsl",
+    "shaders/pbr_pipeline/include/pbr_stage.hlsl",
     "shaders/pbr_pipeline/include/pbr_surface.hlsl",
+    "shaders/pbr_pipeline/include/sun_shadow.hlsl",
+    "shaders/pbr_pipeline/pbr_cutout_fragment.hlsl",
+    "shaders/pbr_pipeline/pbr_cutout_fragment.hlsl.meta",
     "shaders/pbr_pipeline/pbr_fragment.hlsl",
     "shaders/pbr_pipeline/pbr_fragment.hlsl.meta",
     "shaders/post_processing/bloom_composite_fragment.hlsl",
@@ -72,6 +77,10 @@ const REQUIRED_RESOURCE_FILES: &[&str] = &[
     "shaders/sky/sky_equirect_fragment.hlsl",
     "shaders/sky/sky_equirect_fragment.hlsl.meta",
     "shaders/sky/sky_vertex.hlsl",
+    "shaders/sun_shadow/caster_fragment.hlsl",
+    "shaders/sun_shadow/caster_vertex.hlsl",
+    "shaders/sun_shadow/cutout_caster_fragment.hlsl",
+    "shaders/sun_shadow/cutout_caster_vertex.hlsl",
     "shaders/builtin_shaders/include/simple_lighting.hlsl",
     "shaders/builtin_shaders/unlit_fragment.hlsl",
     "shaders/builtin_shaders/unlit_fragment.hlsl.meta",
@@ -150,6 +159,12 @@ cooked_stage!(
 cooked_stage!(
     /// The PBR frame's geometry fragment stage.
     pub PBR_FRAGMENT, "shaders/pbr_pipeline/pbr_fragment.wgsl"
+);
+
+#[cfg(feature = "wgsl")]
+cooked_stage!(
+    /// The PBR frame's fragment stage for a material with holes or two sides.
+    pub PBR_CUTOUT_FRAGMENT, "shaders/pbr_pipeline/pbr_cutout_fragment.wgsl"
 );
 
 #[cfg(feature = "wgsl")]
@@ -298,6 +313,7 @@ mod tests {
             GBUFFER_PREPASS_VERTEX,
             GBUFFER_PREPASS_FRAGMENT,
             PBR_FRAGMENT,
+            PBR_CUTOUT_FRAGMENT,
             DEFAULT_LIT_FRAGMENT,
             FULLSCREEN_VERTEX,
             BLOOM_PREFILTER_FRAGMENT,

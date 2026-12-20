@@ -12,7 +12,7 @@ use pill_core::slot_map::SlotMap;
 use pill_core::telemetry::telemetry_target;
 use pill_core::warn;
 use pill_renderer_api::gpu::{
-    AssetFile, Bindings, DepthUse, PipelineStatus, RenderPipelineDescriptor, ShaderFile,
+    AssetFile, Bindings, DepthBias, DepthUse, PipelineStatus, RenderPipelineDescriptor, ShaderFile,
     ShaderSource, VertexInput,
 };
 
@@ -42,6 +42,7 @@ pub(crate) struct RenderPipelineSource {
     pub(crate) blend: bool,
     pub(crate) target_formats: Vec<wgpu::TextureFormat>,
     pub(crate) depth_format: wgpu::TextureFormat,
+    pub(crate) depth_bias: DepthBias,
 }
 
 impl RenderPipelineSource {
@@ -79,7 +80,11 @@ impl RenderPipelineSource {
             depth_write_enabled: Some(self.depth == DepthUse::TestAndWrite),
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: self.depth_bias.constant,
+                slope_scale: self.depth_bias.slope,
+                clamp: 0.0,
+            },
         });
         try_run_gpu_work_capturing_errors(device, || {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -238,6 +243,30 @@ impl PipelineContext<'_> {
         ]
     }
 
+    /// What a descriptor is compiled from. `None` while the shader asset it needs is not loaded.
+    fn read(&self, descriptor: &RenderPipelineDescriptor) -> Result<Option<ShaderText>> {
+        let text = match (&descriptor.shader, &descriptor.bindings) {
+            (ShaderSource::File(file), Bindings::Pass) => {
+                return self.read_files(file, &descriptor.depth_bindings).map(Some);
+            }
+            (ShaderSource::File(file), Bindings::MaterialOf(material_shader)) => {
+                let text = self.read_files(file, &descriptor.depth_bindings)?;
+                let material = self.read_shader_asset(&fragment_source(material_shader));
+                material.map(|material| ShaderText {
+                    vertex_wgsl: text.vertex_wgsl,
+                    fragment_wgsl: text.fragment_wgsl,
+                    ..material
+                })
+            }
+            (shader, _) => self.read_shader_asset(shader),
+        };
+        if let (None, Some(ShaderSource::File(file))) = (&text, layout_asset(descriptor)) {
+            // The asset may still load, unless there is no such file.
+            read_wgsl(&file.fragment)?;
+        }
+        Ok(text)
+    }
+
     /// Two cooked files, with groups 2 and 3 laid out as they declare them.
     fn read_files(&self, file: &ShaderFile, depth_bindings: &[u32]) -> Result<ShaderText> {
         let vertex_wgsl = read_wgsl(&file.vertex)?;
@@ -285,6 +314,20 @@ impl PipelineContext<'_> {
     }
 }
 
+/// The shader asset that lays out a pipeline's groups 2 and 3, or `None` when its files do.
+fn layout_asset(descriptor: &RenderPipelineDescriptor) -> Option<ShaderSource> {
+    match (&descriptor.shader, &descriptor.bindings) {
+        (ShaderSource::File(_), Bindings::Pass) => None,
+        (_, Bindings::MaterialOf(fragment)) => Some(fragment_source(fragment)),
+        (shader, _) => Some(shader.clone()),
+    }
+}
+
+/// The shader asset made from this fragment file; its vertex stage plays no part in finding it.
+fn fragment_source(fragment: &AssetFile) -> ShaderSource {
+    ShaderSource::File(ShaderFile::new(fragment.clone(), fragment.clone()))
+}
+
 /// The GPU copy of a shader asset. A file names the asset made from its fragment stage.
 pub(crate) fn find_shader<'a>(
     storage: &'a RendererResourceStorage,
@@ -320,16 +363,7 @@ impl PassPipelines {
         if let Some(handle) = self.share(&shared) {
             return Ok(handle);
         }
-        let text = match (&descriptor.shader, descriptor.bindings) {
-            (ShaderSource::File(file), Bindings::Pass) => {
-                Some(context.read_files(file, &descriptor.depth_bindings)?)
-            }
-            (shader, _) => context.read_shader_asset(shader),
-        };
-        if let (None, ShaderSource::File(file)) = (&text, &descriptor.shader) {
-            // The asset may still load, unless there is no such file.
-            read_wgsl(&file.fragment)?;
-        }
+        let text = context.read(descriptor)?;
         let version = text
             .as_ref()
             .map_or(SourceVersion::Waiting, |text| text.version);
@@ -414,9 +448,9 @@ impl PassPipelines {
                 let Descriptor::Render(descriptor) = &entry.descriptor else {
                     return None;
                 };
-                let (built, _) = find_shader(context.storage, &descriptor.shader)?;
+                let (built, _) = find_shader(context.storage, &layout_asset(descriptor)?)?;
                 let is_current = entry.version == SourceVersion::Shader(built);
-                let text = (!is_current).then(|| context.read_shader_asset(&descriptor.shader));
+                let text = (!is_current).then(|| context.read(descriptor).ok().flatten());
                 Some((handle, text??))
             })
             .collect();
@@ -505,14 +539,16 @@ impl PassPipelines {
     pub(crate) fn file_edited(&mut self, file: &AssetFile) {
         let reads = |entry: &PassPipeline| match &entry.descriptor {
             Descriptor::Compute(shader) => shader == file,
-            Descriptor::Render(descriptor) => match &descriptor.shader {
-                ShaderSource::File(shader) => shader.vertex == *file || shader.fragment == *file,
-                ShaderSource::Asset(_) => false,
+            Descriptor::Render(descriptor) => match (&descriptor.shader, &descriptor.bindings) {
+                (_, Bindings::Material) | (ShaderSource::Asset(_), _) => false,
+                (ShaderSource::File(shader), _) => {
+                    shader.vertex == *file || shader.fragment == *file
+                }
             },
         };
-        let entries = self.entries.iter();
-        let readers = entries.filter(|(_, entry)| entry.version == SourceVersion::Files);
-        let readers: Vec<PassPipelineHandle> = readers
+        let readers: Vec<PassPipelineHandle> = self
+            .entries
+            .iter()
             .filter(|(_, entry)| reads(entry))
             .map(|(handle, _)| handle)
             .collect();
@@ -587,7 +623,10 @@ impl PassPipelines {
                 .iter()
                 .map(|format| to_wgpu_format(*format))
                 .collect(),
-            depth_format: context.depth_format,
+            depth_format: descriptor
+                .depth_format
+                .map_or(context.depth_format, to_wgpu_format),
+            depth_bias: descriptor.depth_bias,
         };
         let device = context.device.clone();
         let version = text.version;

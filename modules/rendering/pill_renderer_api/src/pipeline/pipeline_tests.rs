@@ -26,6 +26,7 @@ struct NotingGpu {
     next_id: u64,
     live: BTreeSet<u64>,
     textures: HashMap<u64, ((u32, u32), TextureFormat)>,
+    buffer_sizes: Vec<u64>,
     compiling: bool,
     compile_error: Option<&'static str>,
     refused: HashMap<PipelineId, &'static str>,
@@ -87,12 +88,13 @@ impl Gpu for NotingGpu {
         }
     }
 
-    fn create_buffer(&mut self, _label: &str, _size: u64, _usage: BufferUsage) -> Result<BufferId> {
+    fn create_buffer(&mut self, _label: &str, size: u64, _usage: BufferUsage) -> Result<BufferId> {
         if self.refuses_buffers {
             return Err(RendererError::Other {
                 detail: "out of memory".to_owned(),
             });
         }
+        self.buffer_sizes.push(size);
         Ok(BufferId::from_raw(
             self.issue(|id| GpuObject::Buffer(BufferId::from_raw(id))),
         ))
@@ -123,6 +125,14 @@ impl Gpu for NotingGpu {
         _group: u32,
         _bindings: &[Binding],
     ) -> Result<BindGroupId> {
+        unimplemented!()
+    }
+
+    fn create_camera(&mut self, _values: BufferId) -> Result<BindGroupId> {
+        unimplemented!()
+    }
+
+    fn light_meshes(&mut self, _light: &PreparedLight) -> Result<()> {
         unimplemented!()
     }
 
@@ -509,6 +519,50 @@ fn a_target_that_cannot_be_made_frees_the_ones_before_it() {
     }
 
     assert!(gpu.live.is_empty());
+}
+
+#[test]
+fn fixed_sizes_stay_and_the_others_follow_the_surface() {
+    let mut pipeline = Pipeline::new("sizes");
+    let surface = pipeline.surface();
+    pipeline.target("full", TextureFormat::Rgba16Float);
+    pipeline.scaled_target("half", TextureFormat::Rgba16Float, 2);
+    pipeline.fixed_target("map", TextureFormat::Depth16Unorm, (64, 32));
+    pipeline.pixel_buffer("light", 8);
+    pipeline.fixed_buffer("values", 80, BufferUsage::Uniform);
+    pipeline.pass(Fill::new("fill", None, surface));
+
+    for (size, sizes) in [
+        ((8, 4), [(4, 2), (8, 4), (64, 32)]),
+        ((16, 8), [(8, 4), (16, 8), (64, 32)]),
+    ] {
+        let mut gpu = NotingGpu::new();
+        gpu.device = u64::from(size.0);
+        draw(&mut pipeline, &mut gpu, PRIMARY, size);
+        let mut made: Vec<_> = gpu.textures.values().map(|(size, _)| *size).collect();
+        made.sort_unstable();
+        assert_eq!(made, sizes);
+        assert_eq!(gpu.buffer_sizes, [u64::from(size.0 * size.1) * 8, 80]);
+    }
+}
+
+#[test]
+fn an_unwritten_depth_target_of_any_format_is_cleared_as_depth() {
+    for format in [TextureFormat::Depth16Unorm, TextureFormat::Depth32Float] {
+        let mut pipeline = Pipeline::new("unwritten");
+        let surface = pipeline.surface();
+        let map = pipeline.fixed_target("map", format, (64, 64));
+        pipeline.pass(Replaces(map));
+        pipeline.pass(Fill::new("fill", Some(map), surface));
+        let mut gpu = NotingGpu::new();
+
+        draw(&mut pipeline, &mut gpu, PRIMARY, (8, 8));
+
+        assert_eq!(
+            gpu.take_log(),
+            ["clear: clear depth", "fill: clear surface"]
+        );
+    }
 }
 
 #[test]

@@ -25,8 +25,8 @@ use std::collections::BTreeMap;
 
 // External crates
 use pill_engine::{
-    asset, pill_mirror_impl, pill_mirror_method, pill_mirror_object, AssetLoadResult, AssetManager,
-    AssetReference, Handle, StandaloneAsset,
+    asset, pill_mirror_impl, pill_mirror_method, pill_mirror_object, AssetGuid, AssetLoadResult,
+    AssetManager, AssetReference, Handle, StandaloneAsset,
 };
 // The parameter vocabulary is part of the frame contract, shared with passes.
 use pill_renderer_api::frame::MaterialParameter;
@@ -212,6 +212,10 @@ impl MaterialBuilder {
 /// renderer draws it substitutes the shader it would use for a material that
 /// names none.
 pub const DEFAULT_MATERIAL_PATH: &str = "materials/pill.pbr.material";
+
+/// The guid of the lit shader for a material with holes or two sides, in a renderer that has
+/// one. It adds the values `pbr_alpha_cutoff` and `pbr_double_sided` to the lit shader's own.
+pub const CUTOUT_SHADER_GUID: AssetGuid = AssetGuid::from_name("pill.pbr.cutout.shader");
 
 /// The parameters a newly created material starts with, by slot name.
 ///

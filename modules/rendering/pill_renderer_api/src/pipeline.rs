@@ -309,17 +309,31 @@ fn release_all(gpu: &mut dyn Gpu, objects: Vec<GpuObject>) {
     gpu.take_scope();
 }
 
-/// A target's texture on one surface: the surface's size divided by `divisor`.
+/// How large a target's texture is on one surface.
+#[derive(Clone, Copy)]
+enum TargetSize {
+    /// The surface's size divided by this.
+    Divided(u32),
+    Fixed(u32, u32),
+}
+
 #[derive(Clone, Copy)]
 struct TargetShape {
     format: TextureFormat,
-    divisor: u32,
+    size: TargetSize,
 }
 
-/// A buffer with a value for every pixel of the surface.
+/// How large a buffer is on one surface.
+#[derive(Clone, Copy)]
+enum BufferSize {
+    PerPixel(u64),
+    Fixed(u64),
+}
+
 #[derive(Clone, Copy)]
 struct BufferShape {
-    bytes_per_pixel: u64,
+    size: BufferSize,
+    usage: BufferUsage,
     keeps_last: bool,
 }
 
@@ -457,35 +471,67 @@ impl Pipeline {
         Target::DEPTH
     }
 
-    /// Adds a colour target of the surface's size.
+    /// Adds a target of the surface's size.
     pub fn target(&mut self, name: &str, format: TextureFormat) -> Target {
         self.scaled_target(name, format, 1)
     }
 
-    /// Adds a colour target of the surface's size divided by `divisor`.
+    /// Adds a target of the surface's size divided by `divisor`.
     pub fn scaled_target(&mut self, name: &str, format: TextureFormat, divisor: u32) -> Target {
-        self.names.targets.push(name.to_owned());
-        self.shapes.push(TargetShape {
+        self.add_target(name, format, TargetSize::Divided(divisor.max(1)))
+    }
+
+    /// Adds a target that has this size on every surface, such as a shadow map.
+    pub fn fixed_target(&mut self, name: &str, format: TextureFormat, size: (u32, u32)) -> Target {
+        self.add_target(
+            name,
             format,
-            divisor: divisor.max(1),
-        });
+            TargetSize::Fixed(size.0.max(1), size.1.max(1)),
+        )
+    }
+
+    fn add_target(&mut self, name: &str, format: TextureFormat, size: TargetSize) -> Target {
+        self.names.targets.push(name.to_owned());
+        self.shapes.push(TargetShape { format, size });
         Target(self.names.targets.len() - 1)
     }
 
     /// Adds a storage buffer with this many bytes for every pixel of the surface.
     pub fn pixel_buffer(&mut self, name: &str, bytes_per_pixel: u64) -> PixelBuffer {
-        self.add_buffer(name, bytes_per_pixel, false)
+        self.add_buffer(
+            name,
+            BufferSize::PerPixel(bytes_per_pixel),
+            BufferUsage::Storage,
+            false,
+        )
     }
 
     /// Adds a pixel buffer whose last frame can still be read while this one is written.
     pub fn history_buffer(&mut self, name: &str, bytes_per_pixel: u64) -> PixelBuffer {
-        self.add_buffer(name, bytes_per_pixel, true)
+        self.add_buffer(
+            name,
+            BufferSize::PerPixel(bytes_per_pixel),
+            BufferUsage::Storage,
+            true,
+        )
     }
 
-    fn add_buffer(&mut self, name: &str, bytes_per_pixel: u64, keeps_last: bool) -> PixelBuffer {
+    /// Adds a buffer of this many bytes, whatever size the surface has.
+    pub fn fixed_buffer(&mut self, name: &str, bytes: u64, usage: BufferUsage) -> PixelBuffer {
+        self.add_buffer(name, BufferSize::Fixed(bytes), usage, false)
+    }
+
+    fn add_buffer(
+        &mut self,
+        name: &str,
+        size: BufferSize,
+        usage: BufferUsage,
+        keeps_last: bool,
+    ) -> PixelBuffer {
         self.names.buffers.push(name.to_owned());
         self.buffer_shapes.push(BufferShape {
-            bytes_per_pixel,
+            size,
+            usage,
             keeps_last,
         });
         PixelBuffer(self.buffer_shapes.len() - 1)
@@ -807,10 +853,12 @@ impl Pipeline {
         for (shape, name) in self.shapes.iter().zip(&self.names.targets[2..]) {
             textures.push(gpu.create_texture(&TextureDescriptor {
                 label: name,
-                size: (
-                    (size.0 / shape.divisor).max(1),
-                    (size.1 / shape.divisor).max(1),
-                ),
+                size: match shape.size {
+                    TargetSize::Divided(divisor) => {
+                        ((size.0 / divisor).max(1), (size.1 / divisor).max(1))
+                    }
+                    TargetSize::Fixed(width, height) => (width, height),
+                },
                 format: shape.format,
                 usage: TextureUsage::RenderTarget,
             })?);
@@ -818,8 +866,11 @@ impl Pipeline {
         let mut buffers = Vec::with_capacity(self.buffer_shapes.len());
         for (shape, name) in self.buffer_shapes.iter().zip(&self.names.buffers) {
             let pixels = u64::from(size.0.max(1)) * u64::from(size.1.max(1));
-            let byte_count = pixels * shape.bytes_per_pixel;
-            let mut create = || gpu.create_buffer(name, byte_count, BufferUsage::Storage);
+            let byte_count = match shape.size {
+                BufferSize::PerPixel(bytes) => pixels * bytes,
+                BufferSize::Fixed(bytes) => bytes,
+            };
+            let mut create = || gpu.create_buffer(name, byte_count, shape.usage);
             let current = create()?;
             buffers.push(FrameBuffers {
                 current,
@@ -853,7 +904,7 @@ pub(crate) fn clear_if_unwritten(
     if !surface.begins(texture) {
         return Ok(());
     }
-    let is_depth = gpu.texture_format(texture) == TextureFormat::Depth32Float;
+    let is_depth = gpu.texture_format(texture).is_depth();
     let color = ColorAttachment {
         texture,
         clear: Some(if texture == surface.color {

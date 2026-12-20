@@ -25,6 +25,7 @@ macro_rules! define_format_pairs {
 
 define_format_pairs!(
     R8Unorm,
+    R16Float,
     R32Float,
     R32Uint,
     Rg16Float,
@@ -36,5 +37,6 @@ define_format_pairs!(
     Rgb10a2Unorm,
     Rgba16Float,
     Rgba32Float,
+    Depth16Unorm,
     Depth32Float,
 );

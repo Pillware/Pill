@@ -28,7 +28,8 @@ use crate::{
     frame::RenderFrame,
     gpu::change_log::ChangeLog,
     gpu::layout_entries::{
-        float_texture_entry, sampler_entry, storage_buffer_entry, uniform_buffer_entry,
+        float_texture_entry, sampler_entry, sampler_entry_of_type, storage_buffer_entry,
+        texture_entry, uniform_buffer_entry,
     },
     gpu::pass_objects::PassObjects,
     gpu::pixel_pictures::PixelPictures,
@@ -859,6 +860,10 @@ impl SharedGpuState {
         // created here: without it, a refused layout would reach wgpu's
         // uncaptured-error handler and take the host down before a
         // `RendererError` could explain it.
+        let cluster_entry = |place: usize| {
+            let binding = roles::CLUSTERED_LIGHT_BINDINGS[place];
+            storage_buffer_entry(binding, wgpu::ShaderStages::FRAGMENT, true)
+        };
         let camera_bind_group_layout = try_run_gpu_work_capturing_errors(&device, || {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("camera_parameters_bind_group_layout"),
@@ -911,6 +916,25 @@ impl SharedGpuState {
                         wgpu::ShaderStages::FRAGMENT,
                         true,
                     ),
+                    uniform_buffer_entry(
+                        roles::SUN_SHADOW_PARAMETERS_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                    ),
+                    texture_entry(
+                        roles::SUN_SHADOW_MAP_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                        wgpu::TextureSampleType::Depth,
+                        wgpu::TextureViewDimension::D2,
+                    ),
+                    sampler_entry_of_type(
+                        roles::SUN_SHADOW_SAMPLER_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                        wgpu::SamplerBindingType::Comparison,
+                    ),
+                    cluster_entry(0),
+                    cluster_entry(1),
+                    cluster_entry(2),
+                    cluster_entry(3),
                 ],
             })
         })
