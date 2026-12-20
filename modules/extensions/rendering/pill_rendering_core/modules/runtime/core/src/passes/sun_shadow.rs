@@ -8,11 +8,12 @@ use pill_engine::common_components::rotation_or_identity;
 use pill_renderer_api::error::Result;
 use pill_renderer_api::gpu::{
     engine_shader, BindGroupId, Bindings, BufferId, BufferUsage, DepthBias, PipelineId,
-    RenderPipelineDescriptor, ShaderFile,
+    RenderPipelineDescriptor, ShaderFile, TextureFormat,
 };
 use pill_renderer_api::pass::{
     FrameContext, InitContext, Pass, PassIo, PixelBuffer, QueryHandle, Target, View,
 };
+use pill_renderer_api::pipeline::Pipeline;
 use pill_renderer_api::{CullMode, DirectionalLightBlock, LightBlock};
 
 // Current crate
@@ -31,26 +32,35 @@ const CUTOUT_CASTER: ShaderFile = engine_shader(
     "shaders/sun_shadow/cutout_caster_fragment.hlsl",
 );
 
-/// How many bytes [`SunShadowOutputs::values`] holds.
-pub const SUN_SHADOW_VALUES_SIZE: u64 = size_of::<SunShadowValues>() as u64;
-
 /// What the pass reads.
 pub struct SunShadowInputs {
     pub scene: QueryHandle<SceneQuery>,
 }
 
-/// What the pass writes: a depth target of a fixed size, and a uniform buffer of
-/// [`SUN_SHADOW_VALUES_SIZE`] bytes that says how to read it.
+/// What the pass writes: the map, and a uniform buffer that says how to read it.
 #[derive(Clone, Copy)]
 pub struct SunShadowOutputs {
     pub map: Target,
     pub values: PixelBuffer,
 }
 
-/// How far from the camera shadows reach, and what keeps a surface from shading itself: a depth
-/// bias, and a move along the surface's normal, in texels of the map.
+impl SunShadowOutputs {
+    /// Adds the map and its values to a pipeline.
+    pub fn add(pipeline: &mut Pipeline, settings: &SunShadowSettings) -> Self {
+        let size = (settings.map_size, settings.map_size);
+        let values_size = size_of::<SunShadowValues>() as u64;
+        Self {
+            map: pipeline.fixed_target("sun_shadow", TextureFormat::Depth16Unorm, size),
+            values: pipeline.fixed_buffer("sun_shadow_values", values_size, BufferUsage::Uniform),
+        }
+    }
+}
+
+/// How many texels the map has along each side, how far from the camera shadows reach, and what
+/// keeps a surface from shading itself: a depth bias, and `normal_bias` texels along its normal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SunShadowSettings {
+    pub map_size: u32,
     pub distance: f32,
     pub depth_bias: DepthBias,
     pub normal_bias: f32,
@@ -59,6 +69,7 @@ pub struct SunShadowSettings {
 impl Default for SunShadowSettings {
     fn default() -> Self {
         Self {
+            map_size: 2048,
             distance: 30.0,
             depth_bias: DepthBias {
                 constant: 2,

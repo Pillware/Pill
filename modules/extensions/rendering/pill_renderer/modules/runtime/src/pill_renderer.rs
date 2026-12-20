@@ -308,6 +308,8 @@ mod light_tests;
 #[cfg(test)]
 mod pass_tests;
 #[cfg(test)]
+mod post_tests;
+#[cfg(test)]
 mod windowless_tests;
 
 #[cfg(test)]

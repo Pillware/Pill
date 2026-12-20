@@ -26,20 +26,97 @@ pub struct TonemapOutputs {
     pub ldr: Target,
 }
 
-/// Colours up to `highlight_start` show as authored and brighter ones are compressed.
-/// `highlight_desaturation` is how fast a compressed highlight fades to white.
+/// How light becomes what a display shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TonemapSettings {
-    pub highlight_start: f32,
-    pub highlight_desaturation: f32,
+pub enum TonemapCurve {
+    /// Khronos PBR Neutral. Colours up to `highlight_start` show as authored, and brighter ones
+    /// are compressed and fade to white as fast as `highlight_desaturation` says.
+    PbrNeutral {
+        highlight_start: f32,
+        highlight_desaturation: f32,
+    },
+    /// Extended Reinhard, where `white_point` is the light that shows as white.
+    Reinhard { white_point: f32 },
+    /// Lottes, where `middle_in` shows as `middle_out` and `brightest` as white.
+    Lottes {
+        contrast: f32,
+        shoulder: f32,
+        brightest: f32,
+        middle_in: f32,
+        middle_out: f32,
+    },
 }
 
-impl Default for TonemapSettings {
+impl TonemapCurve {
+    /// The curve of Lottes with the values he suggests.
+    pub const LOTTES: Self = Self::Lottes {
+        contrast: 1.6,
+        shoulder: 0.977,
+        brightest: 8.0,
+        middle_in: 0.18,
+        middle_out: 0.267,
+    };
+}
+
+impl Default for TonemapCurve {
     fn default() -> Self {
-        Self {
+        Self::PbrNeutral {
             highlight_start: 0.8,
             highlight_desaturation: 0.15,
         }
+    }
+}
+
+/// `exposure` is in stops: each one doubles the light before the curve.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TonemapSettings {
+    pub exposure: f32,
+    pub curve: TonemapCurve,
+}
+
+impl TonemapSettings {
+    /// What `tonemap_fragment.hlsl` reads, in its order.
+    fn values(&self) -> [[f32; 4]; 10] {
+        let exposure = self.exposure;
+        let numbers = match self.curve {
+            TonemapCurve::PbrNeutral {
+                highlight_start: start,
+                highlight_desaturation: desaturation,
+            } => [
+                start,
+                desaturation,
+                exposure,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            TonemapCurve::Reinhard { white_point } => [
+                0.0,
+                0.0,
+                exposure,
+                1.0,
+                white_point,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            TonemapCurve::Lottes {
+                contrast,
+                shoulder,
+                brightest,
+                middle_in,
+                middle_out,
+            } => [
+                0.0, 0.0, exposure, 2.0, 0.0, contrast, shoulder, brightest, middle_in, middle_out,
+            ],
+        };
+        numbers.map(value)
     }
 }
 
@@ -66,19 +143,12 @@ impl Pass for TonemapPass {
     }
 
     fn init(&self, ctx: &mut InitContext<'_>) -> Result<TonemapGpu> {
-        let TonemapSettings {
-            highlight_start,
-            highlight_desaturation,
-        } = self.settings;
         let pipeline = ctx.fullscreen_pipeline(SHADER, self.outputs.ldr)?;
         let lit = ctx.texture(self.inputs.lit)?;
         let sampler = ctx.gpu.create_sampler(SamplerDescriptor::default())?;
         Ok(TonemapGpu {
             pipeline,
-            values: ctx.values(
-                pipeline,
-                &[value(highlight_start), value(highlight_desaturation)],
-            )?,
+            values: ctx.values(pipeline, &self.settings.values())?,
             textures: ctx.textures(pipeline, &[(lit, sampler)])?,
         })
     }
