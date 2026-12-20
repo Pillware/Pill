@@ -168,13 +168,8 @@ pub trait Rule {
     /// The output that `input` produces. Its timestamp decides staleness.
     fn output_for(&self, input: &Path) -> PathBuf;
 
-    /// Whether this rule compiles `input`.
-    ///
-    /// Two shader rules share one tree. The raster stages cook to WGSL, and the
-    /// ray tracing and compute stages cook to SPIR-V, so the globs they match
-    /// overlap and the file name decides. A rule that returns `false` leaves
-    /// the input to another rule. An input no rule claims is refused by the
-    /// pipeline rather than skipped, because nothing else would ever cook it.
+    /// Whether this rule compiles `input`. Two shader rules share one tree, so the file name
+    /// decides; the pipeline refuses an input no rule claims.
     fn claims(&self, _input: &Path) -> bool {
         true
     }
@@ -378,10 +373,9 @@ impl Pipeline {
                 rule: UNCLAIMED_SOURCE_RULE,
                 input: unclaimed.clone(),
                 detail: format!(
-                    "no cook rule claims {}: name a raster source *_vertex.hlsl or \
-                     *_fragment.hlsl, or a ray tracing or compute source *_raygen.hlsl, \
-                     *_miss.hlsl, *_closesthit.hlsl, *_anyhit.hlsl, *_intersection.hlsl or \
-                     *_compute.hlsl",
+                    "no cook rule claims {}: name a raster or compute source *_vertex.hlsl, \
+                     *_fragment.hlsl or *_compute.hlsl, or a ray tracing source *_raygen.hlsl, \
+                     *_miss.hlsl, *_closesthit.hlsl, *_anyhit.hlsl or *_intersection.hlsl",
                     unclaimed.display()
                 ),
             });

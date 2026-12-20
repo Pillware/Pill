@@ -37,8 +37,8 @@ use crate::{
     overlay::{self, Overlay},
     profiler::GpuProfiler,
     resources::{
-        manager::RenderingResourcesManager, RendererCamera, RendererCameraHandle,
-        RendererResourceStorage, RendererTexture,
+        manager::RenderingResourcesManager, FogParametersData, RendererCamera,
+        RendererCameraHandle, RendererResourceStorage, RendererTexture,
     },
     snapshot::record_snapshots,
     surface::Surface,
@@ -937,6 +937,17 @@ impl SharedGpuState {
                     storage_buffer_entry(lamps, wgpu::ShaderStages::FRAGMENT, true),
                     storage_buffer_entry(cells, wgpu::ShaderStages::FRAGMENT, true),
                     storage_buffer_entry(indices, wgpu::ShaderStages::FRAGMENT, true),
+                    storage_buffer_entry(
+                        roles::LAMP_SHADOW_VALUES_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                        true,
+                    ),
+                    texture_entry(
+                        roles::LAMP_SHADOW_ATLAS_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                        wgpu::TextureSampleType::Depth,
+                        wgpu::TextureViewDimension::D2,
+                    ),
                 ],
             })
         })
@@ -1114,8 +1125,10 @@ impl SharedGpuState {
         // and open the profiler's frame.
         self.renderer_resource_storage.engine_parameters.update(
             &self.queue,
-            frame.fog.density,
-            frame.fog.color,
+            FogParametersData {
+                wetness: frame.wetness,
+                ..FogParametersData::with_color_and_density(frame.fog.color, frame.fog.density)
+            },
             [size.0, size.1],
             [
                 frame.seconds,

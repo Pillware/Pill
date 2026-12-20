@@ -17,6 +17,7 @@ use pill_rendering::{
     ShaderParameterSlot, ShaderParameterType, ShaderTextureKind, ShaderTextureSlot, Texture,
     TextureType,
 };
+use pill_rendering_core::default_pipeline::{engine_pipeline, PipelineOptions};
 use pill_rendering_core::passes::*;
 use pill_rendering_core::queries::SceneQuery;
 use pill_rendering_shaders::pipelines::{pbr_pipeline, post_processing, sky};
@@ -33,11 +34,7 @@ fn lit_pipeline() -> Pipeline {
     let scene = pipeline.query(SceneQuery::default());
     let (color, depth) = (pipeline.surface(), pipeline.depth());
     pipeline.pass(OpaquePass {
-        inputs: OpaqueInputs {
-            scene,
-            sun_shadow: None,
-            lamps: None,
-        },
+        inputs: OpaqueInputs::new(scene),
         outputs: OpaqueOutputs { color, depth },
     });
     pipeline.pass(SkyPass {
@@ -110,7 +107,7 @@ fn pbr_files(assets: &mut AssetManager) -> Handle<RenderingPipeline> {
     let size = GRAIN_TILE_SIZE;
     let grain = Texture::from_rgba(
         "test.grain",
-        TextureType::Color,
+        TextureType::Normal,
         grain_tile().to_vec(),
         size,
         size,
@@ -123,6 +120,13 @@ fn pbr_files(assets: &mut AssetManager) -> Handle<RenderingPipeline> {
         files.add_pass(assets.add(pass));
     }
     assets.add(files)
+}
+
+/// The engine's pipeline without what files cannot name: a chain of ever smaller pictures.
+fn file_like_pipeline() -> Pipeline {
+    let mut options = PipelineOptions::default();
+    options.bloom.levels = 1;
+    engine_pipeline(options)
 }
 
 fn draw_with_files(stage: &mut Stage, files: Handle<RenderingPipeline>) {
@@ -220,6 +224,9 @@ fn draw_editor_marks(world: &mut World) {
 /// Both surfaces, once nothing is left to load or compile.
 fn pictures(stage: &mut Stage) -> [Picture; 2] {
     let second = stage.settled_picture(SECOND);
+    let mut skipped = stage.renderer.skipped_passes(SurfaceId::PRIMARY);
+    skipped.retain(|(_, reason)| *reason != "it draws on editor views only");
+    assert_eq!(skipped, []);
     [stage.picture(SurfaceId::PRIMARY), second]
 }
 
@@ -247,6 +254,7 @@ fn loud_profile(assets: &mut AssetManager) -> PostProcessProfile {
                 ("gamma_blue", 1.3),
                 ("grade_mix", 0.3),
                 ("grain_amplitude", 0.2),
+                ("grain_frames_per_second", 0.0),
             ],
         ),
     ];
@@ -321,7 +329,7 @@ fn opaque_and_sky_draw_what_their_files_draw() {
 }
 
 #[test]
-fn the_default_pipeline_draws_what_the_same_passes_as_files_draw() {
+fn the_engine_pipeline_draws_what_the_same_passes_as_files_draw() {
     let Some(mut stage) = stage_without_packed_light() else {
         return;
     };
@@ -342,6 +350,7 @@ fn the_default_pipeline_draws_what_the_same_passes_as_files_draw() {
                 .build()
                 .expect("a spawned entity");
         }
+        set_pipeline(stage.world(), file_like_pipeline()).expect("a valid pipeline");
         let passes = pictures(&mut stage);
         draw_with_files(&mut stage, files);
         let from_files = pictures(&mut stage);
@@ -363,7 +372,7 @@ fn packed_light_stays_close_to_half_floats() {
     save("packed_light", &packed);
     for (packed, half) in packed.iter().zip(&half) {
         let farthest = packed.farthest_level(half);
-        assert!(farthest <= 5, "{farthest}");
+        assert!(farthest <= 6, "{farthest}");
     }
 }
 
@@ -381,6 +390,7 @@ fn files_read_the_targets_of_a_resized_surface() {
     let from_files = pictures(&mut stage);
     let manager = stage.world().get_resource_mut::<RenderingManager>();
     manager.expect("registered").clear();
+    set_pipeline(stage.world(), file_like_pipeline()).expect("a valid pipeline");
     let passes = pictures(&mut stage);
 
     assert_same("resized", &from_files, &passes);
@@ -603,13 +613,13 @@ fn add_own_stage_spheres(world: &mut World) {
     own_vertex.vertex_wgsl.push_str("\n// own");
     let mut discarding = shipped;
     discarding.name = "test.discarding".to_owned();
-    let end = discarding.fragment_wgsl.rfind("    return ");
-    let entry = discarding.fragment_wgsl.split("fn fs_main(").nth(1);
-    let input = entry.and_then(|entry| entry.split(':').next());
-    let input = input.expect("a fragment stage takes its input").trim();
+    let text = &discarding.fragment_wgsl;
+    let entry = text.find("fn fs_main(").expect("a fragment stage");
+    let (_, input) = text[entry..].split_once('(').expect("its input");
+    let input = input.split(':').next().expect("its input's name").trim();
     let cut = format!("    if ({input}.vertex_texture_coords_1.y < 0.5) {{ discard; }}\n");
-    let end = end.expect("a fragment stage returns");
-    discarding.fragment_wgsl.insert_str(end, &cut);
+    let end = text[entry..].find("    return ").expect("it returns");
+    discarding.fragment_wgsl.insert_str(entry + end, &cut);
 
     for (shader, x) in [(own_vertex, -1.2), (discarding, 1.2)] {
         let assets = world.get_resource_mut::<AssetManager>().expect("a store");

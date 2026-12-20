@@ -421,6 +421,8 @@ pub struct FrameContext<'a> {
     pub gpu: &'a mut dyn Gpu,
     /// The frame's lights, sky, fog, clock and settings.
     pub data: &'a RenderFrame,
+    /// Whether a pass before this one is left out until its shaders are compiled.
+    pub is_incomplete: bool,
     pub(crate) surface: &'a mut SurfaceFrame,
     pub(crate) targets: PassTargets<'a>,
     pub(crate) queries: &'a [Box<dyn ErasedQuery>],

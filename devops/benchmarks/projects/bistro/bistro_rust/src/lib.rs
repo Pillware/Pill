@@ -1,5 +1,5 @@
 //! Amazon Lumberyard Bistro (Exterior) for PillMark's `flythrough`, read by `pill_assets`.
-//! # Responsibilities: one entity per primitive, sun, sky and lamps; `rail.rs` and `fly.rs` move the camera
+//! # Responsibilities: one entity per primitive, sun, sky and lamps, which the other files move
 
 // Standard library
 use std::path::{Path, PathBuf};
@@ -11,23 +11,24 @@ use pill_rendering::gltf::{self, GltfImport};
 use pill_rendering::{
     sky_material, AmbientLightComponent, CameraComponent, DirectionalLightComponent, Material,
     Mesh, MeshRendererComponent, PointLightComponent, Shader, SkyComponent, Texture, TextureType,
-    TransformComponent, CUTOUT_SHADER_GUID, EQUIRECT_SHADER_PATH,
+    TransformComponent, WetnessComponent, CUTOUT_SHADER_GUID, EQUIRECT_SHADER_PATH,
+    TRANSLUCENT_SHADER_GUID,
 };
 
 extern crate self as bistro_rust;
 
 mod fly;
+mod hour;
 mod look;
+mod panel;
 mod rail;
 mod swap;
 
+use hour::NightLamp;
 pub use rail::RailState;
 
 /// The glTF inside the asset folder.
 const GLTF_FILE: &str = "BistroExterior.gltf";
-/// Where the sun shines towards (a low afternoon sun).
-const SUN_TRAVEL_DIRECTION: [f32; 3] = [-0.45, -0.55, -0.7];
-const SUN_INTENSITY: f32 = 3.0;
 /// Intensity and range of a lamp, and of string lights and shop signs.
 const LAMP: (f32, f32) = (24.0, 12.0);
 const SMALL_LAMP: (f32, f32) = (6.0, 6.0);
@@ -35,8 +36,8 @@ const SMALL_LAMP: (f32, f32) = (6.0, 6.0);
 const AMBIENT_INTENSITY: f32 = 0.15;
 /// The sky when `PILL_BISTRO_SKY` is unset: an outdoor street, by its Poly Haven name.
 const DEFAULT_SKY: &str = "san_giuseppe_bridge";
-/// Turns [`DEFAULT_SKY`] until its sun stands where the scene's sun shines from.
-const DEFAULT_SKY_ROTATION_DEGREES: f32 = 111.4;
+/// Turns [`DEFAULT_SKY`] until its sun stands in the north of the scene.
+const DEFAULT_SKY_ROTATION_DEGREES: f32 = 258.7;
 
 /// Adds the camera, so frames draw from the start, and starts loading Bistro: glTF decode on a
 /// load thread, then scene and lights enter the world a few per frame. Reloads run [`register`].
@@ -70,11 +71,15 @@ pub fn init(engine: &mut Engine) -> u32 {
     0
 }
 
-/// The half every reload repeats: the rendering types and the pipeline. The loaded scene stays.
+/// The half every reload repeats: the rendering types, the pipeline and the panel, which a run of
+/// PillMark goes without. The loaded scene stays.
 pub fn register(engine: &mut Engine) -> u32 {
     if let Err(error) = look::insert_state(engine.world_mut()) {
         pill_core::error!(target: "project", "the pipeline is refused: {error}");
         return 1;
+    }
+    if env_seconds(rail::RIDE_SECONDS_VARIABLE).is_none() {
+        pill_project_ui::install(engine);
     }
     pill_rendering::register(engine)
 }
@@ -96,14 +101,14 @@ struct DecodedBistro {
     material_handles: Vec<Handle<Material>>,
     mesh_handles: Vec<(Handle<Mesh>, usize)>,
     entities_spawned: usize,
-    sky: Option<Sky>,
-    has_sky: bool,
+    panorama: Option<Panorama>,
+    sky: Option<hour::Sky>,
     swap_at_seconds: Option<f32>,
 }
 
-/// A panorama and how far it is turned around the vertical axis.
-struct Sky {
-    panorama: Texture,
+/// A sky's picture, and how far it is turned for a sun in the north.
+struct Panorama {
+    texture: Texture,
     rotation_degrees: f32,
 }
 
@@ -123,7 +128,7 @@ fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
             .and_then(|value| value.parse().ok())
             .unwrap_or(0),
         normal_green_points_down: true,
-        cutout_shader: None,
+        ..Default::default()
     };
     let lamps = gltf::lamps(&scene, lamp_power)?;
     let triangles: usize = scene.meshes.iter().map(|mesh| mesh.indices.len() / 3).sum();
@@ -132,6 +137,7 @@ fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
         meshes,
         textures,
         materials,
+        ..
     } = scene;
     let textures = textures
         .into_iter()
@@ -145,7 +151,7 @@ fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
             (import.mesh(mesh), material)
         })
         .collect();
-    let sky = load_sky();
+    let panorama = load_sky();
     Ok(DecodedBistro {
         started,
         import,
@@ -161,8 +167,8 @@ fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
         materials,
         meshes: meshes.into_iter(),
         entities_spawned: 0,
-        has_sky: sky.is_some(),
-        sky,
+        panorama,
+        sky: None,
         swap_at_seconds: env_seconds("PILL_BISTRO_SWAP_AT_S"),
     })
 }
@@ -171,8 +177,8 @@ impl DecodedBistro {
     /// Adds the sky, so its light is built while the rest uploads, then one texture, material,
     /// mesh or entity per call, then the lights, the cameras and the swap. `Ok(true)` when done.
     fn apply_one(&mut self, world: &mut World) -> Result<bool, String> {
-        if let Some(sky) = self.sky.take() {
-            spawn_sky(world, sky)?;
+        if let Some(panorama) = self.panorama.take() {
+            self.sky = Some(spawn_sky(world, panorama)?);
             return Ok(false);
         }
         if self.entities_spawned == 0 {
@@ -180,6 +186,7 @@ impl DecodedBistro {
                 .get_resource_mut::<AssetManager>()
                 .ok_or_else(|| "the engine AssetManager resource is missing".to_string())?;
             self.import.cutout_shader = assets.handle_by_guid(CUTOUT_SHADER_GUID);
+            self.import.translucent_shader = assets.handle_by_guid(TRANSLUCENT_SHADER_GUID);
             if let Some(texture) = self.textures.next() {
                 self.texture_handles.push(assets.add(texture));
                 return Ok(false);
@@ -213,11 +220,25 @@ impl DecodedBistro {
             self.entities_spawned += 1;
             return Ok(false);
         }
-        spawn_lights(world, self.has_sky)?;
-        for (place, light) in &self.lamps {
-            let lamp = world.create_entity().with(*place).with(*light).build();
-            lamp.map_err(|error| error.to_string())?;
+        spawn_lights(world, self.sky.is_some())?;
+        for (seed, (place, light)) in self.lamps.iter().enumerate() {
+            let lamp = NightLamp {
+                intensity: light.intensity,
+                seed: seed as u32,
+            };
+            let light = PointLightComponent {
+                intensity: 0.0,
+                casts_shadows: true,
+                ..*light
+            };
+            let lamp = world.create_entity().with(*place).with(light).with(lamp);
+            lamp.build().map_err(|error| error.to_string())?;
         }
+        let materials = self.materials.iter().zip(&self.material_handles);
+        let glowing = materials
+            .filter(|(material, _)| material.emissive_factor != [0.0; 3])
+            .map(|(material, handle)| (*handle, material.emissive_factor));
+        hour::insert_state(world, self.sky, glowing.collect());
         rail::insert_state(world);
         fly::insert_state(world);
         if let Some(at_seconds) = self.swap_at_seconds {
@@ -275,7 +296,7 @@ fn env_seconds(name: &str) -> Option<f32> {
 }
 
 /// The panorama `PILL_BISTRO_SKY` names, or `None` for `none` and for one that does not load.
-fn load_sky() -> Option<Sky> {
+fn load_sky() -> Option<Panorama> {
     let name = std::env::var("PILL_BISTRO_SKY").unwrap_or_else(|_| DEFAULT_SKY.to_string());
     if name == "none" {
         return None;
@@ -283,8 +304,8 @@ fn load_sky() -> Option<Sky> {
     let path = assets_folder().join(format!("hdri/{name}_1k.hdr"));
     let loader = AssetLoader::Path(path);
     match Texture::new("bistro_sky", TextureType::Equirect, loader) {
-        Ok(panorama) => Some(Sky {
-            panorama,
+        Ok(texture) => Some(Panorama {
+            texture,
             rotation_degrees: if name == DEFAULT_SKY {
                 DEFAULT_SKY_ROTATION_DEGREES
             } else {
@@ -301,59 +322,51 @@ fn load_sky() -> Option<Sky> {
     }
 }
 
-fn spawn_sky(world: &mut World, sky: Sky) -> Result<(), String> {
+fn spawn_sky(world: &mut World, panorama: Panorama) -> Result<hour::Sky, String> {
     let assets = world
         .get_resource_mut::<AssetManager>()
         .ok_or("the engine AssetManager resource is missing")?;
     let shader = assets
         .handle_by_name::<Shader>(EQUIRECT_SHADER_PATH)
         .ok_or("no renderer installed the panorama sky shader")?;
-    let panorama = assets.add(sky.panorama);
-    let rotation = sky.rotation_degrees;
+    let texture = assets.add(panorama.texture);
+    let [_, azimuth, .., exposure, _night] = hour::light_at(hour::START);
     let material = assets.add(sky_material(
         "bistro_sky",
         shader,
-        panorama,
-        1.0,
+        texture,
+        exposure,
         [1.0; 3],
-        rotation,
+        panorama.rotation_degrees - azimuth,
     ));
-    world
-        .create_entity()
-        .with(SkyComponent::new(material))
-        .build()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    let sky = world.create_entity().with(SkyComponent::new(material));
+    sky.build().map_err(|error| error.to_string())?;
+    Ok(hour::Sky {
+        material,
+        rotation: panorama.rotation_degrees,
+    })
 }
 
-/// The sun, and the flat fill when no sky lights the scene.
+/// The sun, the rain, and the flat fill when no sky lights the scene.
 fn spawn_lights(world: &mut World, has_sky: bool) -> Result<(), String> {
-    let travel = glam::Vec3::from_array(SUN_TRAVEL_DIRECTION).normalize();
-    world
-        .create_entity()
-        .with(TransformComponent {
-            rotation: glam::Quat::from_rotation_arc(glam::Vec3::NEG_Z, travel).to_array(),
-            ..Default::default()
-        })
-        .with(DirectionalLightComponent {
-            color: [1.0, 0.95, 0.85],
-            intensity: SUN_INTENSITY,
-            casts_shadows: true,
-        })
-        .build()
-        .map_err(|error| error.to_string())?;
+    let sun = DirectionalLightComponent {
+        casts_shadows: true,
+        ..Default::default()
+    };
+    let place = TransformComponent::default();
+    let sun = world.create_entity().with(place).with(sun);
+    sun.build().map_err(|error| error.to_string())?;
+    let rain = world.create_entity().with(WetnessComponent::default());
+    rain.build().map_err(|error| error.to_string())?;
     if has_sky {
         return Ok(());
     }
-    world
-        .create_entity()
-        .with(AmbientLightComponent {
-            color: [0.75, 0.85, 1.0],
-            intensity: AMBIENT_INTENSITY,
-        })
-        .build()
-        .map_err(|error| error.to_string())?;
-    Ok(())
+    let fill = AmbientLightComponent {
+        color: [0.75, 0.85, 1.0],
+        intensity: AMBIENT_INTENSITY,
+    };
+    let fill = world.create_entity().with(fill).build();
+    fill.map(|_| ()).map_err(|error| error.to_string())
 }
 
 /// Bistro's folder: `PILL_BISTRO_DIR`, or `<repo>/local/assets/bistro`.

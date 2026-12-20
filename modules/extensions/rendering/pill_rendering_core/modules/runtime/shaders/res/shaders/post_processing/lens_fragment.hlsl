@@ -1,14 +1,6 @@
-// Lens: barrel distortion, lateral chromatic aberration, a per-channel grade and
-// a vignette, ported from the reference's `lens_fragment.hlsl`.
-//
-// Edit here - `pill_assets` regenerates the .wgsl.
-//
-// The reference's film grain samples a 256x256 tile the reference commits as an
-// asset; this project generates an equivalent tile at load time. The Halton(2,3)
-// jitter is left out: it is refreshed every frame, and a pass's parameters are
-// read when the chain is built rather than once a frame, so the tile is held
-// still. Everything else is the reference's arithmetic, with its parameters
-// grouped into slots because that is how the engine packs them.
+// What a lens and its film do to the finished picture: bowing, colour fringes, a grade, a vignette
+// and grain.
+#include "common.hlsl"
 
 struct MaterialParams
 {
@@ -20,21 +12,23 @@ struct MaterialParams
     float4 barrel_k1;
     // x = vignette strength.
     float4 vignette_strength;
-    // x = radial chromatic aberration scale.
+    // x = how far red and blue split in the corners.
     float4 chromatic_aberration;
     // x = per-channel exponent of the grade.
     float4 gamma_red;
     float4 gamma_green;
     float4 gamma_blue;
-    // x = where the grade's ramp starts and ends, then how much of the graded
-    // image is mixed in. A descending ramp (edge0 > edge1) inverts the grade.
+    // x = where the grade's ramp starts and ends, then how much of it is mixed in. A ramp from 1
+    // to 0 inverts the picture.
     float4 grade_edge0;
     float4 grade_edge1;
     float4 grade_mix;
     // x = grain amplitude.
     float4 grain_amplitude;
-    // x = pixels of screen per grain texel.
-    float4 grain_pixels_per_texel;
+    // x = the edge of a grain in pixels, on a picture of 1080 lines.
+    float4 grain_size;
+    // x = how often the grain changes in a second. 0 holds it still.
+    float4 grain_frames_per_second;
     // x = the grain tile's edge in texels, so the shader can map screen pixels
     // into the tile without repeating a literal of its own.
     float4 grain_tile_size;
@@ -67,6 +61,23 @@ struct PixelOutput
     [[vk::location(0)]] float4 output : SV_TARGET0;
 };
 
+// `smoothstep` that also runs from a high edge to a low one, where the function itself is undefined.
+float3 ramp(float from, float to, float3 value)
+{
+    float span = to - from;
+    float divisor = abs(span) < 1e-4 ? (span < 0.0 ? -1e-4 : 1e-4) : span;
+    float3 way = saturate((value - from) / divisor);
+    return way * way * (3.0 - 2.0 * way);
+}
+
+// Where the grain tile starts in this frame, in its own size. The steps of the R2 sequence spread
+// evenly, so no two frames in a row look alike.
+float2 grain_start()
+{
+    float frame = floor(engine.time.x * material.grain_frames_per_second.x) % 1024.0;
+    return frac(frame * float2(0.7548777, 0.5698403));
+}
+
 [shader("fragment")]
 PixelOutput fs_main(PixelInput input)
 {
@@ -80,12 +91,14 @@ PixelOutput fs_main(PixelInput input)
 
     float3 colour = source_texture.Sample(source_sampler, warped).rgb;
 
-    // Lateral chromatic aberration: red and blue are sampled along the radius,
-    // so the split is zero on axis and grows with r^2. A constant offset would
-    // have a direction discontinuity at the centre and displace edges there.
+    // Red and blue are sampled along the radius, so the split is zero in the middle and grows with
+    // the square of the distance, on circles whatever shape the picture has.
     if (material.chromatic_aberration.x != 0.0)
     {
-        float2 offset = (warped - 0.5) * (r2 * material.chromatic_aberration.x);
+        float2 shape = engine.frame_size.xy * engine.frame_size.ww;
+        float2 from_middle = (warped - 0.5) * shape;
+        float share = 4.0 * dot(from_middle, from_middle) / dot(shape, shape);
+        float2 offset = (warped - 0.5) * (2.0 * share * material.chromatic_aberration.x);
         colour.r = source_texture.Sample(source_sampler, warped - offset).r;
         colour.b = source_texture.Sample(source_sampler, warped + offset).b;
     }
@@ -95,7 +108,7 @@ PixelOutput fs_main(PixelInput input)
     if (material.grade_mix.x != 0.0)
     {
         float3 gamma = float3(material.gamma_red.x, material.gamma_green.x, material.gamma_blue.x);
-        float3 graded = smoothstep(
+        float3 graded = ramp(
             material.grade_edge0.x,
             material.grade_edge1.x,
             pow(max(colour, 0.0), gamma)
@@ -112,13 +125,13 @@ PixelOutput fs_main(PixelInput input)
     );
     colour *= vignette;
 
-    // Film grain, the reference's formulation: the tile is sampled in screen
-    // pixels, so its texels stay the size the amplitude was chosen for. The
-    // black limit keeps a negative grain from crushing blacks.
+    // Film grain (Lottes, "The Fine Art of Film Grain"). The black limit keeps a negative grain
+    // from crushing blacks.
     if (material.grain_amplitude.x != 0.0)
     {
-        float2 grain_uv = input.position.xy / (material.grain_pixels_per_texel.x * material.grain_tile_size.x);
-        float3 grain = grain_texture.Sample(grain_sampler, grain_uv).rgb * 2.0 - 1.0;
+        float grain_size = max(material.grain_size.x * engine.frame_size.y / 1080.0, 1.0);
+        float2 grain_uv = input.position.xy / (grain_size * material.grain_tile_size.x);
+        float3 grain = grain_texture.Sample(grain_sampler, grain_uv + grain_start()).rgb * 2.0 - 1.0;
         float black_limit = material.grain_amplitude.x * 0.5;
         float grain_amount = material.grain_amplitude.x * 0.75;
         colour = grain * min(colour + black_limit, grain_amount) + colour;

@@ -22,10 +22,10 @@
 //!
 //! - A directory named `include` holds headers. Every one in the tree is on
 //!   every source's include path, in sorted path order.
-//! - Any other directory that directly holds `.hlsl` files is a source
-//!   directory. Its sources are cooked next to them (`.wgsl`, or `.spv` for
-//!   the ray tracing and compute stages), and the stage comes from the file
-//!   name (see [`HlslToWgsl`] and [`HlslToSpirv`]).
+
+//! - Any other directory that directly holds `.hlsl` files is a source directory. Beside them,
+//!   [`HlslToWgsl`] writes `.wgsl` and [`HlslToSpirv`] writes `.spv`; file names pick the rule.
+
 //! - In any other directory, only subdirectories matter: nothing it holds is
 //!   cooked.
 
@@ -105,20 +105,8 @@ pub fn shader_tree_layout(root: &Path) -> Result<ShaderTreeLayout, CookError> {
     Ok(layout)
 }
 
-/// Cooks every stale stage source under `root`, the resource root a crate
-/// keeps its shaders in.
-///
-/// A source is stale when its output (`.wgsl`, or `.spv` for the ray tracing
-/// and compute stages) is missing, or older than the source, or older than
-/// any header. So a header edit re-cooks every source that could include it,
-/// and a tree nobody edited cooks nothing.
-///
-/// # Errors
-///
-/// Returns the first [`CookError`]: a source name no rule claims, a source
-/// `slangc` rejects, a missing `slangc`, or an I/O failure. Outputs cooked
-/// before the failure stay in place, so a caller that keeps the previous
-/// shaders on failure still finds them on disk.
+/// Cooks every stage source under `root` whose output is missing, or older than it or a header.
+/// Stops at the first error; what was cooked before it stays.
 pub fn cook_shader_tree(root: &Path) -> Result<ShaderTreeReport, CookError> {
     cook_shader_tree_with_include_directories(root, &[])
 }

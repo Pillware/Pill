@@ -7,12 +7,13 @@
 
 // Standard library
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // External crates
 use pill_engine::Handle;
 use pill_renderer_api::AssetKey;
-use pill_rendering::assets::{Material, Mesh};
-use pill_rendering::components::MeshRendererComponent;
+use pill_rendering::assets::{Material, Mesh, MeshSkin};
+use pill_rendering::components::{AnimationComponent, MeshRendererComponent};
 
 // Current crate
 use super::{Aabb, SlotRange};
@@ -21,12 +22,14 @@ use super::{Aabb, SlotRange};
 // BinKey
 // =============================================================================
 
-/// What drawables share to be drawn by one call. Bins sort by this key, so a
-/// higher rendering order draws first.
+/// What drawables share to be drawn by one call. Bins sort by it: a higher rendering order first,
+/// then the engine's own shader, whose solid surfaces spare the rest the light of what they hide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BinKey {
     /// `u8::MAX` minus the material's rendering order.
     pub inverted_rendering_order: u8,
+    /// Whether the material names a shader of its own.
+    pub names_shader: bool,
     /// The material's shader.
     pub shader: AssetKey,
     /// The material.
@@ -55,6 +58,8 @@ pub struct Bin {
     pub ranges: [SlotRange; 2],
     /// The mesh's box in its own space.
     pub local_bounds: Aabb,
+    /// What an animation moves the mesh by.
+    pub skin: Option<Arc<MeshSkin>>,
     /// The mesh content version `local_bounds` was computed from.
     pub mesh_version: Option<u64>,
     /// The material content version `key` was read from.
@@ -65,6 +70,14 @@ impl Bin {
     /// Whether a drawable with this mesh renderer belongs in this bin.
     pub(super) fn draws(&self, renderer: &MeshRendererComponent) -> bool {
         !renderer.hidden && renderer.mesh == self.mesh && renderer.material == self.material
+    }
+
+    /// The mesh's box in its own space, in the pose an animation has it in.
+    pub(super) fn bounds_in_pose(&self, animation: Option<&AnimationComponent>) -> Aabb {
+        let posed = animation
+            .zip(self.skin.as_ref())
+            .and_then(|(animation, skin)| skin.bounds(&skin.pose(animation.clip, animation.time)));
+        posed.map_or(self.local_bounds, |(min, max)| Aabb { min, max })
     }
 
     /// Whether neither part holds a drawable of this bin.

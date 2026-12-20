@@ -13,8 +13,8 @@ use pill_core::slot_map::SlotMap;
 use pill_core::telemetry::telemetry_target;
 use pill_core::warn;
 use pill_renderer_api::gpu::{
-    AssetFile, Bindings, DepthBias, DepthUse, PipelineStatus, RenderPipelineDescriptor, ShaderFile,
-    ShaderSource, VertexInput, FRAGMENT_ENTRY,
+    AssetFile, Bindings, Blend, ComputeFile, DepthBias, DepthUse, PipelineStatus,
+    RenderPipelineDescriptor, ShaderFile, ShaderSource, VertexInput, FRAGMENT_ENTRY,
 };
 
 // Current crate
@@ -45,7 +45,7 @@ pub(crate) struct RenderPipelineSource {
     pub(crate) vertex_input: VertexInput,
     pub(crate) cull: CullMode,
     pub(crate) depth: DepthUse,
-    pub(crate) blend: bool,
+    pub(crate) blend: Blend,
     pub(crate) target_formats: Vec<wgpu::TextureFormat>,
     pub(crate) depth_format: wgpu::TextureFormat,
     pub(crate) depth_bias: DepthBias,
@@ -73,10 +73,10 @@ impl RenderPipelineSource {
                 }),
             ],
         };
-        let blend = if self.blend {
-            wgpu::BlendState::ALPHA_BLENDING
-        } else {
-            wgpu::BlendState::REPLACE
+        let blend = match self.blend {
+            Blend::Off => wgpu::BlendState::REPLACE,
+            Blend::Alpha => wgpu::BlendState::ALPHA_BLENDING,
+            Blend::Premultiplied => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         };
         let color_targets: Vec<Option<wgpu::ColorTargetState>> = self
             .target_formats
@@ -91,10 +91,16 @@ impl RenderPipelineSource {
             .collect();
         // Less or equal: a sky at the far plane fills what no mesh covered, and a mesh a depth
         // prepass already drew passes at its own depth.
-        let depth_stencil = (self.depth != DepthUse::Ignore).then(|| wgpu::DepthStencilState {
+        let tested = match self.depth {
+            DepthUse::Ignore => None,
+            DepthUse::Test => Some((false, wgpu::CompareFunction::LessEqual)),
+            DepthUse::TestAndWrite => Some((true, wgpu::CompareFunction::LessEqual)),
+            DepthUse::Overwrite => Some((true, wgpu::CompareFunction::Always)),
+        };
+        let depth_stencil = tested.map(|(writes, compare)| wgpu::DepthStencilState {
             format: self.depth_format,
-            depth_write_enabled: Some(self.depth == DepthUse::TestAndWrite),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            depth_write_enabled: Some(writes),
+            depth_compare: Some(compare),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
                 constant: self.depth_bias.constant,
@@ -195,7 +201,7 @@ pub(crate) enum ReadyPipeline {
 #[derive(Clone, PartialEq)]
 enum Descriptor {
     Render(RenderPipelineDescriptor),
-    Compute(AssetFile),
+    Compute(ComputeFile),
 }
 
 /// What the text came from.
@@ -396,30 +402,30 @@ impl PassPipelines {
         Ok(handle)
     }
 
-    /// Starts compiling a compute shader file, or returns the pipeline an equal one made.
+    /// Starts compiling one step of a compute file, or returns the pipeline an equal one made.
     pub(crate) fn create_compute(
         &mut self,
         device: &wgpu::Device,
-        file: &AssetFile,
+        shader: &ComputeFile,
     ) -> Result<PassPipelineHandle> {
-        let descriptor = Descriptor::Compute(file.clone());
+        let descriptor = Descriptor::Compute(shader.clone());
         if let Some(handle) = self.share(&descriptor) {
             return Ok(handle);
         }
-        let wgsl = read_wgsl(file)?;
+        let wgsl = read_wgsl(&shader.file)?;
         let version = SourceVersion::Files;
-        let layouts = [0, 1, 2, 3].map(|group| {
-            bind_group_layout(device, &[&wgsl], group, wgpu::ShaderStages::COMPUTE, &[])
-        });
-        let numbers = binding_numbers(&[&wgsl]);
+        let bindings = bindings_read_from(&wgsl, shader.entry);
+        let layouts = compute_layouts(device, &bindings);
+        let numbers = binding_numbers(&[&bindings]);
         let handle = self.insert(descriptor, version, layouts.clone(), numbers);
-        let name = file.path.to_string();
+        let name = format!("{} {}", shader.file.path, shader.entry);
+        let entry = shader.entry;
         let job_device = device.clone();
         self.compiles.spawn("pass pipeline compile", move || {
             let compiled = catch_compile(|| {
                 let module = shader_module(&job_device, &name, &wgsl);
                 try_run_gpu_work_capturing_errors(&job_device, || {
-                    compute_pipeline(&job_device, &name, &module, "cs_main", &layouts)
+                    compute_pipeline(&job_device, &name, &module, entry, &layouts)
                 })
                 .map(ReadyPipeline::Compute)
             });
@@ -516,7 +522,7 @@ impl PassPipelines {
     ) -> Vec<(&'static str, String)> {
         let file = |file: &AssetFile| file.path.to_string();
         match self.entries.get(handle).map(|entry| &entry.descriptor) {
-            Some(Descriptor::Compute(shader)) => vec![("compute", file(shader))],
+            Some(Descriptor::Compute(shader)) => vec![("compute", file(&shader.file))],
             Some(Descriptor::Render(descriptor)) => match &descriptor.shader {
                 ShaderSource::File(shader) => vec![
                     ("vertex", file(&shader.vertex)),
@@ -573,7 +579,7 @@ impl PassPipelines {
     /// it: `update` follows its GPU copy.
     pub(crate) fn file_edited(&mut self, file: &AssetFile) {
         let reads = |entry: &PassPipeline| match &entry.descriptor {
-            Descriptor::Compute(shader) => shader == file,
+            Descriptor::Compute(shader) => shader.file == *file,
             Descriptor::Render(descriptor) => match (&descriptor.shader, &descriptor.bindings) {
                 (_, Bindings::Material) | (ShaderSource::Asset(_), _) => false,
                 (ShaderSource::File(shader), _) => {
@@ -692,7 +698,7 @@ fn catch_compile(
 }
 
 /// The WGSL cooked beside a shader file.
-fn read_wgsl(file: &AssetFile) -> Result<String> {
+pub(crate) fn read_wgsl(file: &AssetFile) -> Result<String> {
     let path = Path::new(file.path.as_ref()).with_extension("wgsl");
     let bytes = pill_engine::asset_store::read_from(file.scope, &path)
         .context(format!("shader `{}`", file.path))?;
@@ -700,7 +706,7 @@ fn read_wgsl(file: &AssetFile) -> Result<String> {
 }
 
 /// The `@group`/`@binding` lines of what an entry point reads, itself or in functions it calls.
-fn bindings_read_from(wgsl: &str, entry_point: &str) -> String {
+pub(crate) fn bindings_read_from(wgsl: &str, entry_point: &str) -> String {
     let items: HashMap<&str, &str> = module_items(wgsl)
         .into_iter()
         .filter_map(|item| Some((item_name(item)?, item)))
@@ -764,6 +770,15 @@ fn binding_numbers(stages: &[&str]) -> BindingNumbers {
     })
 }
 
+/// The layouts of groups 0 to 3 that the `bindings` of a compute step declare.
+pub(crate) fn compute_layouts(
+    device: &wgpu::Device,
+    bindings: &str,
+) -> [Option<wgpu::BindGroupLayout>; 4] {
+    let visibility = wgpu::ShaderStages::COMPUTE;
+    [0, 1, 2, 3].map(|group| bind_group_layout(device, &[bindings], group, visibility, &[]))
+}
+
 /// The layout of one bind group, as the stages' `@group`/`@binding` lines declare it.
 pub(crate) fn bind_group_layout(
     device: &wgpu::Device,
@@ -788,6 +803,10 @@ fn layout_entries(
     depth_bindings: &[u32],
 ) -> Vec<wgpu::BindGroupLayoutEntry> {
     let mut entries: Vec<wgpu::BindGroupLayoutEntry> = Vec::new();
+    let mut statements = stages.iter().flat_map(|wgsl| wgsl.split(';'));
+    let has_sampler = statements.any(|statement| {
+        statement.contains("@binding(") && statement.trim_end().ends_with("sampler")
+    });
     for statement in stages.iter().flat_map(|wgsl| wgsl.split(';')) {
         let Some((binding, declared_type)) = declared_binding(statement, group) else {
             continue;
@@ -795,12 +814,13 @@ fn layout_entries(
         if entries.iter().any(|entry| entry.binding == binding) {
             continue;
         }
-        let reads_depth = depth_bindings.contains(&binding);
+        // A texture no sampler reads may have a format that cannot be blended.
+        let is_unfiltered = depth_bindings.contains(&binding) || !has_sampler;
         entries.extend(layout_entry(
             binding,
             visibility,
             declared_type,
-            reads_depth,
+            is_unfiltered,
         ));
     }
     entries.sort_by_key(|entry| entry.binding);
@@ -827,7 +847,7 @@ fn layout_entry(
     binding: u32,
     visibility: wgpu::ShaderStages,
     declaration: &str,
-    reads_depth: bool,
+    is_unfiltered: bool,
 ) -> Option<wgpu::BindGroupLayoutEntry> {
     let (name, declared_type) = declaration.split_once(':')?;
     let declared_type = declared_type.trim();
@@ -849,7 +869,7 @@ fn layout_entry(
         return Some(sampler_entry_of_type(binding, visibility, comparison));
     }
     if declared_type == "sampler" {
-        let sampler_type = if reads_depth {
+        let sampler_type = if is_unfiltered {
             wgpu::SamplerBindingType::NonFiltering
         } else {
             wgpu::SamplerBindingType::Filtering
@@ -881,7 +901,7 @@ fn layout_entry(
         wgpu::TextureSampleType::Sint
     } else {
         wgpu::TextureSampleType::Float {
-            filterable: !reads_depth,
+            filterable: !is_unfiltered,
         }
     };
     let shape = declared_type.split('<').next().unwrap_or(declared_type);

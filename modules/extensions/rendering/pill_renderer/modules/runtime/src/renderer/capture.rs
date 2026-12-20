@@ -155,6 +155,15 @@ impl<'a> FrameGraph<'a> {
 }
 
 impl Renderer {
+    /// Each pass left out of a surface's last picture, and why.
+    #[cfg(test)]
+    pub(crate) fn skipped_passes(&self, surface: SurfaceId) -> Vec<(&str, &str)> {
+        let drawn = self.drawn_surfaces.get(&surface.0).into_iter();
+        let passes = drawn.flat_map(|drawn| &drawn.passes);
+        let skipped = passes.filter_map(|pass| Some((&*pass.name, pass.skipped.as_deref()?)));
+        skipped.collect()
+    }
+
     /// The document of the last frame, or `None` when nothing was drawn.
     pub(super) fn frame_json(&self) -> Option<String> {
         if self.drawn_surfaces.is_empty() {

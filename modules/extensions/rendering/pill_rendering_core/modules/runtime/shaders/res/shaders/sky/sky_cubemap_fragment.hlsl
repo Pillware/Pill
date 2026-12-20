@@ -20,6 +20,6 @@ PixelOutput fs_main(PixelInput input)
     float3 direction = sky_direction(input.clip_position);
 
     PixelOutput result;
-    result.output = sky_shade(sky_texture.SampleLevel(sky_sampler, direction, 0.0).rgb);
+    result.output = sky_shade(sky_texture.SampleLevel(sky_sampler, direction, 0.0).rgb, direction);
     return result;
 }

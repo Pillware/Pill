@@ -162,8 +162,7 @@ impl EngineParameters {
     pub fn update(
         &mut self,
         queue: &wgpu::Queue,
-        fog_density: f32,
-        fog_color: [f32; 3],
+        fog: FogParametersData,
         frame_size: [u32; 2],
         time: [f32; 4],
         lights: &LightBlock,
@@ -177,7 +176,7 @@ impl EngineParameters {
         self.light_block = *lights;
         self.light_block.write_bytes(&mut self.light_block_bytes);
         queue.write_buffer(&self.lights_uniform_buffer, 0, &self.light_block_bytes);
-        self.fog_data = FogParametersData::with_color_and_density(fog_color, fog_density);
+        self.fog_data = fog;
         queue.write_buffer(
             &self.fog_uniform_buffer,
             0,

@@ -14,34 +14,27 @@
 //!   triangles and their UVs, then normalized.
 //! - Load through a metadata file ([`ImportedAsset`]): the
 //!   [`MeshImportSettings`] in `<model>.obj.meta` hold the decode choices.
-//!
-//! # Design
-//!
-//! [`MeshVertex`] is `repr(C)` and `Pod`, so a mesh's vertices upload as a
-//! plain byte slice, and that same field order is the attribute layout the
-//! renderer declares to wgpu. A mesh is an asset ([`pill_engine::Asset`]), so
-//! the renderer rebuilds its buffers when the asset's version moves, and a
-//! game never touches renderer state mid frame.
 
 // Standard library
 use std::sync::Arc;
 
 // External crates
+use glam::Vec3;
+use half::f16;
 use pill_engine::{
     asset, pill_mirror_impl, pill_mirror_method, pill_mirror_object, AssetLoadError,
     AssetLoadResult, ImportedAsset, PillMirror,
 };
 use serde::{Deserialize, Serialize};
 
+// Current crate
+use super::MeshSkin;
+
 // =============================================================================
 // MeshVertex
 // =============================================================================
 
-/// One vertex of a mesh, in the layout of the vertex buffer.
-///
-/// The type is `repr(C)` and `Pod`, so a run of vertices uploads to the GPU as
-/// raw bytes. The field order is also the attribute layout the renderer
-/// declares to wgpu, so the two have to agree.
+/// One vertex of a mesh. A GPU renderer uploads it as a [`PackedVertex`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable, PillMirror)]
 pub struct MeshVertex {
@@ -62,6 +55,38 @@ pub struct MeshVertex {
     /// decode starts the tangent and the bitangent at zero and fills them
     /// from the triangles.
     pub bitangent: [f32; 3],
+}
+
+/// A [`MeshVertex`] in 32 bytes, as a vertex buffer holds it: half-float texture coordinates, and
+/// directions as signed fractions, whose last part is unused.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PackedVertex {
+    pub position: [f32; 3],
+    pub texture_coordinates: [u16; 2],
+    pub normal: [i16; 4],
+    pub tangent: [i8; 4],
+    pub bitangent: [i8; 4],
+}
+
+const LARGEST_HALF: f32 = f16::MAX.to_f32_const();
+
+impl From<&MeshVertex> for PackedVertex {
+    fn from(vertex: &MeshVertex) -> Self {
+        let fractions = |direction: [f32; 3], most: f32| {
+            let [x, y, z] = Vec3::from(direction).normalize_or_zero().to_array();
+            [x, y, z, 0.0].map(|part| (part * most).round())
+        };
+        let coordinates = vertex.texture_coordinates;
+        Self {
+            position: vertex.position,
+            texture_coordinates: coordinates
+                .map(|part| f16::from_f32(part.clamp(-LARGEST_HALF, LARGEST_HALF)).to_bits()),
+            normal: fractions(vertex.normal, 32767.0).map(|part| part as i16),
+            tangent: fractions(vertex.tangent, 127.0).map(|part| part as i8),
+            bitangent: fractions(vertex.bitangent, 127.0).map(|part| part as i8),
+        }
+    }
 }
 
 // =============================================================================
@@ -91,6 +116,8 @@ pub struct Mesh {
     pub vertices: Arc<Vec<MeshVertex>>,
     /// Indices into [`Self::vertices`], one triangle per three entries.
     pub indices: Arc<Vec<u32>>,
+    /// What an [`AnimationComponent`](crate::AnimationComponent) moves the vertices by.
+    pub skin: Option<Arc<MeshSkin>>,
 }
 
 #[pill_mirror_impl]
@@ -109,6 +136,7 @@ impl Mesh {
             name: name.into(),
             vertices: Arc::new(vertices),
             indices: Arc::new(indices),
+            skin: None,
         }
     }
 
@@ -425,6 +453,49 @@ f 1/1 2/2 3/3\n";
     }
 
     #[test]
+    fn packed_vertex_keeps_its_directions_and_texture_coordinates() {
+        let direction = |seed: f32| Vec3::new(seed.sin(), (seed * 1.7).cos(), (seed * 0.6).sin());
+        for step in 0..200 {
+            let seed = step as f32;
+            let [normal, tangent, bitangent] = [0.0, 1.0, 2.0].map(|more| direction(seed + more));
+            let vertex = MeshVertex {
+                position: [seed, -0.1, 1e7],
+                texture_coordinates: [seed * 0.005, -seed],
+                normal: (normal * 3.0).to_array(),
+                tangent: tangent.to_array(),
+                bitangent: bitangent.to_array(),
+            };
+            let packed = PackedVertex::from(&vertex);
+            assert_eq!(packed.position, vertex.position);
+            let coordinates = packed
+                .texture_coordinates
+                .map(|bits| f16::from_bits(bits).to_f32());
+            assert!((coordinates[0] - vertex.texture_coordinates[0]).abs() <= 1.0 / 4096.0);
+            assert_eq!(coordinates[1], -seed);
+            let [x, y, z, _] = packed.normal.map(|part| f32::from(part) / 32767.0);
+            assert!(Vec3::new(x, y, z).angle_between(normal) < 0.0005);
+            for (packed, direction) in [(packed.tangent, tangent), (packed.bitangent, bitangent)] {
+                let [x, y, z, _] = packed.map(|part| f32::from(part) / 127.0);
+                assert!(Vec3::new(x, y, z).angle_between(direction) < 0.01);
+            }
+        }
+        assert_eq!(size_of::<PackedVertex>(), 32);
+    }
+
+    #[test]
+    fn vertex_without_directions_packs_to_zeros() {
+        let vertex = MeshVertex {
+            texture_coordinates: [1e9, f32::NEG_INFINITY],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let packed = PackedVertex::from(&vertex);
+        assert_eq!(packed.normal, [0; 4]);
+        assert_eq!((packed.tangent, packed.bitangent), ([0; 4], [0; 4]));
+        let coordinates = packed.texture_coordinates.map(f16::from_bits);
+        assert_eq!(coordinates, [f16::MAX, -f16::MAX]);
+    }
+
+    #[test]
     fn rejects_a_buffer_with_no_triangles() {
         assert!(Mesh::from_obj_bytes("empty", b"").is_err());
     }
@@ -437,7 +508,9 @@ f 1/1 2/2 3/3\n";
         let top_down = Mesh::from_obj_bytes_top_down("t", TRIANGLE_OBJ.as_bytes()).unwrap();
         assert_eq!(flipped.indices, top_down.indices);
         assert_eq!(flipped.vertices.len(), top_down.vertices.len());
-        for (flipped_vertex, top_down_vertex) in flipped.vertices.iter().zip(top_down.vertices.iter()) {
+        for (flipped_vertex, top_down_vertex) in
+            flipped.vertices.iter().zip(top_down.vertices.iter())
+        {
             assert_eq!(flipped_vertex.position, top_down_vertex.position);
             assert_eq!(
                 flipped_vertex.texture_coordinates[0],

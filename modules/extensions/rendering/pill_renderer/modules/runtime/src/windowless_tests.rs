@@ -7,18 +7,19 @@ use std::f32::consts::{PI, TAU};
 // External crates
 use glam::{Quat, Vec2, Vec3};
 use pill_engine::{
-    trait_type_map::TraitAccessible, Asset, AssetManager, Component, Engine, Handle, World,
+    trait_type_map::TraitAccessible, Asset, AssetManager, Component, Engine, Entity, Handle, World,
 };
 use pill_renderer_api::pipeline::{set_pipeline, Pipeline};
 use pill_renderer_api::{
     CameraBinding, FrameOutcome, PillRenderer, RenderFrame, SurfaceCameras, SurfaceId,
 };
+use pill_rendering::color_space::{linear_to_srgb, srgb_to_linear};
 use pill_rendering::{
     AmbientLightComponent, CameraComponent, DirectionalLightComponent, Material, Mesh,
     MeshRendererComponent, MeshVertex, Shader, SkyComponent, Texture, TextureType,
     TransformComponent,
 };
-use pill_rendering_core::camera::CameraParameters;
+use pill_rendering_core::camera::{look_at_transform, CameraParameters};
 use pill_rendering_shaders::pipelines::{
     pbr_pipeline,
     sky::{sky_material, EQUIRECT_SHADER_PATH},
@@ -77,7 +78,6 @@ impl Stage {
         self.engine.world_mut()
     }
 
-    /// Runs the systems once and draws a frame.
     /// A frame that is not drawn, as one the GPU has no time for.
     pub(crate) fn skip(&mut self) {
         self.engine.process_frame().expect("the systems run");
@@ -86,6 +86,7 @@ impl Stage {
         self.renderer.sync_scene(world, assets);
     }
 
+    /// Runs the systems once and draws a frame.
     pub(crate) fn draw(&mut self) -> FrameOutcome {
         self.skip();
         let world = self.engine.world();
@@ -99,6 +100,7 @@ impl Stage {
         set_pipeline(self.world(), pipeline).expect("a valid pipeline");
         let picture = self.settled_picture(SurfaceId::PRIMARY);
         picture.save(name);
+        assert_eq!(self.renderer.skipped_passes(SurfaceId::PRIMARY), []);
         picture
     }
 
@@ -147,6 +149,18 @@ impl Picture {
         let theirs = other.rgba.as_chunks::<4>().0;
         let pairs = self.rgba.as_chunks::<4>().0.iter().zip(theirs);
         pairs.filter(|(mine, theirs)| mine != theirs).count()
+    }
+
+    /// How many pixels have a channel more than this many levels off another picture's.
+    pub(crate) fn pixels_apart(&self, other: &Self, levels: u8) -> usize {
+        assert_eq!(self.size, other.size);
+        let theirs = other.rgba.as_chunks::<4>().0;
+        let pairs = self.rgba.as_chunks::<4>().0.iter().zip(theirs);
+        let is_apart = |(mine, theirs): (&[u8; 4], &[u8; 4])| {
+            let mut channels = mine.iter().zip(theirs);
+            channels.any(|(mine, theirs)| mine.abs_diff(*theirs) > levels)
+        };
+        pairs.filter(|pair| is_apart(*pair)).count()
     }
 
     /// The most levels any channel differs by from another picture of the same size.
@@ -344,13 +358,17 @@ where
 }
 
 /// Makes an entity of one component at a place.
-pub(crate) fn spawn(world: &mut World, transform: TransformComponent, component: impl Component) {
+pub(crate) fn spawn(
+    world: &mut World,
+    transform: TransformComponent,
+    component: impl Component,
+) -> Entity {
     world
         .create_entity()
         .with(transform)
         .with(component)
         .build()
-        .expect("a spawned entity");
+        .expect("a spawned entity")
 }
 
 /// Adds an entity that draws a mesh with a material.
@@ -360,15 +378,65 @@ pub(crate) fn spawn_mesh(
     mesh: Handle<Mesh>,
     material: Handle<Material>,
 ) {
-    let renderer = MeshRendererComponent::builder()
-        .mesh(&mesh)
-        .material(&material)
-        .build();
     let transform = TransformComponent {
         translation: position.to_array(),
         ..Default::default()
     };
-    spawn(world, transform, renderer);
+    spawn_placed_mesh(world, transform, mesh, material);
+}
+
+/// [`spawn_mesh`] with a rotation and a size too.
+pub(crate) fn spawn_placed_mesh(
+    world: &mut World,
+    transform: TransformComponent,
+    mesh: Handle<Mesh>,
+    material: Handle<Material>,
+) -> Entity {
+    let renderer = MeshRendererComponent::builder()
+        .mesh(&mesh)
+        .material(&material)
+        .build();
+    spawn(world, transform, renderer)
+}
+
+/// Adds white light from all around.
+pub(crate) fn add_ambient_light(stage: &mut Stage, intensity: f32) {
+    let ambient = AmbientLightComponent {
+        color: [1.0; 3],
+        intensity,
+    };
+    spawn(stage.world(), TransformComponent::default(), ambient);
+}
+
+/// Adds a white sun straight above.
+pub(crate) fn add_sun_overhead(stage: &mut Stage, casts_shadows: bool) {
+    let sun = DirectionalLightComponent {
+        color: [1.0; 3],
+        intensity: 1.0,
+        casts_shadows,
+    };
+    let down = look_at_transform(Vec3::ZERO, Vec3::NEG_Y);
+    spawn(stage.world(), down, sun);
+}
+
+/// A card of one by one that faces up. Its picture runs from 0 to 1 along x and z.
+pub(crate) fn card_mesh() -> Mesh {
+    let corners = [(-0.5, -0.5), (-0.5, 0.5), (0.5, 0.5), (0.5, -0.5)];
+    let vertices = corners.map(|(x, z)| {
+        let picture = [x + 0.5, z + 0.5];
+        vertex(Vec3::new(x, 0.0, z), picture, Vec3::Y, Vec3::X)
+    });
+    Mesh::from_data("test.card", vertices.to_vec(), vec![0, 1, 2, 0, 2, 3])
+}
+
+/// Light from 0 to 1 as a level of an sRGB picture.
+pub(crate) fn level_of(light: f32) -> u8 {
+    (linear_to_srgb(light.clamp(0.0, 1.0)) * 255.0).round() as u8
+}
+
+/// The light a level of an sRGB picture stands for.
+pub(crate) fn light_of(level: u8) -> f32 {
+    srgb_to_linear(f32::from(level) / 255.0)
 }
 
 /// A material of the PBR shader, without pictures.
@@ -391,7 +459,8 @@ pub(crate) fn pbr_material(
         .build()
 }
 
-fn sphere_mesh() -> Mesh {
+/// A ball 0.42 in radius.
+pub(crate) fn sphere_mesh() -> Mesh {
     const RINGS: u32 = 24;
     const SEGMENTS: u32 = 48;
     let mut vertices = Vec::new();
@@ -474,7 +543,8 @@ pub(crate) fn texture_from(
     Texture::from_rgba(name, texture_type, rgba, 64, 64).expect("a valid texture")
 }
 
-fn sky_panorama() -> Texture {
+/// Blue, with a small bright sun.
+pub(crate) fn sky_panorama() -> Texture {
     const WIDTH: u32 = 128;
     const HEIGHT: u32 = 64;
     let mut rgba = Vec::new();

@@ -50,7 +50,7 @@ use crate::{
     components::{
         AmbientLightComponent, CameraComponent, DirectionalLightComponent, FogColor, FogComponent,
         PointLightComponent, PostProcessingComponent, SkyComponent, SpotLightComponent,
-        TransformComponent,
+        TransformComponent, WetnessComponent,
     },
     resources::RenderingManager,
 };
@@ -453,6 +453,7 @@ type SceneEnvironment<'w> = (
     Query<'w, (Entity, &'w SkyComponent)>,
     Query<'w, &'w FogComponent>,
     Query<'w, (Entity, &'w PostProcessingComponent)>,
+    Query<'w, &'w WetnessComponent>,
 );
 
 /// Logs each traced setting that had to be clamped, once per change of the
@@ -684,6 +685,8 @@ pub fn rendering_system(
         lights.3.iter_mut().next(),
         scene_sky.map(|(_, scene_sky)| scene_sky.light),
     );
+    let wetness = lights.5.iter_mut().next();
+    let wetness = wetness.map_or(0.0, |scene| scene.amount);
     // The colour the frame starts from: whatever the world's rendering manager
     // names, or the engine default when it names nothing. A scene's sky draws
     // over it, so a scene that stands in a sky never shows it.
@@ -713,6 +716,7 @@ pub fn rendering_system(
             // binds the store's object for it when the sky pass runs, so a
             // scene that swaps or edits its sky rebuilds no rendering chain.
             fog,
+            wetness: wetness.clamp(0.0, 1.0),
             background,
             post_processing: declared_profile,
         },

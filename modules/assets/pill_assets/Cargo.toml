@@ -13,7 +13,7 @@ pill_asset_format = { path = "../pill_asset_format" }
 
 # glTF → plain CPU data (meshes, RGBA8 textures, material factors), opt-in so the build
 # scripts that use this crate pay nothing. All pure Rust, so both build for wasm.
-goth-gltf = { version = "0.3", optional = true }
+goth-gltf = { version = "0.3", features = ["names"], optional = true }
 nanoserde = { version = "0.2", optional = true }
 png = { version = "0.18", optional = true }
 zune-jpeg = { version = "0.5", optional = true }

@@ -12,9 +12,15 @@ settings:
     type: Scalar
   - name: pbr_emissive
     type: Color
+  - name: pbr_clearcoat
+    type: Scalar
+  - name: pbr_clearcoat_roughness
+    type: Scalar
   - name: pbr_alpha_cutoff
     type: Scalar
   - name: pbr_double_sided
+    type: Scalar
+  - name: pbr_transparency
     type: Scalar
   textures:
   - name: base_color

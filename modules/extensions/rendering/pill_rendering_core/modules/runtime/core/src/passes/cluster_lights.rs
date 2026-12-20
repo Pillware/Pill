@@ -17,7 +17,7 @@ use crate::camera::{sanitize_projection_inputs, view_matrix};
 use crate::queries::{Lamp, LampQuery};
 
 /// The most lamps a view is lit by; past that, the ones nearest to the camera.
-const MAX_LAMPS: usize = 1024;
+pub(super) const MAX_LAMPS: usize = 1024;
 
 /// How many slices the grid has in depth, and the most cells in all.
 const SLICES: usize = 16;
@@ -234,8 +234,8 @@ impl Pass for ClusterLightsPass {
     }
 }
 
-/// The lamps a view is lit by.
-fn nearest_lamps<'a>(lamps: &'a [Lamp], view: &View) -> Vec<&'a Lamp> {
+/// The lamps a view is lit by, in the order the lit shaders number them.
+pub(super) fn nearest_lamps<'a>(lamps: &'a [Lamp], view: &View) -> Vec<&'a Lamp> {
     let mut nearest: Vec<&Lamp> = lamps.iter().collect();
     if nearest.len() > MAX_LAMPS {
         let eye = Vec3::from(view.transform.translation);

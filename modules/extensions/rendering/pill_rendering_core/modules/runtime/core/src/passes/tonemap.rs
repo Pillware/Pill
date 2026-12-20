@@ -4,21 +4,29 @@
 // External crates
 use pill_renderer_api::error::Result;
 use pill_renderer_api::gpu::{
-    engine_shader, BindGroupId, PipelineId, SamplerDescriptor, ShaderFile,
+    engine_shader, AssetFile, BindGroupId, Binding, PipelineId, SamplerDescriptor, ShaderFile,
 };
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo, Target};
 
 // Current crate
-use super::value;
+use super::{value, ExposureOutputs};
 
 const SHADER: ShaderFile = engine_shader(
     "shaders/post_processing/fullscreen_vertex.hlsl",
     "shaders/post_processing/tonemap_fragment.hlsl",
 );
 
+/// The shader with the exposure that [`super::ExposurePass`] measured on top of the setting.
+const MEASURED: ShaderFile = ShaderFile {
+    vertex: AssetFile::engine("shaders/post_processing/fullscreen_vertex.hlsl"),
+    fragment: AssetFile::engine("shaders/post_processing/tonemap_fragment.hlsl"),
+    fragment_entry: "fs_measured",
+};
+
 /// What the pass reads.
 pub struct TonemapInputs {
     pub lit: Target,
+    pub exposure: Option<ExposureOutputs>,
 }
 
 /// What the pass writes.
@@ -154,17 +162,30 @@ impl Pass for TonemapPass {
 
     fn io(&self, io: &mut PassIo) {
         io.read(self.inputs.lit);
+        if let Some(exposure) = self.inputs.exposure {
+            io.read(exposure.state);
+        }
         io.write(self.outputs.ldr);
     }
 
     fn init(&self, ctx: &mut InitContext<'_>) -> Result<TonemapGpu> {
-        let pipeline = ctx.fullscreen_pipeline(SHADER, self.outputs.ldr)?;
-        let lit = ctx.texture(self.inputs.lit)?;
+        let shader = match self.inputs.exposure {
+            Some(_) => MEASURED,
+            None => SHADER,
+        };
+        let pipeline = ctx.fullscreen_pipeline(shader, self.outputs.ldr)?;
         let sampler = ctx.gpu.create_sampler(SamplerDescriptor::default())?;
+        let mut textures = vec![
+            Binding::Texture(ctx.texture(self.inputs.lit)?),
+            Binding::Sampler(sampler),
+        ];
+        if let Some(exposure) = self.inputs.exposure {
+            textures.push(Binding::Buffer(ctx.buffer(exposure.state)?));
+        }
         Ok(TonemapGpu {
             pipeline,
             values: ctx.values(pipeline, &self.settings.values().slots())?,
-            textures: ctx.textures(pipeline, &[(lit, sampler)])?,
+            textures: ctx.gpu.create_bind_group(pipeline, 3, &textures)?,
         })
     }
 

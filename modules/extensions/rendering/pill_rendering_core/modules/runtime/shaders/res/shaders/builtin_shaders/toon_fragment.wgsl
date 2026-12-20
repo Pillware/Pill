@@ -46,6 +46,7 @@ struct FogParams_std140_0
 {
     @align(16) color_0 : vec3<f32>,
     @align(4) density_0 : f32,
+    @align(16) wetness_0 : f32,
 };
 
 @binding(2) @group(0) var<uniform> fog_0 : FogParams_std140_0;
@@ -55,11 +56,15 @@ fn builtin_diffuse_0( world_normal_0 : vec3<f32>,  toward_light_0 : vec3<f32>) -
     return saturate(dot(normalize(world_normal_0), toward_light_0));
 }
 
+fn fog_over_0( distance_0 : f32) -> f32
+{
+    return clamp(1.0f - exp(- fog_0.density_0 * fog_0.density_0 * distance_0 * distance_0), 0.0f, 1.0f);
+}
+
 fn apply_fog_0( color_1 : vec3<f32>,  world_position_0 : vec3<f32>) -> vec3<f32>
 {
-    var fog_distance_0 : f32 = length(camera_0.camera_position_0 - world_position_0);
-    var fog_factor_0 : f32 = clamp(1.0f - exp(- fog_0.density_0 * fog_0.density_0 * fog_distance_0 * fog_distance_0), 0.0f, 1.0f);
-    return mix(color_1, fog_0.color_0, vec3<f32>(fog_factor_0));
+    var share_0 : f32 = fog_over_0(length(camera_0.camera_position_0 - world_position_0));
+    return mix(color_1, fog_0.color_0, vec3<f32>(share_0));
 }
 
 fn storable_light_0( light_0 : vec3<f32>) -> vec3<f32>

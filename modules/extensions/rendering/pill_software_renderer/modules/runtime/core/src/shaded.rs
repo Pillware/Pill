@@ -1619,6 +1619,7 @@ macro_rules! fog_block {
         $module::FogParams_std140_0 {
             color_0: $draw.fog_colour,
             density_0: $draw.fog_density,
+            wetness_0: 0.0,
         }
     };
 }

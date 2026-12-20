@@ -49,20 +49,8 @@ const SLANGC_POLL_INTERVAL: Duration = Duration::from_millis(25);
 // HlslToWgsl
 // =============================================================================
 
-/// Compiles HLSL sources to WGSL beside the source through `slangc`.
-///
-/// The stage and entry point come from the file name. A name ending in
-/// `_vertex.hlsl` is a vertex stage entered at `vs_main`, and a name ending in
-/// `_fragment.hlsl` is a fragment stage entered at `fs_main`. Any other name
-/// fails instead of guessing, so a typo cannot add a stage by accident. A new
-/// stage is a deliberate change here.
-///
-/// Sources `#include` headers from an `include/` directory beside them, and
-/// [`HlslToWgsl::with_include_directory`] adds directories a header is shared
-/// from. [`HlslToWgsl::new`] reads a `shaders/` level below the root.
-/// [`HlslToWgsl::flat_tree`] reads the root itself. The compiler comes from
-/// `PILL_SLANGC` or the first `slangc` on `PATH`. A candidate inside the
-/// working directory is refused.
+/// Compiles HLSL sources to WGSL beside the source. The file name says where a stage starts:
+/// `*_vertex.hlsl` at `vs_main`, `*_fragment.hlsl` at `fs_main`, `*_compute.hlsl` at `cs_main`.
 pub struct HlslToWgsl {
     /// Glob that selects the sources, relative to the root.
     source_glob: &'static str,
@@ -127,9 +115,7 @@ impl Rule for HlslToWgsl {
     }
 
     fn claims(&self, input: &Path) -> bool {
-        // The raster stages, and nothing else. The ray tracing and compute
-        // stages are SPIR-V, so `hlsl_to_spirv` claims them.
-        file_name_ends_with(input, "_vertex.hlsl") || file_name_ends_with(input, "_fragment.hlsl")
+        entry_and_stage_for(input).is_ok()
     }
 
     fn output_for(&self, input: &Path) -> PathBuf {
@@ -164,7 +150,7 @@ impl Rule for HlslToWgsl {
             })?;
 
         // Step 2: Build the command line and run the compiler with the cook's
-        // time limit. Without `-entry`, every marked function is compiled.
+        // time limit. Without `-entry`, every marked function is compiled, also those it includes.
         let source = std::fs::read_to_string(input).map_err(|error| CookError::Rule {
             rule: self.name(),
             input: input.to_owned(),
@@ -172,7 +158,7 @@ impl Rule for HlslToWgsl {
         })?;
         let mut slangc_command = Command::new(&compiler_path);
         slangc_command.arg(input).args(["-target", "wgsl"]);
-        if source.matches("[shader(").count() < 2 {
+        if !source.contains("[shader(") {
             slangc_command.args(["-entry", entry_point, "-stage", stage]);
         }
         for directory in &self.include_directories {
@@ -391,13 +377,8 @@ fn check_compiler_candidate(candidate: &Path, working_directory: &Path) -> Resul
     Ok(())
 }
 
-/// Returns the entry point and stage that `file` declares through its name.
-///
-/// # Errors
-///
-/// Returns [`CookError::Rule`] when the name ends in neither `_vertex.hlsl` nor
-/// `_fragment.hlsl`. A guessed stage would produce a shader that fails at
-/// pipeline creation instead of here.
+/// The entry point and stage that `file` declares through its name. A name that says none is
+/// refused, because a guessed stage fails only once a pipeline is made from it.
 fn entry_and_stage_for(file: &Path) -> Result<(&'static str, &'static str), CookError> {
     let name = file
         .file_name()
@@ -409,13 +390,16 @@ fn entry_and_stage_for(file: &Path) -> Result<(&'static str, &'static str), Cook
     if file_name_ends_with(file, "_fragment.hlsl") {
         return Ok(("fs_main", "fragment"));
     }
+    if file_name_ends_with(file, "_compute.hlsl") {
+        return Ok(("cs_main", "compute"));
+    }
     Err(CookError::Rule {
         rule: "hlsl_to_wgsl",
         input: file.to_owned(),
         detail: format!(
-            "cannot infer a stage from {name}: name a raster source *_vertex.hlsl or \
-             *_fragment.hlsl, or a ray tracing or compute source *_raygen.hlsl, *_miss.hlsl, \
-             *_closesthit.hlsl, *_anyhit.hlsl, *_intersection.hlsl or *_compute.hlsl"
+            "cannot infer a stage from {name}: name a raster or compute source *_vertex.hlsl, \
+             *_fragment.hlsl or *_compute.hlsl, or a ray tracing source *_raygen.hlsl, \
+             *_miss.hlsl, *_closesthit.hlsl, *_anyhit.hlsl or *_intersection.hlsl"
         ),
     })
 }
@@ -491,6 +475,10 @@ mod tests {
         assert_eq!(
             entry_and_stage_for(Path::new("shaders/default_vertex.hlsl")).expect("vertex"),
             ("vs_main", "vertex")
+        );
+        assert_eq!(
+            entry_and_stage_for(Path::new("shaders/blur_compute.hlsl")).expect("compute"),
+            ("cs_main", "compute")
         );
     }
 

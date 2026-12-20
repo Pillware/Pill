@@ -66,6 +66,47 @@ float2 environment_uv(float3 direction)
     return equirect_uv(turn_sky(direction, sky.size_and_rotation.z));
 }
 
+float3 sky_light_scale()
+{
+    return sky.exposure_and_tint.x * sky.exposure_and_tint.yzw;
+}
+
+// The scene's declared fill. The sky's average is already part of `lights.ambient`, so it is taken
+// back out where the sky's own light stands in its place.
+float3 ambient_fill()
+{
+    float3 ambient = lights.ambient.rgb * lights.ambient.a;
+    return sky.size_and_rotation.w < 0.5
+        ? ambient
+        : max(ambient - sky.irradiance.rgb, float3(0.0, 0.0, 0.0));
+}
+
+// The light all around that a surface facing this way gathers.
+float3 gathered_ambient_light(float3 normal)
+{
+    float3 light = ambient_fill();
+    if (sky.size_and_rotation.w >= 0.5)
+    {
+        light += sky_light_scale() * environment_diffuse.SampleLevel(
+            environment_sampler, environment_uv(normal), 0.0
+        ).rgb;
+    }
+    return light;
+}
+
+// The light all around that a surface this rough mirrors from a direction.
+float3 mirrored_ambient_light(float3 direction, float roughness)
+{
+    float3 light = ambient_fill();
+    if (sky.size_and_rotation.w >= 0.5)
+    {
+        light += sky_light_scale() * environment_specular.SampleLevel(
+            environment_sampler, environment_uv(direction), roughness * ENVIRONMENT_LAST_LEVEL
+        ).rgb;
+    }
+    return light;
+}
+
 // What shading needs to know about a surface, resolved from a material.
 //
 // The fragment stage samples the material's slots into these five values; the
@@ -83,9 +124,6 @@ static const float PI = 3.14159265359;
 
 // How far a shaded normal faces the camera at least.
 static const float MIN_NORMAL_DOT_VIEW = 0.02;
-
-// How far the shadow mask is filtered, in texels: the half-width of the window
-// the penumbra is averaged over, and how many taps each side samples it with.
 
 // Ray traced shadow state of the surface being shaded.
 struct ShadowParams
@@ -173,7 +211,9 @@ float shadow_visibility(float4 sv_position, uint channel)
 }
 
 #include "clustered_lights.hlsl"
+#include "shadow_filter.hlsl"
 #include "sun_shadow.hlsl"
+#include "lamp_shadow.hlsl"
 
 // Ray traced reflection state of the surface being shaded.
 struct ReflectionParams
@@ -194,6 +234,13 @@ ConstantBuffer<ReflectionParams> reflection;
 [[vk::binding(4, 1)]]
 StructuredBuffer<uint2> reflection_colour;
 
+// Where a buffer with a value per pixel has this one's.
+uint pixel_place(float4 sv_position, uint width, uint height)
+{
+    uint2 pixel = min(uint2(sv_position.xy), uint2(width, height) - 1u);
+    return pixel.y * width + pixel.x;
+}
+
 // The colour this pixel reflects, or black when the pass did not run. Black
 // leaves the surface's own shading exactly as it was, because the blend below
 // adds the reflection's colour rather than replacing the surface with it.
@@ -203,9 +250,8 @@ float3 reflected_colour(float4 sv_position)
     {
         return float3(0.0, 0.0, 0.0);
     }
-    uint x = min((uint)sv_position.x, reflection.width - 1u);
-    uint y = min((uint)sv_position.y, reflection.height - 1u);
-    return traced_pixel_value(reflection_colour[y * reflection.width + x]).rgb;
+    uint place = pixel_place(sv_position, reflection.width, reflection.height);
+    return traced_pixel_value(reflection_colour[place]).rgb;
 }
 
 // Ray traced occlusion state of the surface being shaded.
@@ -230,7 +276,8 @@ StructuredBuffer<uint2> occlusion_values;
 // Ray traced indirect diffuse state of the surface being shaded.
 struct IndirectDiffuseParams
 {
-    // 1 when the indirect rays ran for this surface, 0 when they did not.
+    // 1 when the indirect rays ran for this surface, 2 when a pass gathered the light all around
+    // each pixel instead, 0 for neither.
     uint enabled;
     uint width;
     uint height;
@@ -248,48 +295,68 @@ ConstantBuffer<IndirectDiffuseParams> indirect_diffuse;
 StructuredBuffer<uint2> indirect_diffuse_values;
 
 // How much indirect light reaches this pixel: 1 when the occlusion pass did
-// not run for this surface, so nothing is darkened. A running pass is
-// averaged over a small neighbourhood, weighted by how close each tap's
-// primary hit sits to this pixel's.
+// not run for this surface, so nothing is darkened.
 float ambient_occlusion_value(float4 sv_position)
 {
     if (occlusion.enabled == 0u)
     {
         return 1.0;
     }
-    int width = (int)occlusion.width;
-    int height = (int)occlusion.height;
-    int2 clamped_centre = clamp(
-        int2(sv_position.xy),
-        int2(0, 0),
-        int2(width - 1, height - 1)
-    );
-    float4 centre_value = traced_pixel_value(
-        occlusion_values[clamped_centre.y * width + clamped_centre.x]
-    );
-    return saturate(centre_value.w);
+    uint place = pixel_place(sv_position, occlusion.width, occlusion.height);
+    return saturate(traced_pixel_value(occlusion_values[place]).w);
+}
+
+static const uint INDIRECT_LIGHT_GATHERED = 2u;
+
+float4 indirect_diffuse_pixel(float4 sv_position)
+{
+    uint place = pixel_place(sv_position, indirect_diffuse.width, indirect_diffuse.height);
+    return traced_pixel_value(indirect_diffuse_values[place]);
 }
 
 // The radiance the hemisphere around this pixel bounced back, or black when
-// the pass did not run, which leaves the surface's shading as it was. A
-// running pass is averaged over the same depth-weighted neighbourhood as the
-// occlusion.
+// the pass did not run, which leaves the surface's shading as it was.
 float3 indirect_diffuse_value(float4 sv_position)
 {
-    if (indirect_diffuse.enabled == 0u)
+    return indirect_diffuse.enabled == 0u
+        ? float3(0.0, 0.0, 0.0)
+        : indirect_diffuse_pixel(sv_position).rgb;
+}
+
+// How much of the light all around that a pixel mirrors gets to it: less indoors, where the
+// light it gathers is less than the sky's.
+float mirrored_light_share(float4 sv_position)
+{
+    float share = ambient_occlusion_value(sv_position);
+    return indirect_diffuse.enabled == INDIRECT_LIGHT_GATHERED
+        ? share * indirect_diffuse_pixel(sv_position).a
+        : share;
+}
+
+// Whether rays worked out the light that bounced to each pixel, and not a pass from probes.
+bool is_bounced_light_traced()
+{
+    return indirect_diffuse.enabled != 0u && indirect_diffuse.enabled != INDIRECT_LIGHT_GATHERED;
+}
+
+// The light all around that reaches a surface facing this way.
+float3 surrounding_light(float3 N, float4 sv_position)
+{
+    if (is_bounced_light_traced())
     {
-        return float3(0.0, 0.0, 0.0);
+        return indirect_diffuse_value(sv_position);
     }
-    int width = (int)indirect_diffuse.width;
-    int height = (int)indirect_diffuse.height;
-    int2 clamped_centre = clamp(
-        int2(sv_position.xy),
-        int2(0, 0),
-        int2(width - 1, height - 1)
-    );
-    return traced_pixel_value(
-        indirect_diffuse_values[clamped_centre.y * width + clamped_centre.x]
-    ).rgb;
+    float3 light = indirect_diffuse.enabled == INDIRECT_LIGHT_GATHERED
+        ? indirect_diffuse_value(sv_position)
+        : gathered_ambient_light(N);
+    return light * ambient_occlusion_value(sv_position);
+}
+
+// What a surface spreads of it. Light that rays worked out counts in full, mirrored or not.
+float3 ambient_diffuse(PbrSurface surface, float3 N, float3 reflectance, float4 sv_position)
+{
+    float3 share = is_bounced_light_traced() ? float3(1.0, 1.0, 1.0) : 1.0 - reflectance;
+    return surface.albedo * (1.0 - surface.metallic) * share * surrounding_light(N, sv_position);
 }
 
 float distribution_ggx(float3 N, float3 H, float roughness)
@@ -365,6 +432,62 @@ float3 accumulate_light(
     return (kD * diffuse_burley(NoV, NoL, LoH, roughness, albedo) + specular) * radiance * NoL;
 }
 
+// The world-space normal a surface is shaded with. A normal map can turn the normal of a visible
+// pixel away from the camera, where nothing is mirrored, so it is tilted back to face it.
+float3 shading_normal(PbrSurface surface, LitVaryings input, float3 V)
+{
+    // Tangent space to world: the rows are tangent, bitangent and normal.
+    float3x3 TBN_matrix = float3x3(
+        input.TBN_tangent,
+        input.TBN_bitangent,
+        input.TBN_normal
+    );
+    float3 N = normalize(mul(surface.tangent_normal, TBN_matrix));
+    return normalize(N + V * max(MIN_NORMAL_DOT_VIEW - dot(N, V), 0.0));
+}
+
+// What a surface mirrors of light that meets it straight on.
+float3 surface_f0(PbrSurface surface)
+{
+    return lerp(float3(0.04, 0.04, 0.04), surface.albedo, surface.metallic);
+}
+
+// The share of the light a surface mirrors toward the camera, over all directions.
+float3 surface_reflectance(PbrSurface surface, float3 N, float3 V)
+{
+    return environment_brdf(max(dot(N, V), 1e-4), surface.roughness, surface_f0(surface));
+}
+
+// How much of a directional light gets to a surface that faces it, past what is in between.
+float directional_light_visibility(uint light_index, LitVaryings input)
+{
+    // A traced shadow is the better one, so the map stands in only without it.
+    return shadow.enabled != 0u
+        ? shadow_visibility(input.sv_position, light_index)
+        : sun_shadow_visibility(
+            light_index, input.world_position, input.TBN_normal,
+            lights.directional[light_index].direction
+        );
+}
+
+static const float WET_DARKENING = 0.5;
+static const float WET_ROUGHNESS = 0.08;
+static const float WET_WALL_FILM = 0.35;
+
+// A surface in the rain. Water fills the pores of what is rough and not a metal, which darkens it,
+// and lies on top as a smooth film. From walls it runs off, so the film there is thinner.
+PbrSurface wet_surface(PbrSurface surface, float3 vertex_normal)
+{
+    if (fog.wetness > 0.0)
+    {
+        float pores = (1.0 - surface.metallic) * surface.roughness;
+        surface.albedo *= 1.0 - WET_DARKENING * fog.wetness * pores;
+        float film = lerp(WET_WALL_FILM, 1.0, saturate(normalize(vertex_normal).y));
+        surface.roughness = lerp(surface.roughness, WET_ROUGHNESS, fog.wetness * film);
+    }
+    return surface;
+}
+
 // Shades one surface with the scene's declared lights and fog.
 //
 // Every directional light the frame carries is accumulated, each multiplied by
@@ -374,20 +497,10 @@ float3 accumulate_light(
 // is already fogged, so an entry point returns it as is.
 float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
 {
-    // Tangent space to world: the TBN rows are T, B, N, so a row vector times
-    // the matrix is the world-space normal the BRDF needs.
-    float3x3 TBN_matrix = float3x3(
-        input.TBN_tangent,
-        input.TBN_bitangent,
-        input.TBN_normal
-    );
-    float3 N = normalize(mul(surface.tangent_normal, TBN_matrix));
+    surface = wet_surface(surface, input.TBN_normal);
     float3 V = normalize(camera.camera_position - input.world_position);
-    // A normal map can turn the normal of a visible pixel away from the camera. Such a pixel
-    // has no valid reflection, so its normal is tilted back until it faces the camera.
-    N = normalize(N + V * max(MIN_NORMAL_DOT_VIEW - dot(N, V), 0.0));
-
-    float3 F0 = lerp(float3(0.04, 0.04, 0.04), surface.albedo, surface.metallic);
+    float3 N = shading_normal(surface, input, V);
+    float3 F0 = surface_f0(surface);
 
     // Every directional light the scene declares, in the order it declared
     // them. `accumulate_light` wants the direction light -> surface, which is
@@ -401,89 +514,49 @@ float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
             N, V, F0, surface.albedo, surface.roughness, surface.metallic,
             -light.direction, light.colour, light.intensity
         );
-        contribution *= shadow_visibility(input.sv_position, light_index);
-        // A traced shadow is the better one, so the map stands in only without it.
-        if (shadow.enabled == 0u && any(contribution > 0.0))
+        if (any(contribution > 0.0))
         {
-            contribution *= sun_shadow_visibility(
-                light_index, input.world_position, input.TBN_normal, light.direction
-            );
+            contribution *= directional_light_visibility(light_index, input);
         }
         direct += contribution;
     }
     uint2 near = lamps_near(input.sv_position, input.world_position);
     for (uint place = near.x; place < near.x + near.y; ++place)
     {
-        Lamp lamp = lamp_at(place);
+        uint lamp_index = lamp_index_at(place);
+        Lamp lamp = lamps[lamp_index];
         float3 to_lamp = lamp.position - input.world_position;
         float falloff = lamp_falloff(lamp, to_lamp);
-        if (falloff > 0.0)
+        if (falloff <= 0.0)
         {
-            direct += accumulate_light(
-                N, V, F0, surface.albedo, surface.roughness, surface.metallic,
-                -to_lamp, lamp.light, falloff
+            continue;
+        }
+        float3 contribution = accumulate_light(
+            N, V, F0, surface.albedo, surface.roughness, surface.metallic,
+            -to_lamp, lamp.light, falloff
+        );
+        if (any(contribution > 0.0))
+        {
+            contribution *= lamp_shadow_visibility(
+                lamp_index, input.world_position, input.TBN_normal, to_lamp
             );
         }
+        direct += contribution;
     }
 
-    // Ambient: the scene's declared fill. The sky's average is already part of it, so it is
-    // taken back out where the sky's own light stands in its place.
-    float3 diffuse_light = lights.ambient.rgb * lights.ambient.a;
-    float3 specular_light = diffuse_light;
-    if (sky.size_and_rotation.w >= 0.5)
+    float3 reflectance = surface_reflectance(surface, N, V);
+    // Where a reflection was worked out for the pixel, it stands in for the sky's.
+    float3 ambient_specular = float3(0.0, 0.0, 0.0);
+    if (reflection.enabled == 0u)
     {
-        float3 fill = max(diffuse_light - sky.irradiance.rgb, float3(0.0, 0.0, 0.0));
-        float3 scale = sky.exposure_and_tint.x * sky.exposure_and_tint.yzw;
-        // A traced role replaces its half of the sky light below, so only the other is read.
-        if (indirect_diffuse.enabled == 0u)
-        {
-            diffuse_light = fill + scale * environment_diffuse.SampleLevel(
-                environment_sampler, environment_uv(N), 0.0
-            ).rgb;
-        }
-        if (reflection.enabled == 0u)
-        {
-            specular_light = fill + scale * environment_specular.SampleLevel(
-                environment_sampler,
-                environment_uv(reflect(-V, N)),
-                surface.roughness * ENVIRONMENT_LAST_LEVEL
-            ).rgb;
-        }
+        ambient_specular = reflectance * mirrored_light_share(input.sv_position)
+            * mirrored_ambient_light(reflect(-V, N), surface.roughness);
     }
-    float3 reflectance = environment_brdf(max(dot(N, V), 1e-4), surface.roughness, F0);
-    // A traced reflection stands in for the ambient specular; without one, sky visibility
-    // darkens it.
-    float3 ambient_specular = reflectance * specular_light;
-    if (reflection.enabled != 0u)
-    {
-        ambient_specular = float3(0.0, 0.0, 0.0);
-    }
-    else if (occlusion.enabled != 0u)
-    {
-        ambient_specular *= ambient_occlusion_value(input.sv_position);
-    }
-    // The diffuse ambient: when the traced diffuse role is filled it replaces
-    // the analytic diffuse ambient instead of adding to it, because the traced
-    // misses already return the sky and the declared fill.
-    float3 ambient_diffuse;
-    if (indirect_diffuse.enabled != 0u)
-    {
-        ambient_diffuse = surface.albedo
-            * indirect_diffuse_value(input.sv_position)
-            * (1.0 - surface.metallic);
-    }
-    else
-    {
-        ambient_diffuse = surface.albedo
-            * diffuse_light
-            * (float3(1.0, 1.0, 1.0) - reflectance)
-            * (1.0 - surface.metallic);
-    }
-    float3 indirect = ambient_specular + ambient_diffuse;
+    float3 indirect = ambient_specular
+        + ambient_diffuse(surface, N, reflectance, input.sv_position);
 
     float3 color = indirect + direct + surface.emissive;
 
-    // The ray traced reflection stands in for the ambient specular where it ran.
     color += reflected_colour(input.sv_position) * reflectance;
 
     return storable_light(apply_fog(color, input.world_position));

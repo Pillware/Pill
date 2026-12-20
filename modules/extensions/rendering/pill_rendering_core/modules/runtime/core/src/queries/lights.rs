@@ -4,7 +4,7 @@
 // External crates
 use glam::{Quat, Vec3};
 use pill_engine::common_components::rotation_or_identity;
-use pill_engine::{AssetManager, Component, ComponentId, World};
+use pill_engine::{AssetManager, Component, ComponentId, Entity, World};
 use pill_renderer_api::pass::WorldQuery;
 use pill_rendering::components::{PointLightComponent, SpotLightComponent, TransformComponent};
 
@@ -17,13 +17,15 @@ pub struct LampCone {
     pub outer: f32,
 }
 
-/// A light with a place and a reach. `light` is its colour times its intensity.
+/// The light of `entity`, with a place and a reach. `light` is its colour times its intensity.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lamp {
+    pub entity: Entity,
     pub position: Vec3,
     pub range: f32,
     pub light: Vec3,
     pub cone: Option<LampCone>,
+    pub casts_shadows: bool,
 }
 
 /// Every lamp of the World that gives any light.
@@ -37,11 +39,17 @@ impl WorldQuery for LampQuery {
 
     fn sync(&mut self, world: &World, _assets: &AssetManager) {
         self.lamps.clear();
-        self.read::<PointLightComponent>(world, |transform, light| {
-            let place = Vec3::from(transform.translation);
-            lamp(place, light.range, light.color, light.intensity, None)
+        self.read::<PointLightComponent>(world, |entity, transform, light| {
+            lit(Lamp {
+                entity,
+                position: Vec3::from(transform.translation),
+                range: light.range,
+                light: Vec3::from(light.color) * light.intensity,
+                cone: None,
+                casts_shadows: light.casts_shadows,
+            })
         });
-        self.read::<SpotLightComponent>(world, |transform, light| {
+        self.read::<SpotLightComponent>(world, |entity, transform, light| {
             let rotation = Quat::from_array(rotation_or_identity(transform.rotation));
             let outer = light.outer_angle.clamp(0.5, 89.9);
             let cone = LampCone {
@@ -49,8 +57,14 @@ impl WorldQuery for LampQuery {
                 inner: light.inner_angle.clamp(0.0, outer).to_radians(),
                 outer: outer.to_radians(),
             };
-            let place = Vec3::from(transform.translation);
-            lamp(place, light.range, light.color, light.intensity, Some(cone))
+            lit(Lamp {
+                entity,
+                position: Vec3::from(transform.translation),
+                range: light.range,
+                light: Vec3::from(light.color) * light.intensity,
+                cone: Some(cone),
+                casts_shadows: light.casts_shadows,
+            })
         });
     }
 }
@@ -64,7 +78,7 @@ impl LampQuery {
     fn read<L: Component>(
         &mut self,
         world: &World,
-        lamp_of: impl Fn(&TransformComponent, &L) -> Option<Lamp>,
+        lamp_of: impl Fn(Entity, &TransformComponent, &L) -> Option<Lamp>,
     ) {
         let registry = world.component_registry();
         let ids = [
@@ -84,29 +98,19 @@ impl LampQuery {
             let transforms = storages.column_of::<TransformComponent>();
             let lights = storages.column_of::<L>();
             let rows = transforms.as_slice().iter().zip(lights.as_slice());
-            let lamps = rows.filter_map(|(transform, light)| lamp_of(transform, light));
+            let rows = archetype.entities.iter().zip(rows);
+            let lamps =
+                rows.filter_map(|(entity, (transform, light))| lamp_of(*entity, transform, light));
             self.lamps.extend(lamps);
         }
     }
 }
 
-/// `None` for a light that gives no light.
-fn lamp(
-    position: Vec3,
-    range: f32,
-    color: [f32; 3],
-    intensity: f32,
-    cone: Option<LampCone>,
-) -> Option<Lamp> {
-    let light = Vec3::from(color) * intensity;
-    let is_lit = range > 0.0 && light.max_element() > 0.0;
-    let is_finite = position.is_finite() && range.is_finite() && light.is_finite();
-    (is_lit && is_finite).then_some(Lamp {
-        position,
-        range,
-        light,
-        cone,
-    })
+/// `None` for a lamp that gives no light.
+fn lit(lamp: Lamp) -> Option<Lamp> {
+    let is_lit = lamp.range > 0.0 && lamp.light.max_element() > 0.0;
+    let is_finite = lamp.position.is_finite() && lamp.range.is_finite() && lamp.light.is_finite();
+    (is_lit && is_finite).then_some(lamp)
 }
 
 #[cfg(test)]
@@ -122,6 +126,7 @@ mod tests {
                 color: [1.0, 0.5, 0.0],
                 intensity,
                 range: 3.0,
+                casts_shadows: false,
             };
             let place = TransformComponent {
                 translation: [1.0, 2.0, 3.0],
@@ -137,6 +142,7 @@ mod tests {
         let spot = SpotLightComponent {
             inner_angle: 60.0,
             outer_angle: 45.0,
+            casts_shadows: true,
             ..Default::default()
         };
         world
@@ -157,6 +163,8 @@ mod tests {
         assert_eq!(point.position, Vec3::new(1.0, 2.0, 3.0));
         assert_eq!(point.light, Vec3::new(2.0, 1.0, 0.0));
         assert_eq!(point.cone, None);
+        assert!(!point.casts_shadows && spot.casts_shadows);
+        assert_ne!(point.entity, spot.entity);
         let cone = spot.cone.expect("a cone");
         assert_eq!(cone.axis, Vec3::NEG_Z);
         assert_eq!(

@@ -15,7 +15,7 @@
 use std::ops::Range;
 
 // External crates
-use glam::{Mat4, Vec4};
+use glam::{Mat4, Vec3, Vec4};
 use pill_core::rayon::prelude::*;
 use pill_renderer_api::pass::View;
 
@@ -56,6 +56,21 @@ impl ViewFrustum {
         let (x, y, z, w) = (row(0), row(1), row(2), row(3));
         Self {
             planes: [w + x, w - x, w + y, w - y, z, w - z],
+        }
+    }
+
+    /// The inside of a box.
+    pub fn of_box(bounds: &Aabb) -> Self {
+        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        let side = |axis: usize| {
+            [
+                axes[axis].extend(-bounds.min[axis]),
+                (-axes[axis]).extend(bounds.max[axis]),
+            ]
+        };
+        let [[left, right], [bottom, top], [near, far]] = [side(0), side(1), side(2)];
+        Self {
+            planes: [left, right, bottom, top, near, far],
         }
     }
 
