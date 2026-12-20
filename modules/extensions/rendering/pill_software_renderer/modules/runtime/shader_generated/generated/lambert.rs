@@ -140,6 +140,8 @@ pub struct FogParams_std140_0 {
     pub color_0: Vec3,
     /// The `density_0` member.
     pub density_0: f32,
+    /// The `wetness_0` member.
+    pub wetness_0: f32,
 }
 
 /// The `DirectionalLightData_0` struct.
@@ -292,6 +294,15 @@ pub fn builtin_light_0(
     return (albedo_0 * light_0);
 }
 
+/// The fog_over_0 function.
+#[allow(clippy::all, unused)]
+pub fn fog_over_0(
+    distance_0: f32,
+    fog_0: &FogParams_std140_0,
+) -> f32 {
+    return clamp_scalar((1.0_f32 - exp(((((-fog_0.density_0) * fog_0.density_0) * distance_0) * distance_0))), 0.0_f32, 1.0_f32);
+}
+
 /// The apply_fog_0 function.
 #[allow(clippy::all, unused)]
 pub fn apply_fog_0(
@@ -300,9 +311,8 @@ pub fn apply_fog_0(
     camera_0: &CameraParams_std140_0,
     fog_0: &FogParams_std140_0,
 ) -> Vec3 {
-    let fog_distance_0 = length((camera_0.camera_position_0 - world_position_0));
-    let fog_factor_0 = clamp_scalar((1.0_f32 - exp(((((-fog_0.density_0) * fog_0.density_0) * fog_distance_0) * fog_distance_0))), 0.0_f32, 1.0_f32);
-    return mix(color_1, fog_0.color_0, fog_factor_0);
+    let share_0 = fog_over_0(length((camera_0.camera_position_0 - world_position_0)), fog_0);
+    return mix(color_1, fog_0.color_0, share_0);
 }
 
 /// The storable_light_0 function.

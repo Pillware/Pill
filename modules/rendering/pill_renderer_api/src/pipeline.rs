@@ -353,6 +353,21 @@ struct SurfaceTargets {
     buffers: Vec<FrameBuffers>,
 }
 
+impl SurfaceTargets {
+    /// What the pipeline made of them: the surface and its depth buffer are the renderer's.
+    fn objects(&self) -> Vec<GpuObject> {
+        let textures = self.textures[2..].iter().copied();
+        let mut objects: Vec<GpuObject> = textures.map(GpuObject::Texture).collect();
+        for buffers in &self.buffers {
+            objects.push(GpuObject::Buffer(buffers.current));
+            if buffers.last != buffers.current {
+                objects.push(GpuObject::Buffer(buffers.last));
+            }
+        }
+        objects
+    }
+}
+
 /// One pass, with the names of what it reads and writes.
 pub struct PassInfo<'a> {
     pub name: &'a str,
@@ -675,6 +690,7 @@ impl Pipeline {
         let Some(targets) = self.surfaces.get_mut(&surface_id) else {
             return Ok(());
         };
+        let mut is_incomplete = false;
         for entry in &mut self.passes {
             let _pass_zone = pill_core::profile_scope!("renderer pass: {}", entry.name);
             gpu.pass_started(&entry.name);
@@ -696,12 +712,14 @@ impl Pipeline {
                 let mut frame = FrameContext {
                     gpu: &mut *gpu,
                     data,
+                    is_incomplete,
                     surface: &mut *surface,
                     targets,
                     queries: &self.queries,
                 };
                 draw_pass(entry.pass.as_mut(), &mut frame)
             } else {
+                is_incomplete |= failure.is_none();
                 let compiling = "its pipelines are still compiling";
                 gpu.pass_skipped(failure.as_deref().unwrap_or(compiling));
                 Ok(())
@@ -750,7 +768,7 @@ impl Pipeline {
             release_all(gpu, entry.pass.forget(surface));
         }
         if let Some(targets) = self.surfaces.remove(&surface) {
-            release_targets(gpu, &targets);
+            release_all(gpu, targets.objects());
         }
     }
 
@@ -834,8 +852,11 @@ impl Pipeline {
             textures,
             buffers,
         };
+        let kept = targets.objects();
         if let Some(replaced) = self.surfaces.insert(surface_id, targets) {
-            release_targets(gpu, &replaced);
+            let mut objects = replaced.objects();
+            objects.retain(|object| !kept.contains(object));
+            release_all(gpu, objects);
         }
         for entry in &mut self.passes {
             entry.pass.note_resize(surface_id);
@@ -849,16 +870,24 @@ impl Pipeline {
         surface: &SurfaceFrame,
     ) -> Result<(Vec<TextureId>, Vec<FrameBuffers>)> {
         let size = surface.view.size;
+        // What has a size of its own stays, and what passes keep in it with it.
+        let previous = self.surfaces.get(&surface.view.surface);
         let mut textures = vec![surface.color, surface.depth];
         for (shape, name) in self.shapes.iter().zip(&self.names.targets[2..]) {
+            let held = previous.and_then(|held| held.textures.get(textures.len()));
+            let size = match (shape.size, held) {
+                (TargetSize::Divided(divisor), _) => {
+                    ((size.0 / divisor).max(1), (size.1 / divisor).max(1))
+                }
+                (TargetSize::Fixed(..), Some(held)) => {
+                    textures.push(*held);
+                    continue;
+                }
+                (TargetSize::Fixed(width, height), None) => (width, height),
+            };
             textures.push(gpu.create_texture(&TextureDescriptor {
                 label: name,
-                size: match shape.size {
-                    TargetSize::Divided(divisor) => {
-                        ((size.0 / divisor).max(1), (size.1 / divisor).max(1))
-                    }
-                    TargetSize::Fixed(width, height) => (width, height),
-                },
+                size,
                 format: shape.format,
                 usage: TextureUsage::RenderTarget,
             })?);
@@ -866,9 +895,14 @@ impl Pipeline {
         let mut buffers = Vec::with_capacity(self.buffer_shapes.len());
         for (shape, name) in self.buffer_shapes.iter().zip(&self.names.buffers) {
             let pixels = u64::from(size.0.max(1)) * u64::from(size.1.max(1));
-            let byte_count = match shape.size {
-                BufferSize::PerPixel(bytes) => pixels * bytes,
-                BufferSize::Fixed(bytes) => bytes,
+            let held = previous.and_then(|held| held.buffers.get(buffers.len()));
+            let byte_count = match (shape.size, held) {
+                (BufferSize::PerPixel(bytes), _) => pixels * bytes,
+                (BufferSize::Fixed(_), Some(held)) => {
+                    buffers.push(*held);
+                    continue;
+                }
+                (BufferSize::Fixed(bytes), None) => bytes,
             };
             let mut create = || gpu.create_buffer(name, byte_count, shape.usage);
             let current = create()?;
@@ -879,19 +913,6 @@ impl Pipeline {
         }
         Ok((textures, buffers))
     }
-}
-
-/// The surface and its depth buffer are the renderer's, the rest the pipeline's.
-fn release_targets(gpu: &mut dyn Gpu, targets: &SurfaceTargets) {
-    let textures = targets.textures[2..].iter().copied();
-    let mut objects: Vec<GpuObject> = textures.map(GpuObject::Texture).collect();
-    for buffers in &targets.buffers {
-        objects.push(GpuObject::Buffer(buffers.current));
-        if buffers.last != buffers.current {
-            objects.push(GpuObject::Buffer(buffers.last));
-        }
-    }
-    release_all(gpu, objects);
 }
 
 /// Clears a texture whose writer drew nothing this frame, so nobody sees the last frame's.

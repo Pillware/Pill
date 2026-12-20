@@ -40,7 +40,7 @@ use pill_engine::{
 use serde::{Deserialize, Serialize};
 
 // Current crate
-use crate::color_space::srgb_to_linear;
+use crate::color_space::{srgb_to_linear, srgb_to_linear_table};
 
 // =============================================================================
 // Constants
@@ -220,6 +220,32 @@ pub trait TexelSource: std::fmt::Debug + Send + Sync {
     /// The texels as the texture's [`TextureType`] lays them out, at its width
     /// and height.
     fn decode(&self) -> Result<Vec<u8>, String>;
+
+    /// [`Texture::average_color`] of a colour texture's texels.
+    fn average_color(&self) -> Result<[f32; 4], String> {
+        Ok(average_color_of(&self.decode()?))
+    }
+}
+
+/// The mean linear colour of sRGB RGBA8 texels, each counted as far as it is opaque, and their
+/// mean alpha.
+pub(crate) fn average_color_of(rgba: &[u8]) -> [f32; 4] {
+    let (texels, _) = rgba.as_chunks::<4>();
+    let stride = texels.len().div_ceil(AVERAGE_SAMPLE_LIMIT_TEXELS).max(1);
+    let linear = srgb_to_linear_table::<256>();
+    let mut color = Vec3::ZERO;
+    let (mut opacity, mut count) = (0.0, 0.0);
+    for texel in texels.iter().step_by(stride) {
+        let alpha = f32::from(texel[3]) / 255.0;
+        let [red, green, blue] = [0, 1, 2].map(|channel| linear[usize::from(texel[channel])]);
+        color += Vec3::new(red, green, blue) * alpha;
+        opacity += alpha;
+        count += 1.0;
+    }
+    if opacity == 0.0 {
+        return [0.0; 4];
+    }
+    (color / opacity).extend(opacity / count).to_array()
 }
 
 #[pill_mirror_impl]
@@ -370,7 +396,9 @@ impl Texture {
         if texture_type.is_high_dynamic_range() {
             return Err(AssetLoadError::Decode {
                 label: name,
-                detail: format!("a {texture_type:?} keeps its texels, so it cannot be decoded at upload"),
+                detail: format!(
+                    "a {texture_type:?} keeps its texels, so it cannot be decoded at upload"
+                ),
             });
         }
         Ok(Self {
@@ -478,6 +506,15 @@ impl Texture {
             radiance_sum[1] / sample_count,
             radiance_sum[2] / sample_count,
         ]
+    }
+
+    /// The mean linear colour of a colour map, each texel counted as far as it is opaque, and the
+    /// mean alpha. Decodes a texture that keeps no texels.
+    pub fn average_color(&self) -> Result<[f32; 4], String> {
+        match &self.source {
+            Some(source) if self.rgba.is_empty() => source.average_color(),
+            _ => Ok(average_color_of(&self.rgba)),
+        }
     }
 
     /// The colour the panorama shows at eye level: the average of its horizon
@@ -827,6 +864,14 @@ mod tests {
             }
         }
         texels
+    }
+
+    #[test]
+    fn average_color_counts_a_clear_texel_for_its_alpha_alone() {
+        let texels = vec![255, 0, 0, 255, 0, 255, 0, 0];
+        let texture = Texture::from_rgba("leaf", TextureType::Color, texels, 2, 1).unwrap();
+        assert_eq!(texture.average_color(), Ok([1.0, 0.0, 0.0, 0.5]));
+        assert_eq!(average_color_of(&[9, 9, 9, 0]), [0.0; 4]);
     }
 
     #[test]

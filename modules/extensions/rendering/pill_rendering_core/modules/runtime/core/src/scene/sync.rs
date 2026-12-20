@@ -15,13 +15,14 @@
 
 // Standard library
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // External crates
 use pill_core::rayon::prelude::*;
 use pill_engine::archetype::ArchetypeId;
 use pill_engine::{AssetManager, ComponentId, Entity, Handle, Tick, World};
-use pill_rendering::assets::{Material, Mesh};
-use pill_rendering::components::{MeshRendererComponent, TransformComponent};
+use pill_rendering::assets::{Material, Mesh, MeshSkin};
+use pill_rendering::components::{AnimationComponent, MeshRendererComponent, TransformComponent};
 
 // Current crate
 use super::{
@@ -78,6 +79,14 @@ struct TableCopy {
     seen_in_sync: u64,
 }
 
+/// What one table row says about a drawable. One whose animation plays counts as moving.
+#[derive(Clone, Copy)]
+struct Row<'a> {
+    transform: &'a TransformComponent,
+    renderer: &'a MeshRendererComponent,
+    animation: Option<&'a AnimationComponent>,
+}
+
 // =============================================================================
 // SlotWriter
 // =============================================================================
@@ -127,6 +136,7 @@ impl SceneData {
         ) else {
             return;
         };
+        let animation_bit = registry.get_bit(&ComponentId::of::<AnimationComponent>());
         let this_tick = world.change_tick();
         let asset_revision = assets.revision();
         let assets_moved = self.sync.asset_revision != Some(asset_revision);
@@ -145,7 +155,7 @@ impl SceneData {
 
         // Step 3: Follow asset edits into the bins.
         if assets_moved {
-            self.apply_asset_edits(assets);
+            self.apply_asset_edits(world, assets);
         }
 
         // Step 4: Write the drawables that keep their slot, then change the rest.
@@ -166,6 +176,14 @@ impl SceneData {
             let transform_ticks = transforms.ticks();
             let renderer_values = renderers.as_slice::<MeshRendererComponent>();
             let renderer_ticks = renderers.ticks();
+            let animations = animation_bit
+                .filter(|&bit| archetype.has_component_bit(bit))
+                .map(|_| {
+                    let column = archetype
+                        .component_storages
+                        .column_of::<AnimationComponent>();
+                    (column.as_slice::<AnimationComponent>(), column.ticks())
+                });
             let writer = SlotWriter {
                 matrices: self.matrices.as_mut_ptr(),
                 bounds: self.bounds.as_mut_ptr(),
@@ -188,15 +206,19 @@ impl SceneData {
                         return true;
                     }
                     let transform_changed = transform_ticks[row].changed;
-                    let moved = newer(transform_changed, last_tick);
+                    let animated = animations.map(|(_, ticks)| ticks[row].changed);
+                    let moved = newer(transform_changed, last_tick)
+                        || animated.is_some_and(|tick| newer(tick, last_tick));
                     if part == Part::Static || !moved {
                         let still = still_since.is_some_and(|since| {
-                            !transform_changed.is_newer_than(since, this_tick)
+                            let moved_since = |tick: Tick| tick.is_newer_than(since, this_tick);
+                            !moved_since(transform_changed) && !animated.is_some_and(moved_since)
                         });
                         return moved || (part == Part::Dynamic && still);
                     }
                     let matrix = model_rows(&transform_values[row]);
-                    let bounds = bin.local_bounds.transformed(&matrix);
+                    let animation = animations.map(|(values, _)| &values[row]);
+                    let bounds = bin.bounds_in_pose(animation).transformed(&matrix);
                     // SAFETY: the slot is this entity's own, and an entity is in one row.
                     unsafe { writer.write(slot, matrix, bounds) };
                     false
@@ -205,12 +227,12 @@ impl SceneData {
                 .collect();
             for row in changed_rows {
                 let entity = archetype.entities[row];
-                self.change_slot(
-                    entity,
-                    &transform_values[row],
-                    &renderer_values[row],
-                    assets,
-                );
+                let row = Row {
+                    transform: &transform_values[row],
+                    renderer: &renderer_values[row],
+                    animation: animations.map(|(values, _)| &values[row]),
+                };
+                self.change_slot(entity, row, assets);
             }
         }
 
@@ -279,7 +301,7 @@ impl SceneData {
 
     /// Re-keys bins whose material changed, re-bounds bins whose mesh changed
     /// and parks the drawables of bins whose mesh or material is gone.
-    fn apply_asset_edits(&mut self, assets: &AssetManager) {
+    fn apply_asset_edits(&mut self, world: &World, assets: &AssetManager) {
         for bin_id in self.bins.ids() {
             let bin = self.bins.get(bin_id);
             let (mesh, material) = (bin.mesh, bin.material);
@@ -296,12 +318,15 @@ impl SceneData {
                 let local_bounds = mesh_bounds(assets, mesh);
                 let bin = self.bins.get_mut(bin_id);
                 bin.local_bounds = local_bounds;
+                bin.skin = mesh_skin(assets, mesh);
                 bin.mesh_version = mesh_version;
                 for part in [Part::Static, Part::Dynamic] {
                     let bin = self.bins.get(bin_id);
                     for slot in self.range_slots(bin, part) {
                         let index = slot as usize;
-                        self.bounds[index] = local_bounds.transformed(&self.matrices[index]);
+                        let animation = world.get_component(self.slot_entities[index]);
+                        let bounds = bin.bounds_in_pose(animation);
+                        self.bounds[index] = bounds.transformed(&self.matrices[index]);
                     }
                 }
             }
@@ -315,48 +340,36 @@ impl SceneData {
 
     /// Gives a drawable with no slot the state its component asks for; a new
     /// slot always starts in the dynamic part.
-    fn place(
-        &mut self,
-        entity: Entity,
-        transform: &TransformComponent,
-        renderer: &MeshRendererComponent,
-        assets: &AssetManager,
-    ) {
-        if renderer.hidden {
+    fn place(&mut self, entity: Entity, row: Row<'_>, assets: &AssetManager) {
+        if row.renderer.hidden {
             self.set_state(entity, State::Hidden);
             return;
         }
-        match self.bin_for(assets, renderer.mesh, renderer.material) {
-            Some(bin) => self.insert_at(bin, Part::Dynamic, entity, model_rows(transform)),
+        match self.bin_for(assets, row.renderer.mesh, row.renderer.material) {
+            Some(bin) => self.insert_row(bin, Part::Dynamic, entity, row),
             None => self.set_state(entity, State::Parked),
         }
     }
 
     /// Moves a drawable whose mesh renderer still names its bin to the bin's
     /// other part, and places any other drawable anew.
-    fn change_slot(
-        &mut self,
-        entity: Entity,
-        transform: &TransformComponent,
-        renderer: &MeshRendererComponent,
-        assets: &AssetManager,
-    ) {
+    fn change_slot(&mut self, entity: Entity, row: Row<'_>, assets: &AssetManager) {
         match self.state_of(entity) {
-            State::Drawn { bin, part, slot } if self.bins.get(bin).draws(renderer) => {
+            State::Drawn { bin, part, slot } if self.bins.get(bin).draws(row.renderer) => {
                 let other_part = match part {
                     Part::Static => Part::Dynamic,
                     Part::Dynamic => Part::Static,
                 };
                 let last_matrix = self.matrices[slot as usize];
                 self.remove_slot(bin, part, slot);
-                self.insert_at(bin, other_part, entity, model_rows(transform));
+                self.insert_row(bin, other_part, entity, row);
                 if let Some(slot) = self.slot_of(entity) {
                     self.set_last_matrix(slot, last_matrix);
                 }
             }
             _ => {
                 self.take_out(entity);
-                self.place(entity, transform, renderer, assets);
+                self.place(entity, row, assets);
             }
         }
     }
@@ -369,8 +382,10 @@ impl SceneData {
         }
     }
 
-    fn insert_at(&mut self, bin: BinId, part: Part, entity: Entity, matrix: ModelRows) {
-        let bounds = self.bins.get(bin).local_bounds.transformed(&matrix);
+    fn insert_row(&mut self, bin: BinId, part: Part, entity: Entity, row: Row<'_>) {
+        let matrix = model_rows(row.transform);
+        let bounds = self.bins.get(bin).bounds_in_pose(row.animation);
+        let bounds = bounds.transformed(&matrix);
         self.insert(bin, part, entity, matrix, bounds);
     }
 
@@ -401,6 +416,7 @@ impl SceneData {
             material,
             ranges: [SlotRange::default(); 2],
             local_bounds: mesh_bounds(assets, mesh),
+            skin: mesh_skin(assets, mesh),
             mesh_version: assets.content_version(mesh),
             material_version: assets.content_version(material),
         }))
@@ -422,6 +438,7 @@ fn bin_key(
     let material_asset = assets.get(material)?;
     Some(BinKey {
         inverted_rendering_order: u8::MAX - material_asset.rendering_order,
+        names_shader: material_asset.shader != Handle::INVALID,
         shader: frame_asset_key(material_asset.shader),
         material: frame_asset_key(material),
         mesh: frame_asset_key(mesh),
@@ -432,4 +449,8 @@ fn mesh_bounds(assets: &AssetManager, mesh: Handle<Mesh>) -> Aabb {
     assets.get(mesh).map_or(Aabb::EMPTY, |mesh| {
         Aabb::of_points(mesh.vertices.iter().map(|vertex| vertex.position))
     })
+}
+
+fn mesh_skin(assets: &AssetManager, mesh: Handle<Mesh>) -> Option<Arc<MeshSkin>> {
+    assets.get(mesh)?.skin.clone()
 }

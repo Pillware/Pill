@@ -10,6 +10,8 @@ settings:
     type: Scalar
   - name: sky_rotation
     type: Scalar
+  - name: sky_blur
+    type: Scalar
   textures:
   - name: sky
     type: Cubemap

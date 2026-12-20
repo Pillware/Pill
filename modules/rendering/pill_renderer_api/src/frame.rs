@@ -589,6 +589,8 @@ pub struct RenderFrame {
     /// The fog the scene draws, with its colour already chosen. A density of
     /// zero draws none and leaves every lit surface unchanged.
     pub fog: FogView,
+    /// How wet the scene is, from 0 for dry to 1.
+    pub wetness: f32,
     /// The colour the frame starts from, which is what a scene with no sky
     /// shows behind its geometry. A scene's sky draws over it.
     pub background: [f32; 4],
@@ -634,6 +636,7 @@ impl Default for RenderFrame {
             sky: None,
             post_processing: Vec::new(),
             fog: FogView::default(),
+            wetness: 0.0,
             background: DEFAULT_BACKGROUND,
             ui: pill_ui_frame::UiFrame::default(),
         }

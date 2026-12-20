@@ -31,8 +31,8 @@ pub struct LensOutputs {
     pub color: Target,
 }
 
-/// Every effect is off by default. A negative `barrel` bows the sides outward. `gamma` is one
-/// exponent per channel; the grade ramps from `grade_from` to `grade_to`, mixed in by `grade_mix`.
+/// All off by default. A negative `barrel` bows the sides outward, `gamma` is one exponent per
+/// channel of the grade, and `grain_size` is in pixels on a picture of 1080 lines.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LensSettings {
     pub barrel: f32,
@@ -43,7 +43,8 @@ pub struct LensSettings {
     pub grade_to: f32,
     pub grade_mix: f32,
     pub grain_amplitude: f32,
-    pub grain_pixels_per_texel: f32,
+    pub grain_size: f32,
+    pub grain_frames_per_second: f32,
 }
 
 impl Default for LensSettings {
@@ -53,11 +54,12 @@ impl Default for LensSettings {
             vignette_strength: 0.0,
             chromatic_aberration: 0.0,
             gamma: [1.0; 3],
-            grade_from: 1.0,
-            grade_to: 0.0,
+            grade_from: 0.0,
+            grade_to: 1.0,
             grade_mix: 0.0,
             grain_amplitude: 0.0,
-            grain_pixels_per_texel: 1.0,
+            grain_size: 1.0,
+            grain_frames_per_second: 24.0,
         }
     }
 }
@@ -96,7 +98,7 @@ impl Pass for LensPass {
         let grain = ctx.gpu.create_texture(&TextureDescriptor {
             label: "grain",
             size: (GRAIN_TILE_SIZE, GRAIN_TILE_SIZE),
-            format: TextureFormat::Rgba8UnormSrgb,
+            format: TextureFormat::Rgba8Unorm,
             usage: TextureUsage::Image,
         })?;
         ctx.gpu.write_texture(grain, grain_tile());
@@ -115,7 +117,8 @@ impl Pass for LensPass {
                     value(settings.grade_to),
                     value(settings.grade_mix),
                     value(settings.grain_amplitude),
-                    value(settings.grain_pixels_per_texel),
+                    value(settings.grain_size),
+                    value(settings.grain_frames_per_second),
                     value(GRAIN_TILE_SIZE as f32),
                 ],
             )?,
@@ -135,23 +138,57 @@ impl Pass for LensPass {
     }
 }
 
-/// A grey level per texel from an integer hash, so neighbours differ. RGBA8 rows.
+/// Noise per channel around the middle level, as RGBA8 rows.
 pub fn grain_tile() -> &'static [u8] {
     static TILE: OnceLock<Vec<u8>> = OnceLock::new();
     TILE.get_or_init(make_grain_tile)
 }
 
+/// Each texel is a random number less the average of its neighbours, which leaves out the larger
+/// blotches.
 fn make_grain_tile() -> Vec<u8> {
+    let noise = |x: u32, y: u32, channel: u32| {
+        let (x, y) = (x % GRAIN_TILE_SIZE, y % GRAIN_TILE_SIZE);
+        let mut hash = x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B);
+        hash ^= channel.wrapping_mul(0xC2B2_AE35) ^ (hash >> 15);
+        hash = hash.wrapping_mul(0x2545_F491);
+        hash ^= hash >> 13;
+        hash = hash.wrapping_mul(0x9E37_79B9);
+        (hash >> 24) as f32 / 255.0
+    };
     let mut texels = Vec::with_capacity((GRAIN_TILE_SIZE * GRAIN_TILE_SIZE * 4) as usize);
     for y in 0..GRAIN_TILE_SIZE {
         for x in 0..GRAIN_TILE_SIZE {
-            let mut hash = x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B);
-            hash ^= hash >> 15;
-            hash = hash.wrapping_mul(0x2545_F491);
-            hash ^= hash >> 13;
-            let level = (hash & 0xFF) as u8;
-            texels.extend([level, level, level, 255]);
+            for channel in 0..3 {
+                let around = noise(x + 1, y, channel)
+                    + noise(x + GRAIN_TILE_SIZE - 1, y, channel)
+                    + noise(x, y + 1, channel)
+                    + noise(x, y + GRAIN_TILE_SIZE - 1, channel);
+                let apart = noise(x, y, channel) - 0.25 * around;
+                texels.push((127.5 + 127.5 * apart).round() as u8);
+            }
+            texels.push(255);
         }
     }
     texels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grain_is_grey_on_average_and_differs_by_channel() {
+        let tile = grain_tile().as_chunks::<4>().0;
+        let count = tile.len() as f32;
+        for channel in 0..3 {
+            let levels = tile.iter().map(|texel| f32::from(texel[channel]));
+            let average = levels.clone().sum::<f32>() / count;
+            let spread = levels.map(|level| (level - average).powi(2)).sum::<f32>() / count;
+            assert!((average - 127.5).abs() < 0.5, "{average}");
+            assert!((20.0..60.0).contains(&spread.sqrt()), "{}", spread.sqrt());
+        }
+        let colourful = tile.iter().filter(|texel| texel[0] != texel[1]);
+        assert!(colourful.count() > tile.len() / 2);
+    }
 }

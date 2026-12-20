@@ -9,3 +9,5 @@
 !res/shaders/tests/**/*.wgsl
 !res/shaders/raytracing/temporal_compute.wgsl
 !res/shaders/raytracing/wgsl/**/*.wgsl
+# Cooked from an `.hlsl` source.
+res/shaders/tests/indirect_compute.wgsl

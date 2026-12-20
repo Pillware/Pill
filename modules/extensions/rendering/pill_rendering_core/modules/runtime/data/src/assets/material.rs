@@ -213,9 +213,13 @@ impl MaterialBuilder {
 /// names none.
 pub const DEFAULT_MATERIAL_PATH: &str = "materials/pill.pbr.material";
 
-/// The guid of the lit shader for a material with holes or two sides, in a renderer that has
-/// one. It adds the values `pbr_alpha_cutoff` and `pbr_double_sided` to the lit shader's own.
+/// The guid of the lit shader for a material with holes or two sides. `pbr_alpha_cutoff` makes the
+/// holes, `pbr_double_sided` the sides, and `pbr_transparency` leaves out a share of the pixels.
 pub const CUTOUT_SHADER_GUID: AssetGuid = AssetGuid::from_name("pill.pbr.cutout.shader");
+
+/// The guid of the lit shader for a material that shows what is behind it. It adds the values
+/// `pbr_transparency` and `pbr_additive` to those of the [`CUTOUT_SHADER_GUID`] one.
+pub const TRANSLUCENT_SHADER_GUID: AssetGuid = AssetGuid::from_name("pill.pbr.translucent.shader");
 
 /// The parameters a newly created material starts with, by slot name.
 ///

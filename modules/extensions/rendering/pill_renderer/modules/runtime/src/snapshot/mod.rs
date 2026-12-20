@@ -36,7 +36,7 @@ const ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
 /// An id needs no normal and no texture coordinate, so it reads the position only.
 const MESH_POSITION_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-    array_stride: std::mem::size_of::<crate::assets::MeshVertex>() as u64,
+    array_stride: std::mem::size_of::<crate::assets::PackedVertex>() as u64,
     step_mode: wgpu::VertexStepMode::Vertex,
     attributes: &[wgpu::VertexAttribute {
         format: wgpu::VertexFormat::Float32x3,

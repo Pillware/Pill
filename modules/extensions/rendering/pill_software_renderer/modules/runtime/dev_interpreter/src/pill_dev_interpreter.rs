@@ -396,6 +396,7 @@ mod tests {
             &unlit::FogParams_std140_0 {
                 color_0: Vec3::new(0.5, 0.6, 0.7),
                 density_0: fog,
+                wetness_0: 0.0,
             },
         );
         let generated_channels = vec![
@@ -534,6 +535,7 @@ mod tests {
             &lambert::FogParams_std140_0 {
                 color_0: Vec3::new(0.5, 0.6, 0.7),
                 density_0: 0.0,
+                wetness_0: 0.0,
             },
         );
         let generated_channels = vec![
@@ -687,6 +689,7 @@ mod tests {
             &toon::FogParams_std140_0 {
                 color_0: Vec3::new(0.5, 0.6, 0.7),
                 density_0: 0.05,
+                wetness_0: 0.0,
             },
         );
         let generated_channels = vec![
@@ -760,6 +763,7 @@ mod tests {
             &simple_lit::FogParams_std140_0 {
                 color_0: Vec3::new(0.5, 0.6, 0.7),
                 density_0: 0.05,
+                wetness_0: 0.0,
             },
         );
         let generated_channels = vec![
@@ -925,6 +929,7 @@ fn fs_main() -> @location(0) vec4<f32>
             &unlit::FogParams_std140_0 {
                 color_0: Vec3::new(0.5, 0.6, 0.7),
                 density_0: 0.1,
+                wetness_0: 0.0,
             },
         );
         let generated_channels = vec![

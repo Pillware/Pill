@@ -71,13 +71,16 @@ pub use pill_renderer_api::{
 // Current crate
 pub use assets::{
     decode_image, decode_rgba8, identity_material_parameters, load_shipped_texture,
-    new_material_parameters, DecodedImage, Material, MaterialBuilder, MaterialDocument,
-    MaterialTexture, Mesh, MeshImportSettings, MeshVertex, PipelinePass, PipelinePassDocument,
-    PostProcessProfile, PostProcessProfileDocument, ProfileMaterial, ProfileMaterialDocument,
-    RenderPass, RenderPassDocument, RenderingPipeline, RenderingPipelineDocument, Shader,
-    ShaderBuilder, ShaderImportSettings, ShaderParameterSlot, ShaderParameterType,
-    ShaderTextureKind, ShaderTextureSlot, TexelSource, Texture, TextureImportSettings, TexturePlacement,
-    TextureType, CUTOUT_SHADER_GUID, DEFAULT_COLOR_TEXTURE_PATH, DEFAULT_MATERIAL_PATH, DEFAULT_NORMAL_TEXTURE_PATH,
+    new_material_parameters, AnimationClip, ClipChannel, ClipInterpolation, ClipProperty,
+    DecodedImage, Joints, Material, MaterialBuilder, MaterialDocument, MaterialTexture, Mesh,
+    MeshImportSettings, MeshSkin, MeshVertex, NodePlace, PackedVertex, PipelinePass,
+    PipelinePassDocument, PostProcessProfile, PostProcessProfileDocument, ProfileMaterial,
+    ProfileMaterialDocument, RenderPass, RenderPassDocument, RenderingPipeline,
+    RenderingPipelineDocument, Shader, ShaderBuilder, ShaderImportSettings, ShaderParameterSlot,
+    ShaderParameterType, ShaderTextureKind, ShaderTextureSlot, Skeleton, SkeletonNode, TexelSource,
+    Texture, TextureImportSettings, TexturePlacement, TextureType, CUTOUT_SHADER_GUID,
+    DEFAULT_COLOR_TEXTURE_PATH, DEFAULT_MATERIAL_PATH, DEFAULT_NORMAL_TEXTURE_PATH,
+    TRANSLUCENT_SHADER_GUID,
 };
 pub use components::*;
 pub use rendering_manager::{AppendPipeline, RenderingManager};

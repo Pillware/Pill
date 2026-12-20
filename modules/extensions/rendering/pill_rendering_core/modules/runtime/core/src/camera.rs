@@ -344,6 +344,30 @@ pub fn distance_from_depth(camera_component: &CameraComponent) -> [f32; 4] {
     }
 }
 
+/// Half of how high the part of the world is that a camera sees at distance 1.
+pub(crate) fn half_height(camera: &CameraComponent) -> f32 {
+    if camera.orthographic {
+        sanitize_orthographic_height(camera).0 * 0.5
+    } else {
+        let (vertical_fov, ..) = sanitize_projection_inputs(camera);
+        (vertical_fov.to_radians() * 0.5).tan()
+    }
+}
+
+/// What a view shows at distance 1 by the place on its surface, from 0 to 1 each way: `place * xy
+/// + zw`, right and up. Without perspective it shows the same at any distance.
+pub fn view_plane(view: &View) -> [f32; 4] {
+    let [x, y, width, height] = view.viewport.as_floats();
+    let half_height = half_height(&view.camera);
+    let half_width = half_height * width / height;
+    [
+        2.0 * view.size.0 as f32 / width * half_width,
+        -2.0 * view.size.1 as f32 / height * half_height,
+        -(2.0 * x / width + 1.0) * half_width,
+        (2.0 * y / height + 1.0) * half_height,
+    ]
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -351,6 +375,37 @@ pub fn distance_from_depth(camera_component: &CameraComponent) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pill_renderer_api::{RenderViewport, SurfaceId};
+
+    #[test]
+    fn view_plane_places_a_point_where_the_projection_shows_it() {
+        for orthographic in [false, true] {
+            let view = View {
+                surface: SurfaceId::PRIMARY,
+                camera: CameraComponent {
+                    orthographic,
+                    ..CameraComponent::default()
+                },
+                transform: TransformComponent::default(),
+                viewport: RenderViewport::new(100, 50, 300, 200),
+                size: (640, 480),
+            };
+            let seen = Vector3f::new(1.5, -0.7, -8.0);
+            let clip = CameraParameters::of_view(&view)
+                .view_projection_matrix
+                .project_point3(seen);
+            let place = [
+                (100.0 + (clip.x * 0.5 + 0.5) * 300.0) / 640.0,
+                (50.0 + (0.5 - clip.y * 0.5) * 200.0) / 480.0,
+            ];
+            let [scale_x, scale_y, offset_x, offset_y] = view_plane(&view);
+            let distance = if orthographic { 1.0 } else { 8.0 };
+            let x = (place[0] * scale_x + offset_x) * distance;
+            let y = (place[1] * scale_y + offset_y) * distance;
+            assert!((x - seen.x).abs() < 1e-4, "{x}");
+            assert!((y - seen.y).abs() < 1e-4, "{y}");
+        }
+    }
 
     #[test]
     fn usable_projection_values_come_back_unchanged() {

@@ -12,8 +12,8 @@ use pill_rendering::{MaterialParameter, Shader};
 use crate::pipelines::{
     create_shader_from_file, import_material, post_processing, sky, ShaderSourceRecord,
 };
-pub use crate::{DEFAULT_VERTEX, PBR_CUTOUT_FRAGMENT, PBR_FRAGMENT};
-pub use pill_rendering::CUTOUT_SHADER_GUID;
+pub use crate::{DEFAULT_VERTEX, PBR_CUTOUT_FRAGMENT, PBR_FRAGMENT, PBR_TRANSLUCENT_FRAGMENT};
+pub use pill_rendering::{CUTOUT_SHADER_GUID, TRANSLUCENT_SHADER_GUID};
 
 // =============================================================================
 // Constants
@@ -31,6 +31,11 @@ pub const SHADER_SOURCES: &[ShaderSourceRecord] = &[
         vertex_path: DEFAULT_VERTEX.relative_path,
         fragment_path: PBR_CUTOUT_FRAGMENT.relative_path,
     },
+    ShaderSourceRecord {
+        shader_asset_name: TRANSLUCENT_SHADER_PATH,
+        vertex_path: DEFAULT_VERTEX.relative_path,
+        fragment_path: PBR_TRANSLUCENT_FRAGMENT.relative_path,
+    },
 ];
 
 /// The lit shader. This is the path its `.hlsl` source is imported under, and
@@ -39,6 +44,10 @@ pub const SHADER_PATH: &str = "shaders/pbr_pipeline/pbr_fragment.hlsl";
 
 /// The lit shader of a material with holes or two sides, stored under [`CUTOUT_SHADER_GUID`].
 pub const CUTOUT_SHADER_PATH: &str = "shaders/pbr_pipeline/pbr_cutout_fragment.hlsl";
+
+/// The lit shader of a material that shows what is behind it, stored under
+/// [`TRANSLUCENT_SHADER_GUID`].
+pub const TRANSLUCENT_SHADER_PATH: &str = "shaders/pbr_pipeline/pbr_translucent_fragment.hlsl";
 
 /// The guid the PBR shader is stored under, so a material file can name it.
 pub const SHADER_GUID: AssetGuid = AssetGuid::from_name(SHADER_GUID_NAME);
@@ -69,6 +78,7 @@ pub fn neutral_parameters() -> BTreeMap<String, MaterialParameter> {
 pub fn install(assets: &mut AssetManager) -> Result<(), Box<dyn std::error::Error>> {
     install_pbr_shader(assets)?;
     create_shader_from_file(assets, CUTOUT_SHADER_PATH, CUTOUT_SHADER_GUID)?;
+    create_shader_from_file(assets, TRANSLUCENT_SHADER_PATH, TRANSLUCENT_SHADER_GUID)?;
     sky::create_default_assets(assets)?;
     import_material(assets, DEFAULT_MATERIAL_PATH)?;
     post_processing::install(assets)?;
@@ -133,11 +143,11 @@ mod tests {
         for (path, guid) in [
             (SHADER_PATH, SHADER_GUID),
             (CUTOUT_SHADER_PATH, CUTOUT_SHADER_GUID),
+            (TRANSLUCENT_SHADER_PATH, TRANSLUCENT_SHADER_GUID),
         ] {
-            let meta_text = std::fs::read_to_string(
-                crate::resources_directory().join(format!("{path}.meta")),
-            )
-            .expect("the shipped meta is in the shader crate");
+            let meta_text =
+                std::fs::read_to_string(crate::resources_directory().join(format!("{path}.meta")))
+                    .expect("the shipped meta is in the shader crate");
             let meta_document =
                 pill_engine::asset_document::parse(meta_text.as_bytes()).expect("the meta parses");
             assert_eq!(

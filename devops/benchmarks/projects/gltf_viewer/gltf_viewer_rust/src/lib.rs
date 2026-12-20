@@ -12,11 +12,11 @@ use pill_engine::{
     MouseButton, Query, Res, ResMut, Resource, SystemError, World,
 };
 use pill_renderer_api::pipeline::ActivePipeline;
-use pill_rendering::gltf::GltfImport;
+use pill_rendering::gltf::{self, GltfImport};
 use pill_rendering::{
-    sky_material, CameraComponent, DirectionalLightComponent, Material, Mesh,
+    sky_material, AnimationComponent, CameraComponent, DirectionalLightComponent, Material, Mesh,
     MeshRendererComponent, Shader, SkyComponent, Texture, TextureType, TransformComponent,
-    CUTOUT_SHADER_GUID, EQUIRECT_SHADER_PATH,
+    CUTOUT_SHADER_GUID, EQUIRECT_SHADER_PATH, TRANSLUCENT_SHADER_GUID,
 };
 use pill_rendering_core::default_pipeline::{engine_pipeline, PipelineOptions};
 use pill_rendering_core::passes::FxaaSettings;
@@ -55,6 +55,11 @@ struct Orbit {
 }
 
 impl Resource for Orbit {}
+
+/// The names of the model's clips.
+struct Clips(Vec<String>);
+
+impl Resource for Clips {}
 
 /// Whether the picture's edges are smoothed.
 #[derive(Default)]
@@ -134,8 +139,12 @@ fn build_scene(world: &mut World, files: Files) -> Result<(), String> {
 fn spawn_model(world: &mut World, scene: Scene) -> Result<(), String> {
     let import = GltfImport {
         cutout_shader: assets(world)?.handle_by_guid(CUTOUT_SHADER_GUID),
+        translucent_shader: assets(world)?.handle_by_guid(TRANSLUCENT_SHADER_GUID),
+        skeleton: gltf::skeleton(&scene),
         ..Default::default()
     };
+    let clips = scene.clips.iter().map(|clip| clip.name.clone());
+    world.insert_resource(Clips(clips.collect()));
     let textures: Vec<Handle<Texture>> = scene
         .textures
         .into_iter()
@@ -151,12 +160,21 @@ fn spawn_model(world: &mut World, scene: Scene) -> Result<(), String> {
         .collect::<Result<_, String>>()?;
     for mesh in scene.meshes {
         let material = materials[mesh.material];
-        let mesh: Handle<Mesh> = assets(world)?.add(import.mesh(mesh));
+        let mesh = import.mesh(mesh);
+        let is_animated = mesh.skin.is_some();
+        let mesh: Handle<Mesh> = assets(world)?.add(mesh);
         let renderer = MeshRendererComponent::builder()
             .mesh(&mesh)
             .material(&material)
             .build();
-        spawn(world, TransformComponent::default(), renderer)?;
+        let model = world.create_entity().with(TransformComponent::default());
+        let model = model.with(renderer);
+        let model = if is_animated {
+            model.with(AnimationComponent::default())
+        } else {
+            model
+        };
+        model.build().map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -204,6 +222,28 @@ pub(crate) fn orbit_system(
         camera.far = orbit.distance * FAR_PER_DISTANCE;
         transform.translation = (orbit.centre + rotation * Vec3::Z * orbit.distance).to_array();
         transform.rotation = rotation.to_array();
+    }
+    Ok(())
+}
+
+/// Plays the model's next clip when C goes down.
+#[system(name = "gltf_viewer_clip", order = 512)]
+pub(crate) fn clip_system(
+    input: Res<Input>,
+    clips: Res<Clips>,
+    mut animations: Query<&mut AnimationComponent>,
+) -> Result<(), SystemError> {
+    let (Some(input), Some(clips)) = (input.get(), clips.get()) else {
+        return Ok(());
+    };
+    if clips.0.is_empty() || !input.key_pressed(KeyCode::KeyC) {
+        return Ok(());
+    }
+    for mut animation in animations.iter_mut() {
+        animation.clip = (animation.clip + 1) % clips.0.len() as u32;
+        animation.time = 0.0;
+        let name = &clips.0[animation.clip as usize];
+        pill_core::info!(target: "project", "[gltf_viewer] plays {name}");
     }
     Ok(())
 }

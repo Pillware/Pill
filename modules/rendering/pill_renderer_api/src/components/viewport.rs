@@ -59,6 +59,11 @@ impl RenderViewport {
         Self::new(0, 0, target_width, target_height)
     }
 
+    /// Its corner, then its size, as shaders take them.
+    pub fn as_floats(self) -> [f32; 4] {
+        [self.x, self.y, self.width, self.height].map(|pixels| pixels as f32)
+    }
+
     /// Clips the rectangle to a target of the size given.
     ///
     /// The width and height are cut down to whatever fits inside the target.

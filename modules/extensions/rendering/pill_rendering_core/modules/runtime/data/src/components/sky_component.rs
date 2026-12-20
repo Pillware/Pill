@@ -74,8 +74,8 @@ impl SkyComponent {
     }
 }
 
-/// The material of a sky: `texture` drawn by one of the two sky shaders, `exposure` times as
-/// bright, multiplied by the linear `tint`, turned about the vertical axis.
+/// A sky's material: `texture` by one of the two sky shaders, scaled by `exposure` and the linear
+/// `tint`, turned about the vertical axis. Its parameter `sky_blur`, up to 1, blurs what shows.
 pub fn sky_material(
     name: impl Into<String>,
     shader: Handle<Shader>,

@@ -47,25 +47,43 @@ const RESOURCES_DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/res");
 /// reported by name instead of surfacing later as a shader that will not
 /// import.
 const REQUIRED_RESOURCE_FILES: &[&str] = &[
+    "shaders/ambient_occlusion/ambient_occlusion_compute.hlsl",
     "shaders/common_shaders/default_vertex.hlsl",
     "shaders/common_shaders/gbuffer_prepass_vertex.hlsl",
     "shaders/common_shaders/gbuffer_prepass_fragment.hlsl",
     "shaders/common_shaders/include/common.hlsl",
     "shaders/common_shaders/include/lit_common.hlsl",
+    "shaders/common_shaders/include/octahedral.hlsl",
+    "shaders/global_illumination/global_illumination_compute.hlsl",
+    "shaders/global_illumination/include/probe_view.hlsl",
+    "shaders/global_illumination/include/probes.hlsl",
+    "shaders/global_illumination/include/triangle_trace.hlsl",
+    "shaders/global_illumination/probe_view_fragment.hlsl",
+    "shaders/global_illumination/probe_view_vertex.hlsl",
+    "shaders/lamp_shadow/empty_tile_vertex.hlsl",
+    "shaders/pbr_pipeline/include/clear_coat.hlsl",
     "shaders/pbr_pipeline/include/clustered_lights.hlsl",
+    "shaders/pbr_pipeline/include/lamp_shadow.hlsl",
     "shaders/pbr_pipeline/include/pbr_material.hlsl",
+    "shaders/pbr_pipeline/include/pbr_material_surface.hlsl",
     "shaders/pbr_pipeline/include/pbr_stage.hlsl",
     "shaders/pbr_pipeline/include/pbr_surface.hlsl",
+    "shaders/pbr_pipeline/include/shadow_filter.hlsl",
     "shaders/pbr_pipeline/include/sun_shadow.hlsl",
     "shaders/pbr_pipeline/pbr_cutout_fragment.hlsl",
     "shaders/pbr_pipeline/pbr_cutout_fragment.hlsl.meta",
     "shaders/pbr_pipeline/pbr_fragment.hlsl",
     "shaders/pbr_pipeline/pbr_fragment.hlsl.meta",
+    "shaders/pbr_pipeline/pbr_translucent_fragment.hlsl",
+    "shaders/pbr_pipeline/pbr_translucent_fragment.hlsl.meta",
+    "shaders/pbr_pipeline/shading_view_fragment.hlsl",
+    "shaders/pbr_pipeline/surface_fragment.hlsl",
     "shaders/post_processing/bloom_composite_fragment.hlsl",
     "shaders/post_processing/bloom_composite_fragment.hlsl.meta",
     "shaders/post_processing/bloom_prefilter_fragment.hlsl",
     "shaders/post_processing/bloom_prefilter_fragment.hlsl.meta",
     "shaders/post_processing/depth_of_field_fragment.hlsl",
+    "shaders/post_processing/exposure_compute.hlsl",
     "shaders/post_processing/fxaa_fragment.hlsl",
     "shaders/post_processing/fullscreen_vertex.hlsl",
     "shaders/post_processing/include/motion.hlsl",
@@ -76,10 +94,14 @@ const REQUIRED_RESOURCE_FILES: &[&str] = &[
     "shaders/post_processing/motion_fragment.hlsl",
     "shaders/post_processing/moved_mesh_fragment.hlsl",
     "shaders/post_processing/moved_mesh_vertex.hlsl",
+    "shaders/post_processing/sharpen_fragment.hlsl",
     "shaders/post_processing/tonemap_fragment.hlsl",
     "shaders/post_processing/tonemap_fragment.hlsl.meta",
+    "shaders/reflections/reflections_fragment.hlsl",
     "shaders/simple_pipeline/default_lit_fragment.hlsl",
     "shaders/simple_pipeline/default_lit_fragment.hlsl.meta",
+    "shaders/skinning/skinning_compute.hlsl",
+    "shaders/sky/environment_compute.hlsl",
     "shaders/sky/include/sky_common.hlsl",
     "shaders/sky/sky_cubemap_fragment.hlsl",
     "shaders/sky/sky_cubemap_fragment.hlsl.meta",
@@ -174,6 +196,12 @@ cooked_stage!(
 cooked_stage!(
     /// The PBR frame's fragment stage for a material with holes or two sides.
     pub PBR_CUTOUT_FRAGMENT, "shaders/pbr_pipeline/pbr_cutout_fragment.wgsl"
+);
+
+#[cfg(feature = "wgsl")]
+cooked_stage!(
+    /// The PBR frame's fragment stage for a material that shows what is behind it.
+    pub PBR_TRANSLUCENT_FRAGMENT, "shaders/pbr_pipeline/pbr_translucent_fragment.wgsl"
 );
 
 #[cfg(feature = "wgsl")]
@@ -323,6 +351,7 @@ mod tests {
             GBUFFER_PREPASS_FRAGMENT,
             PBR_FRAGMENT,
             PBR_CUTOUT_FRAGMENT,
+            PBR_TRANSLUCENT_FRAGMENT,
             DEFAULT_LIT_FRAGMENT,
             FULLSCREEN_VERTEX,
             BLOOM_PREFILTER_FRAGMENT,

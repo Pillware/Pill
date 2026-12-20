@@ -24,6 +24,6 @@ PixelOutput fs_main(PixelInput input)
     // Level 0 explicitly: the uv jumps by a whole turn across the panorama's
     // seam, and an implicit level would read that jump as extreme minification.
     PixelOutput result;
-    result.output = sky_shade(sky_texture.SampleLevel(sky_sampler, uv, 0.0).rgb);
+    result.output = sky_shade(sky_texture.SampleLevel(sky_sampler, uv, 0.0).rgb, direction);
     return result;
 }

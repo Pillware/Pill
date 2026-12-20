@@ -60,18 +60,20 @@ float3x3 inverse_mat3(float3x3 m)
     return inv;
 }
 
-// Exponential-squared depth fog, the same in every lit stage.
-//
-// `fog.density` of 0 leaves the colour bit-identical, which is what a project
-// that never sets fog gets: the factor is exactly 0 and the lerp returns its
-// input.
+// How much of a view over this distance is fog: exponential-squared, and exactly 0 at density 0.
+float fog_over(float distance)
+{
+    return clamp(1.0 - exp(-fog.density * fog.density * distance * distance), 0.0, 1.0);
+}
+
+float fog_share(float3 world_position)
+{
+    return fog_over(length(camera.camera_position - world_position));
+}
+
+// Reads the camera itself: pill_shader_translator passes a function only what its own body names.
 float3 apply_fog(float3 color, float3 world_position)
 {
-    float fog_distance = length(camera.camera_position - world_position);
-    float fog_factor = clamp(
-        1.0 - exp(-fog.density * fog.density * fog_distance * fog_distance),
-        0.0,
-        1.0
-    );
-    return lerp(color, fog.color, fog_factor);
+    float share = fog_over(length(camera.camera_position - world_position));
+    return lerp(color, fog.color, share);
 }

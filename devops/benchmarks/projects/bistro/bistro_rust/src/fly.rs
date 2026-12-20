@@ -6,6 +6,7 @@ use glam::{EulerRot, Quat, Vec3};
 use pill_engine::{
     system, Input, KeyCode, MouseButton, Query, Res, ResMut, Resource, SystemError, Time, World,
 };
+use pill_project_ui::GameUi;
 use pill_rendering::{CameraComponent, TransformComponent};
 
 const METRES_PER_SECOND: f32 = 8.0;
@@ -34,6 +35,7 @@ pub(crate) fn insert_state(world: &mut World) {
 pub(crate) fn fly_system(
     input: Res<Input>,
     time: Res<Time>,
+    game_ui: Res<GameUi>,
     mut fly: ResMut<FlyCamera>,
     mut cameras: Query<(&mut TransformComponent, &CameraComponent)>,
 ) -> Result<(), SystemError> {
@@ -52,6 +54,9 @@ pub(crate) fn fly_system(
     let mut turn_degrees = input.scroll_pixels() * LOOK_DEGREES_PER_SWIPE_PIXEL;
     if drags {
         turn_degrees += input.mouse_delta() * LOOK_DEGREES_PER_PIXEL;
+    }
+    if game_ui.get().is_some_and(GameUi::wants_pointer) {
+        turn_degrees = glam::Vec2::ZERO;
     }
     fly.active |= turn_degrees != glam::Vec2::ZERO || [right, up, ahead] != [0.0; 3];
     if !fly.active {

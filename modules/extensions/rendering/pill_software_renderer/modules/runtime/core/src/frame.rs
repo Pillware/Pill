@@ -207,6 +207,7 @@ pub fn rendering_system(
             // has no profile to apply.
             post_processing: None,
             fog,
+            wetness: 0.0,
             background,
         },
         cameras

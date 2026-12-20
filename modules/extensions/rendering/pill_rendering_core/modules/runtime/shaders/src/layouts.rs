@@ -97,13 +97,8 @@ impl EngineBlock {
 // FogBlock
 // =============================================================================
 
-/// The fog a frame draws, in its GPU layout.
-///
-/// This mirrors the HLSL `FogParams` in the same header, bound at binding 2 of
-/// the engine group: the colour at offset 0 and the density at offset 12, 16
-/// bytes in total. Fog has a block of its own so it can grow a model - a
-/// falloff mode, a height, a direction - without touching the values every
-/// shader already reads.
+/// What weather does to the scene: the HLSL `FogParams` in the same header, at binding 2 of the
+/// engine group.
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct FogBlock {
@@ -112,6 +107,8 @@ pub struct FogBlock {
     /// Fog thickness: how quickly the colour builds up with distance. 0 draws
     /// no fog and leaves the colour bit-identical.
     pub density: f32,
+    pub wetness: f32,
+    pub unused: [f32; 3],
 }
 
 impl Default for FogBlock {
@@ -123,15 +120,17 @@ impl Default for FogBlock {
 impl FogBlock {
     /// The block that draws no fog.
     pub fn new() -> Self {
-        Self {
-            color: [0.0; 3],
-            density: 0.0,
-        }
+        Self::with_color_and_density([0.0; 3], 0.0)
     }
 
-    /// The block a frame's resolved fog asks for.
+    /// The block a frame's resolved fog asks for, in a dry scene.
     pub fn with_color_and_density(color: [f32; 3], density: f32) -> Self {
-        Self { color, density }
+        Self {
+            color,
+            density,
+            wetness: 0.0,
+            unused: [0.0; 3],
+        }
     }
 }
 
@@ -273,7 +272,7 @@ impl OcclusionBlock {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct IndirectDiffuseBlock {
-    /// Whether the indirect rays ran for this surface.
+    /// 1 when the indirect rays ran for this surface, 2 when a pass gathered its light instead.
     pub enabled: u32,
     /// How many pixels wide the indirect-diffuse buffer is.
     pub width: u32,
@@ -302,6 +301,14 @@ impl IndirectDiffuseBlock {
             width,
             height,
             reserved: 0,
+        }
+    }
+
+    /// The values of a surface with a buffer of the light all around that each pixel gathers.
+    pub fn with_gathered_buffer(width: u32, height: u32) -> Self {
+        Self {
+            enabled: 2,
+            ..Self::with_traced_buffer(width, height)
         }
     }
 }
@@ -388,13 +395,12 @@ mod tests {
         assert_eq!(offset_of!(EngineBlock, time), 16);
     }
 
-    /// The fog block is the one 16-byte uniform every shader reads for fog: the
-    /// colour first, then the density.
     #[test]
-    fn the_fog_block_is_one_vector() {
-        assert_eq!(size_of::<FogBlock>(), 16);
+    fn the_fog_block_matches_its_hlsl() {
+        assert_eq!(size_of::<FogBlock>(), 32);
         assert_eq!(offset_of!(FogBlock, color), 0);
         assert_eq!(offset_of!(FogBlock, density), 12);
+        assert_eq!(offset_of!(FogBlock, wetness), 16);
     }
 
     /// Both group 1 blocks are four 32-bit words: the size the HLSL declares,

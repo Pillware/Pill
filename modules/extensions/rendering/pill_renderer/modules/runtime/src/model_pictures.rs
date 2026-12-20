@@ -1,8 +1,9 @@
-//! Pictures of Bistro and DamagedHelmet with each effect, saved to look at. Ignored: needs `local/assets`.
+//! Pictures of Bistro, DamagedHelmet and Fox with each effect, saved to look at. Ignored: needs `local/assets`.
 //! # Responsibilities: load a glTF as the test projects do, draw it once per look
 
 // Standard library
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // External crates
 use glam::Vec3;
@@ -11,18 +12,24 @@ use pill_engine::{AssetManager, Entity, Handle};
 use pill_renderer_api::{pipeline::set_pipeline, PillRenderer, SurfaceId};
 use pill_rendering::gltf::{self, GltfImport};
 use pill_rendering::{
-    sky_material, AssetLoader, CameraComponent, DirectionalLightComponent, MeshRendererComponent,
-    SkyComponent, Texture, TextureType, TransformComponent, CUTOUT_SHADER_GUID,
-    EQUIRECT_SHADER_PATH,
+    sky_material, AnimationComponent, AssetLoader, CameraComponent, DirectionalLightComponent,
+    Material, MaterialParameter, MeshRendererComponent, PointLightComponent, SkyComponent, Texture,
+    TextureType, TransformComponent, CUTOUT_SHADER_GUID, EQUIRECT_SHADER_PATH,
 };
 use pill_rendering_core::{
     camera::look_at_transform,
     default_pipeline::{engine_pipeline, PipelineOptions},
-    passes::{DepthOfFieldSettings, FxaaSettings, MotionBlurSettings, SunShadowSettings},
+    passes::{
+        AmbientOcclusionSettings, DepthOfFieldSettings, FxaaSettings, GlobalIlluminationSettings,
+        LampShadowSettings, MotionBlurSettings, ReflectionsSettings, ShadingView,
+        SunShadowSettings,
+    },
 };
 
 // Current crate
-use crate::windowless_tests::{add, assets, looking_at, spawn, Stage};
+use crate::windowless_tests::{
+    add, assets, floor_mesh, looking_at, pbr_material, spawn, spawn_mesh, Stage,
+};
 
 const SIZE: (u32, u32) = (1280, 720);
 
@@ -40,7 +47,9 @@ struct Set {
     stage: Stage,
     camera: Entity,
     sun: Entity,
+    sky: Handle<Material>,
     scene: Scene,
+    animated: Vec<Entity>,
 }
 
 impl Set {
@@ -53,6 +62,7 @@ impl Set {
         let world = stage.world();
         let import = GltfImport {
             cutout_shader: assets(world).handle_by_guid(CUTOUT_SHADER_GUID),
+            skeleton: gltf::skeleton(&scene),
             ..import
         };
         let textures: Vec<Handle<Texture>> = scene
@@ -67,12 +77,23 @@ impl Set {
             .map(|material| import.material(material, |index| Some(textures[index])))
             .map(|material| add(world, material))
             .collect();
+        let mut animated = Vec::new();
         for mesh in &scene.meshes {
+            let asset = import.mesh(mesh.clone());
+            let is_animated = asset.skin.is_some();
             let renderer = MeshRendererComponent::builder()
-                .mesh(&add(world, import.mesh(mesh.clone())))
+                .mesh(&add(world, asset))
                 .material(&materials[mesh.material])
                 .build();
-            spawn(world, TransformComponent::default(), renderer);
+            let entity = spawn(world, TransformComponent::default(), renderer);
+            if is_animated {
+                let animation = AnimationComponent {
+                    speed: 0.0,
+                    ..Default::default()
+                };
+                world.add_component(entity, animation).expect("registered");
+                animated.push(entity);
+            }
         }
 
         let (panorama, turn) = sky;
@@ -83,8 +104,8 @@ impl Set {
             .handle_by_name(EQUIRECT_SHADER_PATH)
             .expect("the renderer installed the sky shader");
         let material = sky_material("sky", shader, panorama, 1.0, [1.0; 3], turn);
-        let sky = SkyComponent::new(add(world, material));
-        spawn(world, TransformComponent::default(), sky);
+        let sky = add(world, material);
+        spawn(world, TransformComponent::default(), SkyComponent::new(sky));
 
         let (travel, intensity) = sun;
         let sun = world
@@ -107,7 +128,9 @@ impl Set {
             stage,
             camera,
             sun,
+            sky,
             scene,
+            animated,
         })
     }
 
@@ -133,7 +156,20 @@ impl Set {
         }
         self.stage.settled_picture(SurfaceId::PRIMARY).save(name);
     }
+
+    /// Saves the picture that `frames` further frames lead to, for passes that gather over time.
+    fn save_after(&mut self, frames: usize, name: &str, options: PipelineOptions) {
+        self.save(name, options);
+        for _ in 0..frames {
+            self.stage.draw();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.stage.picture(SurfaceId::PRIMARY).save(name);
+    }
 }
+
+/// Frames in which the triangles of a whole street are sorted and its probes settle.
+const GATHERING_FRAMES: usize = 1000;
 
 const PLAIN: fn() -> PipelineOptions = || PipelineOptions {
     sun_shadow: None,
@@ -168,6 +204,42 @@ fn helmet() {
 
 #[test]
 #[ignore = "needs local/assets"]
+fn fox() {
+    let sky = ("hdri/studio_small_08_1k.hdr", 0.0);
+    let sun = (Vec3::new(0.6, -1.0, -0.4), 3.0);
+    let Some(mut set) = Set::new("gltf/Fox.glb", sky, sun, GltfImport::default()) else {
+        return;
+    };
+    let world = set.stage.world();
+    let mut floor = floor_mesh();
+    for vertex in Arc::make_mut(&mut floor.vertices) {
+        vertex.position = vertex.position.map(|value| value * 40.0);
+    }
+    let floor = add(world, floor);
+    let stone = pbr_material(world, [0.5; 3], 0.8, 0.0, [0.0; 3]);
+    let stone = add(world, stone);
+    spawn_mesh(world, Vec3::ZERO, floor, stone);
+    set.look_from(Vec3::new(190.0, 90.0, 110.0), Vec3::new(0.0, 35.0, 0.0));
+    let options = PipelineOptions {
+        fxaa: Some(FxaaSettings::default()),
+        ..Default::default()
+    };
+    for (clip, name) in ["fox_survey", "fox_walk", "fox_run"]
+        .into_iter()
+        .enumerate()
+    {
+        for &entity in &set.animated {
+            let world = set.stage.world();
+            let animation = world.get_component_mut::<AnimationComponent>(entity);
+            let animation = animation.expect("an animated fox");
+            (animation.clip, animation.time) = (clip as u32, 0.3);
+        }
+        set.save(name, options);
+    }
+}
+
+#[test]
+#[ignore = "needs local/assets"]
 fn bistro() {
     let sky = ("hdri/san_giuseppe_bridge_1k.hdr", 111.4);
     let sun = (Vec3::new(-0.45, -0.55, -0.7), 3.0);
@@ -184,11 +256,6 @@ fn bistro() {
     set.look_from(eye, ahead);
     set.save("bistro_plain", PLAIN());
     let shadow = PipelineOptions {
-        sun_shadow: Some(SunShadowSettings {
-            map_size: 4096,
-            distance: 60.0,
-            ..Default::default()
-        }),
         ..Default::default()
     };
     set.save("bistro_shadow", shadow);
@@ -201,9 +268,11 @@ fn bistro() {
             (24.0, 12.0)
         }
     });
-    for (place, light) in lamps.expect("readable textures") {
-        spawn(set.stage.world(), place, light);
-    }
+    let lamps: Vec<Entity> = lamps
+        .expect("readable textures")
+        .into_iter()
+        .map(|(place, light)| spawn(set.stage.world(), place, light))
+        .collect();
     set.save("bistro_lamps", shadow);
     let smooth = PipelineOptions {
         fxaa: Some(FxaaSettings::default()),
@@ -215,6 +284,52 @@ fn bistro() {
         ..smooth
     };
     set.save("bistro_focus", focus);
+
+    let occluded = PipelineOptions {
+        ambient_occlusion: Some(AmbientOcclusionSettings::default()),
+        ..smooth
+    };
+    set.save("bistro_occlusion", occluded);
+    let mirrored = PipelineOptions {
+        reflections: Some(ReflectionsSettings::default()),
+        ..occluded
+    };
+    set.save("bistro_reflections", mirrored);
+    let bounced = PipelineOptions {
+        global_illumination: Some(GlobalIlluminationSettings::default()),
+        ..mirrored
+    };
+    set.save_after(GATHERING_FRAMES, "bistro_bounced", bounced);
+    let probes = PipelineOptions {
+        probe_view: true,
+        ..bounced
+    };
+    set.save_after(GATHERING_FRAMES, "bistro_probes", probes);
+    for (view, name) in ShadingView::ALL.into_iter().zip([
+        "bistro_view_lighting",
+        "bistro_view_detail",
+        "bistro_view_unlit",
+        "bistro_view_lamps",
+        "bistro_view_bounced",
+    ]) {
+        let is_bounced = view == ShadingView::Bounced;
+        let shown = if is_bounced { bounced } else { occluded };
+        let frames = if is_bounced { GATHERING_FRAMES } else { 0 };
+        let options = PipelineOptions {
+            shading_view: Some(view),
+            ..shown
+        };
+        set.save_after(frames, name, options);
+    }
+    let reflections = ReflectionsSettings {
+        is_alone: true,
+        ..Default::default()
+    };
+    let reflections_alone = PipelineOptions {
+        reflections: Some(reflections),
+        ..occluded
+    };
+    set.save("bistro_view_reflections", reflections_alone);
 
     let moving = PipelineOptions {
         motion_blur: Some(MotionBlurSettings::default()),
@@ -232,4 +347,29 @@ fn bistro() {
     let sun = world.get_component_mut::<DirectionalLightComponent>(set.sun);
     sun.expect("a sun").intensity = 0.0;
     set.save("bistro_without_sun", smooth);
+
+    let sky = assets(set.stage.world()).get_mut(set.sky).expect("a sky");
+    let exposure = MaterialParameter::Scalar(0.02);
+    sky.parameters.insert("sky_exposure".to_owned(), exposure);
+    set.save("bistro_night", smooth);
+    for lamp in lamps {
+        let world = set.stage.world();
+        let light = world.get_component_mut::<PointLightComponent>(lamp);
+        light.expect("a lamp").casts_shadows = true;
+    }
+    let shaded = PipelineOptions {
+        lamp_shadows: Some(LampShadowSettings {
+            atlas_size: 4096,
+            fade_seconds: 0.0,
+            ..Default::default()
+        }),
+        ..smooth
+    };
+    // The tiles of all lamps take a few frames.
+    set.save_after(30, "bistro_night_shadows", shaded);
+    let bounced = PipelineOptions {
+        global_illumination: Some(GlobalIlluminationSettings::default()),
+        ..shaded
+    };
+    set.save_after(GATHERING_FRAMES, "bistro_night_bounced", bounced);
 }
