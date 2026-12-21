@@ -46,6 +46,8 @@ pub struct EngineSettings {
     /// How many entities one parallel slice holds: `engine.parallel_slice_size`.
     /// `0` sizes each slice from the query's components.
     pub parallel_slice_size: usize,
+    ecs_threads: usize,
+    job_threads: usize,
 }
 
 impl EngineSettings {
@@ -60,7 +62,15 @@ impl EngineSettings {
             ),
             gpu_profiling: resolved_settings.boolean("engine", "gpu_profiling", false),
             parallel_slice_size: usize::try_from(parallel_slice_size).unwrap_or(0),
+            ecs_threads: thread_count(resolved_settings, "ecs_threads"),
+            job_threads: thread_count(resolved_settings, "job_threads"),
         }
+    }
+
+    /// Starts the ECS and job pools with `engine.ecs_threads` and `engine.job_threads`. A host
+    /// calls it before `Runtime::new`, which otherwise starts them with the default split.
+    pub fn start_thread_pools(&self) {
+        pill_core::platform::start_thread_pools(self.ecs_threads, self.job_threads);
     }
 
     /// Applies the values that hold for the whole process: the parallel slice
@@ -76,6 +86,11 @@ impl EngineSettings {
 // =============================================================================
 // Free Functions
 // =============================================================================
+
+/// The thread count `engine.<key>` sets, or 0 (the default split) when it is not a count.
+fn thread_count(resolved_settings: &ResolvedSettings, key: &str) -> usize {
+    usize::try_from(resolved_settings.integer("engine", key, 0)).unwrap_or(0)
+}
 
 /// The present preference `engine.present_mode` names, or vsync when the name
 /// is not one of the three.
