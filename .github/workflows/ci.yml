@@ -26,6 +26,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   SLANG_VERSION: v2025.24
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
 
 jobs:
   fast:
@@ -58,6 +60,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: modules
+          cache-on-failure: true
+          shared-key: fast # one cache per OS
+          save-if: ${{ github.ref == 'refs/heads/golden' || github.ref == 'refs/heads/main' }}
+
+      - name: Fetch the crates the offline builds resolve
+        # The suites build with `--offline`; a cold or relocated CARGO_HOME
+        # holds only what earlier online steps happened to download.
+        run: cargo fetch --manifest-path modules/Cargo.toml
+
+      - uses: mozilla-actions/sccache-action@v0.0.9 # sccache wrapper for per-crate build cache reusing
+      - run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
+          echo "RUSTC_WRAPPER=sccache"   >> $GITHUB_ENV
+          echo "CARGO_INCREMENTAL=0"     >> $GITHUB_ENV
+
       - name: Install cargo-nextest
         # verify.py runs the Rust test lanes through nextest when it is
         # installed (per-test processes and per-test times) and falls back to
