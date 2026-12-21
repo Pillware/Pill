@@ -15,12 +15,12 @@ DESCRIPTION
 
     Deliberate exemptions are listed beside the rule they weaken.
 
-    The checks are the ten `section()` titles `main()` prints, in run order:
+    The checks are the `section()` titles `main()` prints, in run order:
     module headers, safety comments, public docs, import groups, tests
     placement, egui state, colour literals, shell patch openings, shell
-    re-export blocks and log calls (the logging guide's string and long
+    re-export blocks, log calls (the logging guide's string and long
     targets, value-only messages, trailing periods, `message` fields and
-    prints). That list is the single source; this header does not repeat it.
+    prints) and thread spawns. That list is the single source; this header does not repeat it.
 
     The two window sizes are tunable through the environment:
     `SAFETY_WINDOW_LINES` (default 30) and `DOC_WINDOW_LINES` (default 12).
@@ -292,6 +292,20 @@ EGUI_CONTEXT_STORAGE_PATTERNS = (
 # previous generation's value uses it - production code in a reloadable crate
 # never does, and the exemption is per line so it cannot cover a module.
 EGUI_STATE_MARKER_PATTERN = re.compile(r"egui-state-ok")
+
+# Background work runs as `pill_core::jobs` jobs on the engine's one pool. Only these crates
+# start threads: `pill_core` owns the pool and its log and capture writers, and the hosts and
+# frontends run code that never reloads and mostly waits on processes and OS events.
+THREAD_OWNER_PATH_PREFIXES = (
+    "modules/engine/pill_core/",
+    "modules/hosting/",
+    "modules/frontends/",
+)
+THREAD_SPAWN_PATTERNS = (
+    (re.compile(r"\bthread::spawn\s*\("), "`thread::spawn`"),
+    (re.compile(r"\bthread::Builder::new\s*\("), "`thread::Builder`"),
+    (re.compile(r"\bThreadPoolBuilder\b"), "`ThreadPoolBuilder`"),
+)
 
 # The editor's look lives in theme tokens: `pill_editor_core::style`
 # owns the tokens and the shell asks for a role ([`text`], [`panel`], ...). A
@@ -921,6 +935,37 @@ def check_egui_context_storage(
                     "egui state",
                     f"line {index + 1}: {detail}; keep long-lived egui state "
                     "in a world resource (pill_editor_core's reload-safety contract)",
+                )
+
+
+# =============================================================================
+# Check - threads only in the crates that own them
+# =============================================================================
+
+
+def check_thread_spawns(
+    lines: List[str], display_path: str, collector: ViolationCollector
+) -> None:
+    """Flags a thread or pool started outside `THREAD_OWNER_PATH_PREFIXES`; tests are exempt."""
+    in_scope = display_path.startswith("modules/") or is_reloadable_source(display_path)
+    if (
+        not in_scope
+        or display_path.startswith(THREAD_OWNER_PATH_PREFIXES)
+        or is_test_source_path(display_path)
+    ):
+        return
+    tests_start = test_code_start(lines)
+    for index, line in enumerate(lines):
+        if tests_start and index + 1 >= tests_start:
+            break
+        if COMMENT_LINE_PATTERN.match(line):
+            continue
+        for pattern, name in THREAD_SPAWN_PATTERNS:
+            if pattern.search(line):
+                collector.record(
+                    display_path,
+                    "thread spawn",
+                    f"line {index + 1}: {name}; run the work as a `pill_core::jobs` job",
                 )
 
 
@@ -1797,6 +1842,41 @@ def self_test() -> int:
         outcome = "PASS" if collector.violation_count == expected else "FAIL"
         passed &= outcome == "PASS"
         print(f"  {outcome}  {description}")
+
+    # Thread spawns: only pill_core, the hosts, the frontends and test code start threads.
+    spawn = "let worker = std::thread::spawn(move || work());\n"
+    thread_cases = (
+        (
+            "a thread spawn in an extension crate fails",
+            "modules/extensions/acme/acme_runtime/src/lib.rs",
+            spawn,
+            1,
+        ),
+        (
+            "a thread spawn in pill_core passes",
+            "modules/engine/pill_core/src/jobs.rs",
+            spawn,
+            0,
+        ),
+        (
+            "a pool built in an engine crate fails",
+            "modules/engine/pill_engine_core/src/engine.rs",
+            "let pool = rayon::ThreadPoolBuilder::new().build();\n",
+            1,
+        ),
+        (
+            "a thread spawn in a test module passes",
+            "modules/engine/pill_engine_core/src/assets/loads.rs",
+            "fn real() {}\n#[cfg(test)]\nmod tests {\n    " + spawn + "}\n",
+            0,
+        ),
+    )
+    for description, display_path, source, expected in thread_cases:
+        collector = SilentCollector()
+        check_thread_spawns(source.splitlines(), display_path, collector)
+        outcome = "PASS" if collector.violation_count == expected else "FAIL"
+        passed &= outcome == "PASS"
+        print(f"  {outcome}  {description}")
     return 0 if passed else 1
 
 
@@ -1942,50 +2022,37 @@ def main() -> int:
         return 0
 
     collector = ViolationCollector()
-    # Every file is read once and its lines reused by all ten checks.
+    # Every file is read once and its lines reused by every check.
     sources = [(path, display_path_for(path), *read_lines(path)) for path in files]
 
-    section("(1/10) Module header")
-    for _, display_path, lines, text in sources:
-        check_module_header(lines, text, display_path, collector)
-
-    section("(2/10) Safety comments")
-    for _, display_path, lines, _text in sources:
-        check_safety_comments(lines, display_path, collector)
-
-    section("(3/10) Public item docs")
-    for _, display_path, lines, _text in sources:
-        check_public_item_docs(lines, display_path, collector)
-
-    section("(4/10) Import groups")
-    for _, display_path, lines, _text in sources:
+    def import_groups(display_path: str, lines: List[str], _text: str) -> None:
         check_import_group_order(lines, display_path, collector)
         check_import_group_contents(lines, display_path, collector)
 
-    section("(5/10) Tests at the bottom")
-    for _, display_path, lines, text in sources:
+    def tests_at_bottom(display_path: str, lines: List[str], text: str) -> None:
         check_tests_at_bottom(lines, text, display_path, collector)
         check_outline_test_module_name(lines, display_path, collector)
 
-    section("(6/10) egui state (reloadable crates)")
-    for _, display_path, lines, _text in sources:
-        check_egui_context_storage(lines, display_path, collector)
-
-    section("(7/10) colour literals (editor UI)")
-    for _, display_path, lines, _text in sources:
-        check_colour_literals(lines, display_path, collector)
-
-    section("(8/10) shell patch openings (editor shell)")
-    for _, display_path, lines, _text in sources:
-        check_shell_patch_openings(lines, display_path, collector)
-
-    section("(9/10) shell re-export blocks (editor shell)")
-    for _, display_path, lines, _text in sources:
-        check_shell_reexport_blocks(lines, display_path, collector)
-
-    section("(10/10) log calls and prints (modules/)")
-    for _, display_path, lines, text in sources:
-        check_log_calls(text, lines, display_path, collector)
+    # Run order; each title is numbered from its place in this list.
+    # fmt: off
+    checks = (
+        ("Module header",                                          lambda path, lines, text: check_module_header(lines, text, path, collector)),
+        ("Safety comments",                                        lambda path, lines, _: check_safety_comments(lines, path, collector)),
+        ("Public item docs",                                       lambda path, lines, _: check_public_item_docs(lines, path, collector)),
+        ("Import groups",                                          import_groups),
+        ("Tests at the bottom",                                    tests_at_bottom),
+        ("egui state (reloadable crates)",                         lambda path, lines, _: check_egui_context_storage(lines, path, collector)),
+        ("colour literals (editor UI)",                            lambda path, lines, _: check_colour_literals(lines, path, collector)),
+        ("shell patch openings (editor shell)",                    lambda path, lines, _: check_shell_patch_openings(lines, path, collector)),
+        ("shell re-export blocks (editor shell)",                  lambda path, lines, _: check_shell_reexport_blocks(lines, path, collector)),
+        ("log calls and prints (modules/)",                        lambda path, lines, text: check_log_calls(text, lines, path, collector)),
+        ("thread spawns (outside pill_core, hosts and frontends)", lambda path, lines, _: check_thread_spawns(lines, path, collector)),
+    )
+    # fmt: on
+    for number, (title, check) in enumerate(checks, start=1):
+        section(f"({number}/{len(checks)}) {title}")
+        for _, display_path, lines, text in sources:
+            check(display_path, lines, text)
 
     if arguments.report:
         write_report(Path(arguments.report), files, collector)

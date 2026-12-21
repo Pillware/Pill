@@ -209,7 +209,7 @@ pub trait ImportedAsset: Asset + TraitAccessible<dyn Asset> + Sized {
     /// existed still reads. Use `BTreeMap` rather than `HashMap` for any map:
     /// a settings value kept in the world outlives the binary that built it,
     /// and an empty `HashMap` points into that binary.
-    type ImportSettings: Serialize + DeserializeOwned + Default + Clone;
+    type ImportSettings: Serialize + DeserializeOwned + Default + Clone + Send + Sync + 'static;
 
     /// The source file extensions this type is imported from, lowercase and
     /// without the dot (`["png", "jpg"]`).
@@ -791,6 +791,21 @@ impl AssetManager {
         &mut self,
         path: &Path,
     ) -> Result<ReimportOutcome<T>, AssetImportError> {
+        match self.begin_reimport::<T>(path)? {
+            ReimportStart::Imported(outcome) => Ok(outcome),
+            ReimportStart::Pending(pending) => {
+                let asset = pending.decode()?;
+                self.finish_reimport(pending, asset)
+            }
+        }
+    }
+
+    /// The first part of [`Self::reimport`]: names the slot and reads the decode settings, so
+    /// [`PendingReimport::decode`] can run on any thread before [`Self::finish_reimport`].
+    pub fn begin_reimport<T: ImportedAsset>(
+        &mut self,
+        path: &Path,
+    ) -> Result<ReimportStart<T>, AssetImportError> {
         // Step 1: name the path. A path nothing has loaded is imported, not
         // reimported.
         let asset_name = pack_key(path).ok_or_else(|| AssetLoadError::PathNotFound {
@@ -799,14 +814,13 @@ impl AssetManager {
         let Some(handle) = self.handle_by_name::<T>(&asset_name) else {
             let imported =
                 self.import(AssetImport::<T>::new(path, MetadataPolicy::ReadIfPresent))?;
-            return Ok(ReimportOutcome {
+            return Ok(ReimportStart::Imported(ReimportOutcome {
                 handle: imported.handle,
                 guid: imported.guid,
                 metadata: imported.metadata,
                 replaced: false,
-            });
+            }));
         };
-
         // Step 2: the metadata file decides the settings. A guid it changed
         // under a loaded asset is refused rather than followed, because
         // handles and references elsewhere still name the old one.
@@ -833,26 +847,76 @@ impl AssetManager {
             }
             Err(error) => return Err(error.into()),
         };
+        Ok(ReimportStart::Pending(PendingReimport {
+            handle,
+            asset_name,
+            guid: existing_guid,
+            settings,
+            metadata_source,
+            metadata_path,
+        }))
+    }
 
-        // Step 3: decode fully before touching the slot, so a failure leaves
-        // it as it is.
-        let source_bytes = asset_store::read(Path::new(&asset_name))?;
-        let asset = T::import(&asset_name, &source_bytes, &settings)?;
-        *self
-            .get_mut(handle)
-            .expect("the handle was looked up by name just above") = asset;
-        // Step 4: without a metadata file the type's defaults decoded this
-        // asset, so that is what a sidecar created now has to say. An earlier
-        // record would name settings the loaded value no longer has.
+    /// The last part of [`Self::reimport`]: writes the decoded value into the slot
+    /// [`Self::begin_reimport`] named. `PathNotFound` if the asset was removed during the decode.
+    pub fn finish_reimport<T: ImportedAsset>(
+        &mut self,
+        pending: PendingReimport<T>,
+        asset: T,
+    ) -> Result<ReimportOutcome<T>, AssetImportError> {
+        let PendingReimport {
+            handle,
+            asset_name,
+            guid,
+            settings,
+            metadata_source,
+            metadata_path,
+        } = pending;
+        let Some(slot) = self.get_mut(handle) else {
+            return Err(AssetLoadError::PathNotFound {
+                path: PathBuf::from(asset_name),
+            }
+            .into());
+        };
+        *slot = asset;
+        // No metadata file: defaults decoded this asset, so the settings record is reset to them.
         if metadata_source == MetadataSource::InMemoryOnly {
             self.set_import_settings(handle, settings_to_json::<T>(&metadata_path, &settings)?);
         }
         Ok(ReimportOutcome {
             handle,
-            guid: existing_guid,
+            guid,
             metadata: metadata_source,
             replaced: true,
         })
+    }
+}
+
+/// What [`AssetManager::begin_reimport`] found.
+pub enum ReimportStart<T: ImportedAsset> {
+    /// Nothing was loaded under the path, so it was imported instead.
+    Imported(ReimportOutcome<T>),
+    /// A loaded asset to decode again and replace.
+    Pending(PendingReimport<T>),
+}
+
+/// A reimport between [`AssetManager::begin_reimport`] and
+/// [`AssetManager::finish_reimport`].
+pub struct PendingReimport<T: ImportedAsset> {
+    handle: Handle<T>,
+    asset_name: String,
+    guid: Option<AssetGuid>,
+    settings: T::ImportSettings,
+    metadata_source: MetadataSource,
+    metadata_path: PathBuf,
+}
+
+impl<T: ImportedAsset> PendingReimport<T> {
+    /// Reads the source and decodes it. Touches no [`AssetManager`], so it can run on any thread;
+    /// a failure leaves the slot as it is.
+    pub fn decode(&self) -> Result<T, AssetImportError> {
+        let source_bytes = asset_store::read(Path::new(&self.asset_name))?;
+        Ok(T::import(&self.asset_name, &source_bytes, &self.settings)?)
     }
 }
 
