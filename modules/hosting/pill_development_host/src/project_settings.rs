@@ -273,6 +273,22 @@ pub(crate) const ENGINE_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::n
         )
         .with_minimum(0.0),
         SettingSpec::new(
+            "",
+            "ecs_threads",
+            SettingDefault::Integer(0),
+            "How many threads run the systems and parallel queries of a frame. 0 takes the \
+             cores the job threads leave.",
+        )
+        .with_minimum(0.0),
+        SettingSpec::new(
+            "",
+            "job_threads",
+            SettingDefault::Integer(0),
+            "How many threads run background jobs, such as asset loading, that span frames. 0 \
+             takes a quarter of the cores, rounded up.",
+        )
+        .with_minimum(0.0),
+        SettingSpec::new(
             "scope_profiling",
             "level",
             SettingDefault::Text(""),

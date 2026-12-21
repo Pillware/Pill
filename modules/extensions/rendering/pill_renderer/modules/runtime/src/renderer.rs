@@ -1672,6 +1672,10 @@ impl PillRenderer for Renderer {
         self.metrics
     }
 
+    fn is_loading(&self) -> bool {
+        self.rendering_resources_manager.uploads_waiting()
+    }
+
     fn render_graph_json(&self) -> Option<String> {
         if self.render_graph_report.surface_count() == 0 {
             None

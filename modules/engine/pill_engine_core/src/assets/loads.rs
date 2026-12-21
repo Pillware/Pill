@@ -74,6 +74,13 @@ impl Loads {
         !self.active.is_empty()
     }
 
+    /// Whether a load's `work` is done and the next frame has more of it to `apply`.
+    pub fn applying(&self) -> bool {
+        self.active
+            .iter()
+            .any(|load| matches!(load.work, Work::Done(_)))
+    }
+
     fn state(&self, id: LoadId) -> Option<LoadState> {
         if let Some(load) = self.active.iter().find(|load| load.id == id) {
             return Some(match load.work {
@@ -166,6 +173,16 @@ impl World {
     /// one that finished more than 64 loads ago.
     pub fn load_state(&self, id: LoadId) -> Option<LoadState> {
         self.get_resource::<Loads>()?.state(id)
+    }
+
+    /// Whether any load is still running `work` or `apply`.
+    pub fn loads_in_flight(&self) -> bool {
+        self.get_resource::<Loads>().is_some_and(Loads::in_flight)
+    }
+
+    /// Whether a load's `work` is done and the next frame has more of it to `apply`.
+    pub fn loads_applying(&self) -> bool {
+        self.get_resource::<Loads>().is_some_and(Loads::applying)
     }
 
     /// Takes finished `work` and runs `apply` slices until all loads are done or [`APPLY_BUDGET`]

@@ -109,6 +109,7 @@ pub struct AttachedRenderer {
     has_presented_scene: bool,
     /// Whether the current backend has presented a frame.
     has_presented: bool,
+    presented_since_taken: bool,
     /// The pass count last written to the log, so a frame that changes how
     /// much it draws is reported once rather than every frame.
     last_reported_pass_count: u32,
@@ -202,6 +203,7 @@ impl AttachedRenderer {
             },
             has_presented_scene: false,
             has_presented: false,
+            presented_since_taken: false,
             last_reported_pass_count: 0,
             detached: false,
             extra_surfaces: BTreeMap::new(),
@@ -552,6 +554,12 @@ impl AttachedRenderer {
         self.has_presented
     }
 
+    /// Whether a frame was presented since the last call. A loop asks after each frame, since
+    /// only a presented one waited for the display.
+    pub fn take_presented(&mut self) -> bool {
+        std::mem::take(&mut self.presented_since_taken)
+    }
+
     /// The current backend; [`Self::detach_backend`] leaves the headless one.
     pub fn renderer(&self) -> &dyn PillRenderer {
         self.renderer.as_ref()
@@ -609,6 +617,7 @@ impl AttachedRenderer {
         // those are not reported again.
         if matches!(outcome, pill_renderer_api::FrameOutcome::Presented) {
             self.has_presented = true;
+            self.presented_since_taken = true;
             record_renderer_metrics(metrics);
         }
         // Step 2: Report a frame whose drawn-pass count changed. The line

@@ -194,6 +194,14 @@ impl PillRenderer for StartingRenderer {
         self.ready().map(Renderer::metrics).unwrap_or_default()
     }
 
+    fn is_loading(&self) -> bool {
+        match &self.stage {
+            Stage::Ready(renderer) => renderer.is_loading(),
+            Stage::Building { .. } => true,
+            Stage::Failed(_) => false,
+        }
+    }
+
     fn render_graph_json(&self) -> Option<String> {
         self.ready()?.render_graph_json()
     }

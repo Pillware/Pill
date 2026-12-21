@@ -42,5 +42,11 @@ pub mod styling;
 /// embedded device.
 pub(crate) mod threads;
 
+/// Builds the ECS pool and the job pool, before anything runs parallel work. A count of 0 takes
+/// the default split; only the first call builds, and the web and the embedded device build none.
+pub fn start_thread_pools(ecs_threads: usize, job_threads: usize) {
+    threads::start(ecs_threads, job_threads);
+}
+
 /// The monotonic clock, re-exported so callers write `platform::Instant`.
 pub use clock::Instant;
