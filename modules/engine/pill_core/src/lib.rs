@@ -77,7 +77,7 @@ pub mod utils;
 pub mod worker_pool;
 
 // =============================================================================
-// Flat Re-exports: engine types and shared crates
+// Flat re-exports: engine types and shared crates
 // =============================================================================
 
 /// The engine-owned dynamic buffer: a growable run of plain elements in
