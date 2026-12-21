@@ -347,6 +347,12 @@ pub trait PillRenderer {
         RenderMetrics::default()
     }
 
+    /// Whether the renderer is still starting or has assets on their way to the GPU, so a frame
+    /// that shows nothing still moves them on.
+    fn is_loading(&self) -> bool {
+        false
+    }
+
     /// Returns the render graph summary of the most recent frame as JSON, when
     /// this renderer builds one.
     ///

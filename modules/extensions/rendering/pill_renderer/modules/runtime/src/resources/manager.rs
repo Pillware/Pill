@@ -368,6 +368,11 @@ impl RenderingResourcesManager {
         self.log_drained_uploads();
     }
 
+    /// Whether the last sync left assets on their way to the GPU.
+    pub(crate) fn uploads_waiting(&self) -> bool {
+        self.synced_revision != self.scanned_revision
+    }
+
     /// Logs what was uploaded since the sync last caught up, when anything was.
     fn log_drained_uploads(&mut self) {
         let uploads = std::mem::take(&mut self.uploads);

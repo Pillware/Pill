@@ -14,18 +14,13 @@
 //! options to print; the embedded device target builds its own single-worker pool
 //! before the engine exists and has no machine to report, so
 //! [`report_host_startup`] does nothing there.
-//!
-//! The order inside the desktop body matters: printing the parallel options
-//! reads Rayon's thread count, and reading the count builds the default pool
-//! when none exists. The pool is therefore warmed first, so the count printed
-//! is the one the engine runs on.
 
-/// Reports the machine, warms the Rayon pool and prints the parallel options.
-///
+/// Reports the machine, starts and warms the thread pools and prints the parallel options.
 /// Called once, by [`crate::Runtime::new`], before the engine is built.
 #[cfg(not(target_os = "espidf"))]
 pub fn report_host_startup() {
     machine_specs::report_machine_specs();
+    pill_core::platform::start_thread_pools(0, 0);
     // Empty work, run once on every worker. This is the cheapest call that
     // starts every thread of the pool.
     pill_core::rayon::broadcast(|_worker| {});

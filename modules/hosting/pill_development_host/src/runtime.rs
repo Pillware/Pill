@@ -1664,6 +1664,9 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // Construct the engine and its stable API table.
     // EngineApi stores a raw pointer into the runtime's boxed engine, whose
     // address does not change when the runtime moves.
+    let engine_settings =
+        pill_player::EngineSettings::from_resolved(host_config.settings.resolved());
+    engine_settings.start_thread_pools();
     let mut runtime = Runtime::new();
     runtime.engine_mut().set_parallel_execution(true);
     // The frame breakdown is off unless the project asks for it. The setting is
@@ -1675,9 +1678,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // The `engine` values no module owns: the parallel slice size and GPU
     // profiling apply now, before the renderer module attaches, and the
     // present mode and display size wait for that attach.
-    runtime.set_engine_settings(pill_player::EngineSettings::from_resolved(
-        host_config.settings.resolved(),
-    ));
+    runtime.set_engine_settings(engine_settings);
     // The settings' startup scene is queued here, before any artifact loads.
     // The project's entry point takes it between component registration and
     // its own `init`, so a project that seeds its world finds the scene
@@ -3336,15 +3337,6 @@ impl Drop for DevHost {
     }
 }
 
-/// Whether the world has a load running.
-fn world_loads_in_flight(host: &DevHost) -> bool {
-    host.runtime
-        .engine()
-        .world()
-        .get_resource::<pill_engine::Loads>()
-        .is_some_and(pill_engine::Loads::in_flight)
-}
-
 /// Commits a project prepared off the frame, or builds and loads it here when `prepared` is
 /// `None`. A save newer than `source_edit_generation` cancels a build made here.
 fn commit_native_project(
@@ -3443,7 +3435,8 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
         .native_build
         .as_ref()
         .is_some_and(thread::JoinHandle::is_finished);
-    let commit_waits_for_loads = native_build_finished && world_loads_in_flight(host);
+    let commit_waits_for_loads =
+        native_build_finished && host.runtime.engine().world().loads_in_flight();
     if native_build_finished {
         if commit_waits_for_loads && !host.reload_waits_for_loads {
             info!(
@@ -3711,7 +3704,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
         || queued_reload_generation != host.last_processed_queued_reload;
     // A load in flight runs closures from the project image, so the reload stays pending until
     // the first boundary after the load is done.
-    let loads_in_flight = world_loads_in_flight(host);
+    let loads_in_flight = host.runtime.engine().world().loads_in_flight();
     if reload_pending && loads_in_flight && !host.reload_waits_for_loads {
         info!(
             target: telemetry_target::HOT_RELOAD,
