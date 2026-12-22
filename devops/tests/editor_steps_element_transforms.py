@@ -207,11 +207,14 @@ def run_element_transform_steps(state: StepState) -> None:
         assert reached == expected, (
             "the space row reached {!r} instead of {!r}".format(reached, expected)
         )
+    # The gizmo logs its anchor once, in the frame the space reaches the
+    # fixture's frame and right after the row's line, so the wait reads from
+    # the last toggle's anchor: one taken after the row wait can be past it.
     session.wait(
         FRAME_ANCHOR_PATTERN,
         30,
         "the gizmo drawn in the fixture's frame",
-        session.length() - 1,
+        begin,
     )
     print_ok("the space row reached the tool's own frame and the gizmo draws in it")
 
