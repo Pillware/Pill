@@ -481,6 +481,33 @@ def inspector_section_rect(session: EditorSession, component: str) -> tuple:
     )
 
 
+def inspector_section_toggled_at(session: EditorSession, toggle_pattern: str, start: int) -> int:
+    """The log offset just past the first section-toggle line matching
+    `toggle_pattern` from `start` on, for `wait_inspector_relayout`.
+
+    Taken from the line itself rather than from `session.length()`: the
+    relaid-out rectangles can already be in the same read as the toggle
+    line, and an anchor past them would wait for a frame that never logs.
+    """
+    toggle = re.search(toggle_pattern, session.read_since(start))
+    assert toggle, "no section toggle matching {} in the log".format(toggle_pattern)
+    return start + toggle.end()
+
+
+def wait_inspector_relayout(session: EditorSession, toggled_at: int, label: str) -> None:
+    """Waits for the Inspector frame that lays out a section toggle.
+
+    The shell toggles a section in one frame and moves the headers below
+    it in the next, and logs a header's rectangle only when it moves. Until
+    that frame lands, every rectangle in the log is the old layout, and a
+    click aimed by one lands where a header used to be: at a software
+    renderer's frame rate that gap is most of a second. `toggled_at` comes
+    from `inspector_section_toggled_at`; a header below the toggled section
+    must exist, since the rectangle that proves the frame is one that moved.
+    """
+    session.wait(INSPECTOR_SECTION_RECT_PATTERN, 30, label, toggled_at)
+
+
 def inspector_add_rect(session: EditorSession) -> tuple:
     """The Add Component button's last logged rectangle."""
     last = newest_log_match(
