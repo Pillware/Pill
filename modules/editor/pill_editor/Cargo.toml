@@ -99,6 +99,10 @@ profiling-fine = [
     "pill_player/profiling-fine",
     "pill_development_host/profiling-fine",
 ]
+# The shared metrics recorder, so `PILL_METRICS_EXPORT` writes every frame's
+# numbers for a benchmark. `host_posture_features` forwards it to every module
+# build anchored on the editor, like the profiling levels.
+metrics = ["pill_player/metrics", "pill_development_host/metrics"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Shows/hides docked child views without taking focus, and sets the Dock icon.

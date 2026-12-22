@@ -51,6 +51,10 @@ DESCRIPTION
     frontend); the projects are every example with both a
     `project_settings.yaml` and a `Cargo.toml`.
 
+    Each distinct selection is resolved once, with a single `cargo tree` call
+    naming every shared dylib as a root and the deduplicated output read as a
+    graph; resolutions run in parallel on a small worker pool.
+
 USAGE
   python devops/tests/test_engine_feature_drift.py [--verbose]
     --verbose  list the builds behind each reported difference, and say what
@@ -64,9 +68,11 @@ EXAMPLE USAGE
 --- SCRIPT ---
 """
 
+import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # Standalone-runnable: put `devops/` on `sys.path` before reaching `core`.
@@ -111,8 +117,8 @@ ALL_DYLIBS = ENGINE_DYLIBS + EGUI_EDITOR_DYLIBS
 # cargo anchor a posture appends to every spawned build
 # (`build_runner::apply_cargo_host_overrides`). The editor host anchors its
 # module builds to `pill_editor` with whichever of the posture features that
-# package declares - today the profiling pair, when the running binary was
-# built with one; an anchored build ignores the engine features.
+# package declares - the profiling levels and `metrics`, when the running
+# binary was built with one; an anchored build ignores the engine features.
 FRONTENDS = {
     "headless": (
         ["--package", "pill_standalone"],
@@ -148,10 +154,23 @@ FRONTENDS = {
         ("pill_editor", ("profiling",)),
         ALL_DYLIBS,
     ),
+    # The editor built with the metrics recorder, which the editor benchmarks
+    # use; its module builds inherit the feature from the anchor the same way.
+    "editor metrics": (
+        ["--package", "pill_editor", "--features", "pill_editor/metrics"],
+        [],
+        ("pill_editor", ("metrics",)),
+        ALL_DYLIBS,
+    ),
 }
 
 # One `cargo tree --prefix depth -f "{p}|{f}"` line: depth, package, features.
+# A repeated package's deduplicated line ends its features with ` (*)`.
 TREE_LINE = re.compile(r"^(\d+)(\S+ v\S+)(?: \([^)]*\))?(?: \(\*\))?\|(.*)$")
+
+# The `cargo tree` resolutions kept in flight at once: each is a separate
+# cargo process, and more workers than this queue on cargo's package cache lock.
+TREE_WORKERS = 12
 
 # The crates `pill_core` names only to pin their features; its manifest says
 # "None of these crates is used directly". `glam` is not here because the crate
@@ -190,29 +209,60 @@ class TreeError(Exception):
     """A `cargo tree` invocation that failed."""
 
 
-# Resolves `selection` together with `dylib`; returns {package: features} for
-# the dylib's own subtree, the dylib included.
-def dylib_tree(dylib, selection):
-    # `--no-dedupe`: cargo prints a repeated subtree once and marks later
-    # occurrences `(*)` with no children, which would hide part of the dylib's
-    # subtree whenever another selected root printed it first.
+# Resolves `selection` with every name in `dylibs` added as a root; returns
+# {dylib: {package: features}} for each dylib's own subtree, the dylib included.
+#
+# The deduplicated output is read as a graph: cargo prints every package's
+# features on each occurrence, including the `(*)` lines that leave its
+# children out, and prints those children at its first occurrence, so walking
+# the edges from each dylib root rebuilds the same subtree at a fraction of the
+# output size and process cost of a `--no-dedupe` call per dylib.
+def resolve_dylib_trees(dylibs, selection):
+    dylib_arguments = []
+    for dylib in dylibs:
+        dylib_arguments += ["--package", dylib]
     completed = subprocess.run(
-        ["cargo", "tree", "--offline", "--no-dedupe", "-e", "normal", "--prefix", "depth", "-f", "{p}|{f}",
-         "--package", dylib, *selection],
+        ["cargo", "tree", "--offline", "-e", "normal", "--prefix", "depth", "-f", "{p}|{f}",
+         *dylib_arguments, *selection],
         cwd=str(MODULES), capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if completed.returncode != 0:
-        raise TreeError(f"cargo tree failed for {dylib} with {selection}:\n{completed.stderr[-800:]}")
-    packages, inside = {}, False
+        raise TreeError(f"cargo tree failed for {', '.join(dylibs)} with {selection}:\n{completed.stderr[-800:]}")
+    edges, features, roots = {}, {}, {}
+    ancestry = []
     for line in completed.stdout.splitlines():
         match = TREE_LINE.match(line.strip())
         if not match:
             continue
-        depth, package, features = int(match.group(1)), match.group(2), match.group(3)
+        depth, package, feature_text = int(match.group(1)), match.group(2), match.group(3)
+        if feature_text.endswith(" (*)"):
+            feature_text = feature_text[:-4]
+        ancestry = ancestry[:depth]
         if depth == 0:
-            inside = package.startswith(f"{dylib} v")
-        if inside:
-            packages.setdefault(package, set()).update(feature for feature in features.split(",") if feature)
+            roots[crate_name(package)] = package
+        elif ancestry:
+            edges.setdefault(ancestry[-1], set()).add(package)
+        ancestry.append(package)
+        features.setdefault(package, set()).update(feature for feature in feature_text.split(",") if feature)
+    return {
+        dylib: collect_reachable_subtree(roots.get(dylib), edges, features)
+        for dylib in dylibs
+    }
+
+
+# Collects the packages reachable from `root_package` through the dependency
+# `edges`, with their resolved `features`: one dylib's subtree, root included.
+def collect_reachable_subtree(root_package, edges, features):
+    if root_package is None:
+        return {}
+    packages = {}
+    pending = [root_package]
+    while pending:
+        package = pending.pop()
+        if package in packages:
+            continue
+        packages[package] = features.get(package, set())
+        pending.extend(edges.get(package, ()))
     return packages
 
 
@@ -481,6 +531,21 @@ def spawned_builds(frontend):
     return builds
 
 
+# Every distinct (dylibs, selection) pair the postures resolve, with the builds
+# each posture spawns. The explicit-feature postures spawn identical builds,
+# so their pairs collapse into one request.
+def collect_tree_requests():
+    builds_by_frontend = {}
+    tree_requests = {}
+    for frontend, (selection, _, _, dylibs) in FRONTENDS.items():
+        builds = spawned_builds(frontend)
+        builds_by_frontend[frontend] = builds
+        for build_selection in [selection, *builds.values()]:
+            request_key = (tuple(dylibs), tuple(build_selection))
+            tree_requests.setdefault(request_key, (dylibs, build_selection))
+    return builds_by_frontend, tree_requests
+
+
 # The differences between a build's subtree and the frontend's own, as
 # {package: description}.
 def differences(reference, measured):
@@ -526,14 +591,30 @@ def main():
             return 2
     drift = {}
     measured_count = 0
+    builds_by_frontend, tree_requests = collect_tree_requests()
+    resolved_trees = {}
     try:
-        for frontend, (selection, _, _, dylibs) in FRONTENDS.items():
+        worker_count = min(TREE_WORKERS, os.cpu_count() or 1)
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            submitted_trees = {
+                request_key: pool.submit(resolve_dylib_trees, request_dylibs, request_selection)
+                for request_key, (request_dylibs, request_selection) in tree_requests.items()
+            }
+            try:
+                for resolved_key, submitted_tree in submitted_trees.items():
+                    resolved_trees[resolved_key] = submitted_tree.result()
+            except TreeError:
+                for pending_tree in submitted_trees.values():
+                    pending_tree.cancel()
+                raise
+        for posture, (host_selection, _, _, dylibs) in FRONTENDS.items():
+            reference_trees = resolved_trees[(tuple(dylibs), tuple(host_selection))]
             for dylib in dylibs:
-                reference = dylib_tree(dylib, selection)
-                for label, build in spawned_builds(frontend).items():
+                for label, build in builds_by_frontend[posture].items():
                     measured_count += 1
-                    for package, description in differences(reference, dylib_tree(dylib, build)).items():
-                        drift.setdefault((dylib, package, description), []).append(f"{label} ({frontend})")
+                    measured_trees = resolved_trees[(tuple(dylibs), tuple(build))]
+                    for package, description in differences(reference_trees[dylib], measured_trees[dylib]).items():
+                        drift.setdefault((dylib, package, description), []).append(f"{label} ({posture})")
         live_pins, dead_pins, undeclared_pins = pin_report()
     except TreeError as error:
         print(f"error: {error}", file=sys.stderr)
