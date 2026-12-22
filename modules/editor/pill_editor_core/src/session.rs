@@ -81,6 +81,28 @@ pub const PANEL_BUDGET_MICROS: f32 = 4000.0;
 /// slow panel.
 pub const PANEL_BUDGET_FRAMES: u32 = 120;
 
+/// The variable a test sets to shorten [`PANEL_BUDGET_FRAMES`] for its run.
+///
+/// The egui suite runs on a software renderer at one or two frames a second,
+/// where 120 frames is a minute of waiting; it proves the warning and the
+/// badge over a shorter run, and the unit tests below prove the 120-frame
+/// default. A value that is not a positive whole number is ignored.
+pub const PANEL_BUDGET_FRAMES_ENV: &str = "PILL_TEST_PANEL_BUDGET_FRAMES";
+
+/// How many frames in a row a panel must overshoot before the editor says so:
+/// [`PANEL_BUDGET_FRAMES`], unless [`PANEL_BUDGET_FRAMES_ENV`] shortens it.
+/// The variable is read once per process.
+pub fn panel_budget_frames() -> u32 {
+    static BUDGET_FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUDGET_FRAMES.get_or_init(|| {
+        std::env::var(PANEL_BUDGET_FRAMES_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|frames| *frames > 0)
+            .unwrap_or(PANEL_BUDGET_FRAMES)
+    })
+}
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -596,6 +618,12 @@ impl PanelBudget {
     /// sits just over budget every frame is slow, and a panel that is fast
     /// again resets the count, so only a sustained overshoot warns.
     pub fn record(&mut self, slot: u16, micros: f32) -> bool {
+        self.record_against(slot, micros, panel_budget_frames())
+    }
+
+    /// [`Self::record`] against an explicit run length, so a test can prove
+    /// the rule without reading the process environment.
+    fn record_against(&mut self, slot: u16, micros: f32, budget_frames: u32) -> bool {
         // Step 1: find the panel's entry, adding one on its first timed pass.
         let index = match self.entries.iter().position(|entry| entry.slot == slot) {
             Some(index) => index,
@@ -621,7 +649,7 @@ impl PanelBudget {
         } else {
             entry.slow_frames = 0;
         }
-        if entry.slow_frames >= PANEL_BUDGET_FRAMES && !entry.warned {
+        if entry.slow_frames >= budget_frames && !entry.warned {
             entry.warned = true;
             return true;
         }
@@ -1202,6 +1230,38 @@ fn smooth_sample(current_mean: f64, sample_value: f64, weight: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panel warns once it overshoots [`PANEL_BUDGET_FRAMES`] passes in a
+    /// row, and only once: one pass short of the run says nothing, and the
+    /// passes after the warning do not repeat it.
+    #[test]
+    fn a_sustained_overshoot_warns_once_at_the_default_run() {
+        let mut budget = PanelBudget::default();
+        let slow = PANEL_BUDGET_MICROS * 2.0;
+        for _ in 1..PANEL_BUDGET_FRAMES {
+            assert!(!budget.record_against(3, slow, PANEL_BUDGET_FRAMES));
+        }
+        assert!(!budget.is_slow(3), "one pass short of the run is not slow");
+        assert!(budget.record_against(3, slow, PANEL_BUDGET_FRAMES));
+        assert!(budget.is_slow(3));
+        assert!(!budget.record_against(3, slow, PANEL_BUDGET_FRAMES));
+    }
+
+    /// A fast pass restarts the run, so scattered slow frames (a reload, a
+    /// texture upload) never add up to a warning.
+    #[test]
+    fn a_fast_pass_restarts_the_overshoot_run() {
+        let mut budget = PanelBudget::default();
+        let slow = PANEL_BUDGET_MICROS * 2.0;
+        for _ in 1..PANEL_BUDGET_FRAMES {
+            budget.record_against(4, slow, PANEL_BUDGET_FRAMES);
+        }
+        assert!(!budget.record_against(4, PANEL_BUDGET_MICROS * 0.5, PANEL_BUDGET_FRAMES));
+        for _ in 1..PANEL_BUDGET_FRAMES {
+            assert!(!budget.record_against(4, slow, PANEL_BUDGET_FRAMES));
+        }
+        assert!(!budget.is_slow(4));
+    }
 
     /// A tile is asked for once, and a refusal stops the asking - until a new
     /// renderer generation draws the previews, which asks for every tile again.

@@ -549,8 +549,10 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
     panels = EditorSession(
         "egui", "panels", project=project, test_seconds=240, binary=binary
     )
+    # The budget's run is shortened to ten frames: the default 120 is a
+    # minute on a software renderer, and the core's unit tests prove it.
     panels.start(
-        extra_env={"PILL_TEST_PANEL_SLOW": "1"},
+        extra_env={"PILL_TEST_PANEL_SLOW": "1", "PILL_TEST_PANEL_BUDGET_FRAMES": "10"},
         preferences={"editor.continuous_redraw": True},
     )
     try:
@@ -572,7 +574,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
         )
         slot = row.group(1)
         # Docking it draws it every frame, which is what the slow body needs to
-        # cross the 120-frame budget.
+        # cross the shortened budget.
         begin = panels.length()
         panels.send("tab module:{}".format(slot))
         panels.wait(

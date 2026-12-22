@@ -1300,7 +1300,7 @@ pub fn draw_module_panel(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, sl
             slot,
             micros,
             budget = PANEL_BUDGET_MICROS,
-            frames = PANEL_BUDGET_FRAMES,
+            frames = panel_budget_frames(),
             "module panel over budget"
         );
     }
