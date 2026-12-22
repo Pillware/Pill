@@ -71,11 +71,17 @@ fn begin_build_output(build_name: &str) {
 
 /// Adds one stderr line to the ring buffer, dropping the oldest line once the
 /// cap is reached.
+///
+/// The line is stored without its ANSI colour codes. Cargo colours its output
+/// when the host's stderr is a terminal or `CARGO_TERM_COLOR=always` is set,
+/// and the Problems panel parses this text: an escape before `error` or `-->`
+/// would leave every row without its file and line. The console copy keeps
+/// its colours.
 fn push_build_output(line: &str) {
     let mut build_output_ring = BUILD_OUTPUT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    build_output_ring.push_back(line.to_string());
+    build_output_ring.push_back(without_ansi(line));
     while build_output_ring.len() > BUILD_OUTPUT_LINES {
         build_output_ring.pop_front();
     }
@@ -3353,6 +3359,25 @@ dependency = { path = "../dependency" }
                 "must reach the console: {line:?}"
             );
         }
+    }
+
+    /// A coloured diagnostic reaches the Problems text without its escapes.
+    ///
+    /// These are the header and span lines a CI build printed under
+    /// `CARGO_TERM_COLOR=always`; with the escapes kept, the parser found
+    /// neither the `error` header nor the `-->` location.
+    #[test]
+    fn coloured_diagnostics_lose_their_escapes() {
+        assert_eq!(
+            without_ansi(
+                "\u{1b}[1m\u{1b}[91merror\u{1b}[0m\u{1b}[1m\u{1b}[97m: egui suite deliberate failure\u{1b}[0m"
+            ),
+            "error: egui suite deliberate failure"
+        );
+        assert_eq!(
+            without_ansi("   \u{1b}[1m\u{1b}[96m--> \u{1b}[0mD:\\project\\src\\scene.rs:165:1"),
+            "   --> D:\\project\\src\\scene.rs:165:1"
+        );
     }
 
     /// The module crate's invocation is picked out of cargo's verbose stream.
