@@ -157,12 +157,22 @@ def run_tail_steps(state: StepState) -> None:
     print_ok("the Problems panel located the error and opened it")
     # Restoring the source builds again; the project comes back and the
     # failure's rows clear with it.
+    recovery_begin = session.length()
     session.edit_source(
         state.project_source, project_text + "\n// egui suite: project reload marker\n"
     )
     reloads = occurrence_count(session, re.escape(PROJECT_RELOAD_TOKEN))
     session.wait_occurrence(
         re.escape(PROJECT_RELOAD_TOKEN), reloads + 1, 240, "recovery reload"
+    )
+    # The host logs the reload before the editor drains its notice, and the
+    # drain is what clears the rows; the success toast comes from that same
+    # drain, so a dump sent after it reads the cleared list.
+    session.wait(
+        TOAST_PREAMBLE.format("info") + r'[^"]*reloaded in',
+        60,
+        "the reload's notice reached the editor",
+        recovery_begin,
     )
     cleared_begin = session.length()
     session.send("dump problems")
