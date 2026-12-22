@@ -205,6 +205,8 @@ pub(super) struct EditorWindow {
     /// The state the last recovery write captured, so an unchanged editor
     /// does not rewrite the document every frame.
     pub(super) last_recovery_key: Option<String>,
+    /// When the recovery key was last compared, for the autosave's cadence.
+    pub(super) last_recovery_check: Option<Instant>,
     /// Whether the main window currently takes IME input.
     pub(super) ime_allowed: bool,
     /// The caret rectangle the IME candidate window follows, in logical
@@ -901,6 +903,7 @@ impl EditorWindow {
             drop_preview: None,
             recovered: pill_editor_core::layout::read_recovery(),
             last_recovery_key: None,
+            last_recovery_check: None,
             ime_allowed: false,
             ime_rect: None,
             asset_detail: None,
