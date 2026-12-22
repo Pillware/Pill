@@ -388,7 +388,6 @@ pub use inspector_widgets::ascending;
 pub use inspector_widgets::axis_slot;
 pub use inspector_widgets::component_rows;
 pub use inspector_widgets::enum_edit;
-pub use inspector_widgets::fill_slider_width;
 pub use inspector_widgets::fixed_width_field;
 pub use inspector_widgets::format_field_value;
 pub use inspector_widgets::integer_edit;

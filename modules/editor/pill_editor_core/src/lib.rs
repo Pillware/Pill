@@ -12,6 +12,8 @@
 //!   icon fonts with the icons the chrome paints ([`icons`]).
 //! - Provide the toggle button ([`toggle`]): two opposite values of one
 //!   boolean inside a single track, the chosen value filled.
+//! - Provide the value slider ([`slider`]): one track filled up to the value,
+//!   with a grip at the fill's right edge and the value text at the right end.
 //! - Own the dock layout: the tab set, the default layout and versioned
 //!   persistence through `egui_dock`'s state ([`layout`]).
 //! - Own the editor's snapshots of the engine and the commands it applies to
@@ -187,6 +189,9 @@ pub mod scene_workflow;
 pub mod scripted;
 /// The egui shell's long-lived session state.
 pub mod session;
+/// The value slider: a rounded track filled up to the value, with a grip at
+/// the fill's right edge and the value text at the right end.
+pub mod slider;
 /// The start-up and quit splash: spinner, one section per module, and the line
 /// naming the module being worked on.
 pub mod splash;

@@ -266,8 +266,8 @@ pub fn draw_row_in(
 ///
 /// egui's own horizontal layout centres a widget's content inside the space
 /// the widget was given, so a control that fills its column - a stretched
-/// drag value, a slider's value box - would draw its text in the middle. The
-/// control column keeps that content at the column's left edge.
+/// drag value - would draw its text in the middle. The control column keeps
+/// that content at the column's left edge.
 pub fn control_layout() -> egui::Layout {
     egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min)
 }

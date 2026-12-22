@@ -202,11 +202,14 @@ pub fn scalar_edit_decorated(
     use inspector::FieldWidget as Row;
     match (value, widget) {
         (FieldValue::F32(current), Row::FloatSlider { min, max }) => {
-            let mut edited = *current;
+            let mut edited = f64::from(*current);
             let (low, high) = ascending(*min, *max);
-            fill_slider_width(ui);
-            let response = ui.add(egui::Slider::new(&mut edited, low..=high).max_decimals(4));
-            continuous_edit(&response, FieldValue::F32(edited))
+            let slider_response = slider::add_value_slider(
+                ui,
+                slider::ValueSlider::new(&mut edited, f64::from(low)..=f64::from(high))
+                    .with_max_decimals(4),
+            );
+            continuous_edit(&slider_response, FieldValue::F32(edited as f32))
         }
         (FieldValue::F32(current), Row::FloatDrag { min }) => {
             let mut edited = current.max(*min);
@@ -221,10 +224,12 @@ pub fn scalar_edit_decorated(
         (FieldValue::F64(current), Row::FloatSlider { min, max }) => {
             let mut edited = *current;
             let (low, high) = ascending(*min, *max);
-            fill_slider_width(ui);
-            let response =
-                ui.add(egui::Slider::new(&mut edited, low as f64..=high as f64).max_decimals(9));
-            continuous_edit(&response, FieldValue::F64(edited))
+            let double_slider_response = slider::add_value_slider(
+                ui,
+                slider::ValueSlider::new(&mut edited, low as f64..=high as f64)
+                    .with_max_decimals(9),
+            );
+            continuous_edit(&double_slider_response, FieldValue::F64(edited))
         }
         (FieldValue::F64(current), Row::FloatDrag { min }) => {
             let mut edited = current.max(*min as f64);
@@ -307,13 +312,6 @@ pub fn stretched_drag_value(ui: &mut egui::Ui, drag_value: egui::DragValue<'_>) 
     .inner
 }
 
-/// Sizes the next slider's track so the track and its value box together fill
-/// the width left in the row.
-pub fn fill_slider_width(ui: &mut egui::Ui) {
-    let value_box_width = ui.spacing().interact_size.x + ui.spacing().item_spacing.x;
-    ui.spacing_mut().slider_width = (ui.available_width() - value_box_width).max(40.0);
-}
-
 /// Returns the two bounds in ascending order. A decorator pair written the
 /// other way round still draws a usable slider.
 pub fn ascending(min: f32, max: f32) -> (f32, f32) {
@@ -341,13 +339,11 @@ pub fn integer_edit(
             (high, low)
         };
         let mut current = number.rounded(low, high);
-        fill_slider_width(ui);
-        let response = ui.add(
-            egui::Slider::new(&mut current, low..=high)
-                .step_by(1.0)
-                .fixed_decimals(0),
+        let slider_response = slider::add_value_slider(
+            ui,
+            slider::ValueSlider::new(&mut current, low..=high).with_max_decimals(0),
         );
-        return continuous_edit(&response, (number.rebuild)(current.round()));
+        return continuous_edit(&slider_response, (number.rebuild)(current.round()));
     }
     let low = (floor? as f64).clamp(number.kind_min, number.kind_max);
     let mut current = number.rounded(low, number.kind_max);

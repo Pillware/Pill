@@ -355,14 +355,22 @@ pub fn assets_zoom_bar(ui: &mut egui::Ui, assets: &[AssetListing], browser: &mut
         let item_count = browser::children(assets, &browser.folder).len();
         ui.label(egui::RichText::new(format!("{item_count} items")).weak());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut tile_size = f64::from(browser.tile_size);
             let tile_size_slider = widgets::record_response(
                 ElementRole::Slider,
                 Some("tile size"),
                 ui.add(
-                    egui::Slider::new(&mut browser.tile_size, browser::TILE_SIZE_RANGE)
-                        .show_value(false),
+                    slider::ValueSlider::new(
+                        &mut tile_size,
+                        f64::from(*browser::TILE_SIZE_RANGE.start())
+                            ..=f64::from(*browser::TILE_SIZE_RANGE.end()),
+                    )
+                    .with_max_decimals(0)
+                    .show_value(false)
+                    .with_width(ui.spacing().slider_width),
                 ),
             );
+            browser.tile_size = tile_size as f32;
             kit::tooltip::on_hover_text(tile_size_slider, "Tile size");
         });
     });

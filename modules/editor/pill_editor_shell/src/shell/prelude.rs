@@ -63,6 +63,7 @@ pub use pill_editor_core::session::{
     PanelWindowSession, PanelWindowState, StatisticsSession, Toast, ToastSession, ToolboxSession,
     PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX, TOASTS_MAX, TOAST_FRAMES,
 };
+pub use pill_editor_core::slider;
 pub use pill_editor_core::style;
 pub use pill_editor_core::systems;
 pub use pill_editor_core::toggle;

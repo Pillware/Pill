@@ -430,14 +430,12 @@ class ViolationCollector:
 # =============================================================================
 
 
-@lru_cache(maxsize=1)
-def ignored_rust_files() -> frozenset:
-    """The Rust files this checkout ignores and has not added to the index.
+def _git_ignored_rust_files(pathspecs: List[str]) -> frozenset:
+    """The Rust files git ignores and has not added to the index among `pathspecs`.
 
-    The changed-files hook can never receive one of these paths, so the CI
-    scan must not lint it either; otherwise a local scratch project can turn
-    the gate red for a file nobody can fix through the hook. The list is
-    computed once per process because `is_linted` is called for every file.
+    `pathspecs` limits git's search: `*.rs` walks every ignored directory,
+    which takes seconds in a checkout with big build output, while the paths
+    of an explicit file list are answered in milliseconds.
     """
     try:
         completed = subprocess.run(
@@ -448,7 +446,7 @@ def ignored_rust_files() -> frozenset:
                 "--ignored",
                 "--exclude-standard",
                 "--",
-                "*.rs",
+                *pathspecs,
             ],
             cwd=REPOSITORY_ROOT,
             capture_output=True,
@@ -464,24 +462,52 @@ def ignored_rust_files() -> frozenset:
     )
 
 
-def is_linted(path: Path) -> bool:
-    """Whether the lint checks this path: a `.rs` source outside every excluded
-tree and outside git's ignored set.
+@lru_cache(maxsize=1)
+def ignored_rust_files() -> frozenset:
+    """The Rust files this checkout ignores and has not added to the index.
 
-    One predicate for every caller. CI scans with it (through
-    `find_rust_files`), the changed-files hook imports it to select what it
-    passes in - and an explicitly named file is subject to it too, so a hook
-    run and a CI run can never disagree about a file again. Before this was
-    shared, the hook linted single files before any exclusions applied while CI
-    scanned `modules/` only, so a file could pass one and fail the other.
+    The changed-files hook can never receive one of these paths, so the CI
+    scan must not lint it either; otherwise a local scratch project can turn
+    the gate red for a file nobody can fix through the hook. The list is
+    computed once per process because `is_linted` is called for every file.
 
-    Gitignored files are excluded because the hook cannot receive them: a
-    scratch project under `examples/` is part of the checkout only for its
-    owner, and a gate that lints it fails for everyone else.
+    This is the whole-tree query; a caller that already holds the files it
+    checks asks `find_ignored_rust_files` about just those paths instead.
+    """
+    return _git_ignored_rust_files(["*.rs"])
+
+
+def find_ignored_rust_files(paths: List[Path]) -> frozenset:
+    """The members of `paths` that git ignores and has not added to the index.
+
+    The same question as `ignored_rust_files`, asked for an explicit file
+    list: the pathspec is limited to `paths`, so the answer costs the listed
+    files instead of the whole ignored tree. Paths outside the repository
+    cannot be in its ignored set and are left out.
+    """
+    pathspecs = []
+    for path in paths:
+        if path.suffix != ".rs":
+            continue
+        try:
+            pathspecs.append(path.resolve().relative_to(REPOSITORY_ROOT).as_posix())
+        except ValueError:
+            continue
+    # An empty list must not reach git: without a pathspec it lists every
+    # ignored file in the checkout, not none.
+    if not pathspecs:
+        return frozenset()
+    return _git_ignored_rust_files(pathspecs)
+
+
+def is_in_linted_tree(path: Path) -> bool:
+    """Whether `path` is a `.rs` file outside every excluded directory tree.
+
+    The repository-scope half of `is_linted`, without git's ignored set: the
+    static rules that both the whole-tree scan and an explicit file list
+    apply.
     """
     if path.suffix != ".rs":
-        return False
-    if path.resolve() in ignored_rust_files():
         return False
     relative_parts = repository_relative_parts(path)
     for index, part in enumerate(relative_parts):
@@ -505,6 +531,40 @@ tree and outside git's ignored set.
     return True
 
 
+def is_linted(path: Path) -> bool:
+    """Whether the lint checks this path: a `.rs` source outside every excluded
+tree and outside git's ignored set.
+
+    One predicate for every caller. CI scans with it (through
+    `find_rust_files`), the changed-files hook imports it to select what it
+    passes in - and an explicitly named file is subject to it too, so a hook
+    run and a CI run can never disagree about a file again. Before this was
+    shared, the hook linted single files before any exclusions applied while CI
+    scanned `modules/` only, so a file could pass one and fail the other.
+
+    Gitignored files are excluded because the hook cannot receive them: a
+    scratch project under `examples/` is part of the checkout only for its
+    owner, and a gate that lints it fails for everyone else.
+    """
+    if not is_in_linted_tree(path):
+        return False
+    return path.resolve() not in ignored_rust_files()
+
+
+def select_linted(paths: List[Path]) -> List[Path]:
+    """The paths among `paths` the lint checks, in the order given.
+
+    `is_linted` for a caller that already holds its file list - the
+    changed-files hook and the lint's own run over named targets: the git
+    question is scoped to `paths`, so the whole-tree ignored scan never runs.
+    """
+    candidates = [path for path in paths if is_in_linted_tree(path)]
+    if not candidates:
+        return []
+    ignored = find_ignored_rust_files(candidates)
+    return [path for path in candidates if path.resolve() not in ignored]
+
+
 def find_rust_files(root: Path, excludes: Optional[List[Path]] = None) -> List[Path]:
     """Returns every `.rs` file under a root, skipping build and VCS output.
 
@@ -517,7 +577,7 @@ def find_rust_files(root: Path, excludes: Optional[List[Path]] = None) -> List[P
     rules still gate every other crate).
     """
     if root.is_file():
-        return [root] if is_linted(root) else []
+        return select_linted([root])
 
     resolved_excludes = [path.resolve() for path in (excludes or [])]
     discovered: List[Path] = []
@@ -1947,17 +2007,27 @@ def collect_files(targets: List[Path], excludes: List[Path]) -> List[Path]:
 
     More than one target arrives from callers that already know their file
     list - the changed-files hook passes the files it may have touched - so a
-    directory, a file and a mixture all work in one call.
+    directory, a file and a mixture all work in one call. The named files are
+    selected together in one git query, so a list of thirty files costs the
+    same as one.
     """
     found: List[Path] = []
     seen = set()
-    for target in targets:
+    directory_targets = [target for target in targets if not target.is_file()]
+    explicit_files = [target for target in targets if target.is_file()]
+    for target in directory_targets:
         for path in find_rust_files(target, excludes):
             key = path.resolve()
             if key in seen:
                 continue
             seen.add(key)
             found.append(path)
+    for explicit_path in select_linted(explicit_files):
+        key = explicit_path.resolve()
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(explicit_path)
     return sorted(found, key=lambda path: path.as_posix())
 
 

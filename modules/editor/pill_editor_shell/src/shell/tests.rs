@@ -1280,6 +1280,116 @@ fn the_inspector_lists_the_selections_components_and_fields() {
     assert!(pending.batches.is_empty(), "drawing queues no edits");
 }
 
+/// An Inspector `[Range]` field draws the value slider, and a click on its
+/// track queues the value under the pointer.
+#[test]
+fn the_inspector_range_slider_queues_the_value_under_the_pointer() {
+    use pill_editor_core::editor_state::{ComponentFieldView, ComponentView, EntityDetail};
+    let mut engine = Engine::new();
+    let entity = engine
+        .world_mut()
+        .create_entity()
+        .build()
+        .expect("entity builds");
+    let detail = EntityDetail {
+        entity,
+        components: vec![ComponentView {
+            asset_labels: Vec::new(),
+            entity_labels: Vec::new(),
+            type_name: "tests::Health".to_string(),
+            persistable: false,
+            editable: true,
+            fields: vec![ComponentFieldView {
+                name: "current".to_string(),
+                decorators: vec![pill_engine::component_registry::FieldDecorator::Range {
+                    min: 0.0,
+                    max: 10.0,
+                }],
+            }],
+            values: vec![FieldValue::F32(0.0)],
+        }],
+    };
+    let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+    snapshot.detail = Some(detail);
+    let mut selection = EditorSelection::default();
+    selection.select_only(entity);
+    let mut pending = PendingEditorCommands::default();
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let mut debugger = EditorUiDebugger::default();
+    debugger.set_enabled(true);
+    let mut regions = Vec::new();
+    let mut inspector_session = InspectorSession::default();
+    begin_pass(&debugger);
+    run_pass_with(&egui_context, Vec::new(), &mut |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            inspector_tab(
+                ui,
+                &snapshot,
+                &selection,
+                &mut pending,
+                &mut regions,
+                &mut inspector_session,
+                &mut PlacementHost {
+                    commands: &[],
+                    states: &pill_editor_core::placements::CommandStates::default(),
+                    draws: &pill_editor_core::placements::CommandDraws::default(),
+                    invocations: &mut Vec::new(),
+                },
+            );
+        });
+    });
+    end_pass(&mut debugger);
+
+    let slider = debugger
+        .elements
+        .iter()
+        .find(|recorded_element| recorded_element.role == ElementRole::Slider)
+        .expect("the range row records its value slider");
+    assert_eq!(
+        slider.label.as_deref(),
+        Some("0"),
+        "the slider records the value text it shows"
+    );
+    assert_eq!(
+        slider.drawn_by.map(|origin| origin.name),
+        Some("add_value_slider")
+    );
+
+    let pick_position = egui::pos2(
+        slider.rect.left() + slider.rect.width() * 0.3,
+        slider.rect.center().y,
+    );
+    run_pass_with(&egui_context, click_at(pick_position), &mut |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            inspector_tab(
+                ui,
+                &snapshot,
+                &selection,
+                &mut pending,
+                &mut regions,
+                &mut inspector_session,
+                &mut PlacementHost {
+                    commands: &[],
+                    states: &pill_editor_core::placements::CommandStates::default(),
+                    draws: &pill_editor_core::placements::CommandDraws::default(),
+                    invocations: &mut Vec::new(),
+                },
+            );
+        });
+    });
+    assert_eq!(pending.batches.len(), 1, "the click queues one batch");
+    assert_eq!(
+        pending.batches[0].commands.as_slice(),
+        &[EditorCommand::SetField {
+            entity,
+            component: "tests::Health".to_string(),
+            field: "current".to_string(),
+            value: FieldValue::F32(3.0),
+        }]
+    );
+}
+
 #[test]
 fn field_values_format_for_display() {
     assert_eq!(format_field_value(&FieldValue::F32(1.5)), "1.5");
