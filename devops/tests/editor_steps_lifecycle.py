@@ -247,6 +247,15 @@ def step_11_layout_survives_restart(
                 "the pasted entity",
                 begin,
             )
+            # The paste line is logged when the spawn is queued; the entity
+            # exists once the next frame applies it, which its history push
+            # follows. A dump before that still lists the old count.
+            restart.wait(
+                log_layout.message_then_fields_pattern(re.escape(HISTORY_PUSH_TOKEN), r'\s+label="paste entity"'),
+                60,
+                "the pasted entity was applied",
+                begin,
+            )
             pasted = len(
                 re.findall(
                     re.escape(ENTITY_ROW_TOKEN),
