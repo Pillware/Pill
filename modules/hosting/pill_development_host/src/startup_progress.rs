@@ -7,6 +7,9 @@
 //!   is a section of the splash screen's progress bar.
 //! - [`mark_building`], [`mark_loading`], [`mark_loaded`] and
 //!   [`mark_unloading`]: move one module through those states.
+//! - [`mark_batch_building`] and [`finish_batch_building`]: say that every
+//!   module is being compiled in one cargo invocation, which names no single
+//!   module as active.
 //! - [`finish_unloading`]: end the release, so the last section empties too.
 //! - [`snapshot`]: hand a frontend a plain copy it can draw from.
 //! - [`with_tick`], [`tick`] and [`run_while_ticking`]: let a frontend draw
@@ -105,6 +108,10 @@ pub struct StartupProgress {
     pub step: Option<StartupStep>,
     /// Whether the host has started releasing modules.
     pub closing: bool,
+    /// How many modules the start is compiling in one startup batch, while
+    /// that batch runs. The batch has no active module, so a frontend names
+    /// the batch from this count.
+    pub batch: Option<usize>,
 }
 
 impl StartupProgress {
@@ -121,6 +128,7 @@ struct LiveProgress {
     active: Option<usize>,
     step: Option<StartupStep>,
     closing: bool,
+    batch: Option<usize>,
     /// How many builds of this start have begun. A new build adds one to it
     /// and uses the result as its step number.
     started_build_count: usize,
@@ -133,6 +141,7 @@ impl LiveProgress {
             active: None,
             step: None,
             closing: false,
+            batch: None,
             started_build_count: 0,
         }
     }
@@ -166,6 +175,7 @@ pub(crate) fn publish_plan(project_name: &str, planned_builds: Vec<PlannedBuild>
     progress.active = None;
     progress.step = None;
     progress.closing = false;
+    progress.batch = None;
     progress.started_build_count = 0;
 }
 
@@ -251,6 +261,32 @@ pub(crate) fn mark_loaded(module: &str) {
     tick();
 }
 
+/// Reports that the start is compiling `module_count` modules in one cargo
+/// invocation.
+///
+/// The batch has no active module: no planned module is moved, so each one
+/// still reports its own build step after the batch. A frontend reads the
+/// count from [`StartupProgress::batch`] until [`finish_batch_building`].
+pub(crate) fn mark_batch_building(module_count: usize) {
+    {
+        let mut progress = lock();
+        progress.batch = Some(module_count);
+        progress.active = None;
+        progress.step = None;
+    }
+    tick();
+}
+
+/// Reports that the startup batch is over, whether it built the modules or
+/// failed; each module's own step reports against the plan again.
+pub(crate) fn finish_batch_building() {
+    if lock().batch.is_none() {
+        return;
+    }
+    lock().batch = None;
+    tick();
+}
+
 /// Reports that `module` is being released; this is the progress of the quit.
 ///
 /// Any module that was still [`StartupModuleState::Unloading`] is marked
@@ -303,6 +339,7 @@ pub fn snapshot() -> StartupProgress {
         active: progress.active,
         step: progress.step,
         closing: progress.closing,
+        batch: progress.batch,
     }
 }
 
@@ -507,6 +544,41 @@ mod tests {
             loaded_progress.active, None,
             "a loaded module is not being worked on"
         );
+    }
+
+    /// The startup batch is a count of its own; it does not move a planned
+    /// module or take an active index, and finishing it leaves each module's
+    /// own build step free to report.
+    #[test]
+    fn a_batch_names_its_module_count_until_it_finishes() {
+        let _turn = take_test_turn();
+        publish_plan("Test", plan());
+        mark_batch_building(3);
+        let progress = snapshot();
+        assert_eq!(progress.batch, Some(3));
+        assert_eq!(progress.active, None);
+        assert_eq!(
+            progress.modules[2].state,
+            StartupModuleState::Pending,
+            "the batch moves no planned module"
+        );
+
+        finish_batch_building();
+        assert_eq!(snapshot().batch, None);
+        assert!(
+            mark_building("scene"),
+            "the module's own build still reports"
+        );
+        assert_eq!(snapshot().modules[2].state, StartupModuleState::Building);
+    }
+
+    #[test]
+    fn a_new_plan_clears_the_batch() {
+        let _turn = take_test_turn();
+        publish_plan("Test", plan());
+        mark_batch_building(3);
+        publish_plan("Test", vec![planned_build("other", "extension")]);
+        assert_eq!(snapshot().batch, None);
     }
 
     #[test]

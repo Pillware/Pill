@@ -279,6 +279,7 @@ fn splash_progress(
                 SplashStep::Loading
             }
         },
+        batch_modules: snapshot.batch,
         elapsed_seconds,
     }
 }

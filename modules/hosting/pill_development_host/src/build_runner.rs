@@ -2660,7 +2660,10 @@ pub(crate) fn build_extension_batch(
             "cold module build tree: the startup batch compiles every module from scratch"
         );
     }
-    match run_build_command(
+    // The batch names no single module, so the splash is told how many are
+    // compiling rather than which one is active.
+    crate::startup_progress::mark_batch_building(package_count);
+    let batch_outcome = run_build_command(
         workspace_root,
         "startup batch",
         &command,
@@ -2668,7 +2671,9 @@ pub(crate) fn build_extension_batch(
         Some(&capture_entries),
         None,
         STARTUP_BATCH_TIMEOUT,
-    ) {
+    );
+    crate::startup_progress::finish_batch_building();
+    match batch_outcome {
         Ok(()) => {
             let mut validation = BatchValidation {
                 completed_at: SystemTime::now(),

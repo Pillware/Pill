@@ -26,7 +26,9 @@
 
 // This module covers the whole loaded-project lifecycle: build, load,
 // initialize, reload and retire.
-pub(crate) use loaded::{prepare_native_project, LoadedProject, ManagedReloadStart, PreparedProject};
+pub(crate) use loaded::{
+    prepare_native_project, LoadedProject, ManagedReloadStart, PreparedProject,
+};
 
 mod loaded {
     // Standard library
@@ -68,7 +70,8 @@ mod loaded {
         cancel_flag: (&AtomicU64, u64),
     ) -> PreparedProject {
         let path = build_project_module(workspace_root, project_module_config, Some(cancel_flag))?;
-        let loaded_library = NativeLibrary::load_copy(&path, workspace_root, &project_module_config.name);
+        let loaded_library =
+            NativeLibrary::load_copy(&path, workspace_root, &project_module_config.name);
         Ok((path, loaded_library))
     }
 
@@ -192,6 +195,7 @@ mod loaded {
                     // Native build outputs cannot be loaded in place on Windows:
                     // the OS locks a mapped DLL. Load a uniquely named copy so the
                     // next compilation remains free to replace the original.
+                    crate::startup_progress::mark_loading(&project_module_config.name);
                     let native_library = {
                         let workspace_root = workspace_root.to_path_buf();
                         let module_name = project_module_config.name.clone();
@@ -222,6 +226,7 @@ mod loaded {
                         }
                         .into());
                     }
+                    crate::startup_progress::mark_loaded(&project_module_config.name);
                     // Write down what each claimed resource's layout is built
                     // from, so the next reload can tell a kept value from one
                     // the edit invalidated.
@@ -248,13 +253,16 @@ mod loaded {
                 // The managed runtime performs assembly discovery, component
                 // registration, startup commands, and system registration itself.
                 ProjectModuleBackend::CSharp(csharp_module_config) => {
-                    Ok(Self::CSharp(CSharpProject::start(
+                    crate::startup_progress::mark_loading(&project_module_config.name);
+                    let project = CSharpProject::start(
                         engine,
                         workspace_root,
                         csharp_module_config,
                         module_exposed_components,
                         mirror_methods,
-                    )?))
+                    )?;
+                    crate::startup_progress::mark_loaded(&project_module_config.name);
+                    Ok(Self::CSharp(project))
                 }
             }
         }

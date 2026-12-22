@@ -24,8 +24,9 @@
 //!
 //! Every colour comes from [`crate::style`], so the panel and the bar follow
 //! the theme like the rest of the editor. A finished section is the theme's
-//! red (`danger`), the colour the bar was asked for; a section not started is
-//! the recessed `well` surface.
+//! red (`danger`), the colour the bar was asked for; a section being worked on
+//! is half way from the recessed `well` surface towards that red, and a
+//! section not started is the `well` itself.
 
 // External crates
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, TextStyle, Ui, Vec2};
@@ -112,6 +113,9 @@ pub struct SplashProgress {
     pub active: Option<usize>,
     /// What is being done to it.
     pub step: SplashStep,
+    /// How many modules the host is compiling in one startup batch, while
+    /// that batch runs: the line names the batch instead of one module.
+    pub batch_modules: Option<usize>,
     /// How long the splash has been showing, in seconds: what turns the
     /// spinner.
     pub elapsed_seconds: f32,
@@ -146,6 +150,7 @@ impl SplashProgress {
             modules: Vec::new(),
             active: None,
             step: SplashStep::Loading,
+            batch_modules: None,
             elapsed_seconds: 0.0,
         }
     }
@@ -161,15 +166,18 @@ impl SplashProgress {
 // Free Functions
 // =============================================================================
 
-/// The line under the bar: the module being worked on, or what the editor is
-/// doing when none is.
+/// The line under the bar: the module being worked on, the modules a startup
+/// batch is compiling, or what the editor is doing when neither is.
 #[must_use]
 pub fn message(progress: &SplashProgress) -> String {
     let posture = progress.posture;
     let Some(module) = progress.active_module() else {
-        return match posture {
-            SplashPosture::Loading => "starting the editor".to_owned(),
-            SplashPosture::Closing => "closing the editor".to_owned(),
+        return match (posture, progress.batch_modules) {
+            (SplashPosture::Loading, Some(module_count)) => {
+                format!("building {module_count} modules")
+            }
+            (SplashPosture::Loading, None) => "starting the editor".to_owned(),
+            (SplashPosture::Closing, _) => "closing the editor".to_owned(),
         };
     };
     let verb = match (posture, progress.step) {
@@ -180,12 +188,15 @@ pub fn message(progress: &SplashProgress) -> String {
     format!("{} {} module", verb, module.name)
 }
 
-/// The colour a section of the bar is filled with.
+/// The colour a section of the bar is filled with: the theme red when it is
+/// done, a blend half way from the recessed well towards that red while it is
+/// being worked on, and the well itself when nothing has happened to it yet.
 #[must_use]
 pub fn section_color(state: SplashModuleState) -> Color32 {
     match state {
         SplashModuleState::Done => style::danger(),
-        SplashModuleState::Pending | SplashModuleState::Working => style::well(),
+        SplashModuleState::Working => style::mix(style::well(), style::danger(), 0.5),
+        SplashModuleState::Pending => style::well(),
     }
 }
 
@@ -302,6 +313,7 @@ mod tests {
             modules,
             active,
             step: SplashStep::Building,
+            batch_modules: None,
             elapsed_seconds: 0.0,
         }
     }
@@ -332,7 +344,13 @@ mod tests {
     fn a_done_section_is_the_themes_red_and_a_pending_one_the_well() {
         assert_eq!(section_color(SplashModuleState::Done), style::danger());
         assert_eq!(section_color(SplashModuleState::Pending), style::well());
-        assert_eq!(section_color(SplashModuleState::Working), style::well());
+        assert_eq!(
+            section_color(SplashModuleState::Working),
+            style::mix(style::well(), style::danger(), 0.5),
+            "a section being worked on sits between the well and the done red"
+        );
+        assert_ne!(section_color(SplashModuleState::Working), style::well());
+        assert_ne!(section_color(SplashModuleState::Working), style::danger());
     }
 
     #[test]
@@ -357,6 +375,17 @@ mod tests {
     fn a_start_with_no_plan_says_the_editor_is_starting() {
         assert_eq!(message(&SplashProgress::starting()), "starting the editor");
         assert!(SplashProgress::starting().modules.is_empty());
+    }
+
+    /// While the host compiles the start in one batch, no module is active
+    /// and the line names the batch instead of the editor "starting".
+    #[test]
+    fn a_batch_names_how_many_modules_it_builds() {
+        let mut progress = loading(vec![module("scene", SplashModuleState::Pending)], None);
+        progress.batch_modules = Some(5);
+        assert_eq!(message(&progress), "building 5 modules");
+        progress.batch_modules = None;
+        assert_eq!(message(&progress), "starting the editor");
     }
 
     #[test]
