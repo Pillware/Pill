@@ -138,17 +138,25 @@ jobs:
           PILL_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || '' }}
         run: python devops/ci_cd/verify.py --keep-going --quick
 
-      - name: verify.py (host suites)
+      - name: verify.py (host and editor suites)
         # Not quick steps: one failing suite must not stop the others. A new suite
         # runs here only once its step name is in SUITES.
         env:
-          SUITES: theme rendering-chains renderer-shaders resource-layout manager-settings host-switches
+          SUITES: theme rendering-chains renderer-shaders resource-layout manager-settings host-switches editor
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             xvfb-run -a python devops/ci_cd/verify.py --keep-going --only $SUITES
           else
             python devops/ci_cd/verify.py --keep-going --only $SUITES
           fi
+
+      - name: Upload editor validation logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-validation-${{ matrix.os }}
+          path: local/editor-validation/
+          if-no-files-found: ignore
 
   web-size:
     # Builds the headless example for the browser and fails when its wasm
