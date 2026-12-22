@@ -304,12 +304,15 @@ def main() -> int:
     # The phases wait for two row heartbeats, a scene-selection probe, a
     # gizmo drag phase, the assets pipeline and a patch compile; the
     # executable's seconds deadline is a hang guard, kept comfortably above
-    # the phases even on a slow machine.
+    # the phases even on a slow machine. Every area runs in this one session,
+    # and on a software renderer (WARP, about 1 FPS) the areas before the menus
+    # alone take over 540 seconds, so the guard is half an hour; each wait
+    # keeps its own timeout, and closing the session ends the editor.
     session = EditorSession(
         "egui",
         "main",
         project=arguments.project,
-        test_seconds=420,
+        test_seconds=1800,
         binary=binary,
     )
     # The Preferences step seeds the file before the editor starts: the
