@@ -97,8 +97,8 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
         )
     )
     print_ok(
-        "a splitter drag {}px off the line moved the split {}".format(
-            4, moved
+        "a splitter drag {:.0f} points above the scene's edge moved the split {}".format(
+            state.scene_y + state.scene_height - state.splitter_y, moved
         )
     )
 
@@ -989,6 +989,6 @@ AREA = StepArea(
     name="tiles_inspector_and_input",
     order=2,
     run=_area_entry,
-    needs=("badge_begin", "picked_entity", "scene_rect", "scene_x", "scene_y", "splitter_x", "splitter_y",),
+    needs=("badge_begin", "picked_entity", "scene_height", "scene_rect", "scene_x", "scene_y", "splitter_x", "splitter_y",),
     provides=("gizmo_entity",),
 )

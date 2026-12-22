@@ -26,6 +26,8 @@ from core.editor_log_tokens import (
     SELECTION_CHANGED_TOKEN,
     SPLASH_HIDDEN_TOKEN,
     SPLASH_SHOWN_TOKEN,
+    SPLITTER_PROBE_OFFSETS,
+    SPLITTER_PROBE_TIMEOUT,
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
@@ -320,23 +322,40 @@ def run_startup_and_hover_steps(state: StepState) -> None:
     # one-pixel line still moves the split - and the scene window, which
     # the shell places at the dock's own rectangle, moves with it. The
     # band is the line plus eight points of grab width on each side, so a
-    # press four points above the scene's bottom edge is inside it and
+    # press a few points above the scene's bottom edge is inside it and
     # was outside the four points the dock shipped with.
     badge_begin = session.length()
     splitter_x = scene_x + scene_width * 0.5
-    splitter_y = scene_y + scene_height - 4.0
     # A hover on the band asks the dock for the resize cursor, which the
     # executable maps and logs on change - the half of the splitter's
-    # story a drag cannot show.
-    hover_begin = session.length()
-    session.send(f"hover ui {splitter_x:.0f} {splitter_y:.0f}")
-    session.wait(
-        log_layout.message_then_fields_pattern(re.escape(CURSOR_ICON_TOKEN), r'\s+icon="ResizeVertical"'),
-        30,
-        "the resize cursor over the splitter",
-        hover_begin,
+    # story a drag cannot show. Where the band sits depends on the bottom
+    # row's tab bar, which moves with the tabs the default layout docks
+    # there, so the hover tries points further and further above the scene's
+    # bottom edge and keeps the first one that gets the resize cursor.
+    resize_cursor_pattern = log_layout.message_then_fields_pattern(
+        re.escape(CURSOR_ICON_TOKEN), r'\s+icon="ResizeVertical"'
     )
-    print_ok("hovering the splitter asked for the resize cursor")
+    splitter_y = None
+    for offset_above_edge in SPLITTER_PROBE_OFFSETS:
+        candidate_y = scene_y + scene_height - offset_above_edge
+        hover_begin = session.length()
+        session.send(f"hover ui {splitter_x:.0f} {candidate_y:.0f}")
+        try:
+            session.wait_either([resize_cursor_pattern], SPLITTER_PROBE_TIMEOUT, hover_begin)
+        except TimeoutError:
+            continue
+        splitter_y = candidate_y
+        break
+    assert splitter_y is not None, (
+        "no hover from {} to {} points above the scene's bottom edge got the resize cursor".format(
+            SPLITTER_PROBE_OFFSETS[0], SPLITTER_PROBE_OFFSETS[-1]
+        )
+    )
+    print_ok(
+        "hovering the splitter {:.0f} points above the scene's edge asked for the resize cursor".format(
+            scene_y + scene_height - splitter_y
+        )
+    )
 
     state.badge_begin = badge_begin
     state.begin = begin

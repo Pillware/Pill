@@ -171,6 +171,10 @@ ACCESS_VIOLATION_TOKEN = "STATUS_ACCESS_VIOLATION"
 # =============================================================================
 
 STARTUP_TIMEOUT = 90
+# The longest a host's startup may take while it keeps printing. A cold start
+# builds every module before the project loop, which outlasts STARTUP_TIMEOUT
+# after any engine change; STARTUP_TIMEOUT then bounds the silence instead.
+STARTUP_CEILING_SECONDS = 600
 RELOAD_TIMEOUT = 60
 PROBE_TIMEOUT = 25
 COUNTER_TICK_TIMEOUT = 15
@@ -611,6 +615,40 @@ class OutputMonitor:
             time.sleep(0.1)
         return False
 
+    def wait_for_while_output_flows(
+        self,
+        token: str,
+        quiet_seconds: float,
+        ceiling_seconds: float,
+        start_index: int = 0,
+    ) -> bool:
+        """Waits for a token, restarting the `quiet_seconds` window at every new
+        output line, and gives up at `ceiling_seconds` in all.
+
+        For a host's startup: a cold start builds every module first and prints
+        cargo's progress the whole time, so a fixed window fails a host that is
+        working, while a host that prints nothing for `quiet_seconds` still
+        fails as early as a fixed window would.
+        """
+        started_at = time.monotonic()
+        last_output_at = started_at
+        seen_line_count = self.line_count
+        while True:
+            now = time.monotonic()
+            if now - last_output_at >= quiet_seconds or now - started_at >= ceiling_seconds:
+                return False
+            if self._process.poll() is not None:
+                return False
+            with self._lock:
+                if any(token in line for line in self._iter_since(start_index)):
+                    return True
+                current_line_count = self._sequence
+            # A new line means the process is still busy: the quiet window restarts.
+            if current_line_count != seen_line_count:
+                seen_line_count = current_line_count
+                last_output_at = now
+            time.sleep(0.1)
+
     def wait_for_any(
         self,
         tokens: Sequence[str],
@@ -634,6 +672,18 @@ class OutputMonitor:
 # =============================================================================
 # Waiting helpers
 # =============================================================================
+
+
+def wait_for_startup(monitor: OutputMonitor, quiet_seconds: float, start: int = 0) -> bool:
+    """Waits for the host's project loop to start.
+
+    Fails after `quiet_seconds` with no output, so a hung host fails as soon
+    as before, but a host still building its modules (cargo prints all the
+    while) gets up to STARTUP_CEILING_SECONDS in all.
+    """
+    return monitor.wait_for_while_output_flows(
+        STARTUP_TOKEN, quiet_seconds, max(quiet_seconds, STARTUP_CEILING_SECONDS), start
+    )
 
 
 def require(monitor: OutputMonitor, token: str, timeout: float, start: int, what: str) -> bool:
@@ -1305,6 +1355,7 @@ __all__ = [
     "PANIC_TOKEN",
     "ACCESS_VIOLATION_TOKEN",
     "STARTUP_TIMEOUT",
+    "STARTUP_CEILING_SECONDS",
     "RELOAD_TIMEOUT",
     "PROBE_TIMEOUT",
     "COUNTER_TICK_TIMEOUT",
@@ -1331,6 +1382,7 @@ __all__ = [
     "restore_paths",
     "OutputMonitor",
     "require",
+    "wait_for_startup",
     "has_crash_signals",
     "launch_process",
     "terminate_process",

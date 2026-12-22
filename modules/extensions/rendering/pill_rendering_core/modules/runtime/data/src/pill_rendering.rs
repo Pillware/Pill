@@ -72,8 +72,9 @@ pub use assets::{
     PostProcessProfile, PostProcessProfileDocument, ProfileMaterial, ProfileMaterialDocument,
     RenderPass, RenderPassDocument, RenderingPipeline, RenderingPipelineDocument, Shader,
     ShaderBuilder, ShaderImportSettings, ShaderParameterSlot, ShaderParameterType,
-    ShaderTextureKind, ShaderTextureSlot, TexelSource, Texture, TextureImportSettings, TexturePlacement,
-    TextureType, DEFAULT_COLOR_TEXTURE_PATH, DEFAULT_MATERIAL_PATH, DEFAULT_NORMAL_TEXTURE_PATH,
+    ShaderTextureKind, ShaderTextureSlot, TexelSource, Texture, TextureImportSettings,
+    TexturePlacement, TextureType, DEFAULT_COLOR_TEXTURE_PATH, DEFAULT_MATERIAL_PATH,
+    DEFAULT_NORMAL_TEXTURE_PATH,
 };
 pub use components::*;
 pub use rendering_manager::{AppendPipeline, RenderingManager};

@@ -216,11 +216,13 @@ mod tests {
 
     #[test]
     fn an_open_source_line_alone_keeps_the_requests_from_reading_empty() {
-        let mut requests = ShellRequests::default();
-        requests.open_source = Some(SourceLocation {
-            file: "shell/rows.rs".to_string(),
-            line: 165,
-        });
+        let requests = ShellRequests {
+            open_source: Some(SourceLocation {
+                file: "shell/rows.rs".to_string(),
+                line: 165,
+            }),
+            ..ShellRequests::default()
+        };
         assert!(!requests.is_empty());
     }
 

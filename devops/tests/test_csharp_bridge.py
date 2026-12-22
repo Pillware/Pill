@@ -1356,7 +1356,7 @@ def run_csharp_session() -> bool:
     session_passed = True
 
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Host did not reach the project loop in time.")
             print(f"  Output tail:\n{monitor.output_since(0)[-1600:]}")
             return False
@@ -1399,7 +1399,7 @@ def verify_codegen_rebuild() -> bool:
 
     process, monitor = launch_host()
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Codegen-rebuild restart did not reach the project loop.")
             print(f"  Output tail:\n{monitor.output_since(0)[-1600:]}")
             return False

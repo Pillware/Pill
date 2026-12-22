@@ -861,7 +861,7 @@ def run_suite(cycles: int) -> bool:
         cycle_passed = True
 
         try:
-            if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+            if not wait_for_startup(monitor, STARTUP_TIMEOUT):
                 print("  [FAIL] Standalone did not start in time.")
                 return False
             print("  [OK] Standalone started.")

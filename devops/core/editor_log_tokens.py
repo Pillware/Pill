@@ -617,6 +617,15 @@ PICK_NOTHING_PATTERN = re.escape(SCENE_PICK_NOTHING_TOKEN)
 # itself - a badge, a chip or the toolbox - which is a reason to try the next
 # point, not to fail the step.
 PICK_PROBE_TIMEOUT = 15
+# The points above the scene's bottom edge the splitter hover tries, nearest
+# first. The dock's grab band reaches eight points either side of the line,
+# but the bottom row's tab bar takes the lower part of it, and how much depends
+# on the tabs the default layout docks there.
+SPLITTER_PROBE_OFFSETS = (4, 6, 8, 10, 12, 14, 16)
+# How long one splitter hover waits for the resize cursor. The cursor is logged
+# on the frame after the hover, so a point that stays silent this long got some
+# other cursor and the next point is tried.
+SPLITTER_PROBE_TIMEOUT = 3
 # One row of a `dump systems`: index, name, owner, state, then the markers.
 SYSTEM_ROW_PATTERN = (
     log_layout.message_then_fields_pattern(re.escape(SYSTEM_ROW_TOKEN), r'\s+index=(\d+)\s+name="([^"]+)"\s+owner="([^"]+)"\s+enabled=(true|false)')

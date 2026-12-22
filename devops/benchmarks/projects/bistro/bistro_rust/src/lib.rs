@@ -1,6 +1,11 @@
 //! Amazon Lumberyard Bistro (Exterior) for PillMark's `flythrough`: the glTF
 //! scene read by `pill_assets`, one entity per primitive, a sun, and a camera
 //! riding a rail through the streets (see `rail.rs`).
+//!
+//! # Responsibilities
+//!
+//! - Load the Bistro glTF scene and spawn one entity per primitive.
+//! - Add the sun and the rail camera.
 
 // Standard library
 use std::path::{Path, PathBuf};

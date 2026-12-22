@@ -185,7 +185,8 @@ pub enum ImportChange {
 type ImportFunction = fn(&mut AssetManager, &Path, MetadataPolicy) -> ErasedImportResult;
 /// Decode a loaded path again, in place.
 type ReimportFunction = fn(&mut AssetManager, &Path) -> ErasedImportResult;
-type BeginReimportFunction = fn(&mut AssetManager, &Path) -> Result<ErasedReimportStart, AssetImportError>;
+type BeginReimportFunction =
+    fn(&mut AssetManager, &Path) -> Result<ErasedReimportStart, AssetImportError>;
 /// The settings a path would use, as JSON.
 type SettingsJsonFunction = fn(&Path) -> AssetLoadResult<serde_json::Value>;
 /// Settings JSON checked against the type and normalized.
@@ -459,21 +460,23 @@ fn begin_reimport_erased<T: ImportedAsset>(
         .and_then(|name| assets.handle_by_name::<T>(&name))
         .and_then(|handle| assets.content_version(handle));
     Ok(match assets.begin_reimport::<T>(path)? {
-        ReimportStart::Imported(outcome) => ErasedReimportStart::Done(ErasedImportOutcome::from_reimport::<T>(
-            assets,
-            T::metadata_type_name(),
-            outcome.handle,
-            outcome.guid,
-            outcome.metadata,
-            previous_content_version,
-        )),
-        ReimportStart::Pending(pending) => ErasedReimportStart::Pending(PendingErasedReimport(Box::new(
-            TypedPendingReimport {
+        ReimportStart::Imported(outcome) => {
+            ErasedReimportStart::Done(ErasedImportOutcome::from_reimport::<T>(
+                assets,
+                T::metadata_type_name(),
+                outcome.handle,
+                outcome.guid,
+                outcome.metadata,
+                previous_content_version,
+            ))
+        }
+        ReimportStart::Pending(pending) => {
+            ErasedReimportStart::Pending(PendingErasedReimport(Box::new(TypedPendingReimport {
                 pending: Some(pending),
                 decoded: None,
                 previous_content_version,
-            },
-        ))),
+            })))
+        }
     })
 }
 

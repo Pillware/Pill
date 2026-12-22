@@ -146,21 +146,31 @@ pub fn load(path: &Path) -> Result<Scene, String> {
 
 /// Parses glTF or GLB bytes; `read_uri` returns the bytes of an external
 /// buffer or image named by a relative uri.
-pub fn parse(bytes: &[u8], mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Scene, String> {
-    let (document, blob) = Document::from_bytes(bytes).map_err(|error| format!("glTF: {error:?}"))?;
+pub fn parse(
+    bytes: &[u8],
+    mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<Scene, String> {
+    let (document, blob) =
+        Document::from_bytes(bytes).map_err(|error| format!("glTF: {error:?}"))?;
 
     // Step 1: Every buffer's bytes.
     let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(document.buffers.len());
     for (index, buffer) in document.buffers.iter().enumerate() {
         let data = match &buffer.uri {
             Some(uri) if uri.starts_with("data:") => decode_data_uri(uri)?,
-            Some(uri) => read_uri(uri).map_err(|error| format!("buffer {index} ({uri}): {error}"))?,
+            Some(uri) => {
+                read_uri(uri).map_err(|error| format!("buffer {index} ({uri}): {error}"))?
+            }
             None => blob
                 .ok_or_else(|| format!("buffer {index} has no uri and the file has no BIN chunk"))?
                 .to_vec(),
         };
         if data.len() < buffer.byte_length {
-            return Err(format!("buffer {index}: {} bytes, the glTF declares {}", data.len(), buffer.byte_length));
+            return Err(format!(
+                "buffer {index}: {} bytes, the glTF declares {}",
+                data.len(),
+                buffer.byte_length
+            ));
         }
         buffers.push(data);
     }
@@ -178,14 +188,29 @@ pub fn parse(bytes: &[u8], mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, Str
             .as_ref()
             .and_then(|specular| specular.specular_texture.as_ref())
             .map(|info| info.index);
-        let metallic_roughness = pbr.metallic_roughness_texture.as_ref().map(|info| info.index).or(specular);
-        let mut slot = |texture: Option<usize>, kind| texture_slot(&document, texture, kind, &mut textures_by_use, &mut jobs);
+        let metallic_roughness = pbr
+            .metallic_roughness_texture
+            .as_ref()
+            .map(|info| info.index)
+            .or(specular);
+        let mut slot = |texture: Option<usize>, kind| {
+            texture_slot(&document, texture, kind, &mut textures_by_use, &mut jobs)
+        };
         materials.push(SceneMaterial {
             name: format!("material_{index}"),
-            base_color: slot(pbr.base_color_texture.as_ref().map(|info| info.index), TextureKind::Color)?,
-            normal: slot(material.normal_texture.as_ref().map(|info| info.index), TextureKind::Normal)?,
+            base_color: slot(
+                pbr.base_color_texture.as_ref().map(|info| info.index),
+                TextureKind::Color,
+            )?,
+            normal: slot(
+                material.normal_texture.as_ref().map(|info| info.index),
+                TextureKind::Normal,
+            )?,
             metallic_roughness: slot(metallic_roughness, TextureKind::Linear)?,
-            emissive: slot(material.emissive_texture.as_ref().map(|info| info.index), TextureKind::Color)?,
+            emissive: slot(
+                material.emissive_texture.as_ref().map(|info| info.index),
+                TextureKind::Color,
+            )?,
             base_color_factor: pbr.base_color_factor,
             metallic: pbr.metallic_factor,
             roughness: pbr.roughness_factor,
@@ -208,12 +233,24 @@ pub fn parse(bytes: &[u8], mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, Str
         let entry = &document.images[image];
         let bytes = match (&entry.uri, entry.buffer_view) {
             (Some(uri), _) if uri.starts_with("data:") => decode_data_uri(uri)?,
-            (Some(uri), _) => read_uri(uri).map_err(|error| format!("image {image} ({uri}): {error}"))?,
+            (Some(uri), _) => {
+                read_uri(uri).map_err(|error| format!("image {image} ({uri}): {error}"))?
+            }
             (None, Some(view)) => buffer_view_bytes(&document, &buffers, view)?.to_vec(),
             (None, None) => return Err(format!("image {image} has neither uri nor buffer view")),
         };
-        let (width, height) = image_size(&bytes).map_err(|error| format!("image {image}: {error}"))?;
-        images.insert(image, (SceneImage { bytes: bytes.into() }, width, height));
+        let (width, height) =
+            image_size(&bytes).map_err(|error| format!("image {image}: {error}"))?;
+        images.insert(
+            image,
+            (
+                SceneImage {
+                    bytes: bytes.into(),
+                },
+                width,
+                height,
+            ),
+        );
     }
     let textures = jobs
         .iter()
@@ -232,18 +269,27 @@ pub fn parse(bytes: &[u8], mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, Str
     // Step 4: Walk the scene graph and bake each node's world transform.
     let mut meshes = Vec::new();
     let mut default_material = None;
-    let instances: Vec<(String, usize, Matrix)> = match document.scenes.get(document.scene).or_else(|| document.scenes.first()) {
+    let instances: Vec<(String, usize, Matrix)> = match document
+        .scenes
+        .get(document.scene)
+        .or_else(|| document.scenes.first())
+    {
         Some(scene) => {
             let mut instances = Vec::new();
             let mut visited = vec![false; document.nodes.len()];
-            let mut stack: Vec<(usize, Matrix)> = scene.nodes.iter().map(|&node| (node, IDENTITY)).collect();
+            let mut stack: Vec<(usize, Matrix)> =
+                scene.nodes.iter().map(|&node| (node, IDENTITY)).collect();
             while let Some((node_index, parent)) = stack.pop() {
-                let node = document
-                    .nodes
-                    .get(node_index)
-                    .ok_or_else(|| format!("node {node_index} out of range ({} defined)", document.nodes.len()))?;
+                let node = document.nodes.get(node_index).ok_or_else(|| {
+                    format!(
+                        "node {node_index} out of range ({} defined)",
+                        document.nodes.len()
+                    )
+                })?;
                 if std::mem::replace(&mut visited[node_index], true) {
-                    return Err(format!("node {node_index} is reachable twice (a cycle or a shared child)"));
+                    return Err(format!(
+                        "node {node_index} is reachable twice (a cycle or a shared child)"
+                    ));
                 }
                 let world = multiply(&parent, &local_matrix(node.transform()));
                 if let Some(mesh) = node.mesh {
@@ -253,27 +299,37 @@ pub fn parse(bytes: &[u8], mut read_uri: impl FnMut(&str) -> Result<Vec<u8>, Str
             }
             instances
         }
-        None => (0..document.meshes.len()).map(|mesh| (format!("mesh_{mesh}"), mesh, IDENTITY)).collect(),
+        None => (0..document.meshes.len())
+            .map(|mesh| (format!("mesh_{mesh}"), mesh, IDENTITY))
+            .collect(),
     };
     for (label, mesh_index, world) in instances {
-        let mesh = document
-            .meshes
-            .get(mesh_index)
-            .ok_or_else(|| format!("mesh {mesh_index} out of range ({} defined)", document.meshes.len()))?;
+        let mesh = document.meshes.get(mesh_index).ok_or_else(|| {
+            format!(
+                "mesh {mesh_index} out of range ({} defined)",
+                document.meshes.len()
+            )
+        })?;
         for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
             if primitive.mode != PrimitiveMode::Triangles {
                 continue;
             }
             let material = match primitive.material {
                 Some(material) if material < document.materials.len() => material,
-                Some(material) => return Err(format!("mesh {mesh_index}: material {material} out of range")),
+                Some(material) => {
+                    return Err(format!(
+                        "mesh {mesh_index}: material {material} out of range"
+                    ))
+                }
                 None => *default_material.get_or_insert_with(|| {
                     materials.push(glTF_default_material());
                     materials.len() - 1
                 }),
             };
-            let (vertices, indices, has_tangents) = read_primitive(&document, &buffers, primitive, &world)
-                .map_err(|error| format!("mesh {mesh_index} primitive {primitive_index}: {error}"))?;
+            let (vertices, indices, has_tangents) =
+                read_primitive(&document, &buffers, primitive, &world).map_err(|error| {
+                    format!("mesh {mesh_index} primitive {primitive_index}: {error}")
+                })?;
             if indices.is_empty() {
                 continue;
             }
@@ -324,16 +380,29 @@ fn texture_slot(
     let Some(texture) = texture else {
         return Ok(None);
     };
-    let entry = document
-        .textures
-        .get(texture)
-        .ok_or_else(|| format!("texture {texture} out of range ({} defined)", document.textures.len()))?;
-    let basisu = entry.extensions.khr_texture_basisu.as_ref().map(|basisu| basisu.source);
+    let entry = document.textures.get(texture).ok_or_else(|| {
+        format!(
+            "texture {texture} out of range ({} defined)",
+            document.textures.len()
+        )
+    })?;
+    let basisu = entry
+        .extensions
+        .khr_texture_basisu
+        .as_ref()
+        .map(|basisu| basisu.source);
     // The KTX2 source when it can be decoded, else the plain one.
-    let image = if cfg!(feature = "ktx2") { basisu.or(entry.source) } else { entry.source.or(basisu) };
+    let image = if cfg!(feature = "ktx2") {
+        basisu.or(entry.source)
+    } else {
+        entry.source.or(basisu)
+    };
     let image = image.ok_or_else(|| format!("texture {texture} names no image"))?;
     if image >= document.images.len() {
-        return Err(format!("texture {texture}: image {image} out of range ({} defined)", document.images.len()));
+        return Err(format!(
+            "texture {texture}: image {image} out of range ({} defined)",
+            document.images.len()
+        ));
     }
     let next = jobs.len();
     let index = *textures_by_use.entry((image, kind)).or_insert_with(|| {
@@ -373,8 +442,12 @@ fn image_size(bytes: &[u8]) -> Result<(u32, u32), String> {
         Ok((reader.info().width, reader.info().height))
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         let mut decoder = zune_jpeg::JpegDecoder::new(Cursor::new(bytes));
-        decoder.decode_headers().map_err(|error| format!("JPEG header: {error}"))?;
-        let info = decoder.info().ok_or_else(|| "the JPEG declares no frame".to_string())?;
+        decoder
+            .decode_headers()
+            .map_err(|error| format!("JPEG header: {error}"))?;
+        let info = decoder
+            .info()
+            .ok_or_else(|| "the JPEG declares no frame".to_string())?;
         Ok((u32::from(info.width), u32::from(info.height)))
     } else if bytes.get(1..4) == Some(b"KTX".as_slice()) {
         Err("a KTX2 image needs pill_assets' `ktx2` feature".to_string())
@@ -403,16 +476,32 @@ fn decode_image(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
 fn decode_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().map_err(|error| format!("PNG header: {error}"))?;
-    let size = reader.output_buffer_size().ok_or_else(|| "the PNG declares no frame".to_string())?;
+    let mut reader = decoder
+        .read_info()
+        .map_err(|error| format!("PNG header: {error}"))?;
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| "the PNG declares no frame".to_string())?;
     let mut pixels = vec![0; size];
-    let frame = reader.next_frame(&mut pixels).map_err(|error| format!("PNG pixels: {error}"))?;
+    let frame = reader
+        .next_frame(&mut pixels)
+        .map_err(|error| format!("PNG pixels: {error}"))?;
     pixels.truncate(frame.buffer_size());
     let rgba = match frame.color_type {
         png::ColorType::Rgba => pixels,
-        png::ColorType::Rgb => pixels.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::Rgb => pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
         png::ColorType::Grayscale => pixels.iter().flat_map(|&v| [v, v, v, 255]).collect(),
-        png::ColorType::GrayscaleAlpha => pixels.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::GrayscaleAlpha => pixels
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
         png::ColorType::Indexed => return Err("the PNG palette was not expanded".to_string()),
     };
     Ok((rgba, frame.width, frame.height))
@@ -422,8 +511,12 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     let options = zune_jpeg::zune_core::options::DecoderOptions::default()
         .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGBA);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), options);
-    let pixels = decoder.decode().map_err(|error| format!("JPEG pixels: {error}"))?;
-    let info = decoder.info().ok_or_else(|| "the JPEG declares no frame".to_string())?;
+    let pixels = decoder
+        .decode()
+        .map_err(|error| format!("JPEG pixels: {error}"))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| "the JPEG declares no frame".to_string())?;
     Ok((pixels, u32::from(info.width), u32::from(info.height)))
 }
 
@@ -435,7 +528,9 @@ fn read_primitive(
     world: &Matrix,
 ) -> Result<(Vec<SceneVertex>, Vec<u32>, bool), String> {
     let attributes = &primitive.attributes;
-    let position = attributes.position.ok_or_else(|| "no POSITION".to_string())?;
+    let position = attributes
+        .position
+        .ok_or_else(|| "no POSITION".to_string())?;
     let positions = read_floats(document, buffers, position)?;
     let count = positions.len() / 3;
     let optional = |accessor: Option<usize>, width: usize| -> Result<Option<Vec<f32>>, String> {
@@ -444,7 +539,10 @@ fn read_primitive(
         };
         let values = read_floats(document, buffers, accessor)?;
         if values.len() != count * width {
-            return Err(format!("accessor {accessor}: {} values for {count} vertices", values.len()));
+            return Err(format!(
+                "accessor {accessor}: {} values for {count} vertices",
+                values.len()
+            ));
         }
         Ok(Some(values))
     };
@@ -471,16 +569,30 @@ fn read_primitive(
     }
     let vertices = (0..count)
         .map(|i| {
-            let position = transform_point(world, [positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]]);
+            let position = transform_point(
+                world,
+                [positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]],
+            );
             let normal = normals
                 .as_ref()
-                .map(|n| normalize(multiply3(&normal_matrix, [n[i * 3], n[i * 3 + 1], n[i * 3 + 2]])))
+                .map(|n| {
+                    normalize(multiply3(
+                        &normal_matrix,
+                        [n[i * 3], n[i * 3 + 1], n[i * 3 + 2]],
+                    ))
+                })
                 .unwrap_or([0.0, 1.0, 0.0]);
-            let uv = uvs.as_ref().map(|uv| [uv[i * 2], uv[i * 2 + 1]]).unwrap_or([0.0, 0.0]);
+            let uv = uvs
+                .as_ref()
+                .map(|uv| [uv[i * 2], uv[i * 2 + 1]])
+                .unwrap_or([0.0, 0.0]);
             let tangent = tangents
                 .as_ref()
                 .map(|t| {
-                    let [x, y, z] = normalize(transform_vector(world, [t[i * 4], t[i * 4 + 1], t[i * 4 + 2]]));
+                    let [x, y, z] = normalize(transform_vector(
+                        world,
+                        [t[i * 4], t[i * 4 + 1], t[i * 4 + 2]],
+                    ));
                     [x, y, z, t[i * 4 + 3] * handedness]
                 })
                 .unwrap_or([0.0; 4]);
@@ -499,30 +611,56 @@ fn read_primitive(
 
 /// Resolves (buffer, byte offset, stride, component size) of an accessor and
 /// checks that every element lies inside the buffer.
-fn accessor_layout<'a>(document: &Document, buffers: &'a [Vec<u8>], accessor: usize) -> Result<(&'a [u8], usize, usize, usize), String> {
-    let entry = document.accessors.get(accessor).ok_or_else(|| format!("accessor {accessor} out of range"))?;
+fn accessor_layout<'a>(
+    document: &Document,
+    buffers: &'a [Vec<u8>],
+    accessor: usize,
+) -> Result<(&'a [u8], usize, usize, usize), String> {
+    let entry = document
+        .accessors
+        .get(accessor)
+        .ok_or_else(|| format!("accessor {accessor} out of range"))?;
     if entry.sparse.is_some() {
-        return Err(format!("accessor {accessor} is sparse, which is not supported"));
+        return Err(format!(
+            "accessor {accessor} is sparse, which is not supported"
+        ));
     }
-    let view_index = entry.buffer_view.ok_or_else(|| format!("accessor {accessor} has no buffer view"))?;
-    let view = document.buffer_views.get(view_index).ok_or_else(|| format!("buffer view {view_index} out of range"))?;
-    let buffer = buffers.get(view.buffer).ok_or_else(|| format!("buffer {} out of range", view.buffer))?;
+    let view_index = entry
+        .buffer_view
+        .ok_or_else(|| format!("accessor {accessor} has no buffer view"))?;
+    let view = document
+        .buffer_views
+        .get(view_index)
+        .ok_or_else(|| format!("buffer view {view_index} out of range"))?;
+    let buffer = buffers
+        .get(view.buffer)
+        .ok_or_else(|| format!("buffer {} out of range", view.buffer))?;
     let component_size = entry.component_type.byte_size();
     let element = entry.accessor_type.num_components() * component_size;
     let stride = view.byte_stride.unwrap_or(element);
     let base = view.byte_offset + entry.byte_offset;
     let end = match entry.count {
         0 => base,
-        count => (count - 1).checked_mul(stride).and_then(|last| last.checked_add(base + element)).unwrap_or(usize::MAX),
+        count => (count - 1)
+            .checked_mul(stride)
+            .and_then(|last| last.checked_add(base + element))
+            .unwrap_or(usize::MAX),
     };
     if end > buffer.len() {
-        return Err(format!("accessor {accessor} reads up to byte {end}, its buffer has {}", buffer.len()));
+        return Err(format!(
+            "accessor {accessor} reads up to byte {end}, its buffer has {}",
+            buffer.len()
+        ));
     }
     Ok((buffer.as_slice(), base, stride, component_size))
 }
 
 /// Every component of a float (or normalised integer) accessor, flattened.
-fn read_floats(document: &Document, buffers: &[Vec<u8>], accessor: usize) -> Result<Vec<f32>, String> {
+fn read_floats(
+    document: &Document,
+    buffers: &[Vec<u8>],
+    accessor: usize,
+) -> Result<Vec<f32>, String> {
     let (buffer, base, stride, size) = accessor_layout(document, buffers, accessor)?;
     let entry = &document.accessors[accessor];
     let components = entry.accessor_type.num_components();
@@ -533,12 +671,25 @@ fn read_floats(document: &Document, buffers: &[Vec<u8>], accessor: usize) -> Res
             let at = base + element * stride + component * size;
             let bytes = &buffer[at..at + size];
             let value = match entry.component_type {
-                ComponentType::Float => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                ComponentType::Float => {
+                    f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                }
                 ComponentType::UnsignedByte => scale(bytes[0] as f32, 255.0, normalized),
-                ComponentType::UnsignedShort => scale(u16::from_le_bytes([bytes[0], bytes[1]]) as f32, 65535.0, normalized),
+                ComponentType::UnsignedShort => scale(
+                    u16::from_le_bytes([bytes[0], bytes[1]]) as f32,
+                    65535.0,
+                    normalized,
+                ),
                 ComponentType::Byte => scale(bytes[0] as i8 as f32, 127.0, normalized).max(-1.0),
-                ComponentType::Short => scale(i16::from_le_bytes([bytes[0], bytes[1]]) as f32, 32767.0, normalized).max(-1.0),
-                ComponentType::UnsignedInt => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32,
+                ComponentType::Short => scale(
+                    i16::from_le_bytes([bytes[0], bytes[1]]) as f32,
+                    32767.0,
+                    normalized,
+                )
+                .max(-1.0),
+                ComponentType::UnsignedInt => {
+                    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32
+                }
             };
             out.push(value);
         }
@@ -547,15 +698,26 @@ fn read_floats(document: &Document, buffers: &[Vec<u8>], accessor: usize) -> Res
 }
 
 /// An index accessor as `u32`.
-fn read_indices(document: &Document, buffers: &[Vec<u8>], accessor: usize) -> Result<Vec<u32>, String> {
+fn read_indices(
+    document: &Document,
+    buffers: &[Vec<u8>],
+    accessor: usize,
+) -> Result<Vec<u32>, String> {
     let (buffer, base, stride, _) = accessor_layout(document, buffers, accessor)?;
     let entry = &document.accessors[accessor];
     (0..entry.count)
         .map(|element| {
             let at = base + element * stride;
             match entry.component_type {
-                ComponentType::UnsignedInt => Ok(u32::from_le_bytes([buffer[at], buffer[at + 1], buffer[at + 2], buffer[at + 3]])),
-                ComponentType::UnsignedShort => Ok(u16::from_le_bytes([buffer[at], buffer[at + 1]]) as u32),
+                ComponentType::UnsignedInt => Ok(u32::from_le_bytes([
+                    buffer[at],
+                    buffer[at + 1],
+                    buffer[at + 2],
+                    buffer[at + 3],
+                ])),
+                ComponentType::UnsignedShort => {
+                    Ok(u16::from_le_bytes([buffer[at], buffer[at + 1]]) as u32)
+                }
                 ComponentType::UnsignedByte => Ok(buffer[at] as u32),
                 other => Err(format!("accessor {accessor}: {other:?} indices")),
             }
@@ -572,8 +734,15 @@ fn scale(value: f32, max: f32, normalized: bool) -> f32 {
 }
 
 /// The bytes of a buffer view (an image stored inside a buffer).
-fn buffer_view_bytes<'a>(document: &Document, buffers: &'a [Vec<u8>], view: usize) -> Result<&'a [u8], String> {
-    let entry = document.buffer_views.get(view).ok_or_else(|| format!("buffer view {view} out of range"))?;
+fn buffer_view_bytes<'a>(
+    document: &Document,
+    buffers: &'a [Vec<u8>],
+    view: usize,
+) -> Result<&'a [u8], String> {
+    let entry = document
+        .buffer_views
+        .get(view)
+        .ok_or_else(|| format!("buffer view {view} out of range"))?;
     buffers
         .get(entry.buffer)
         .and_then(|buffer| buffer.get(entry.byte_offset..entry.byte_offset + entry.byte_length))
@@ -584,7 +753,9 @@ fn buffer_view_bytes<'a>(document: &Document, buffers: &'a [Vec<u8>], view: usiz
 
 /// The payload of a base64 `data:` uri.
 fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
-    let (_, payload) = uri.split_once(";base64,").ok_or_else(|| "only base64 data: uris are supported".to_string())?;
+    let (_, payload) = uri
+        .split_once(";base64,")
+        .ok_or_else(|| "only base64 data: uris are supported".to_string())?;
     let mut out = Vec::with_capacity(payload.len() / 4 * 3);
     let (mut bits, mut bit_count) = (0u32, 0);
     for byte in payload.bytes().filter(|&byte| byte != b'=') {
@@ -701,9 +872,13 @@ fn normal_matrix(m: &Matrix) -> ([[f32; 3]; 3], f32) {
             a(0, 0) * a(1, 1) - a(0, 1) * a(1, 0),
         ],
     ];
-    let determinant = a(0, 0) * cofactor[0][0] + a(0, 1) * cofactor[0][1] + a(0, 2) * cofactor[0][2];
+    let determinant =
+        a(0, 0) * cofactor[0][0] + a(0, 1) * cofactor[0][1] + a(0, 2) * cofactor[0][2];
     let sign = if determinant < 0.0 { -1.0 } else { 1.0 };
-    (cofactor.map(|row| row.map(|value| value * sign)), determinant)
+    (
+        cofactor.map(|row| row.map(|value| value * sign)),
+        determinant,
+    )
 }
 
 fn multiply3(rows: &[[f32; 3]; 3], [x, y, z]: [f32; 3]) -> [f32; 3] {
@@ -724,10 +899,13 @@ mod tests {
     use super::*;
 
     fn base64(bytes: &[u8]) -> String {
-        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::new();
         for chunk in bytes.chunks(3) {
-            let value = chunk.iter().enumerate().fold(0u32, |value, (i, &byte)| value | u32::from(byte) << (16 - 8 * i));
+            let value = chunk.iter().enumerate().fold(0u32, |value, (i, &byte)| {
+                value | u32::from(byte) << (16 - 8 * i)
+            });
             for i in 0..4 {
                 if i <= chunk.len() {
                     out.push(TABLE[(value >> (18 - 6 * i) & 63) as usize] as char);
@@ -748,7 +926,10 @@ mod tests {
         for index in [0u16, 1, 2, 0] {
             bytes.extend_from_slice(&index.to_le_bytes());
         }
-        let uri = buffer_uri.map_or_else(|| format!("data:application/octet-stream;base64,{}", base64(&bytes)), str::to_string);
+        let uri = buffer_uri.map_or_else(
+            || format!("data:application/octet-stream;base64,{}", base64(&bytes)),
+            str::to_string,
+        );
         format!(
             r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],
             "nodes":[{{"mesh":0{node_json}}}],
@@ -766,27 +947,46 @@ mod tests {
     fn gltf_node_translation_bakes_world_space_vertex_positions() {
         let gltf = triangle_gltf(r#","translation":[1,2,3]"#, "{}", None);
         let scene = parse(gltf.as_bytes(), |_| Err("no files".to_string())).expect("parses");
-        let positions: Vec<[f32; 3]> = scene.meshes[0].vertices.iter().map(|vertex| vertex.position).collect();
-        assert_eq!(positions, vec![[1.0, 2.0, 3.0], [2.0, 2.0, 3.0], [1.0, 3.0, 3.0]]);
+        let positions: Vec<[f32; 3]> = scene.meshes[0]
+            .vertices
+            .iter()
+            .map(|vertex| vertex.position)
+            .collect();
+        assert_eq!(
+            positions,
+            vec![[1.0, 2.0, 3.0], [2.0, 2.0, 3.0], [1.0, 3.0, 3.0]]
+        );
         assert_eq!(scene.meshes[0].indices, vec![0, 1, 2]);
     }
 
     #[test]
     fn gltf_material_factors_without_textures_give_factors_and_no_texture_indices() {
         let material = r#"{"pbrMetallicRoughness":{"baseColorFactor":[0.5,0.25,1,1],"metallicFactor":0.2,"roughnessFactor":0.7},"emissiveFactor":[1,0,0]}"#;
-        let scene = parse(triangle_gltf("", material, None).as_bytes(), |_| Err("no files".to_string())).expect("parses");
+        let scene = parse(triangle_gltf("", material, None).as_bytes(), |_| {
+            Err("no files".to_string())
+        })
+        .expect("parses");
         let material = &scene.materials[0];
         assert_eq!(material.base_color_factor, [0.5, 0.25, 1.0, 1.0]);
         assert_eq!((material.metallic, material.roughness), (0.2, 0.7));
         assert_eq!(material.emissive_factor, [1.0, 0.0, 0.0]);
-        assert_eq!((material.base_color, material.normal, material.metallic_roughness, material.emissive), (None, None, None, None));
+        assert_eq!(
+            (
+                material.base_color,
+                material.normal,
+                material.metallic_roughness,
+                material.emissive
+            ),
+            (None, None, None, None)
+        );
         assert!(scene.textures.is_empty());
     }
 
     #[test]
     fn gltf_missing_buffer_error_names_the_uri() {
         let gltf = triangle_gltf("", "{}", Some("geometry.bin"));
-        let error = parse(gltf.as_bytes(), |uri| Err(format!("{uri} not found"))).expect_err("the buffer is missing");
+        let error = parse(gltf.as_bytes(), |uri| Err(format!("{uri} not found")))
+            .expect_err("the buffer is missing");
         assert!(error.contains("geometry.bin"), "{error}");
     }
 

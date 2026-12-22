@@ -824,7 +824,7 @@ def verify_clean_restart(
     write_project_settings(project_root, settings_content)
     process, monitor = launch_host(project_path)
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Clean restart did not reach the project loop.")
             print(f"  Output tail:\n{monitor.output_since(0)[-1600:]}")
             return False
@@ -879,7 +879,7 @@ def run_session(
     session_passed = True
 
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Host did not reach the project loop in time.")
             output = monitor.output_since(0)
             print(f"  Output tail:\n{output[-1600:]}")

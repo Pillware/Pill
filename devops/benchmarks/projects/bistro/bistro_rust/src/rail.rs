@@ -2,6 +2,11 @@
 //! side street and round the plaza fountain, at eye height and constant speed.
 //! It records `open_world.rail.progress` every frame and logs
 //! `[open_world] rail complete` once at the end.
+//!
+//! # Responsibilities
+//!
+//! - Move the camera along the rail at a constant speed.
+//! - Record the rail progress and report its end.
 
 // External crates
 use pill_engine::{system, Res, ResMut, Resource, SystemError, Time, World};
@@ -103,9 +108,16 @@ impl RailState {
     /// The rail point `distance` metres from its start, linear between samples.
     fn position_at(&self, distance: f32) -> glam::Vec3 {
         let distance = distance.clamp(0.0, *self.distances.last().unwrap_or(&0.0));
-        let after = self.distances.partition_point(|&d| d < distance).clamp(1, self.points.len() - 1);
+        let after = self
+            .distances
+            .partition_point(|&d| d < distance)
+            .clamp(1, self.points.len() - 1);
         let (d0, d1) = (self.distances[after - 1], self.distances[after]);
-        let t = if d1 > d0 { (distance - d0) / (d1 - d0) } else { 0.0 };
+        let t = if d1 > d0 {
+            (distance - d0) / (d1 - d0)
+        } else {
+            0.0
+        };
         self.points[after - 1].lerp(self.points[after], t)
     }
 }
@@ -113,11 +125,19 @@ impl RailState {
 /// Catmull-Rom through [`RAIL_POINTS`], sampled densely, with each sample's
 /// distance along the rail.
 fn sample_rail() -> (Vec<glam::Vec3>, Vec<f32>) {
-    let control: Vec<glam::Vec3> = RAIL_POINTS.iter().map(|&[x, z]| glam::Vec3::new(x, EYE_HEIGHT, z)).collect();
+    let control: Vec<glam::Vec3> = RAIL_POINTS
+        .iter()
+        .map(|&[x, z]| glam::Vec3::new(x, EYE_HEIGHT, z))
+        .collect();
     let at = |index: isize| control[index.clamp(0, control.len() as isize - 1) as usize];
     let mut points = Vec::with_capacity(control.len() * SAMPLES_PER_SEGMENT);
     for segment in 0..control.len() as isize - 1 {
-        let (p0, p1, p2, p3) = (at(segment - 1), at(segment), at(segment + 1), at(segment + 2));
+        let (p0, p1, p2, p3) = (
+            at(segment - 1),
+            at(segment),
+            at(segment + 1),
+            at(segment + 2),
+        );
         for step in 0..SAMPLES_PER_SEGMENT {
             let t = step as f32 / SAMPLES_PER_SEGMENT as f32;
             let (t2, t3) = (t * t, t * t * t);

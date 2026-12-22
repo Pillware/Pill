@@ -99,6 +99,7 @@ impl RendererTexture {
     /// Returns [`crate::error::RendererError::Other`] naming the asset when
     /// `texel_bytes` does not match the declared size and type, or when the
     /// driver refuses the texture, the upload, or the sampler.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_texture(
         device: &wgpu::Device,
         uploader: &TextureUploader,

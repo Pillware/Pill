@@ -405,16 +405,16 @@ mod tests {
 
     // A wide row and the label cell within that row.
     fn build_elements() -> Vec<RecordedElement> {
-        let mut elements = Vec::new();
-        elements.push(build_element(
-            Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 24.0)),
-            Vec::new(),
-        ));
-        elements.push(build_element(
-            Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(60.0, 24.0)),
-            Vec::new(),
-        ));
-        elements
+        vec![
+            build_element(
+                Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 24.0)),
+                Vec::new(),
+            ),
+            build_element(
+                Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(60.0, 24.0)),
+                Vec::new(),
+            ),
+        ]
     }
 
     #[test]
@@ -490,14 +490,13 @@ mod tests {
     #[test]
     fn selecting_a_frame_parent_draws_its_margin_bands() {
         let frame_rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
-        let mut containers = Vec::new();
-        containers.push(build_container(
+        let containers = vec![build_container(
             ElementRole::Frame,
             "inspector section",
             frame_rect,
             egui::Margin::symmetric(4, 2),
             egui::Margin::same(3),
-        ));
+        )];
         let recorded = build_element(
             Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(50.0, 20.0)),
             containers,
@@ -545,21 +544,22 @@ mod tests {
 
     #[test]
     fn every_parent_container_gets_an_outline() {
-        let mut containers = Vec::new();
-        containers.push(build_container(
-            ElementRole::Section,
-            "Transform",
-            Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 150.0)),
-            egui::Margin::ZERO,
-            egui::Margin::ZERO,
-        ));
-        containers.push(build_container(
-            ElementRole::TabBody,
-            "Inspector",
-            Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 400.0)),
-            egui::Margin::ZERO,
-            egui::Margin::ZERO,
-        ));
+        let containers = vec![
+            build_container(
+                ElementRole::Section,
+                "Transform",
+                Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 150.0)),
+                egui::Margin::ZERO,
+                egui::Margin::ZERO,
+            ),
+            build_container(
+                ElementRole::TabBody,
+                "Inspector",
+                Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 400.0)),
+                egui::Margin::ZERO,
+                egui::Margin::ZERO,
+            ),
+        ];
         let recorded = build_element(
             Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(50.0, 20.0)),
             containers,

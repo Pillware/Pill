@@ -5,10 +5,12 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // External crates
 use pill_core::jobs::{self, Job};
+use pill_core::platform::Instant;
+use pill_core::telemetry::telemetry_target;
 
 // Internal crates
 use crate::ecs::resource::{PlayState, Resource};
@@ -192,13 +194,13 @@ impl World {
             let milliseconds = load.started_at.elapsed().as_secs_f64() * 1000.0;
             match &state {
                 LoadState::Failed(reason) => pill_core::error!(
-                    target: "assets",
+                    target: telemetry_target::RESOURCES,
                     ms = milliseconds,
                     "Load `{}` failed: {reason}",
                     load.name
                 ),
                 _ => pill_core::info!(
-                    target: "assets",
+                    target: telemetry_target::RESOURCES,
                     ms = milliseconds,
                     "Load `{}` ready",
                     load.name

@@ -437,7 +437,9 @@ f 1/1 2/2 3/3\n";
         let top_down = Mesh::from_obj_bytes_top_down("t", TRIANGLE_OBJ.as_bytes()).unwrap();
         assert_eq!(flipped.indices, top_down.indices);
         assert_eq!(flipped.vertices.len(), top_down.vertices.len());
-        for (flipped_vertex, top_down_vertex) in flipped.vertices.iter().zip(top_down.vertices.iter()) {
+        for (flipped_vertex, top_down_vertex) in
+            flipped.vertices.iter().zip(top_down.vertices.iter())
+        {
             assert_eq!(flipped_vertex.position, top_down_vertex.position);
             assert_eq!(
                 flipped_vertex.texture_coordinates[0],

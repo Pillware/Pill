@@ -633,7 +633,7 @@ def scenario_shared_identity_binds_both_binaries() -> bool:
     process, monitor = launch_host()
     try:
         start_index = monitor.line_count
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             # Name the likely cause rather than only the symptom: a failure
             # to bind shows up here as a startup that never happens, because
             # the collision aborts the project's init before the loop.
@@ -749,7 +749,7 @@ def scenario_one_compiled_copy_needs_no_declaration() -> bool:
     process, monitor = launch_host()
     try:
         start_index = monitor.line_count
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             # Name the likely cause rather than only the symptom, as in the
             # first scenario: a collision aborts the project's init before
             # the loop ever runs.
@@ -839,7 +839,7 @@ def scenario_a_shared_component_survives_a_module_reload() -> bool:
 
     process, monitor = launch_host()
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Host did not reach the project loop.")
             print(f"  Output tail:\n{monitor.output_since(0)[-2000:]}")
             return False
@@ -956,7 +956,7 @@ def scenario_a_shared_resource_crosses_the_boundary() -> bool:
 
     process, monitor = launch_host()
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Host did not reach the project loop.")
             print(f"  Output tail:\n{monitor.output_since(0)[-2000:]}")
             return False
@@ -1109,7 +1109,7 @@ def scenario_a_failed_reload_drops_its_own_resource() -> bool:
 
     process, monitor = launch_host()
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, STARTUP_TIMEOUT):
+        if not wait_for_startup(monitor, STARTUP_TIMEOUT):
             print("  [FAIL] Host did not reach the project loop.")
             print(f"  Output tail:\n{monitor.output_since(0)[-2000:]}")
             return False

@@ -323,7 +323,7 @@ def main() -> None:
     process, monitor = launch_process(host_command(HOST_POSTURE), MODULES_ROOT, environment)
     results = {}
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, startup_timeout):
+        if not wait_for_startup(monitor, startup_timeout):
             print(f"  [FAIL] Host did not start within {startup_timeout}s.")
             sys.exit(1)
         # The watcher starts right after the project loop does, so its line

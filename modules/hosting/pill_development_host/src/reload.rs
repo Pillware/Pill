@@ -1200,7 +1200,12 @@ static IMAGE_PREPARING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// is being prepared.
 pub(crate) fn begin_preparing_image() -> bool {
     IMAGE_PREPARING
-        .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
         .is_ok()
 }
 

@@ -2205,7 +2205,8 @@ mod tests {
             asset: Some("models/cube.obj".to_string()),
         };
 
-        let entity_pick = EditorCommand::apply_recorded(&mut engine, &[select_entity.clone()]);
+        let entity_pick =
+            EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&select_entity));
         assert!(
             entity_pick.failures.is_empty(),
             "{:?}",

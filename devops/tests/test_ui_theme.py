@@ -340,7 +340,7 @@ def main() -> None:
     results = {}
     state = {"generation": 0}
     try:
-        if not monitor.wait_for(STARTUP_TOKEN, startup_timeout):
+        if not wait_for_startup(monitor, startup_timeout):
             print(f"  [FAIL] Host did not start within {startup_timeout}s.")
             sys.exit(1)
         print("  [OK] Host running.\n")
