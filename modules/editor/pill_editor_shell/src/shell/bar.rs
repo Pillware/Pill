@@ -63,7 +63,7 @@ pub fn menu_bar(
         .show(ui, |ui| {
             // Step 1: Log the strip's rectangle when it moved.
             let bar_rect = ui.max_rect();
-            let mut open_menu: Option<menubar::Menu> = None;
+            let mut open_menu: Option<(menubar::Menu, bool)> = None;
             if session.geometry.remember_exact(MenubarSlot::Bar, bar_rect) {
                 pill_core::debug!(
                     target: telemetry_target::EDITOR,
@@ -89,11 +89,14 @@ pub fn menu_bar(
                     if index > 0 {
                         ui.add_space(MENU_TITLE_GAP);
                     }
+                    // The popup reports whether this frame is egui's hidden
+                    // sizing pass, which lays the rows out but takes no clicks.
                     let title_button = ui.menu_button(menu.title(), |ui| {
                         menu_body(ui, *menu, session, viewer);
+                        ui.is_sizing_pass()
                     });
-                    if title_button.inner.is_some() {
-                        open_menu = Some(*menu);
+                    if let Some(is_sizing_pass) = title_button.inner {
+                        open_menu = Some((*menu, is_sizing_pass));
                     }
                     let title_response = title_button.response;
                     if session
@@ -118,17 +121,23 @@ pub fn menu_bar(
             play_band(ui, session, viewer);
             play_toolbar(ui, session, viewer);
             // Step 4: Remember which menu is open, and log a change once.
-            if let Some(menu) = open_menu {
-                if session.open != Some(menu) {
-                    session.open = Some(menu);
-                    pill_core::info!(
-                        target: telemetry_target::EDITOR,
-                        menu = menu.name(),
-                        "menu opened"
-                    );
+            // A popup's first frame is a sizing pass whose rows answer no
+            // click, and egui hit-tests a click against the previous frame,
+            // so the open is logged from the first frame drawn for real: a
+            // click sent after the line lands on rows that take it.
+            match open_menu {
+                Some((_, true)) => {}
+                Some((menu, false)) => {
+                    if session.open != Some(menu) {
+                        session.open = Some(menu);
+                        pill_core::info!(
+                            target: telemetry_target::EDITOR,
+                            menu = menu.name(),
+                            "menu opened"
+                        );
+                    }
                 }
-            } else {
-                session.open = None;
+                None => session.open = None,
             }
         });
 }
