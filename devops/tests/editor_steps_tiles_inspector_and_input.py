@@ -16,7 +16,6 @@ from core.editor_log_tokens import (
     EDITOR_KEYBINDINGS_APPLIED_TOKEN,
     EDITOR_KEYBINDING_CONFLICT_TOKEN,
     EDITOR_SHORTCUT_RAN_TOKEN,
-    EGUI_ROWS_TOKEN,
     ENGINE_COMMANDS_APPLIED_TOKEN,
     ENTITIES_DUMP_TOKEN,
     ENTITY_ROW_TOKEN,
@@ -58,13 +57,13 @@ from editor_step_support import (
     print_ok,
     StepState,
     BADGE_CLICK_ATTEMPTS,
-    ROWS_HEARTBEAT_TIMEOUT_SECONDS,
     console_dump,
     dump_field_values,
     newest_badge_rect,
     occurrence_count,
     visible_scene_rect,
     wait_applied,
+    wait_for_current_rows,
     wait_for_frame_advance,
     write_preview_material,
 )
@@ -435,23 +434,18 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
 
     # The Inspector's data follows the selection: the rows heartbeat
     # reports the detail tier (the selected entity and its component
-    # count), which is what the Inspector tab draws.
-    detail_pattern = (
-        log_layout.message_then_fields_pattern(re.escape(EGUI_ROWS_TOKEN), rf'\s+frames=\d+[^\n]*detail="{re.escape(state.picked_entity)}"')
-        + r"\s+detail_components=(\d+)"
-    )
-    begin = session.length()
-    session.wait(
-        detail_pattern,
-        ROWS_HEARTBEAT_TIMEOUT_SECONDS,
+    # count), which is what the Inspector tab draws. The pick was logged
+    # long before this point, so the newest heartbeat is read, not one
+    # logged after it.
+    match = wait_for_current_rows(
+        session,
+        lambda rows: rows.group(1) == state.picked_entity,
         "the inspector reported the detail",
-        begin,
     )
-    match = session.find(detail_pattern, begin)
-    assert int(match.group(1)) >= 1, (
+    assert int(match.group(2)) >= 1, (
         "the inspector saw no components: {}".format(match.group(0))
     )
-    print_ok(f"inspector detail {state.picked_entity} components={match.group(1)}")
+    print_ok(f"inspector detail {state.picked_entity} components={match.group(2)}")
 
     # The Inspector's top row is its subject: a circle icon at the heading's
     # size beside the entity's name, which is drawn larger than a body row.

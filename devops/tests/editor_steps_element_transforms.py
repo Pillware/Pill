@@ -28,7 +28,7 @@ from core.editor_log_tokens import (
     TOOL_ACTIVATED_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
-from editor_step_support import print_ok, StepState
+from editor_step_support import print_ok, StepState, wait_for_newest_match
 
 # The three fixture points, by the ids the tool reports them under.
 POINT_IDS = (0, 1, 2)
@@ -56,6 +56,9 @@ TOOL_NONE_PATTERN = message_pattern(TOOL_ACTIVATED_TOKEN, r'\s+tool="none"')
 TRANSLATE_ANCHOR_PATTERN = message_pattern(
     GIZMO_ANCHOR_TOKEN, r'.*\s+mode="?translate"?'
 )
+# One whole gizmo anchor line, for reading the newest one.
+GIZMO_ANCHOR_LINE_PATTERN = message_pattern(GIZMO_ANCHOR_TOKEN, r"[^\n]*")
+TRANSLATE_ANCHOR_REGEX = re.compile(TRANSLATE_ANCHOR_PATTERN)
 FRAME_ANCHOR_PATTERN = message_pattern(GIZMO_ANCHOR_TOKEN, r'.*\s+frame="Fixture"')
 ELEMENT_ROW_PATTERN = message_pattern(
     SELECTED_ELEMENT_TOKEN,
@@ -134,10 +137,16 @@ def run_element_transform_steps(state: StepState) -> None:
     session.send("select element add 1")
     session.send("select element add 2")
     session.wait(THREE_POINTS_PATTERN, 30, "all three points selected", begin)
-    begin = session.length()
+    # The anchor line is logged when its values change, and the seeded tool is
+    # translate already, so the newest anchor is read once the command's
+    # frames have run rather than waiting for a fresh line.
     session.send("gizmo translate")
-    session.wait(
-        TRANSLATE_ANCHOR_PATTERN, 30, "the translate tool active", begin
+    wait_for_newest_match(
+        session,
+        GIZMO_ANCHOR_LINE_PATTERN,
+        lambda anchor: TRANSLATE_ANCHOR_REGEX.search(anchor.group(0)) is not None,
+        30,
+        "the translate tool active",
     )
     cycle_to_world(session)
     print_ok("the fixture's three points are selected under the translate tool")

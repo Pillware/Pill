@@ -615,6 +615,63 @@ def latest_detail_components(session: EditorSession) -> int:
     return int(counts[-1])
 
 
+# One rows heartbeat line: the selected detail entity ("-" for none) and its
+# component count.
+ROWS_DETAIL_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(EGUI_ROWS_TOKEN), r'[^\n]*detail="([^"]+)"\s+detail_components=(\d+)'
+)
+
+
+def settle_frames(session: EditorSession, count: int = 2) -> None:
+    """Waits for `count` scripted round trips, each answered on a later frame.
+
+    A line the editor logs on change (the rows heartbeat, the gizmo anchor)
+    is written after that frame's commands are answered, so two round trips
+    after a command guarantee any change it made has been logged.
+    """
+    for _ in range(count):
+        settle = session.length()
+        session.send("dump viewport")
+        session.wait(re.escape(VIEWPORT_DUMP_TOKEN), 30, "a settling frame", settle)
+
+
+def wait_for_newest_match(session: EditorSession, pattern: str, accept, timeout: float, label: str):
+    """Settles, then waits until the newest `pattern` match satisfies `accept`.
+
+    For a line logged whenever its values change, the newest match is the
+    current state once the frames that could still change it have run, so
+    an unchanged value needs no fresh line. A heartbeat line still arrives on
+    its cadence if nothing matches, so `timeout` bounds the wait.
+    """
+    settle_frames(session)
+    expression = re.compile(pattern)
+
+    def probe(text: str):
+        matches = list(expression.finditer(text))
+        if matches and accept(matches[-1]):
+            return matches[-1]
+        return None
+
+    return session.wait_until(
+        probe,
+        timeout,
+        "{}: the newest {} never matched\n".format(label, pattern),
+        label=label,
+        poll=0.3,
+    )
+
+
+def wait_for_current_rows(session: EditorSession, accept, label: str):
+    """Waits until the newest rows heartbeat satisfies `accept`; returns its match.
+
+    `accept` takes the match: group 1 is the detail entity ("-" for none) and
+    group 2 its component count.
+    """
+    return wait_for_newest_match(
+        session, ROWS_DETAIL_PATTERN, accept, ROWS_HEARTBEAT_TIMEOUT_SECONDS, label
+    )
+
+
 def wait_for_detail_components(session: EditorSession, target: int, label: str) -> None:
     """Waits until the newest rows heartbeat reports `target` component count."""
 
