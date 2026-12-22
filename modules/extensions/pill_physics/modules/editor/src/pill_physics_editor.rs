@@ -7,7 +7,9 @@
 //!   and the elements each shape offers.
 //! - Writes a drag back into the collider's `dimensions`, so the simulation
 //!   moves with the shape the reader dragged.
-//! - Registers itself into the tool registry on every generation.
+//! - Outlines the selected collider's shape, so its handles sit on a visible
+//!   shape even while the settings document leaves collider outlines off.
+//! - Registers the tool and the outline override on every generation.
 //!
 //! # Design
 //!
@@ -39,8 +41,9 @@ use pill_editor_core::tools::{
     self, EditorTool, ElementKind, ElementMove, ElementTransform, PressResponse, ToolElement,
     ToolElementHooks, ToolRegistry,
 };
-use pill_engine::{pill_module, Engine, Entity, TransformComponent, World};
-use pill_physics::{ColliderComponent, ColliderShape};
+use pill_engine::{gizmo_override, pill_module, Engine, Entity, TransformComponent, World};
+use pill_physics::{ColliderComponent, ColliderShape, PhysicsManager};
+use pill_renderer_api::{GizmoContext, GizmoDraw};
 
 // The build script scans this crate and emits one address entry per function
 // into `function_inventory.rs`.
@@ -139,13 +142,45 @@ pub fn register_into(registry: &mut ToolRegistry) {
     );
 }
 
-/// Registers the tool against a host engine, which runs on every generation.
+/// Outlines the selected collider's shape while the settings document leaves
+/// collider outlines off.
+///
+/// The tool's handles sit on the collider's surface, so without an outline a
+/// selected collider shows its handles over nothing. `Add` keeps the declared
+/// gizmo: with the switch on it already outlines every collider, and this one
+/// draws nothing, so the selected collider is not drawn twice.
+#[gizmo_override(type = ColliderComponent, mode = Add, when = Selected, order = 500)]
+fn draw_selected_collider_outline(
+    collider: &ColliderComponent,
+    gizmo_context: &GizmoContext<'_>,
+    draw: &mut GizmoDraw,
+) {
+    let declared_outline_draws = gizmo_context
+        .get_resource::<PhysicsManager>()
+        .is_some_and(PhysicsManager::debug_draw_enabled);
+    if declared_outline_draws {
+        return;
+    }
+    let Some(transform) = gizmo_context.transform() else {
+        return;
+    };
+    pill_physics::draw_collider_shape(draw, transform, collider);
+}
+
+/// Registers the tool and the outline override against a host engine, which
+/// runs on every generation: the arriving image's hooks and draw pointer
+/// replace the retired one's.
 ///
 /// # Errors
 ///
-/// Returns 0 always: the tool registers no world state that can fail.
+/// Returns 0 always: neither registration touches state that can fail.
 pub fn register(engine: &mut Engine) -> u32 {
     register_into(tools::tool_registry_mut(engine.world_mut()));
+    pill_renderer_api::gizmos::override_gizmos(
+        engine.world_mut(),
+        env!("CARGO_PKG_NAME"),
+        &[draw_selected_collider_outline_override()],
+    );
     0
 }
 
@@ -377,6 +412,47 @@ mod tests {
             .build()
             .expect("the collider entity builds");
         (world, entity)
+    }
+
+    /// Runs the outline override over a cuboid collider's world, with the
+    /// settings switch and the selection as given, and answers how many
+    /// segments it drew.
+    fn override_outline_segments(declared_outline_on: bool, collider_selected: bool) -> usize {
+        let (mut world, entity) = world_with_collider(ColliderShape::Cuboid, [1.0, 1.0, 1.0]);
+        let mut physics_manager = PhysicsManager::new();
+        physics_manager.set_debug_draw(declared_outline_on);
+        world.insert_resource(physics_manager);
+        let selected_entities = if collider_selected {
+            vec![entity]
+        } else {
+            Vec::new()
+        };
+        let frame = pill_renderer_api::GizmoFrame::new(selected_entities, None);
+        let mut draw = GizmoDraw::new();
+        (draw_selected_collider_outline_override().draw)(&world, &frame, &mut draw);
+        draw.segment_count()
+    }
+
+    /// A selected collider is outlined while the settings switch is off, and
+    /// left to the declared gizmo while it is on, so it is drawn once either way.
+    #[test]
+    fn a_selected_collider_is_outlined_once_whatever_the_switch() {
+        assert_eq!(
+            override_outline_segments(false, true),
+            12,
+            "with the switch off the override draws the cuboid's twelve edges"
+        );
+        assert_eq!(
+            override_outline_segments(true, true),
+            0,
+            "with the switch on the declared gizmo draws it, and the override does not"
+        );
+    }
+
+    /// The override draws for the selection only.
+    #[test]
+    fn an_unselected_collider_gets_no_override_outline() {
+        assert_eq!(override_outline_segments(false, false), 0);
     }
 
     /// A registry with the collider tool registered and active.

@@ -24,3 +24,5 @@ pill_core = { path = "../../../../engine/pill_core" }
 pill_engine = { path = "../../../../engine/pill_engine" }
 pill_editor_core = { path = "../../../../editor/pill_editor_core" }
 pill_physics = { path = "../runtime", default-features = false }
+# The gizmo override that outlines a selected collider.
+pill_renderer_api = { path = "../../../../rendering/pill_renderer_api" }
