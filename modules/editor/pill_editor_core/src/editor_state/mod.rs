@@ -629,12 +629,27 @@ impl SelectionClick {
     }
 }
 
+/// The one subject the Inspector draws, derived from [`EditorSelection`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InspectorState {
+    /// Nothing is selected.
+    None,
+    /// The primary of the selected entity set.
+    Entity(Entity),
+    /// The selected asset's project-relative path.
+    Asset(String),
+    /// The selected world resource's stable name.
+    Resource(String),
+}
+
 /// The editor's shared selection, read by every data panel and by the scene.
 ///
-/// It holds one entity set, one asset slot and one resource slot. The
-/// Hierarchy and the viewports select entities, the Assets panel selects
-/// files, and the Inspector follows whichever slot holds a selection. A
-/// resource selection excludes the other two.
+/// It holds at most one subject: an entity set, an asset or a resource.
+/// Selecting one subject clears the others, through [`Self::set_entities`]
+/// with a non-empty set, [`Self::select_only`], [`Self::add_entity`],
+/// [`Self::select_asset`] and [`Self::select_resource`]. The Hierarchy and the
+/// viewports select entities, the Assets panel selects files, and the
+/// Inspector draws the one subject [`Self::inspector_state`] names.
 ///
 /// The entity slot is a **set**. The last entity in it is the primary: the
 /// one the gizmo acts on, the one the scene outlines most brightly and the one
@@ -642,9 +657,13 @@ impl SelectionClick {
 /// Entities list's range, and a plain click replaces it.
 ///
 /// The element slot is the sub-entity counterpart a tool fills, and it stands
-/// apart from the other three on purpose: it names one entity's elements of
-/// one kind (see [`ElementSelection`]), and an entity or resource pick clears
-/// it because a new entity means a new set of elements.
+/// apart from the three subjects: it names one entity's elements of one kind
+/// (see [`ElementSelection`]), and an entity, asset or resource pick clears it
+/// because a new subject means a new set of elements.
+///
+/// The fields stay public so undo can put every slot back, and a stored state
+/// may name more than one subject; [`Self::inspector_state`] picks one in a
+/// fixed order.
 #[derive(Clone, Default)]
 pub struct EditorSelection {
     /// The selected entities, in the order they were selected. The last one is
@@ -652,9 +671,7 @@ pub struct EditorSelection {
     entities: Vec<Entity>,
     /// The selected asset's project-relative path, when one is selected.
     pub asset: Option<String>,
-    /// The selected world resource's stable name, when one is selected. A
-    /// resource selection excludes the other two, because the Inspector shows
-    /// one thing at a time.
+    /// The selected world resource's stable name, when one is selected.
     pub resource: Option<String>,
     /// The selected elements of one entity, when a tool has them selected.
     elements: ElementSelection,
@@ -884,24 +901,73 @@ impl EditorSelection {
         self.entities.contains(&entity)
     }
 
+    /// Returns the one subject the Inspector draws from this selection.
+    ///
+    /// A selection normally holds one subject; a stored document may name
+    /// more than one, and this picks one in a fixed order: resource, entity,
+    /// asset, then none.
+    pub fn inspector_state(&self) -> InspectorState {
+        if let Some(resource) = self.resource.as_ref() {
+            return InspectorState::Resource(resource.clone());
+        }
+        if let Some(entity) = self.primary() {
+            return InspectorState::Entity(entity);
+        }
+        if let Some(asset) = self.asset.as_ref() {
+            return InspectorState::Asset(asset.clone());
+        }
+        InspectorState::None
+    }
+
     /// Replaces the whole entity selection.
+    ///
+    /// A non-empty set makes the entity set the one subject: the asset,
+    /// resource and element selections are dropped. An empty set clears only
+    /// the entity slot, so a clear can leave the asset or resource subject as
+    /// it was.
     pub fn set_entities(&mut self, entities: Vec<Entity>) {
+        if !entities.is_empty() {
+            self.asset = None;
+            self.resource = None;
+            self.elements.clear();
+        }
         self.entities = entities;
     }
 
-    /// Selects exactly one entity.
+    /// Selects exactly one entity and drops the other subjects and elements.
     pub fn select_only(&mut self, entity: Entity) {
-        self.entities.clear();
-        self.entities.push(entity);
+        self.set_entities(vec![entity]);
     }
 
-    /// Adds one entity to the selection and makes it the primary.
+    /// Adds one entity to the selection and makes it the primary, dropping the
+    /// other subjects and elements.
     ///
     /// Adding an entity that is already selected only makes it primary, so a
     /// Ctrl-click on a selected row does not lose the rest of the set.
     pub fn add_entity(&mut self, entity: Entity) {
+        self.asset = None;
+        self.resource = None;
+        self.elements.clear();
         self.entities.retain(|selected| *selected != entity);
         self.entities.push(entity);
+    }
+
+    /// Selects the asset at `path` as the one subject, dropping the entity,
+    /// resource and element selections.
+    pub fn select_asset(&mut self, path: String) {
+        self.entities.clear();
+        self.resource = None;
+        self.elements.clear();
+        self.asset = Some(path);
+    }
+
+    /// Selects the world resource `name` as the one subject, dropping the
+    /// entity, asset and element selections.
+    pub fn select_resource(&mut self, name: String) {
+        self.entities.clear();
+        self.asset = None;
+        self.elements.clear();
+        self.resource = Some(name);
     }
 
     /// Deselects one entity without disturbing the others.
@@ -2010,6 +2076,252 @@ mod tests {
         );
     }
 
+    /// The selection holds at most one subject: selecting an entity set, an
+    /// asset or a resource drops the other subjects and the element selection,
+    /// and an empty entity set clears only the entity slot.
+    #[test]
+    fn selecting_a_subject_drops_the_other_subjects_and_the_elements() {
+        let first = Entity::from_raw(1, 0);
+        let second = Entity::from_raw(2, 0);
+        let element_ref = ElementRef {
+            entity: first,
+            id: 0,
+        };
+        let selection_with_every_slot = || {
+            let mut selection = EditorSelection::default();
+            selection.set_entities(vec![first]);
+            selection.asset = Some("textures/rock.png".to_string());
+            selection.resource = Some("lighting".to_string());
+            selection.set_elements("point".to_string(), vec![element_ref]);
+            selection
+        };
+
+        let mut replaced_entities = selection_with_every_slot();
+        replaced_entities.set_entities(vec![second]);
+        assert_eq!(
+            replaced_entities.inspector_state(),
+            InspectorState::Entity(second)
+        );
+        assert_eq!(replaced_entities.asset, None);
+        assert_eq!(replaced_entities.resource, None);
+        assert!(replaced_entities.elements().is_empty());
+
+        let mut single_entity = selection_with_every_slot();
+        single_entity.select_only(second);
+        assert_eq!(
+            single_entity.inspector_state(),
+            InspectorState::Entity(second)
+        );
+        assert_eq!(single_entity.entities(), &[second]);
+        assert_eq!(single_entity.asset, None);
+        assert_eq!(single_entity.resource, None);
+        assert!(single_entity.elements().is_empty());
+
+        let mut added_entity = selection_with_every_slot();
+        added_entity.add_entity(second);
+        assert_eq!(added_entity.entities(), &[first, second]);
+        assert_eq!(added_entity.asset, None);
+        assert_eq!(added_entity.resource, None);
+        assert!(added_entity.elements().is_empty());
+
+        let mut with_asset = selection_with_every_slot();
+        with_asset.select_asset("models/cube.obj".to_string());
+        assert_eq!(
+            with_asset.inspector_state(),
+            InspectorState::Asset("models/cube.obj".to_string())
+        );
+        assert!(with_asset.entities().is_empty());
+        assert_eq!(with_asset.resource, None);
+        assert!(with_asset.elements().is_empty());
+
+        let mut with_resource = selection_with_every_slot();
+        with_resource.select_resource("lighting".to_string());
+        assert_eq!(
+            with_resource.inspector_state(),
+            InspectorState::Resource("lighting".to_string())
+        );
+        assert!(with_resource.entities().is_empty());
+        assert_eq!(with_resource.asset, None);
+        assert!(with_resource.elements().is_empty());
+
+        // An empty entity set clears only the entity slot, so a clear leaves
+        // the asset and resource slots as they were.
+        let mut cleared_entities = selection_with_every_slot();
+        cleared_entities.set_entities(Vec::new());
+        assert!(cleared_entities.entities().is_empty());
+        assert_eq!(cleared_entities.asset.as_deref(), Some("textures/rock.png"));
+        assert_eq!(cleared_entities.resource.as_deref(), Some("lighting"));
+    }
+
+    /// `inspector_state` names the one subject, and a stored selection naming
+    /// more than one resolves in a fixed order: resource, entity, asset, none.
+    #[test]
+    fn inspector_state_resolves_a_stored_selection_by_fixed_order() {
+        let entity = Entity::from_raw(1, 0);
+        let mut selection = EditorSelection::default();
+        assert_eq!(selection.inspector_state(), InspectorState::None);
+
+        selection.select_asset("models/cube.obj".to_string());
+        assert_eq!(
+            selection.inspector_state(),
+            InspectorState::Asset("models/cube.obj".to_string())
+        );
+
+        selection.set_entities(vec![entity]);
+        selection.asset = Some("models/cube.obj".to_string());
+        assert_eq!(selection.inspector_state(), InspectorState::Entity(entity));
+
+        selection.resource = Some("lighting".to_string());
+        assert_eq!(
+            selection.inspector_state(),
+            InspectorState::Resource("lighting".to_string())
+        );
+    }
+
+    /// A selection command names one subject: a command naming an entity and
+    /// an asset is refused, a pick drops the previous subject, and undo puts
+    /// the previous subject back.
+    #[test]
+    fn selection_commands_keep_one_subject_and_undo_the_previous_subject() {
+        let mut engine = demo_engine();
+        let entity = engine
+            .world_mut()
+            .create_entity()
+            .build()
+            .expect("entity builds");
+        let inspector_state = |engine: &Engine| {
+            engine
+                .world()
+                .get_resource::<EditorSelection>()
+                .map(EditorSelection::inspector_state)
+                .unwrap_or(InspectorState::None)
+        };
+        let select_entity = EditorCommand::SetSelection {
+            entities: vec![entity],
+            asset: None,
+        };
+        let select_asset = EditorCommand::SetSelection {
+            entities: Vec::new(),
+            asset: Some("models/cube.obj".to_string()),
+        };
+
+        let entity_pick = EditorCommand::apply_recorded(&mut engine, &[select_entity.clone()]);
+        assert!(
+            entity_pick.failures.is_empty(),
+            "{:?}",
+            entity_pick.failures
+        );
+        assert_eq!(inspector_state(&engine), InspectorState::Entity(entity));
+
+        // An asset pick replaces the entity subject, and its undo brings the
+        // entity back.
+        let asset_pick = EditorCommand::apply_recorded(&mut engine, &[select_asset]);
+        assert!(asset_pick.failures.is_empty(), "{:?}", asset_pick.failures);
+        assert_eq!(
+            inspector_state(&engine),
+            InspectorState::Asset("models/cube.obj".to_string())
+        );
+        let asset_undo = EditorCommand::apply_recorded(&mut engine, &asset_pick.inverses);
+        assert!(asset_undo.failures.is_empty(), "{:?}", asset_undo.failures);
+        assert_eq!(inspector_state(&engine), InspectorState::Entity(entity));
+
+        // A resource pick replaces the entity subject, and its undo brings
+        // the entity back.
+        let resource_pick = EditorCommand::apply_recorded(
+            &mut engine,
+            &[EditorCommand::SelectResource {
+                resource: Some("lighting".to_string()),
+            }],
+        );
+        assert!(
+            resource_pick.failures.is_empty(),
+            "{:?}",
+            resource_pick.failures
+        );
+        assert_eq!(
+            inspector_state(&engine),
+            InspectorState::Resource("lighting".to_string())
+        );
+        let resource_undo = EditorCommand::apply_recorded(&mut engine, &resource_pick.inverses);
+        assert!(
+            resource_undo.failures.is_empty(),
+            "{:?}",
+            resource_undo.failures
+        );
+        assert_eq!(inspector_state(&engine), InspectorState::Entity(entity));
+
+        // An entity pick clears a selected resource.
+        let second_resource_pick = EditorCommand::apply_recorded(
+            &mut engine,
+            &[EditorCommand::SelectResource {
+                resource: Some("lighting".to_string()),
+            }],
+        );
+        assert!(
+            second_resource_pick.failures.is_empty(),
+            "{:?}",
+            second_resource_pick.failures
+        );
+        let second_entity_pick = EditorCommand::apply_recorded(&mut engine, &[select_entity]);
+        assert!(
+            second_entity_pick.failures.is_empty(),
+            "{:?}",
+            second_entity_pick.failures
+        );
+        let after_entity_pick = engine
+            .world()
+            .get_resource::<EditorSelection>()
+            .expect("the pick wrote the selection");
+        assert_eq!(after_entity_pick.resource, None);
+        assert_eq!(inspector_state(&engine), InspectorState::Entity(entity));
+
+        // A clear leaves a resource subject alone, because a resource is only
+        // selected while the entity and asset slots are empty.
+        let clear_resource_pick = EditorCommand::apply_recorded(
+            &mut engine,
+            &[EditorCommand::SelectResource {
+                resource: Some("lighting".to_string()),
+            }],
+        );
+        assert!(
+            clear_resource_pick.failures.is_empty(),
+            "{:?}",
+            clear_resource_pick.failures
+        );
+        let clear_pick = EditorCommand::apply_recorded(
+            &mut engine,
+            &[EditorCommand::SetSelection {
+                entities: Vec::new(),
+                asset: None,
+            }],
+        );
+        assert!(clear_pick.failures.is_empty(), "{:?}", clear_pick.failures);
+        assert_eq!(
+            inspector_state(&engine),
+            InspectorState::Resource("lighting".to_string())
+        );
+
+        // A command naming an entity and an asset together is refused and
+        // leaves the selection alone.
+        let failures = EditorCommand::apply(
+            &mut engine,
+            &[EditorCommand::SetSelection {
+                entities: vec![entity],
+                asset: Some("models/cube.obj".to_string()),
+            }],
+        );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].1.contains("entity and an asset"),
+            "the refusal names both slots: {}",
+            failures[0].1
+        );
+        assert_eq!(
+            inspector_state(&engine),
+            InspectorState::Resource("lighting".to_string())
+        );
+    }
+
     /// An element click replaces across kinds, extends only within the
     /// selection's kind (refusing and naming both kinds otherwise), and takes
     /// a range over the tool's report order.
@@ -3002,19 +3314,18 @@ mod tests {
             })
             .build()
             .expect("entity builds");
-        // The user had this entity (and a file) selected.
+        // The user had this entity selected.
         let failures = EditorCommand::apply(
             &mut engine,
             &[EditorCommand::SetSelection {
                 entities: vec![entity],
-                asset: Some("textures/x.png".to_string()),
+                asset: None,
             }],
         );
         assert!(failures.is_empty(), "{failures:?}");
 
         // The delete the menu records clears the selection, then destroys.
-        let (commands, label) =
-            crate::entities::entity_delete(entity, Some("textures/x.png".to_string()));
+        let (commands, label) = crate::entities::entity_delete(entity, None);
         assert_eq!(label, "delete entity");
         let recorded = EditorCommand::apply_recorded(&mut engine, &commands);
         assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
@@ -3046,7 +3357,10 @@ mod tests {
             Some(*restored),
             "the selection must follow the restored entity to its fresh handle"
         );
-        assert_eq!(selection.asset.as_deref(), Some("textures/x.png"));
+        assert_eq!(
+            selection.asset, None,
+            "the delete was of an entity-only selection, so no asset comes back"
+        );
         let strength = engine
             .world()
             .read_component_field(*restored, &demo_component_name(), "strength")

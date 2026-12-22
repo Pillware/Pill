@@ -67,14 +67,16 @@ pub const INSPECTOR_ACTION_SIZE: f32 = 16.0;
 // Free Functions
 // =============================================================================
 
-/// Draws the Inspector tab: the selected entity's components as collapsible
-/// sections (a caret, the component's duotone icon and its label), the Add
-/// Component button in the tab's top-right, and the selected asset's import
-/// settings as editable rows below.
+/// Draws the Inspector tab for the one subject the selection names: nothing
+/// draws a centred `No selection`, an entity draws its header and component
+/// sections, an asset draws its kind and import settings, and a resource draws
+/// its fields.
 ///
-/// Every edit the tab queues is recorded as a `SetField`, `SetArrayElement` or
-/// `SetAssetSettings` command. Each widget's edits share one coalesce key, so
-/// one drag or one typing run becomes a single undo step.
+/// The tab logs `inspector state` at debug once per subject change, naming
+/// the state and its subject. Every edit the tab queues is recorded as a
+/// `SetField`, `SetArrayElement` or `SetAssetSettings` command. Each widget's
+/// edits share one coalesce key, so one drag or one typing run becomes a
+/// single undo step.
 #[pill_hot_fn]
 pub fn inspector_tab(
     ui: &mut egui::Ui,
@@ -88,112 +90,148 @@ pub fn inspector_tab(
     // This tab has no scroll area of its own. The dock already wraps the tab
     // body in one, and a nested area sizes itself to its content instead of
     // the body, so its rows would fall outside the scrolled region.
-    // A selected resource takes the tab: one selection shows one thing.
-    if let Some(view) = selection
-        .resource
-        .as_deref()
-        .and_then(|name| snapshot.resources.iter().find(|view| view.name == name))
-    {
-        resource_section(ui, &snapshot.icons, view, pending);
-        return;
-    }
-    // The row log and the remembered rectangles belong to the entity on
-    // screen. When another entity becomes the subject, forget both: a stale
-    // row model could hide the new entity's rows, and a remembered rectangle
-    // could point a click at a section that is no longer there.
-    let subject = snapshot.detail.as_ref().map(|detail| detail.entity);
-    if session.subject != subject {
-        session.subject = subject;
+    let subject = selection.inspector_state();
+    // The row log and the remembered rectangles belong to the subject on
+    // screen. When the subject changes, forget both: a stale row model could
+    // hide the new subject's rows, and a remembered rectangle could point a
+    // click at a section that is no longer there.
+    if session.subject.as_ref() != Some(&subject) {
+        let state_name = match &subject {
+            InspectorState::None => "none",
+            InspectorState::Entity(_) => "entity",
+            InspectorState::Asset(_) => "asset",
+            InspectorState::Resource(_) => "resource",
+        };
+        let subject_name = match &subject {
+            InspectorState::None => "none".to_string(),
+            InspectorState::Entity(entity) => entity.to_string(),
+            InspectorState::Asset(path) => path.clone(),
+            InspectorState::Resource(name) => name.clone(),
+        };
+        session.subject = Some(subject.clone());
         session.row_models.clear();
         session.clear_geometry();
+        pill_core::debug!(
+            target: telemetry_target::EDITOR,
+            state = state_name,
+            subject = subject_name.as_str(),
+            "inspector state"
+        );
     }
-    match snapshot.detail.as_ref() {
-        Some(detail) => {
-            inspector_header(ui, snapshot, detail, pending, overlay_regions, session);
-            entity_inspector(
-                ui,
-                snapshot,
-                detail,
-                pending,
-                overlay_regions,
-                session,
-                commands,
-            );
+    match &subject {
+        InspectorState::None => {
+            ui.centered_and_justified(|ui| {
+                ui.label("No selection");
+            });
         }
-        None => match selection.primary() {
-            Some(entity) => {
-                ui.label(format!("entity {entity} is not alive"));
+        InspectorState::Entity(entity) => {
+            match snapshot
+                .detail
+                .as_ref()
+                .filter(|detail| detail.entity == *entity)
+            {
+                Some(detail) => {
+                    inspector_header(ui, snapshot, detail, pending, overlay_regions, session);
+                    entity_inspector(
+                        ui,
+                        snapshot,
+                        detail,
+                        pending,
+                        overlay_regions,
+                        session,
+                        commands,
+                    );
+                    // The strip below the rows carries the component menu
+                    // where no section heading can hang it. A right-click
+                    // there only offers the Add Component submenu.
+                    let empty = ui.allocate_response(empty_area(ui), egui::Sense::click());
+                    context_menu("inspector", &empty, overlay_regions, &mut |ui| {
+                        component_menu_items(ui, snapshot, detail, None, pending, commands)
+                    });
+                }
+                None => {
+                    ui.label(format!("entity {entity} is not alive"));
+                }
             }
-            None => {
-                ui.label("Select an entity in the Entities tab.");
+        }
+        InspectorState::Asset(key) => {
+            asset_inspector(ui, snapshot, key, pending, overlay_regions, session);
+        }
+        InspectorState::Resource(name) => {
+            if let Some(view) = snapshot.resources.iter().find(|view| view.name == *name) {
+                resource_section(ui, &snapshot.icons, view, pending);
             }
-        },
+        }
     }
-    // The selected asset's section comes after the entity's. It shows the
-    // asset's kind and its import settings, editable one leaf at a time.
-    let selected_asset = selection.asset.as_deref();
-    if let Some(detail) = snapshot
+}
+
+/// Draws the asset subject: the asset's name, its kind and its import
+/// settings as editable rows.
+///
+/// A selection naming an asset the snapshot does not list - a path that left
+/// the listing - draws `asset {key} is not listed` instead of an empty tab.
+pub fn asset_inspector(
+    ui: &mut egui::Ui,
+    snapshot: &EditorSnapshot,
+    key: &str,
+    pending: &mut PendingEditorCommands,
+    overlay_regions: &mut Vec<ShellRect>,
+    session: &mut InspectorSession,
+) {
+    let Some(detail) = snapshot
         .asset_detail
         .as_ref()
-        .filter(|detail| selected_asset == Some(detail.key().as_str()))
-    {
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new(format!("asset {}", detail.key())).strong());
-        read_only_row(ui, "kind", detail.row.kind.text());
-        if detail.row.standalone {
-            read_only_row(ui, "standalone", "yes");
-        }
-        // A module's resource is shown as it is. Every row only reads, and
-        // nothing here can repoint it.
-        if detail.row.read_only {
-            // Log the read-only notice once per asset per session. The tab
-            // redraws every frame, so the drawn notice is there all the time
-            // and a suite has no single moment to wait for; this line marks
-            // the first draw.
-            if session.notices_logged.insert(detail.key()) {
-                pill_core::info!(
-                    target: telemetry_target::EDITOR,
-                    asset = detail.key().as_str(),
-                    "inspector row kind=asset-read-only"
-                );
-            }
-            ui.label(
-                egui::RichText::new("provided by the engine - read-only")
-                    .weak()
-                    .italics(),
+        .filter(|detail| detail.key().as_str() == key)
+    else {
+        ui.label(format!("asset {key} is not listed"));
+        return;
+    };
+    ui.label(egui::RichText::new(format!("asset {}", detail.key())).strong());
+    read_only_row(ui, "kind", detail.row.kind.text());
+    if detail.row.standalone {
+        read_only_row(ui, "standalone", "yes");
+    }
+    // A module's resource is shown as it is. Every row only reads, and
+    // nothing here can repoint it.
+    if detail.row.read_only {
+        // Log the read-only notice once per asset per session. The tab
+        // redraws every frame, so the drawn notice is there all the time
+        // and a suite has no single moment to wait for; this line marks
+        // the first draw.
+        if session.notices_logged.insert(detail.key()) {
+            pill_core::info!(
+                target: telemetry_target::EDITOR,
+                asset = detail.key().as_str(),
+                "inspector row kind=asset-read-only"
             );
         }
-        ui.separator();
-        match detail.settings.as_ref() {
-            Some(settings) => asset_settings_rows(
-                ui,
-                &detail.key(),
-                settings,
-                &detail.references,
-                &mut SettingsWalk {
-                    assets: &snapshot.assets,
-                    engine_assets: &snapshot.engine_assets,
-                    icons_declared: &snapshot.icons,
-                    pending,
-                    session,
-                    overlay_regions,
-                    decorators: detail.decorators.as_slice(),
-                    read_only: detail.row.read_only,
-                },
-            ),
-            None => {
-                ui.label(egui::RichText::new("no editable settings").weak().italics());
-            }
-        }
+        ui.label(
+            egui::RichText::new("provided by the engine - read-only")
+                .weak()
+                .italics(),
+        );
     }
-    // The strip below the rows carries the component menu where no section
-    // heading can hang it. A right-click there only offers the Add Component
-    // submenu.
-    if let Some(detail) = snapshot.detail.as_ref() {
-        let empty = ui.allocate_response(empty_area(ui), egui::Sense::click());
-        context_menu("inspector", &empty, overlay_regions, &mut |ui| {
-            component_menu_items(ui, snapshot, detail, None, pending, commands)
-        });
+    ui.separator();
+    match detail.settings.as_ref() {
+        Some(settings) => asset_settings_rows(
+            ui,
+            &detail.key(),
+            settings,
+            &detail.references,
+            &mut SettingsWalk {
+                assets: &snapshot.assets,
+                engine_assets: &snapshot.engine_assets,
+                icons_declared: &snapshot.icons,
+                pending,
+                session,
+                overlay_regions,
+                decorators: detail.decorators.as_slice(),
+                read_only: detail.row.read_only,
+            },
+        ),
+        None => {
+            ui.label(egui::RichText::new("no editable settings").weak().italics());
+        }
     }
 }
 

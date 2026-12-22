@@ -1414,10 +1414,6 @@ impl EditorWindow {
                     } else if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
                         if selection.primary() != Some(entity) || selection.entities().len() != 1 {
                             selection.select_only(entity);
-                            // A new entity means a new set of elements: the
-                            // old ones belonged to the entity this pick just
-                            // deselected.
-                            selection.clear_elements();
                             info!(
                                 target: telemetry_target::EDITOR,
                                 entity = %entity,
@@ -1746,7 +1742,7 @@ impl EditorWindow {
         };
         let surface_count = recovered.dock.state().surfaces_count();
         session.dock = recovered.dock.clone();
-        let selection = world
+        let mut selection = world
             .get_resource::<EditorSelection>()
             .cloned()
             .unwrap_or_default();
@@ -1756,10 +1752,21 @@ impl EditorWindow {
             .filter_map(|handle| resolve_display_entity(world, handle))
             .collect();
         let restored_entity_count = entities.len();
-        let mut selection = selection;
-        selection.set_entities(entities);
-        selection.asset = recovered.asset.clone();
-        selection.resource = recovered.resource.clone();
+        // A stored document may name more than one subject. The resource wins
+        // over an entity, and an entity over an asset, matching the order
+        // `EditorSelection::inspector_state` resolves a stored selection by.
+        if let Some(resource) = recovered.resource.clone() {
+            selection.select_resource(resource);
+        } else if !entities.is_empty() {
+            selection.set_entities(entities);
+        } else if let Some(asset) = recovered.asset.clone() {
+            selection.select_asset(asset);
+        } else {
+            selection.set_entities(Vec::new());
+            selection.asset = None;
+            selection.resource = None;
+            selection.clear_elements();
+        }
         if let Some(resource) = world.get_resource_mut::<EditorSelection>() {
             *resource = selection;
         }
@@ -2888,7 +2895,7 @@ impl EditorWindow {
         for key in focus_keys {
             let world = self.host.host_mut().engine_mut().world_mut();
             if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
-                selection.asset = Some(key.clone());
+                selection.select_asset(key.clone());
             }
             if let Some(state) = world.get_resource_mut::<EditorShellState>() {
                 let folder = key

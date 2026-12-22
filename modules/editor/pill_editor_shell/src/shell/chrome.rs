@@ -173,11 +173,15 @@ pub fn report_selection_change(
 
 /// Moves the shared selection onto the asset at `path` and logs the
 /// `[editor] asset selected` token. Returns whether the selection moved.
+///
+/// An asset pick drops the selected entity, resource and elements, so clicking
+/// an asset tile while an entity is selected is a move even when that asset
+/// was already the last file picked.
 pub fn select_asset(selection: &mut EditorSelection, path: &str) -> bool {
-    if selection.asset.as_deref() == Some(path) {
+    if selection.inspector_state() == InspectorState::Asset(path.to_string()) {
         return false;
     }
-    selection.asset = Some(path.to_string());
+    selection.select_asset(path.to_string());
     pill_core::info!(
         target: telemetry_target::EDITOR,
         path,

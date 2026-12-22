@@ -402,11 +402,16 @@ pub enum EditorCommand {
     /// merge into one history step through a coalesce key. The inverse carries
     /// the previous entities and asset, so undo goes back one selection at a
     /// time.
+    /// The entity and asset slots are exclusive: a command that names an
+    /// entity and an asset together is refused. An empty entity list with no
+    /// asset clears both slots and leaves a resource selection alone. The
+    /// inverse restores every slot.
     SetSelection {
         /// The selected entities, in selection order (the last is primary);
         /// empty selects none.
         entities: Vec<Entity>,
-        /// The selected asset's path, when an asset is selected.
+        /// The selected asset's path, when an asset is selected; `None` when
+        /// entities are selected.
         asset: Option<String>,
     },
     /// Select the elements of one entity, all of one kind.

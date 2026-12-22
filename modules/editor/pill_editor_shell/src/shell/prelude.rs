@@ -32,7 +32,7 @@ pub use pill_editor_core::editor_icons;
 pub use pill_editor_core::editor_state::{
     AssetFieldDecorator, AssetKind, AssetListing, AssetReferenceField, AssetReferenceLabel,
     ComponentView, EditorCommand, EditorSelection, EditorSnapshot, EngineAsset, EntityDetail,
-    EntityListEntry, EntityReferenceLabel, ResourceFieldView, ResourceView,
+    EntityListEntry, EntityReferenceLabel, InspectorState, ResourceFieldView, ResourceView,
 };
 pub use pill_editor_core::egui;
 pub use pill_editor_core::egui_dock::{

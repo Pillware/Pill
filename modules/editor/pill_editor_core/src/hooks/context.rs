@@ -326,10 +326,16 @@ impl<'a> HookContext<'a> {
 
     /// Queues a recorded selection change.
     ///
-    /// The selected asset is kept, so selecting entities does not drop the file
-    /// the Assets panel shows. One undo puts the previous selection back.
+    /// The entity and asset slots are exclusive, so a non-empty entity set
+    /// passes no asset and replaces a selected file. An empty set keeps the
+    /// selected asset, which is what a clear leaves as the subject. One undo
+    /// puts the previous selection back.
     pub fn queue_selection(&mut self, entities: Vec<Entity>) {
-        let asset = self.selected_asset();
+        let asset = if entities.is_empty() {
+            self.selected_asset()
+        } else {
+            None
+        };
         self.queue(EditorCommand::SetSelection { entities, asset });
     }
 

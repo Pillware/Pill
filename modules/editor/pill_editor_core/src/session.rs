@@ -54,6 +54,7 @@ use pill_engine::Resource;
 use crate::assets::AssetDialog;
 use crate::boundary::SCENE_VIEWS_MAX;
 use crate::browser::ProjectBrowser;
+use crate::editor_state::InspectorState;
 use crate::layout::{EditorDock, EditorTab};
 use crate::notices::NoticeLevel;
 use crate::requests::ShellRequests;
@@ -827,9 +828,12 @@ pub struct InspectorSession {
     /// The one-shot notices the Inspector already logged, keyed by what they
     /// describe (the selected asset's key): the tab redraws every frame.
     pub notices_logged: std::collections::BTreeSet<String>,
-    /// The entity whose rows were last reported. A different subject clears
-    /// the row memories below, because the rows on screen are that entity's.
-    pub subject: Option<pill_engine::Entity>,
+    /// The Inspector subject last drawn: the entity whose rows were reported,
+    /// the selected asset, the selected resource or nothing. A different
+    /// subject clears the row memories below and the remembered geometry,
+    /// because a stale row model could hide the new subject's rows and a
+    /// remembered rectangle could point a click at a section that is gone.
+    pub subject: Option<InspectorState>,
     /// Each asset reference row's last logged rectangle, keyed by
     /// `entity.component.field`: what a suite drops an asset onto.
     /// Only a row on screen keeps an entry; see the shell's

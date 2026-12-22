@@ -30,6 +30,7 @@ from core.editor_log_tokens import (
     HISTORY_UNDO_TOKEN,
     ICON_QUADS_TOKEN,
     INSPECTOR_HEADER_TOKEN,
+    INSPECTOR_STATE_TOKEN,
     KEY_INJECTED_TOKEN,
     MENU_ACTION_TOKEN,
     OUTLINE_CLEARED_TOKEN,
@@ -48,6 +49,7 @@ from core.editor_log_tokens import (
     SCENE_PICK_NOTHING_TOKEN,
     SCENE_RECT_PATTERN,
     SELECTION_CHANGED_TOKEN,
+    SELECTION_DUMP_TOKEN,
     TOAST_LINE_PATTERN,
     TOAST_TOKEN,
     TRANSFORM_COMPONENT,
@@ -429,6 +431,63 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     session.send("edit preference editor.render_asset_previews false")
     session.send("tab inspector")
 
+    # The Inspector draws one subject at a time: the editor opens with none,
+    # an asset pick replaces the entity, and the entity pick replaces the
+    # asset. The state line is logged once per change of subject.
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(INSPECTOR_STATE_TOKEN), r'\s+state="none"\s+subject="none"'
+        ),
+        60,
+        "the Inspector opened with no selection",
+    )
+    print_ok("the Inspector opened with no selection")
+    begin = session.length()
+    session.send("select asset models/cube.obj")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(INSPECTOR_STATE_TOKEN),
+            r'\s+state="asset"\s+subject="models/cube\.obj"',
+        ),
+        60,
+        "the Inspector drew the picked asset",
+        begin,
+    )
+    begin = session.length()
+    session.send("dump selection")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(SELECTION_DUMP_TOKEN),
+            r'\s+count=0\s+asset="models/cube\.obj"\s+primary="none"',
+        ),
+        30,
+        "the asset pick left no entity selected",
+        begin,
+    )
+    begin = session.length()
+    session.send(f"select entity {state.picked_entity}")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(INSPECTOR_STATE_TOKEN),
+            rf'\s+state="entity"\s+subject="{re.escape(state.picked_entity)}"',
+        ),
+        60,
+        "the Inspector drew the picked entity",
+        begin,
+    )
+    begin = session.length()
+    session.send("dump selection")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(SELECTION_DUMP_TOKEN),
+            r'\s+count=1\s+asset="none"\s+primary="[^"]+"',
+        ),
+        30,
+        "the entity pick cleared the asset",
+        begin,
+    )
+    print_ok("the Inspector switched none -> asset -> entity with an exclusive selection")
+
     # The Inspector's data follows the selection: the rows heartbeat
     # reports the detail tier (the selected entity and its component
     # count), which is what the Inspector tab draws.
@@ -510,6 +569,14 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     session.send(f"click {state.scene_x + 6} {state.scene_y + 6}")
     session.wait_token(SCENE_PICK_NOTHING_TOKEN, 120, "the corner hits nothing", begin)
     session.wait_token(OUTLINE_CLEARED_TOKEN, 60, "the outline cleared with it", begin)
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(INSPECTOR_STATE_TOKEN), r'\s+state="none"\s+subject="none"'
+        ),
+        60,
+        "the Inspector went back to no selection",
+        begin,
+    )
     print_ok("selection and outline cleared")
 
     # Step 3: the gizmo - the selection grows translate handles, and

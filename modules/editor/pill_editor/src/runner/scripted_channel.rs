@@ -3074,7 +3074,7 @@ impl EditorWindow {
     pub(super) fn scripted_select_asset(&mut self, path: &str) {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
-            selection.asset = Some(path.to_string());
+            selection.select_asset(path.to_string());
         }
         info!(
             target: telemetry_target::EDITOR,
@@ -3127,7 +3127,6 @@ impl EditorWindow {
             return Ok(());
         };
         let entities = selection.clicked(click, entity, &entity_rows);
-        let asset = selection.asset.clone();
         let count = entities.len();
         let label = match click {
             SelectionClick::Reset if count <= 1 => "select entity",
@@ -3135,7 +3134,10 @@ impl EditorWindow {
         };
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(
-                vec![EditorCommand::SetSelection { entities, asset }],
+                vec![EditorCommand::SetSelection {
+                    entities,
+                    asset: None,
+                }],
                 label,
                 Some("editor.selection".to_string()),
             );
@@ -3521,10 +3523,12 @@ impl EditorWindow {
             (asset_rows, standalone_types, selected_asset_path)
         };
         // Step 2: Build a selection view for the shared asset helpers. Only the
-        // asset half belongs to them, and the entity set is empty because
+        // asset subject belongs to them, and the entity set is empty because
         // nothing here acts on entities.
         let mut selection = EditorSelection::default();
-        selection.asset = selected_asset_path;
+        if let Some(path) = selected_asset_path {
+            selection.select_asset(path);
+        }
         // Step 3: Run the chosen button through its shared helper.
         match action {
             ToolbarAction::Create => {

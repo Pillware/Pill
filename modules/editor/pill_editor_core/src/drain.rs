@@ -365,7 +365,7 @@ fn follow_selection(
             EditorCommand::MoveAssetFile { from, to }
                 if selection.asset.as_deref() == Some(from.as_str()) =>
             {
-                selection.asset = Some(to.clone());
+                selection.select_asset(to.clone());
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
                     path = to.as_str(),
@@ -388,7 +388,7 @@ fn follow_selection(
                 let Some(created) = created else {
                     continue;
                 };
-                selection.asset = Some(created.clone());
+                selection.select_asset(created.clone());
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
                     path = created.as_str(),

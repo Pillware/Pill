@@ -347,6 +347,7 @@ pub use widgets::record_response;
 pub mod tab_inspector;
 
 pub use tab_inspector::addable_components;
+pub use tab_inspector::asset_inspector;
 pub use tab_inspector::entity_inspector;
 pub use tab_inspector::inspector_add_popup;
 pub use tab_inspector::inspector_header;

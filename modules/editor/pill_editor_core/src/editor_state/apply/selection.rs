@@ -48,12 +48,17 @@ pub(super) fn apply(
 ) -> Result<CommandOutcome, String> {
     match command {
         EditorCommand::SetSelection { entities, asset } => {
+            if !entities.is_empty() && asset.is_some() {
+                return Err(format!(
+                    "{command:?}: a selection cannot hold an entity and an asset together"
+                ));
+            }
             let world = engine.world_mut();
             if world.get_resource::<EditorSelection>().is_none() {
                 world.insert_resource(EditorSelection::default());
             }
             // Entities the world no longer has are dropped from the
-            // selection. The asset slot is still applied.
+            // selection.
             let mut existing_entities = Vec::with_capacity(entities.len());
             for entity in entities {
                 if world.is_entity_valid(*entity) {
@@ -69,9 +74,8 @@ pub(super) fn apply(
             let Some(selection) = world.get_resource_mut::<EditorSelection>() else {
                 return Err(format!("{command:?}: the selection could not be claimed"));
             };
-            // A new entity set means a new set of elements: the old ones belong
-            // to an entity the pick just deselected. The restore brings both
-            // slots back.
+            // A new entity set, an asset pick and a clear each replace the
+            // selection's subject, and the restore brings every slot back.
             let previous_selection_command = EditorCommand::RestoreSelection {
                 entities: selection.entities().to_vec(),
                 asset: selection.asset.clone(),
@@ -79,9 +83,18 @@ pub(super) fn apply(
                 elements: selection.elements().clone(),
             };
             let previous_elements = selection.elements().clone();
-            selection.set_entities(existing_entities);
-            selection.asset = asset.clone();
-            selection.clear_elements();
+            if !existing_entities.is_empty() {
+                selection.set_entities(existing_entities);
+            } else if let Some(asset) = asset {
+                selection.select_asset(asset.clone());
+            } else {
+                // Clearing the entity and asset slots leaves a resource
+                // selection alone: a resource is only selected while both
+                // are empty, so it stays the subject.
+                selection.clear_entities();
+                selection.asset = None;
+                selection.clear_elements();
+            }
             notify_element_change(world, &previous_elements);
             Ok(CommandOutcome::inverse(previous_selection_command))
         }
@@ -142,18 +155,16 @@ pub(super) fn apply(
                 return Err(format!("{command:?}: the selection could not be claimed"));
             };
             let previous_resource = selection.resource.clone();
-            // The Inspector shows one thing at a time. Choosing a resource
-            // drops the entity, asset and element selections; the
-            // `RestoreSelection` inverse brings all four slots back on undo.
-            // Clearing the resource (`None`) leaves the other slots alone.
+            // Choosing a resource makes it the one subject and drops the
+            // entity, asset and element selections; the `RestoreSelection`
+            // inverse brings all four slots back on undo. Clearing the
+            // resource (`None`) leaves the other slots alone.
             let previous_entities = selection.entities().to_vec();
             let previous_asset = selection.asset.clone();
             let previous_elements = selection.elements().clone();
-            selection.resource = resource.clone();
-            if resource.is_some() {
-                selection.clear_entities();
-                selection.asset = None;
-                selection.clear_elements();
+            match resource {
+                Some(name) => selection.select_resource(name.clone()),
+                None => selection.resource = None,
             }
             notify_element_change(world, &previous_elements);
             // The egui editor's suite matches this line, so its token and
@@ -192,6 +203,8 @@ pub(super) fn apply(
                 elements: selection.elements().clone(),
             };
             let previous_elements = selection.elements().clone();
+            // The snapshot comes from a selection that satisfies the rule, so
+            // every slot is written as given after the entity set.
             selection.set_entities(entities.clone());
             selection.asset = asset.clone();
             selection.resource = resource.clone();

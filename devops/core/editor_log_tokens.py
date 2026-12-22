@@ -291,6 +291,9 @@ INSPECTOR_ADD_ENTRY_TOKEN = "inspector add entry"
 # font size the theme's heading style gave the name.
 INSPECTOR_HEADER_TOKEN = "inspector header"
 INSPECTOR_ROW_TOKEN = "inspector row"
+# The Inspector's one subject: the state it drew (`none`, `entity`, `asset`
+# or `resource`) and the subject's name or entity handle (`none` when nothing).
+INSPECTOR_STATE_TOKEN = "inspector state"
 # The editor UI debugger: the state line every control that flips it logs
 # (on, off, picking), the pin line with the element a click pinned, and the
 # scripted dump's header and one row per parent container.
@@ -547,6 +550,12 @@ INSPECTOR_ADD_ENTRY_PATTERN = (
 INSPECTOR_ROW_PATTERN = log_layout.message_then_fields_pattern(
     re.escape(INSPECTOR_ROW_TOKEN) + r' kind="?([a-z-]+)"?',
     r'\s+component="([^"]+)"([^\n]*)',
+)
+# One Inspector state line, logged once per change of subject: the state and
+# the subject's name or handle.
+INSPECTOR_STATE_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(INSPECTOR_STATE_TOKEN),
+    r'\s+state="(none|entity|asset|resource)"\s+subject="([^"]*)"',
 )
 # The scene grid's state, in the field order the frontend logs it: the
 # switch, the cell size, and the surfaces the renderer draws it on (empty

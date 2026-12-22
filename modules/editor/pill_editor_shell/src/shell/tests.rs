@@ -97,6 +97,83 @@ fn collect_painted_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui
     painted_text_rects
 }
 
+/// The text a pass painted, with each text's bounding rectangle, at every
+/// nesting depth. A test reads from these what the tab wrote and where.
+#[cfg(test)]
+fn collect_painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+    fn collect_nested(
+        nested_shapes: &[egui::epaint::Shape],
+        collected_texts: &mut Vec<(String, egui::Rect)>,
+    ) {
+        for shape in nested_shapes {
+            match shape {
+                egui::Shape::Text(text) => {
+                    collected_texts
+                        .push((text.galley.text().to_string(), text.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(children) => collect_nested(children, collected_texts),
+                _ => {}
+            }
+        }
+    }
+    let mut painted_texts = Vec::new();
+    for clipped in shapes {
+        collect_nested(std::slice::from_ref(&clipped.shape), &mut painted_texts);
+    }
+    painted_texts
+}
+
+/// Draws the Inspector tab in a fixed-size tab the way the dock draws it - a
+/// vertical-only scroll area inside a panel - twice, and returns the painted
+/// texts with their rectangles and the tab's rectangle.
+#[cfg(test)]
+fn draw_inspector_in_tab(
+    egui_context: &egui::Context,
+    snapshot: &EditorSnapshot,
+    selection: &EditorSelection,
+) -> (Vec<(String, egui::Rect)>, egui::Rect) {
+    let mut pending = PendingEditorCommands::default();
+    let mut regions = Vec::new();
+    let mut inspector_session = InspectorSession::default();
+    let mut tab_rect = egui::Rect::NOTHING;
+    let mut painted_texts = Vec::new();
+    for _ in 0..2 {
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.allocate_ui(egui::vec2(320.0, 600.0), |ui| {
+                    tab_rect = ui.max_rect();
+                    egui::ScrollArea::new([false, true]).show(ui, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::same(4))
+                            .show(ui, |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                inspector_tab(
+                                    ui,
+                                    snapshot,
+                                    selection,
+                                    &mut pending,
+                                    &mut regions,
+                                    &mut inspector_session,
+                                    &mut PlacementHost {
+                                        commands: &[],
+                                        states:
+                                            &pill_editor_core::placements::CommandStates::default(),
+                                        draws: &pill_editor_core::placements::CommandDraws::default(
+                                        ),
+                                        invocations: &mut Vec::new(),
+                                    },
+                                );
+                            });
+                    });
+                });
+            });
+        });
+        frame_output.textures_delta.clear();
+        painted_texts = collect_painted_texts(&frame_output.shapes);
+    }
+    (painted_texts, tab_rect)
+}
+
 /// The assets the tree and the grid tests draw: a folder, a folder inside it,
 /// a mesh and a shader source file.
 ///
@@ -1185,6 +1262,191 @@ fn an_asset_row_click_moves_the_asset_selection() {
     assert!(!select_asset(&mut selection, "textures/rock.png"));
 }
 
+/// A click on an entity row drops the selected asset and a click on an asset
+/// tile drops the selected entity; clicking the already-selected subject again
+/// changes nothing.
+#[test]
+fn an_entity_row_click_and_an_asset_tile_click_clear_the_other_slot() {
+    let mut engine = Engine::new();
+    let entity = engine
+        .world_mut()
+        .create_entity()
+        .build()
+        .expect("entity builds");
+    let mut selection = EditorSelection::default();
+    assert!(select_asset(&mut selection, "textures/rock.png"));
+    assert!(select_entity(&mut selection, entity));
+    assert_eq!(selection.inspector_state(), InspectorState::Entity(entity));
+    assert_eq!(selection.asset, None, "the entity click dropped the asset");
+
+    assert!(select_asset(&mut selection, "textures/rock.png"));
+    assert_eq!(
+        selection.inspector_state(),
+        InspectorState::Asset("textures/rock.png".to_string())
+    );
+    assert!(
+        selection.entities().is_empty(),
+        "the asset click dropped the entity"
+    );
+    assert!(!select_asset(&mut selection, "textures/rock.png"));
+
+    // A stored selection naming both an entity and the same asset: clicking
+    // the asset is a move because it drops the entity.
+    selection.select_only(entity);
+    selection.asset = Some("textures/rock.png".to_string());
+    assert!(select_asset(&mut selection, "textures/rock.png"));
+    assert!(selection.entities().is_empty());
+}
+
+/// Nothing selected paints `No selection` centred in the tab.
+#[test]
+fn the_inspector_paints_no_selection_centred_in_the_tab() {
+    let snapshot = EditorSnapshot::default();
+    let selection = EditorSelection::default();
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let (painted_texts, tab_rect) = draw_inspector_in_tab(&egui_context, &snapshot, &selection);
+    let (_, label_rect) = painted_texts
+        .iter()
+        .find(|(text, _)| text.as_str() == "No selection")
+        .expect("the none state paints `No selection`");
+    let label_center = label_rect.center();
+    let tab_center = tab_rect.center();
+    assert!(
+        (label_center.x - tab_center.x).abs() <= 1.5
+            && (label_center.y - tab_center.y).abs() <= 1.5,
+        "the label's center {label_center:?} is not the tab's center {tab_center:?}"
+    );
+}
+
+/// One entity and a snapshot that holds both its detail and an asset's detail,
+/// so a test can select either subject over the same snapshot.
+#[cfg(test)]
+fn inspector_subject_fixture() -> (Entity, EditorSnapshot) {
+    use pill_editor_core::editor_state::{
+        AssetDetail, AssetKind, AssetListing, ComponentFieldView, ComponentView, EntityDetail,
+    };
+    let mut engine = Engine::new();
+    let entity = engine
+        .world_mut()
+        .create_entity()
+        .build()
+        .expect("entity builds");
+    let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+    snapshot.detail = Some(EntityDetail {
+        entity,
+        components: vec![ComponentView {
+            asset_labels: Vec::new(),
+            entity_labels: Vec::new(),
+            type_name: "tests::Health".to_string(),
+            persistable: false,
+            editable: true,
+            fields: vec![ComponentFieldView {
+                name: "current".to_string(),
+                decorators: Vec::new(),
+            }],
+            values: vec![FieldValue::F32(3.0)],
+        }],
+    });
+    snapshot.asset_detail = Some(AssetDetail {
+        row: AssetListing {
+            root: String::new(),
+            path: "textures/rock.png".to_string(),
+            read_only: false,
+            kind: AssetKind::Type("file".to_string()),
+            standalone: false,
+            has_meta: false,
+            guid: None,
+        },
+        settings: Some(serde_json::json!({ "mips": 4 })),
+        references: Vec::new(),
+        decorators: Vec::new(),
+    });
+    (entity, snapshot)
+}
+
+/// The entity state paints the entity header and no asset section.
+#[test]
+fn the_inspector_paints_only_the_entity_subject() {
+    let (entity, snapshot) = inspector_subject_fixture();
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let mut selection = EditorSelection::default();
+    selection.select_only(entity);
+    let (painted_texts, tab_rect) = draw_inspector_in_tab(&egui_context, &snapshot, &selection);
+    let entity_header = format!("entity {entity}");
+    assert!(
+        painted_texts
+            .iter()
+            .any(|(text, _)| text.as_str() == entity_header.as_str()),
+        "the entity state paints the entity header: {painted_texts:?}"
+    );
+    assert!(
+        !painted_texts
+            .iter()
+            .any(|(text, _)| text.starts_with("asset ")),
+        "the entity state paints no asset section: {painted_texts:?}"
+    );
+    assert!(
+        painted_texts
+            .iter()
+            .all(|(_, rect)| tab_rect.contains_rect(*rect)),
+        "the entity state paints inside the tab"
+    );
+}
+
+/// The asset state paints the asset section and no entity header.
+#[test]
+fn the_inspector_paints_only_the_asset_subject() {
+    let (entity, snapshot) = inspector_subject_fixture();
+    assert_eq!(
+        snapshot.detail.as_ref().map(|detail| detail.entity),
+        Some(entity),
+        "the snapshot carries the entity detail beside the asset detail"
+    );
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let mut selection = EditorSelection::default();
+    selection.select_asset("textures/rock.png".to_string());
+    let (painted_texts, tab_rect) = draw_inspector_in_tab(&egui_context, &snapshot, &selection);
+    assert!(
+        painted_texts
+            .iter()
+            .any(|(text, _)| text.as_str() == "asset textures/rock.png"),
+        "the asset state paints the asset section: {painted_texts:?}"
+    );
+    assert!(
+        !painted_texts
+            .iter()
+            .any(|(text, _)| text.starts_with("entity ")),
+        "the asset state paints no entity header: {painted_texts:?}"
+    );
+    assert!(
+        painted_texts
+            .iter()
+            .all(|(_, rect)| tab_rect.contains_rect(*rect)),
+        "the asset state paints inside the tab"
+    );
+}
+
+/// An asset the snapshot does not list says so instead of leaving the tab
+/// empty.
+#[test]
+fn the_inspector_says_when_the_asset_is_not_listed() {
+    let (_, snapshot) = inspector_subject_fixture();
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let mut selection = EditorSelection::default();
+    selection.select_asset("textures/missing.png".to_string());
+    let (painted_texts, _tab_rect) = draw_inspector_in_tab(&egui_context, &snapshot, &selection);
+    assert!(
+        painted_texts
+            .iter()
+            .any(|(text, _)| text.as_str() == "asset textures/missing.png is not listed"),
+        "an asset the snapshot does not list says so: {painted_texts:?}"
+    );
+}
+
 #[test]
 fn the_inspector_lists_the_selections_components_and_fields() {
     use pill_editor_core::editor_state::ComponentView;
@@ -1229,12 +1491,9 @@ fn the_inspector_lists_the_selections_components_and_fields() {
     assert_eq!(rows[1].0, "tests::Marker");
     assert!(rows[1].1.is_empty());
 
-    // The tab draws the detail without panicking.
+    // The tab draws each subject without panicking.
     let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
     snapshot.detail = Some(detail);
-    let mut selection = EditorSelection::default();
-    selection.select_only(entity);
-    selection.asset = Some("textures/rock.png".to_string());
     snapshot.asset_detail = Some(pill_editor_core::editor_state::AssetDetail {
         row: pill_editor_core::editor_state::AssetListing {
             root: String::new(),
@@ -1254,29 +1513,39 @@ fn the_inspector_lists_the_selections_components_and_fields() {
         references: Vec::new(),
         decorators: Vec::new(),
     });
+    let mut selection = EditorSelection::default();
     let mut pending = PendingEditorCommands::default();
     let context = egui::Context::default();
     style::apply(&context);
     let mut regions = Vec::new();
     let mut inspector_session = InspectorSession::default();
-    run_pass(&context, &mut |ui| {
-        egui::CentralPanel::default().show(ui, |ui| {
-            inspector_tab(
-                ui,
-                &snapshot,
-                &selection,
-                &mut pending,
-                &mut regions,
-                &mut inspector_session,
-                &mut PlacementHost {
-                    commands: &[],
-                    states: &pill_editor_core::placements::CommandStates::default(),
-                    draws: &pill_editor_core::placements::CommandDraws::default(),
-                    invocations: &mut Vec::new(),
-                },
-            );
+    // One subject per pass: the entity state draws the components, then the
+    // asset state draws the import settings.
+    for draw_asset in [false, true] {
+        if draw_asset {
+            selection.select_asset("textures/rock.png".to_string());
+        } else {
+            selection.select_only(entity);
+        }
+        run_pass(&context, &mut |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                inspector_tab(
+                    ui,
+                    &snapshot,
+                    &selection,
+                    &mut pending,
+                    &mut regions,
+                    &mut inspector_session,
+                    &mut PlacementHost {
+                        commands: &[],
+                        states: &pill_editor_core::placements::CommandStates::default(),
+                        draws: &pill_editor_core::placements::CommandDraws::default(),
+                        invocations: &mut Vec::new(),
+                    },
+                );
+            });
         });
-    });
+    }
     assert!(pending.batches.is_empty(), "drawing queues no edits");
 }
 
@@ -1924,9 +2193,6 @@ fn a_narrow_inspector_tab_lays_everything_out_inside_the_tab() {
     };
     let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
     snapshot.detail = Some(detail);
-    let mut selection = EditorSelection::default();
-    selection.select_only(entity);
-    selection.asset = Some("settings/pill_physics.physics_settings".to_string());
     snapshot.asset_detail = Some(AssetDetail {
         row: AssetListing {
             root: String::new(),
@@ -1952,47 +2218,59 @@ fn a_narrow_inspector_tab_lays_everything_out_inside_the_tab() {
     style::apply(&context);
     let mut regions = Vec::new();
     let mut inspector_session = InspectorSession::default();
-    let mut tab_right = 0.0f32;
-    let mut content_right = 0.0f32;
-    // Two passes: an egui scroll area takes its size from the pass before, so
-    // the first pass cannot see the finished size.
-    for _ in 0..2 {
-        run_pass(&context, &mut |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.allocate_ui(egui::vec2(TAB_WIDTH, 700.0), |ui| {
-                    tab_right = ui.max_rect().right();
-                    egui::ScrollArea::new([false, true]).show(ui, |ui| {
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::same(4))
-                            .show(ui, |ui| {
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                inspector_tab(
-                                    ui,
-                                    &snapshot,
-                                    &selection,
-                                    &mut pending,
-                                    &mut regions,
-                                    &mut inspector_session,
-                                    &mut PlacementHost {
-                                        commands: &[],
-                                        states:
-                                            &pill_editor_core::placements::CommandStates::default(),
-                                        draws: &pill_editor_core::placements::CommandDraws::default(
-                                        ),
-                                        invocations: &mut Vec::new(),
-                                    },
-                                );
-                                content_right = ui.min_rect().right();
-                            });
+    // One subject per pass: the entity state and the asset state each fit the
+    // narrow tab on their own.
+    for draw_asset in [false, true] {
+        let mut selection = EditorSelection::default();
+        if draw_asset {
+            selection.select_asset("settings/pill_physics.physics_settings".to_string());
+        } else {
+            selection.select_only(entity);
+        }
+        let mut tab_right = 0.0f32;
+        let mut content_right = 0.0f32;
+        // Two passes: an egui scroll area takes its size from the pass before,
+        // so the first pass cannot see the finished size.
+        for _ in 0..2 {
+            run_pass(&context, &mut |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.allocate_ui(egui::vec2(TAB_WIDTH, 700.0), |ui| {
+                        tab_right = ui.max_rect().right();
+                        egui::ScrollArea::new([false, true]).show(ui, |ui| {
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin::same(4))
+                                .show(ui, |ui| {
+                                    ui.style_mut().wrap_mode =
+                                        Some(egui::TextWrapMode::Truncate);
+                                    inspector_tab(
+                                        ui,
+                                        &snapshot,
+                                        &selection,
+                                        &mut pending,
+                                        &mut regions,
+                                        &mut inspector_session,
+                                        &mut PlacementHost {
+                                            commands: &[],
+                                            states:
+                                                &pill_editor_core::placements::CommandStates::default(),
+                                            draws:
+                                                &pill_editor_core::placements::CommandDraws::default(),
+                                            invocations: &mut Vec::new(),
+                                        },
+                                    );
+                                    content_right = ui.min_rect().right();
+                                });
+                        });
                     });
                 });
             });
-        });
+        }
+        assert!(
+            content_right <= tab_right + 0.5,
+            "the {} Inspector's content ends at {content_right}, past the tab's edge at {tab_right}",
+            if draw_asset { "asset" } else { "entity" }
+        );
     }
-    assert!(
-        content_right <= tab_right + 0.5,
-        "the Inspector's content ends at {content_right}, past the tab's edge at {tab_right}"
-    );
 }
 
 /// Draws `draw_tab` the way the dock draws a tab body: a vertical-only scroll
