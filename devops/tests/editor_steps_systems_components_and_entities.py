@@ -37,6 +37,7 @@ from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
     print_ok,
     StepState,
+    ROWS_HEARTBEAT_TIMEOUT_SECONDS,
     entity_count,
     occurrence_count,
     wait_applied,
@@ -197,7 +198,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     )
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(EGUI_ROWS_TOKEN), r"\s+frames=\d+[^\n]*paused=true"),
-        60,
+        ROWS_HEARTBEAT_TIMEOUT_SECONDS,
         "the rows heartbeat saw the pause",
         begin,
     )
@@ -215,7 +216,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     )
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(EGUI_ROWS_TOKEN), r"\s+frames=\d+[^\n]*paused=false"),
-        60,
+        ROWS_HEARTBEAT_TIMEOUT_SECONDS,
         "the rows heartbeat saw the resume",
         begin,
     )
@@ -247,7 +248,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     wait_applied(session, applied_before, "the selection command applied")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(EGUI_ROWS_TOKEN), rf"[^\n]*detail=\"{re.escape(menu_entity)}\""),
-        60,
+        ROWS_HEARTBEAT_TIMEOUT_SECONDS,
         "the re-picked entity reached the Inspector detail",
         begin,
     )
@@ -330,7 +331,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(EGUI_ROWS_TOKEN), rf"[^\n]*detail=\"{re.escape(menu_entity)}\"")
         + rf"\s+detail_components={components_before - 1}",
-        60,
+        ROWS_HEARTBEAT_TIMEOUT_SECONDS,
         "the component count dropped",
         begin,
     )
@@ -347,7 +348,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(EGUI_ROWS_TOKEN), rf"[^\n]*detail=\"{re.escape(menu_entity)}\"")
         + rf"\s+detail_components={components_before}",
-        60,
+        ROWS_HEARTBEAT_TIMEOUT_SECONDS,
         "the component count came back",
         begin,
     )
@@ -477,7 +478,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     wait_for_entity_count(session, count_before, "the delete removed one entity")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(EGUI_ROWS_TOKEN), r'[^\n]*detail="-"'),
-        60,
+        ROWS_HEARTBEAT_TIMEOUT_SECONDS,
         "the selection cleared with the delete",
         begin,
     )

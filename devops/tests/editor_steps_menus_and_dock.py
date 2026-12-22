@@ -29,6 +29,7 @@ from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
     print_ok,
     StepState,
+    ROWS_HEARTBEAT_TIMEOUT_SECONDS,
     entity_count,
     inspector_add_rect,
     inspector_rows,
@@ -297,7 +298,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     # land before the shell reports the new one.
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(EGUI_ROWS_TOKEN), r'[^\n]*detail="(?!-)[^"]+"'),
-        60,
+        ROWS_HEARTBEAT_TIMEOUT_SECONDS,
         "a heartbeat after the add list opened",
         begin,
     )

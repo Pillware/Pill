@@ -28,7 +28,8 @@
 //!   browser, the Inspector, the menu bar, the toasts, the palette, the panel
 //!   windows and the previews: the shell owns them, and they survive a reload
 //!   only so a redraw continues where it was.
-//! - **measurements** - `frame_index`, `stats`, `panel_budget`: the shell
+//! - **measurements** - `frame_index`, `rows_heartbeat_logged`, `stats`,
+//!   `panel_budget`: the shell
 //!   writes them around each pass; the Statistics tab and the log read them.
 //! - **requests** - `requests` (a pass's asks for the executable, drained onto
 //!   the frame) and `pending_panel_window` (the scripted channel's ask for a
@@ -48,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 // External crates
 use egui::{Context, Pos2, Rect, TextureHandle, TextureOptions};
-use pill_engine::Resource;
+use pill_engine::{Entity, Resource};
 
 // Current crate
 use crate::assets::AssetDialog;
@@ -84,6 +85,25 @@ pub const PANEL_BUDGET_FRAMES: u32 = 120;
 // Types
 // =============================================================================
 
+/// The values one rows heartbeat line reports, apart from its frame number.
+///
+/// The shell compares each frame's values with the ones it last logged and
+/// logs the line again when they differ, so the log follows a selection, a
+/// pause or a component count on the frame it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowsHeartbeatValues {
+    /// How many entities the snapshot lists.
+    pub entities: usize,
+    /// How many systems the snapshot lists.
+    pub systems: usize,
+    /// Whether the engine's systems are paused.
+    pub paused: bool,
+    /// The entity the Inspector's detail describes, if one is selected.
+    pub detail_entity: Option<Entity>,
+    /// How many components the detail entity carries; 0 with no detail.
+    pub detail_components: usize,
+}
+
 /// The egui shell's session: the reload handle, the pass scratch, the
 /// measurements and the two requests the shell and the executable exchange.
 ///
@@ -99,6 +119,9 @@ pub struct EditorShellState {
     /// How many egui passes the shell has started; the shell's row heartbeat
     /// and its toast expiry read it.
     pub frame_index: u64,
+    /// The values the rows heartbeat last logged, `None` before its first
+    /// line. A frame whose values differ logs the line again.
+    pub rows_heartbeat_logged: Option<RowsHeartbeatValues>,
     /// The theme generation this session last installed, as the executable
     /// publishes it on the snapshot. The shell installs the merged theme
     /// whenever this number moves, so a reloaded shell starts with the theme
@@ -1101,6 +1124,7 @@ impl EditorShellState {
             context,
             dock: crate::layout::load_or_default(),
             frame_index: 0,
+            rows_heartbeat_logged: None,
             // The record already holds whatever the executable resolved, and
             // the install above put it in this context: the shell is current
             // until the next generation arrives.

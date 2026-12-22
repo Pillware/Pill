@@ -58,6 +58,7 @@ from editor_step_support import (
     print_ok,
     StepState,
     BADGE_CLICK_ATTEMPTS,
+    ROWS_HEARTBEAT_TIMEOUT_SECONDS,
     console_dump,
     dump_field_values,
     newest_badge_rect,
@@ -440,7 +441,12 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
         + r"\s+detail_components=(\d+)"
     )
     begin = session.length()
-    session.wait(detail_pattern, 120, "the inspector reported the detail", begin)
+    session.wait(
+        detail_pattern,
+        ROWS_HEARTBEAT_TIMEOUT_SECONDS,
+        "the inspector reported the detail",
+        begin,
+    )
     match = session.find(detail_pattern, begin)
     assert int(match.group(1)) >= 1, (
         "the inspector saw no components: {}".format(match.group(0))

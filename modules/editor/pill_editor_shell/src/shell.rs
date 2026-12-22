@@ -643,25 +643,35 @@ pub fn run_frame(
     // patch (which shows the session resource did too), and which entity the
     // snapshot's detail describes. It logs at debug, so a run sees it only
     // when `engine::editor` is at debug, as the suite projects set it.
-    if frame_index.is_multiple_of(212) {
-        let detail_entity = snapshot
+    // Besides its cadence it logs on the frame its values change: a wait on a
+    // selection, a pause or a component count then resolves in one frame,
+    // not at the next cadence line, which a software renderer puts minutes away.
+    let rows_values = pill_editor_core::session::RowsHeartbeatValues {
+        entities: snapshot.entities.len(),
+        systems: snapshot.systems.len(),
+        paused: snapshot.paused,
+        detail_entity: snapshot.detail.as_ref().map(|detail| detail.entity),
+        detail_components: snapshot
             .detail
             .as_ref()
-            .map_or_else(|| "-".to_string(), |detail| detail.entity.to_string());
-        let detail_components = snapshot
-            .detail
-            .as_ref()
-            .map_or(0, |detail| detail.components.len());
+            .map_or(0, |detail| detail.components.len()),
+    };
+    let rows_changed = state.rows_heartbeat_logged != Some(rows_values);
+    if frame_index.is_multiple_of(212) || rows_changed {
+        let detail_entity = rows_values
+            .detail_entity
+            .map_or_else(|| "-".to_string(), |entity| entity.to_string());
         pill_core::debug!(
             target: telemetry_target::EDITOR,
             frames = frame_index,
-            entities = snapshot.entities.len(),
-            systems = snapshot.systems.len(),
-            paused = snapshot.paused,
+            entities = rows_values.entities,
+            systems = rows_values.systems,
+            paused = rows_values.paused,
             detail = detail_entity.as_str(),
-            detail_components,
+            detail_components = rows_values.detail_components,
             "egui shell rows"
         );
+        state.rows_heartbeat_logged = Some(rows_values);
     }
     // The first frame of a shell generation claims every egui context the
     // session holds, the main one and each popped-out window's. Anything the

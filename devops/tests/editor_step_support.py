@@ -39,6 +39,13 @@ from core.editor_log_tokens import (
 from core.editor_session import EditorSession, print_step_ok
 
 
+# How long a wait on the shell's rows heartbeat may take. The line logs when its
+# values change and otherwise every 212 frames, and a software renderer such as
+# WARP draws under two frames a second, so a cadence line can be over two
+# minutes away.
+ROWS_HEARTBEAT_TIMEOUT_SECONDS = 240
+
+
 def print_ok(label: str) -> None:
     """Prints a step's `[OK]` line and the milliseconds the step took.
 
@@ -617,7 +624,7 @@ def wait_for_detail_components(session: EditorSession, target: int, label: str) 
 
     session.wait_until(
         probe,
-        60,
+        ROWS_HEARTBEAT_TIMEOUT_SECONDS,
         "{}: the heartbeats never reported detail_components={}\n".format(label, target),
         label=label,
         # The rows heartbeat prints on its own cadence, so a short poll reads
