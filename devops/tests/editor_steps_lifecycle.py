@@ -585,10 +585,14 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
             log_layout.message_then_fields_pattern(re.escape(PANEL_ROW_TOKEN), r"\s+slot={}\s+.*?slow=true").format(slot),
             dump,
         ), "the panel's budget badge never armed: {}".format(dump[-800:])
-        assert re.search(
+        # The toast is drawn from the over-budget notice on a later frame than
+        # the warning line, so it is waited for, not read once.
+        panels.wait(
             log_layout.message_then_fields_pattern(re.escape(TOAST_TOKEN), r'\s+level="warning"\s+seq=\d+\s+text="Panel .* over its frame budget'),
-            panels.text(),
-        ), "the over-budget panel queued no toast"
+            60,
+            "the over-budget panel's toast",
+            begin,
+        )
         print_ok("a slow module panel armed its badge and queued a toast")
         # The module unloads: its marker is dropped, and its panel reads so.
         begin = panels.length()
