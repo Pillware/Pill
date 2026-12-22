@@ -27,6 +27,7 @@ from core.editor_log_tokens import (
     NAVIGATION_CLICK_TOKEN,
     NAVIGATION_GIZMO_TOKEN,
     NAVIGATION_ITEM_PATTERN,
+    NAVIGATION_PAN_TOKEN,
     NAVIGATION_PROJECTION_TOKEN,
     NAVIGATION_SNAP_FINISHED_TOKEN,
     NAVIGATION_SNAP_STARTED_TOKEN,
@@ -252,15 +253,17 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
     )
     print_ok("the zoom-in row moved the eye closer")
 
-    # Step 7: the pan row pans while it is dragged, which moves the pivot.
+    # Step 7: the pan row pans while it is dragged, which moves the pivot. The
+    # row's request is applied one frame after it is queued, so the wait is for
+    # the line the applied pan logs, not for the request.
     before = camera(session, 0)
     drag_from(
         session,
         item_centre(session, 0, "pan"),
         DRAG_POINTS,
         0.0,
-        message_pattern(NAVIGATION_CLICK_TOKEN, r'\s+view=0\s+request="pan'),
-        "the pan row's request",
+        message_pattern(NAVIGATION_PAN_TOKEN, r"\s+view=0\s+pivot_x="),
+        "the pan reached the camera",
     )
     after = camera(session, 0)
     moved = sum(abs(left - right) for left, right in zip(before["pivot"], after["pivot"]))

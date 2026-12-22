@@ -2727,7 +2727,18 @@ impl EditorWindow {
                     self.apply_camera_gesture(view, CameraNavigation::Orbit, delta_x, delta_y)
                 }
                 SceneCameraRequest::Pan { delta_x, delta_y } => {
-                    self.apply_camera_gesture(view, CameraNavigation::Pan, delta_x, delta_y)
+                    self.apply_camera_gesture(view, CameraNavigation::Pan, delta_x, delta_y);
+                    // The request is queued one frame before it lands here, so
+                    // this line is what says the pivot has moved.
+                    let pivot = self.cameras[view].pivot;
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        view,
+                        pivot_x = pivot[0],
+                        pivot_y = pivot[1],
+                        pivot_z = pivot[2],
+                        "navigation pan"
+                    );
                 }
                 SceneCameraRequest::Zoom { lines } => {
                     self.cameras[view].zoom(lines);
