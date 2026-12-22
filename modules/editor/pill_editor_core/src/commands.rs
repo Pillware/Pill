@@ -91,6 +91,7 @@ pub enum KeyName {
     F5,
     F6,
     F10,
+    F12,
     Numpad1,
     Numpad3,
     Numpad7,
@@ -140,6 +141,7 @@ impl KeyName {
             Self::F5 => K::F5,
             Self::F6 => K::F6,
             Self::F10 => K::F10,
+            Self::F12 => K::F12,
             Self::Numpad1 => K::Numpad1,
             Self::Numpad3 => K::Numpad3,
             Self::Numpad7 => K::Numpad7,
@@ -189,6 +191,7 @@ impl KeyName {
             K::F5 => Self::F5,
             K::F6 => Self::F6,
             K::F10 => Self::F10,
+            K::F12 => Self::F12,
             K::Numpad1 => Self::Numpad1,
             K::Numpad3 => Self::Numpad3,
             K::Numpad7 => Self::Numpad7,
@@ -325,6 +328,7 @@ impl FromStr for KeyName {
             "f5" => Some(Self::F5),
             "f6" => Some(Self::F6),
             "f10" => Some(Self::F10),
+            "f12" => Some(Self::F12),
             "numpad1" => Some(Self::Numpad1),
             "numpad3" => Some(Self::Numpad3),
             "numpad7" => Some(Self::Numpad7),
@@ -947,6 +951,17 @@ fn builtin_commands() -> Vec<CommandSpec> {
             .bind(Unity, "f10")
             .bind(Godot, "f6")
             .bind(Unreal, "f10"),
+        // The editor UI debugger's toggle: a development tool, behind the
+        // simulation group's rule. F12 binds it in every preset and fires
+        // globally, so it works while a field has the keyboard focus.
+        CommandSpec::new("editor.ui_debugger_toggle", "Editor UI Debugger")
+            .menu(&["View", "Editor UI Debugger"])
+            .separator()
+            .bind(Blender, "f12")
+            .bind(Unity, "f12")
+            .bind(Godot, "f12")
+            .bind(Unreal, "f12")
+            .global(),
         // The Entities tab's actions: creation makes one empty entity, and
         // deletion clears the selection in the same step. No chords: the menu,
         // the palette and the tab's context menu can all reach them.

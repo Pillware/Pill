@@ -141,9 +141,13 @@ pub fn navigation_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, v
         }
         let button = ui
             .scope_builder(egui::UiBuilder::new().max_rect(*rect), |ui| {
-                ui.add_sized(
-                    rect.size(),
-                    egui::Button::new(row.glyph(camera.orthographic)),
+                widgets::record_response(
+                    ElementRole::Button,
+                    Some(row.label()),
+                    ui.add_sized(
+                        rect.size(),
+                        egui::Button::new(row.glyph(camera.orthographic)),
+                    ),
                 )
             })
             .inner

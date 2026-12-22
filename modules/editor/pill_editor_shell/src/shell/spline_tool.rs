@@ -96,9 +96,13 @@ pub fn spline_tool_panel(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
     }
     for row in &spline_rows {
         let selected = context.selected_entity == Some(row.entity);
-        if ui
-            .selectable_label(selected, format!("{} ({})", row.display, row.entity))
-            .clicked()
+        let row_label = format!("{} ({})", row.display, row.entity);
+        if widgets::record_response(
+            ElementRole::ListRow,
+            Some(row_label.as_str()),
+            ui.selectable_label(selected, row_label.as_str()),
+        )
+        .clicked()
         {
             context
                 .commands
@@ -155,7 +159,13 @@ pub fn spline_tool_panel(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
     }
     // Step 4: offer the re-seed, then apply the answer the modal took. The
     // shell hands an answer over for one draw only.
-    if ui.button("Re-seed...").clicked() {
+    if widgets::record_response(
+        ElementRole::Button,
+        Some("Re-seed..."),
+        ui.button("Re-seed..."),
+    )
+    .clicked()
+    {
         context
             .commands
             .push(PanelCommand::OpenWindow(reseed_window()));

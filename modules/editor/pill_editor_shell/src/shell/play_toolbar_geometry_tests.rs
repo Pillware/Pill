@@ -76,6 +76,7 @@ fn toolbar_pass(
             let mut viewer = EditorTabViewer {
                 snapshot,
                 selection: &mut selection,
+                ui_debugger: &mut EditorUiDebugger::default(),
                 asset_dialog: &mut dialog,
                 pending,
                 preferences_draft: &mut draft,
@@ -180,6 +181,7 @@ fn run_control(
     let mut viewer = EditorTabViewer {
         snapshot,
         selection: &mut selection,
+        ui_debugger: &mut EditorUiDebugger::default(),
         asset_dialog: &mut dialog,
         pending: &mut pending,
         preferences_draft: &mut draft,

@@ -125,6 +125,9 @@ pub struct MenuView<'a> {
     /// The registered commands in registration order. A row exists when one
     /// of these names this menu and the model has an action for it.
     pub commands: &'a [CommandView],
+    /// Whether the editor UI debugger is on, so its View menu row shows the
+    /// state it toggles.
+    pub ui_debugger: bool,
 }
 
 /// One row of a menu: a separator or an item a click can act on.
@@ -188,6 +191,8 @@ pub enum MenuAction {
     /// Copy, cut or paste. The shell queues the request, and the executable's
     /// OS clipboard bridge carries it out.
     Clipboard(crate::clipboard::ClipboardAction),
+    /// Turn the editor UI debugger on or off, and bring its tab forward.
+    ToggleUiDebugger,
     /// Run a command a module registered. The click reaches the owning module
     /// through [`crate::commands::CommandInbox`].
     Invoke(CommandInvocation),
@@ -248,6 +253,7 @@ pub fn action_for(
         snapshot,
         selection,
         commands: std::slice::from_ref(command),
+        ui_debugger: false,
     };
     match menu_entry_for_command(command, &view)? {
         MenuEntry::Action { action, .. } => Some(action),
@@ -356,6 +362,10 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
         }
         "editor.preferences_open" => MenuAction::ActivateTab(EditorTab::Preferences),
         "editor.project_settings_open" => MenuAction::ActivateTab(EditorTab::ProjectSettings),
+        "editor.ui_debugger_toggle" => {
+            checked = Some(view.ui_debugger);
+            MenuAction::ToggleUiDebugger
+        }
         "editor.scene_new_view" => MenuAction::NewSceneView,
         "editor.quit" => MenuAction::Quit,
         "editor.about" => MenuAction::About,
@@ -520,6 +530,7 @@ mod tests {
             snapshot,
             selection,
             commands,
+            ui_debugger: false,
         }
     }
 
@@ -693,8 +704,9 @@ mod tests {
         let selection = EditorSelection::default();
         let menu_entries = entries(Menu::View, &view_over(&snapshot, &selection, &commands));
         // The toolbox's six rows in the panel's order, then the simulation
-        // controls after the last rule. The play row shows what a press does,
-        // so it reads `Play` while the editor is being edited.
+        // controls after the last rule, and the editor UI debugger behind the
+        // rule that closes them. The play row shows what a press does, so it
+        // reads `Play` while the editor is being edited.
         assert_eq!(
             labels(&menu_entries),
             vec![
@@ -707,6 +719,7 @@ mod tests {
                 "Play",
                 "Pause / Resume Simulation",
                 "Step One Frame",
+                "Editor UI Debugger",
             ]
         );
         let action_rows = action_states(&menu_entries);
@@ -718,13 +731,29 @@ mod tests {
         // The grid row mirrors the renderer's switch, which is off on a fresh
         // engine.
         assert_eq!(action_rows[5].2, Some(snapshot.grid_enabled));
-        // Three rules split the rows: before the space row, before the grid
-        // row, and before the simulation controls.
-        assert_eq!(separator_count(&menu_entries), 3);
-        // The six rows that toggle carry a check state. The three simulation
-        // rows are plain actions.
+        // Four rules split the rows: before the space row, before the grid
+        // row, before the simulation controls and before the debugger.
+        assert_eq!(separator_count(&menu_entries), 4);
+        // The six toolbox rows that toggle carry a check state. The three
+        // simulation rows are plain actions, and the debugger row shows
+        // whether the debugger is on.
         assert!(action_rows[..6].iter().all(|row| row.2.is_some()));
-        assert!(action_rows[6..].iter().all(|row| row.2.is_none()));
+        assert!(action_rows[6..9].iter().all(|row| row.2.is_none()));
+        assert_eq!(action_rows[9].2, Some(false));
+        // The debugger row toggles the debugger and shows whether it is on.
+        let mut toggled_debugger_view = view_over(&snapshot, &selection, &commands);
+        toggled_debugger_view.ui_debugger = true;
+        assert_eq!(
+            action_states(&entries(Menu::View, &toggled_debugger_view))[9].2,
+            Some(true)
+        );
+        assert!(matches!(
+            entries(Menu::View, &toggled_debugger_view).last(),
+            Some(MenuEntry::Action {
+                action: MenuAction::ToggleUiDebugger,
+                ..
+            })
+        ));
     }
 
     #[test]

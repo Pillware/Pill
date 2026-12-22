@@ -291,6 +291,33 @@ INSPECTOR_ADD_ENTRY_TOKEN = "inspector add entry"
 # font size the theme's heading style gave the name.
 INSPECTOR_HEADER_TOKEN = "inspector header"
 INSPECTOR_ROW_TOKEN = "inspector row"
+# The editor UI debugger: the state line every control that flips it logs
+# (on, off, picking), the pin line with the element a click pinned, and the
+# scripted dump's header and one row per parent container.
+UI_DEBUGGER_STATE_TOKEN = "editor ui debugger"
+UI_DEBUGGER_PINNED_TOKEN = "ui debugger pinned"
+UI_DEBUGGER_DUMP_TOKEN = "[test] editor ui debugger"
+UI_DEBUGGER_PARENT_TOKEN = "[test] ui debugger parent"
+# The pin's fields in the order the shell logs them: the element's role and
+# label, the shell file and line that drew it, its parent count and the helper
+# that drew it.
+UI_DEBUGGER_PINNED_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(UI_DEBUGGER_PINNED_TOKEN),
+    r'\s+role="?([a-z-]+)"?\s+label="([^"]*)"\s+file="([^"]*)"\s+line=(\d+)\s+parents=(\d+)\s+drawn_by="([a-z_]*)"',
+)
+# The dump's fields: whether it is on, whether it is picking, the pinned
+# element and its rectangle, the selected entry, the parent count and the
+# helper that drew the element.
+UI_DEBUGGER_DUMP_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(UI_DEBUGGER_DUMP_TOKEN),
+    r'\s+enabled=(true|false)\s+picking=(true|false)\s+role="?([a-z-]+)"?\s+label="([^"]*)"\s+source="([^"]*)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)\s+selected=(\d+)\s+parents=(\d+)\s+drawn_by="([a-z_]*)"',
+)
+# One dumped parent container of the pinned element: its index, role, name,
+# source line, rectangle and the helper that drew it.
+UI_DEBUGGER_PARENT_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(UI_DEBUGGER_PARENT_TOKEN),
+    r'\s+index=(\d+)\s+role="?([a-z-]+)"?\s+name="([^"]*)"\s+source="([^"]*)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)\s+drawn_by="([a-z_]*)"',
+)
 ACTIVE_VIEWPORT_TOKEN = "active viewport"
 CAMERA_GESTURE_TOKEN = "camera gesture applied"
 CAMERA_ZOOM_TOKEN = "camera zoom"

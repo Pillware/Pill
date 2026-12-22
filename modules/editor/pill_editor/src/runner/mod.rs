@@ -80,6 +80,7 @@ use pill_editor_core::project_settings::{ProjectSettingsView, SettingProvenance}
 use pill_editor_core::requests::{HistoryRequest, WindowControl, WindowEdge};
 use pill_editor_core::scripted::{
     AssetEdit, Dump, KeyChord, PaletteRequest, ScriptedCommand, ScriptedTarget, ToolbarAction,
+    UiDebuggerRequest,
 };
 use pill_editor_core::session::EditorShellState;
 use pill_editor_core::state_watch::StateFileWatch;
@@ -1901,6 +1902,12 @@ impl EditorWindow {
         let Some(command) = resolved_command_id else {
             return false;
         };
+        // While the editor UI debugger is picking, the picker owns the
+        // editor's input: a shortcut does nothing except the debugger's own
+        // toggle, which turns it off.
+        if command != "editor.ui_debugger_toggle" && self.ui_debugger_picking() {
+            return false;
+        }
         if let Some(action) = command_action(&command) {
             info!(
                 target: telemetry_target::EDITOR,
@@ -1914,6 +1921,7 @@ impl EditorWindow {
                 CommandAction::PauseToggle => self.scripted_pause_toggle(),
                 CommandAction::Step => self.scripted_step(),
                 CommandAction::PlayToggle => self.scripted_play_toggle(),
+                CommandAction::ToggleUiDebugger => self.toggle_ui_debugger(),
             }
         } else {
             // The registry only resolves ids something registered, so an id
@@ -1921,6 +1929,58 @@ impl EditorWindow {
             self.invoke_command(CommandInvocation::plain(command));
         }
         true
+    }
+
+    /// Turns the editor UI debugger on or off from F12, and brings its tab
+    /// forward when it turns on.
+    ///
+    /// The state lives in the shell's session, so the shell's own menu row and
+    /// the scripted channel flip the same value and log the same line.
+    fn toggle_ui_debugger(&mut self) {
+        let enabled = {
+            let world = self.host.host_mut().engine_mut().world_mut();
+            let Some(shell_state) = world.get_resource_mut::<EditorShellState>() else {
+                return;
+            };
+            shell_state.ui_debugger.toggle();
+            let debugger = &shell_state.ui_debugger;
+            info!(
+                target: telemetry_target::EDITOR,
+                state = debugger.state_name(),
+                picking = debugger.picking,
+                "editor ui debugger"
+            );
+            debugger.enabled
+        };
+        if enabled {
+            self.activate_tab(EditorTab::EditorUiDebugger);
+        }
+    }
+
+    /// Whether the editor UI debugger's picker holds the editor's input.
+    fn ui_debugger_picking(&mut self) -> bool {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        world
+            .get_resource::<EditorShellState>()
+            .is_some_and(|shell_state| shell_state.ui_debugger.picking)
+    }
+
+    /// Opens the source line the editor UI debugger asked to open.
+    fn open_source(&mut self, source: &pill_editor_core::ui_debugger::SourceLocation) {
+        match self.open_in_code_editor(&source.file, Some(source.line)) {
+            Ok((command, target)) => info!(
+                target: telemetry_target::EDITOR,
+                command = command.as_str(),
+                target = target.as_str(),
+                "source opened"
+            ),
+            Err((command, error)) => warn!(
+                target: telemetry_target::EDITOR,
+                command = command.as_str(),
+                error = error.as_str(),
+                "source open failed"
+            ),
+        }
     }
 
     /// The first visible scene view, the scripted drag's default target.
@@ -3716,9 +3776,39 @@ impl EditorWindow {
         let Some(file) = problem.problem.file.clone() else {
             return;
         };
-        let file_location = match problem.problem.line {
+        match self.open_in_code_editor(&file, problem.problem.line) {
+            Ok((command, target)) => info!(
+                target: telemetry_target::EDITOR,
+                command = command.as_str(),
+                target = target.as_str(),
+                "problem opened"
+            ),
+            Err((command, error)) => warn!(
+                target: telemetry_target::EDITOR,
+                command = command.as_str(),
+                error = error.as_str(),
+                "problem open failed"
+            ),
+        }
+    }
+
+    /// Opens `file:line` in the configured code editor.
+    ///
+    /// Returns the command it ran and the `file:line` argument on success, or
+    /// the command and the spawn error on failure.
+    ///
+    /// The `code_editor_command` preference names the program and its flags.
+    /// The `file:line` is appended as one argument, which is the form VS Code,
+    /// CLion and every other editor's command line accepts. A missing or empty
+    /// preference falls back to `code`.
+    fn open_in_code_editor(
+        &self,
+        file: &str,
+        line: Option<u32>,
+    ) -> Result<(String, String), (String, String)> {
+        let file_location = match line {
             Some(line) => format!("{file}:{line}"),
-            None => file,
+            None => file.to_string(),
         };
         let command = self
             .preferences
@@ -3729,25 +3819,15 @@ impl EditorWindow {
             .unwrap_or_else(|| "code".to_string());
         let mut command_parts = split_command(&command).into_iter();
         let Some(program) = command_parts.next() else {
-            return;
+            return Err((command, String::from("the command is empty")));
         };
         match std::process::Command::new(&program)
             .args(command_parts)
             .arg(&file_location)
             .spawn()
         {
-            Ok(_child) => info!(
-                target: telemetry_target::EDITOR,
-                command = command.as_str(),
-                target = file_location.as_str(),
-                "problem opened"
-            ),
-            Err(error) => warn!(
-                target: telemetry_target::EDITOR,
-                command = command.as_str(),
-                error = %error,
-                "problem open failed"
-            ),
+            Ok(_child) => Ok((command, file_location)),
+            Err(error) => Err((command, error.to_string())),
         }
     }
 
@@ -4132,6 +4212,9 @@ impl EditorWindow {
         }
         if let Some(index) = requests.problem_open {
             self.open_problem(index);
+        }
+        if let Some(source) = requests.open_source {
+            self.open_source(&source);
         }
         // The commands a place asked a module to run, in click order.
         for invocation in requests.invocations {
@@ -5283,6 +5366,8 @@ enum CommandAction {
     Step,
     /// Start a play session, or stop the one that is running.
     PlayToggle,
+    /// Turn the editor UI debugger on or off.
+    ToggleUiDebugger,
 }
 
 /// What an invocation is about, as the log line spells it.
@@ -5335,6 +5420,7 @@ fn command_action(command_id: &str) -> Option<CommandAction> {
         "editor.pause_toggle" => Some(CommandAction::PauseToggle),
         "editor.step" => Some(CommandAction::Step),
         "editor.play_toggle" => Some(CommandAction::PlayToggle),
+        "editor.ui_debugger_toggle" => Some(CommandAction::ToggleUiDebugger),
         _ => None,
     }
 }

@@ -119,7 +119,18 @@ pub fn panel_windows(
                 commands: panel_commands,
             };
             let started_at = pill_core::platform::Instant::now();
+            // The shell wraps the panel's body in a container, so a click on a
+            // control the panel draws itself still pins the panel.
+            let panel_container = begin_container(|| {
+                RecordedContainer::new(
+                    ElementRole::Frame,
+                    window.title.clone(),
+                    Some(SourceLocation::from_caller(std::panic::Location::caller())),
+                    Some(HelperOrigin::new("panel_windows", file!(), line!())),
+                )
+            });
             draw(ui, &mut panel_context);
+            end_container(panel_container, ui.min_rect());
             let elapsed_microseconds = started_at.elapsed().as_micros() as f32;
             panel_budget.record(window.slot, elapsed_microseconds);
         };

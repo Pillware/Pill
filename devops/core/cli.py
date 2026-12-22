@@ -51,6 +51,7 @@ DESCRIPTION
 USAGE
   python devops/tools/pill.py run      <project> [--editor]
                                                  [--web] [--headless]
+                                                 [--editor-ui-debugger-callstack]
                                                  [--csharp-profile debug|release]
   python devops/tools/pill.py build    <project> [--build-target T]
                                                  [--rust-profile <name>]
@@ -86,6 +87,7 @@ BOOLEAN_FLAGS = {
     "--local_project_settings": ("local_project_settings", ("run", "build", "settings")),
     "--print-command": ("print_command", ("run", "build")),
     "--no-wasm-opt": ("no_wasm_opt", ("build",)),
+    "--editor-ui-debugger-callstack": ("editor_ui_debugger_callstack", ("run",)),
 }
 
 # Switches `build` sets on the line and also hands to `core.build` unchanged.
@@ -142,6 +144,7 @@ def read_flags(command: str, rest: List[str]) -> Tuple[dict, List[str]]:
         "local_project_settings": False,
         "print_command": False,
         "no_wasm_opt": False,
+        "editor_ui_debugger_callstack": False,
         "csharp_aot": False,
         "csharp_profile": None,
         "analyze_size": False,
@@ -305,6 +308,12 @@ def refuse(line: dict, frontend: str, project: Path) -> None:
             "base settings only; a shipped page reads the local file with "
             "`pill.py build <project> --build-target web --local_project_settings`"
         )
+    if page_run and line["editor_ui_debugger_callstack"]:
+        raise UsageError(
+            "`run --web` takes no --editor-ui-debugger-callstack: the page has no "
+            "call stack; run the desktop editor with "
+            "`pill.py run --editor --editor-ui-debugger-callstack`"
+        )
     managed = build.project_is_managed(project)
     target_frontend = "web" if page_run else frontend
     if target_frontend in RUST_ONLY_FRONTENDS and managed:
@@ -359,6 +368,8 @@ def run_project(line: dict, project: Path) -> int:
     arguments = [repository_relative(project)]
     if line["editor"]:
         arguments.append("--editor")
+    if line["editor_ui_debugger_callstack"]:
+        arguments.append("--editor-ui-debugger-callstack")
     if line["headless"]:
         arguments.append("--headless")
     arguments += csharp_profile_flags(line)

@@ -66,7 +66,12 @@ pub fn demo_panel(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
         );
         ui.monospace("module not loaded");
         ui.separator();
-        if ui.button("Confirm...").clicked()
+        if widgets::record_response(
+            ElementRole::Button,
+            Some("Confirm..."),
+            ui.button("Confirm..."),
+        )
+        .clicked()
             || context.requested_window == Some(DEMO_CONFIRM_WINDOW)
         {
             context

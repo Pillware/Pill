@@ -10,6 +10,8 @@
 //! - [`rich`]: an icon and a label as one text run.
 //! - [`paint_duotone`] and [`IconButton`]: Phosphor's duotone form, a fill
 //!   under the line art, for the editor's buttons, menus and tool rows.
+//! - [`add_icon_button`] and [`add_icon_button_enabled`]: adding an icon
+//!   button from the shell, recorded for the editor UI debugger.
 //!
 //! # Design
 //!
@@ -33,6 +35,9 @@ use egui::{
     Color32, FontData, FontDefinitions, FontFamily, FontId, Painter, Rect, Response, Sense,
     StrokeKind, TextStyle, Ui, Vec2, Widget,
 };
+
+// Current crate
+use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 
 // =============================================================================
 // Constants
@@ -112,7 +117,7 @@ pub enum Icon {
     PencilSimple,
     /// A file with a down arrow: write metadata.
     FileArrowDown,
-    /// The power symbol: a system's on/off switch.
+    /// The power symbol: a light component's icon.
     Power,
     /// A sun: a directional light.
     Sun,
@@ -435,6 +440,43 @@ impl Widget for IconButton<'_> {
         }
         response
     }
+}
+
+/// Adds `button` to `ui` and records the button it drew for the editor UI
+/// debugger.
+///
+/// [`egui::Ui::add`] is not `#[track_caller]`, so a [`Widget::ui`]
+/// implementation sees egui's own line: only a call made straight from the
+/// shell names the shell line that drew the button. The shell therefore adds
+/// icon buttons through this helper and [`add_icon_button_enabled`].
+#[track_caller]
+pub fn add_icon_button(ui: &mut Ui, button: IconButton<'_>) -> Response {
+    let label = button.label.to_owned();
+    let response = ui.add(button);
+    record_element(
+        ElementRole::IconButton,
+        Some(&label),
+        response.rect,
+        std::panic::Location::caller(),
+        HelperOrigin::new("add_icon_button", file!(), line!()),
+    );
+    response
+}
+
+/// Adds `button` to `ui` disabled while `enabled` is false, and records the
+/// button it drew for the editor UI debugger. See [`add_icon_button`].
+#[track_caller]
+pub fn add_icon_button_enabled(ui: &mut Ui, enabled: bool, button: IconButton<'_>) -> Response {
+    let label = button.label.to_owned();
+    let response = ui.add_enabled(enabled, button);
+    record_element(
+        ElementRole::IconButton,
+        Some(&label),
+        response.rect,
+        std::panic::Location::caller(),
+        HelperOrigin::new("add_icon_button_enabled", file!(), line!()),
+    );
+    response
 }
 
 // =============================================================================

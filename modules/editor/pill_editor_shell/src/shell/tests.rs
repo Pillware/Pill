@@ -69,6 +69,34 @@ fn run_pass_with(
     frame_output.textures_delta.clear();
 }
 
+/// The bounding rectangles of the text shapes a pass painted, at every
+/// nesting depth. A test reads from these where a control's text landed.
+#[cfg(test)]
+fn collect_painted_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+    fn collect_nested(
+        nested_shapes: &[egui::epaint::Shape],
+        collected_rects: &mut Vec<egui::Rect>,
+    ) {
+        for shape in nested_shapes {
+            match shape {
+                egui::Shape::Text(text) => {
+                    collected_rects.push(text.visual_bounding_rect());
+                }
+                egui::Shape::Vec(children) => collect_nested(children, collected_rects),
+                _ => {}
+            }
+        }
+    }
+    let mut painted_text_rects = Vec::new();
+    for clipped in shapes {
+        collect_nested(
+            std::slice::from_ref(&clipped.shape),
+            &mut painted_text_rects,
+        );
+    }
+    painted_text_rects
+}
+
 /// The assets the tree and the grid tests draw: a folder, a folder inside it,
 /// a mesh and a shader source file.
 ///
@@ -227,6 +255,88 @@ fn the_systems_rows_name_the_worlds_systems() {
         .collect();
     assert!(rows.iter().any(|row| row.contains("tick")), "{rows:?}");
     assert!(rows.iter().any(|row| row.contains("render")), "{rows:?}");
+}
+
+/// The Systems tab draws a system's state as a two-segment toggle: the
+/// segment of the current state is filled, clicking the other segment queues
+/// the recorded toggle for the picked state, and clicking the current segment
+/// queues nothing.
+#[test]
+fn the_systems_toggle_queues_the_picked_state() {
+    let mut engine = Engine::new();
+    engine.register_system("tick", || {});
+    let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+    let system = snapshot
+        .systems
+        .first()
+        .cloned()
+        .expect("the registered system is listed");
+    assert!(system.enabled, "a registered system starts enabled");
+
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let mut debugger = EditorUiDebugger::default();
+    debugger.set_enabled(true);
+    let mut pending = PendingEditorCommands::default();
+    begin_pass(&debugger);
+    run_pass_with(&egui_context, Vec::new(), &mut |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            systems_tab(ui, &snapshot, &mut pending);
+        });
+    });
+    end_pass(&mut debugger);
+
+    let toggle = debugger
+        .elements
+        .iter()
+        .find(|recorded_element| recorded_element.role == ElementRole::ToggleButton)
+        .expect("the systems row records its toggle");
+    assert_eq!(
+        toggle.label.as_deref(),
+        Some(systems::system_state_label(system.enabled)),
+        "the toggle records the label of the state it shows"
+    );
+    assert_eq!(
+        toggle.drawn_by.map(|origin| origin.name),
+        Some("add_toggle_button")
+    );
+
+    let off_position = egui::pos2(
+        toggle.rect.left() + toggle.rect.width() * 0.25,
+        toggle.rect.center().y,
+    );
+    run_pass_with(&egui_context, click_at(off_position), &mut |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            systems_tab(ui, &snapshot, &mut pending);
+        });
+    });
+    assert_eq!(pending.batches.len(), 1, "the click queues one batch");
+    assert_eq!(
+        pending.batches[0].commands.as_slice(),
+        &[EditorCommand::SetSystemEnabled {
+            index: system.index,
+            enabled: false,
+        }]
+    );
+    assert_eq!(
+        pending.batches[0].label,
+        format!("system {} off", system.index)
+    );
+
+    let on_position = egui::pos2(
+        toggle.rect.left() + toggle.rect.width() * 0.75,
+        toggle.rect.center().y,
+    );
+    run_pass_with(&egui_context, click_at(on_position), &mut |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            systems_tab(ui, &snapshot, &mut pending);
+        });
+    });
+    assert_eq!(
+        pending.batches.len(),
+        1,
+        "clicking the segment that is already current queues nothing"
+    );
 }
 
 /// The tree, the path bar and the grid agree on which folder is open.
@@ -1311,6 +1421,7 @@ fn the_toolbox_rows_fill_their_width() {
                 let mut viewer = EditorTabViewer {
                     snapshot,
                     selection: &mut EditorSelection::default(),
+                    ui_debugger: &mut EditorUiDebugger::default(),
                     asset_dialog: &mut None,
                     hot_badge: None,
                     pressed_badge: None,
@@ -1426,6 +1537,7 @@ fn the_toolbox_rows_fill_their_width() {
                 let mut viewer = EditorTabViewer {
                     snapshot: &snapshot,
                     selection: &mut EditorSelection::default(),
+                    ui_debugger: &mut EditorUiDebugger::default(),
                     asset_dialog: &mut None,
                     hot_badge: None,
                     pressed_badge: None,
@@ -2674,4 +2786,187 @@ fn the_project_name_fills_the_gap_before_the_window_buttons() {
         egui::Rect::NOTHING,
         "a strip with no room for the gap draws no name"
     );
+}
+
+/// The row helpers record the elements they draw, each carrying the line of
+/// the test that called the helper and the row as its parent container.
+#[test]
+fn the_row_helpers_record_their_elements_inside_the_row() {
+    let mut debugger = EditorUiDebugger::default();
+    debugger.set_enabled(true);
+    let egui_context = egui::Context::default();
+    begin_pass(&debugger);
+    let row_line = line!() + 2;
+    run_pass(&egui_context, &mut |ui| {
+        rows::row(ui, "Strength", None, &mut |control| {
+            control.label("7");
+        });
+    });
+    end_pass(&mut debugger);
+
+    let recorded = &debugger.elements;
+    assert_eq!(recorded.len(), 2, "the label cell and the control column");
+    assert_eq!(recorded[0].role, ElementRole::LabelCell);
+    assert_eq!(recorded[0].label.as_deref(), Some("Strength"));
+    assert_eq!(recorded[0].source.line, row_line);
+    assert_eq!(
+        recorded[0].drawn_by.map(|origin| origin.name),
+        Some("row"),
+        "the label cell names the helper that drew it"
+    );
+    assert_eq!(recorded[1].role, ElementRole::ControlColumn);
+    assert_eq!(recorded[1].source.line, row_line);
+    assert_eq!(recorded[1].drawn_by.map(|origin| origin.name), Some("row"));
+    let row_parent = recorded[0].parents.first().expect("the row is the parent");
+    assert_eq!(row_parent.role, ElementRole::Row);
+    assert_eq!(row_parent.name, "Strength");
+    assert_eq!(
+        row_parent.drawn_by.map(|origin| origin.name),
+        Some("row"),
+        "the row names the helper that opened it"
+    );
+    assert_ne!(
+        row_parent.rect,
+        egui::Rect::NOTHING,
+        "the row's rect is filled in"
+    );
+    assert!(row_parent.rect.contains_rect(recorded[0].rect));
+    assert!(row_parent.rect.contains_rect(recorded[1].rect));
+}
+
+/// An icon button added through the helper records the button and the line
+/// that called it.
+#[test]
+fn the_icon_button_helper_records_the_button_it_adds() {
+    let mut debugger = EditorUiDebugger::default();
+    debugger.set_enabled(true);
+    let egui_context = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    icons::append_font_definitions(&mut fonts);
+    egui_context.set_fonts(fonts);
+    begin_pass(&debugger);
+    let button_line = line!() + 2;
+    run_pass(&egui_context, &mut |ui| {
+        icons::add_icon_button(
+            ui,
+            icons::IconButton::new(icons::Icon::Trash, "Delete Entity"),
+        );
+    });
+    end_pass(&mut debugger);
+
+    assert_eq!(debugger.elements.len(), 1);
+    assert_eq!(debugger.elements[0].role, ElementRole::IconButton);
+    assert_eq!(debugger.elements[0].label.as_deref(), Some("Delete Entity"));
+    assert_eq!(debugger.elements[0].source.line, button_line);
+    assert_eq!(
+        debugger.elements[0].drawn_by.map(|origin| origin.name),
+        Some("add_icon_button"),
+        "the button names the helper that added it"
+    );
+    assert!(debugger.elements[0].rect.width() > 0.0);
+}
+
+/// A control that fills its column keeps its content at the column's left
+/// edge: a stretched drag value's number starts at the field's left instead
+/// of sitting centred in it.
+#[test]
+fn a_row_control_keeps_its_content_at_the_columns_left_edge() {
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let mut distance = 42.0f32;
+    let mut field_rect = egui::Rect::NOTHING;
+    let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.allocate_ui(egui::vec2(400.0, 60.0), |ui| {
+                row_in(ui, 100.0, "Distance", None, &mut |control_ui| {
+                    field_rect =
+                        stretched_drag_value(control_ui, egui::DragValue::new(&mut distance)).rect;
+                });
+            });
+        });
+    });
+    frame_output.textures_delta.clear();
+    let painted_text_rects = collect_painted_text_rects(&frame_output.shapes);
+    let number_rect = painted_text_rects
+        .into_iter()
+        .find(|rect| {
+            field_rect.x_range().contains(rect.center().x)
+                && field_rect.y_range().contains(rect.center().y)
+        })
+        .expect("the drag value paints its number inside its field");
+    let left_gap = number_rect.left() - field_rect.left();
+    let right_gap = field_rect.right() - number_rect.right();
+    assert!(
+        left_gap < 24.0,
+        "the number starts {left_gap} points from the field's left edge, in a {field_rect:?} field"
+    );
+    assert!(
+        right_gap > left_gap * 4.0,
+        "the number sits left in the field: {left_gap} points on the left, {right_gap} on the right"
+    );
+}
+
+/// A vector row's component field fills its slot and keeps its number at the
+/// slot's left edge, the same as a scalar row's control.
+#[test]
+fn a_vector_field_keeps_its_number_at_the_slots_left_edge() {
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let component_values = [
+        FieldValue::F32(1.5),
+        FieldValue::F32(-2.25),
+        FieldValue::F32(0.75),
+    ];
+    let mut field_rects: Vec<egui::Rect> = Vec::new();
+    let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.allocate_ui(egui::vec2(420.0, 80.0), |ui| {
+                vector_row(ui, "Position", None, 3, &mut |slot_ui, axis| {
+                    field_rects.push(egui::Rect::from_min_size(
+                        slot_ui.cursor().min,
+                        egui::vec2(slot_ui.available_width(), INSPECTOR_VECTOR_FIELD_HEIGHT),
+                    ));
+                    fixed_width_field(slot_ui, &component_values[axis], None);
+                });
+            });
+        });
+    });
+    frame_output.textures_delta.clear();
+    let painted_text_rects = collect_painted_text_rects(&frame_output.shapes);
+    for (axis, field_rect) in field_rects.iter().enumerate() {
+        let number_rect = painted_text_rects
+            .iter()
+            .find(|rect| {
+                field_rect.x_range().contains(rect.center().x)
+                    && field_rect.y_range().contains(rect.center().y)
+            })
+            .unwrap_or_else(|| panic!("component {axis} paints its number inside its field"));
+        let left_gap = number_rect.left() - field_rect.left();
+        let right_gap = field_rect.right() - number_rect.right();
+        assert!(
+            left_gap < 12.0,
+            "component {axis}'s number starts {left_gap} points from the field's left edge"
+        );
+        assert!(
+            right_gap > left_gap * 4.0,
+            "component {axis}'s number sits left in the field: {left_gap} points on the left, {right_gap} on the right"
+        );
+    }
+}
+
+/// While the debugger is off the helpers record nothing at all.
+#[test]
+fn nothing_is_recorded_while_the_debugger_is_off() {
+    let mut debugger = EditorUiDebugger::default();
+    let egui_context = egui::Context::default();
+    begin_pass(&debugger);
+    run_pass(&egui_context, &mut |ui| {
+        rows::row(ui, "Strength", None, &mut |control| {
+            control.label("7");
+        });
+        rows::value_row(ui, "Speed", "1.0");
+    });
+    end_pass(&mut debugger);
+
+    assert!(debugger.elements.is_empty());
 }

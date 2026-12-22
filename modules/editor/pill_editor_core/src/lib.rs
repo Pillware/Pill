@@ -10,6 +10,8 @@
 //! - Provide the bridge from the shell's window events to egui's input
 //!   ([`input`]), the editor's egui style ([`style`]) and Phosphor's vendored
 //!   icon fonts with the icons the chrome paints ([`icons`]).
+//! - Provide the toggle button ([`toggle`]): two opposite values of one
+//!   boolean inside a single track, the chosen value filled.
 //! - Own the dock layout: the tab set, the default layout and versioned
 //!   persistence through `egui_dock`'s state ([`layout`]).
 //! - Own the editor's snapshots of the engine and the commands it applies to
@@ -81,6 +83,12 @@ pub use pill_ui_kit as kit;
 
 /// The Assets pipeline: the dialogs' state and the file-command batches the
 /// toolbar, the dialogs and the scripted channel queue.
+/// Whether this build carries egui's own callstack for the editor UI debugger.
+///
+/// The `editor_ui_debugger_callstack` feature turns it on; the default build
+/// leaves it out, so egui's dependency graph stays as it was.
+pub const CALLSTACK_AVAILABLE: bool = cfg!(feature = "editor_ui_debugger_callstack");
+
 pub mod assets;
 /// The plain data crossing the frontend/shell boundary.
 pub mod boundary;
@@ -189,11 +197,17 @@ pub mod style;
 /// The Systems tab's shared logic: row labels, system toggles and the pause
 /// control.
 pub mod systems;
+/// The toggle button: two opposite values in one rounded track, the chosen
+/// one filled.
+pub mod toggle;
 /// The floating viewport toolbox: rows, geometry and the edits its rows queue.
 pub mod toolbox;
 /// The tool layer: the modes a scene view can be in, the registry that holds
 /// them and which one is active.
 pub mod tools;
+/// The editor UI debugger: its state, the elements the shell's helpers record
+/// and the source line that drew each one.
+pub mod ui_debugger;
 /// The work modules hold unsaved in memory, and the quit prompt about it.
 pub mod unsaved_work;
 /// The viewport state a callback reads.

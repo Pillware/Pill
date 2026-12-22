@@ -239,6 +239,9 @@ pub use navigation_panel::navigation_overlay;
 pub mod rows;
 
 pub use rows::control_column;
+pub use rows::control_layout;
+pub use rows::draw_control_column;
+pub use rows::draw_label_cell;
 pub use rows::label_cell;
 pub use rows::label_cell_in;
 pub use rows::label_column_width;
@@ -284,6 +287,61 @@ pub use tab_preferences::preferences_tab;
 pub mod tab_project_settings;
 
 pub use tab_project_settings::project_settings_tab;
+
+/// The [`tab_editor_ui_debugger`] module: the editor UI debugger's tab: its
+/// on/off state, its picker and the pinned element.
+pub mod tab_editor_ui_debugger;
+
+pub use tab_editor_ui_debugger::build_debugger_entries;
+pub use tab_editor_ui_debugger::draw_editor_ui_debugger_tab;
+pub use tab_editor_ui_debugger::draw_source_row;
+pub use tab_editor_ui_debugger::format_entry_text;
+pub use tab_editor_ui_debugger::log_ui_debugger_state;
+pub use tab_editor_ui_debugger::queue_open_location;
+pub use tab_editor_ui_debugger::queue_open_source;
+pub use tab_editor_ui_debugger::DebuggerEntry;
+
+/// Logs the `ui debugger pinned` line for a click that pinned `recorded`.
+///
+/// The line names the element's role and label, the shell file and line that
+/// drew it, the helper that drew it and how many containers stand around it,
+/// so a suite can wait for the pin and read it back without a dump.
+pub fn log_ui_debugger_pin(recorded: &RecordedElement) {
+    pill_core::info!(
+        target: telemetry_target::EDITOR,
+        role = recorded.role.name(),
+        label = recorded.label.as_deref().unwrap_or(""),
+        file = recorded.source.file.as_str(),
+        line = recorded.source.line,
+        parents = recorded.parents.len(),
+        drawn_by = recorded.drawn_by.map_or("", |origin| origin.name),
+        "ui debugger pinned"
+    );
+}
+
+/// The [`ui_debugger`] module: the editor UI debugger's picker blocker, its
+/// layout overlay and the geometry behind the overlay.
+pub mod ui_debugger;
+
+pub use ui_debugger::build_overlay_rects;
+pub use ui_debugger::build_spacing_band;
+pub use ui_debugger::collect_surround_strips;
+pub use ui_debugger::draw_ui_debugger_blocker;
+pub use ui_debugger::find_element_at;
+pub use ui_debugger::find_pick_at;
+pub use ui_debugger::grow_rect;
+pub use ui_debugger::paint_band;
+pub use ui_debugger::paint_ui_debugger_overlay;
+pub use ui_debugger::shrink_rect;
+pub use ui_debugger::sync_ui_debugger_hover_callstack;
+pub use ui_debugger::OverlayBand;
+pub use ui_debugger::OverlayRect;
+
+/// The [`widgets`] module: the recorded wrappers for the egui widgets the
+/// shell draws directly.
+pub mod widgets;
+
+pub use widgets::record_response;
 
 /// The [`tab_inspector`] module: the inspector tab: the selection's components and their rows.
 pub mod tab_inspector;
@@ -409,6 +467,9 @@ pub struct EditorTabViewer<'a> {
     pub snapshot: &'a EditorSnapshot,
     /// The shared selection the tabs read and write.
     pub selection: &'a mut EditorSelection,
+    /// The editor UI debugger's session state: the View menu, its tab, the
+    /// picker and the overlay read and write it.
+    pub ui_debugger: &'a mut EditorUiDebugger,
     /// The asset dialog that is open, if one is; the Assets tab and the
     /// dialog window both read and write it.
     pub asset_dialog: &'a mut Option<AssetDialog>,
@@ -759,6 +820,7 @@ pub fn run_frame(
         pending_panel_window: window_ping,
         popout_contexts,
         previews,
+        ui_debugger,
         ..
     } = state;
     // The grid reports what it drew, so the executable asks for previews of
@@ -787,6 +849,7 @@ pub fn run_frame(
     let mut viewer = pill_editor_shell::shell::EditorTabViewer {
         snapshot,
         selection,
+        ui_debugger,
         asset_dialog,
         pending,
         preferences_draft,
@@ -824,6 +887,18 @@ pub fn run_frame(
         command_draws,
         unsaved_asset_paths: &unsaved_asset_paths,
     };
+    // The debugger records what the helpers draw from here to the end of the
+    // settle stage, pop-out passes included. While it is off the recording
+    // calls return at their first check.
+    begin_pass(viewer.ui_debugger);
+    // egui's own hover callstack, only in the opt-in callstack build: the
+    // check compiles away in every other build.
+    if pill_editor_shell::shell::CALLSTACK_AVAILABLE {
+        pill_editor_shell::shell::sync_ui_debugger_hover_callstack(
+            &context,
+            viewer.ui_debugger.picking,
+        );
+    }
     // The whole egui pass - layout, widgets and the dock - as one Tracy zone.
     // It closes before the settle stage below, so the span is the pass itself.
     let output = {
@@ -925,6 +1000,17 @@ pub fn run_frame(
             if shell_input.has_caption {
                 caption_edges(ui.ctx(), shell_input, &mut viewer);
             }
+            // The debugger's picker and its overlay come after every other
+            // surface, so the blocker stands above pop-ups and the overlay
+            // above the blocker.
+            pill_editor_shell::shell::draw_ui_debugger_blocker(
+                ui,
+                viewer.ui_debugger,
+                viewer.requests,
+                &mut viewer.overlay_regions,
+                0,
+            );
+            pill_editor_shell::shell::paint_ui_debugger_overlay(ui, viewer.ui_debugger, 0);
         })
     };
     let mut shell_frame = frame_from_output(&context, output);
@@ -956,6 +1042,7 @@ pub fn run_frame(
         &mut viewer,
         shell_frame,
     );
+    end_pass(viewer.ui_debugger);
     let ui_micros = ui_started.elapsed().as_micros() as u64;
     // The Statistics tab's top row: the time this frame's pass actually took.
     // It is recorded before the frame's own log line below, so the tab and the
@@ -998,7 +1085,8 @@ pub fn run_popout_passes(
     // Redock requests are applied after the loop: the dock cannot be borrowed
     // mutably while it is read for each pass's tab list.
     let mut redock = Vec::new();
-    for tab in dock.popouts().to_vec() {
+    for (popout_index, tab) in dock.popouts().to_vec().into_iter().enumerate() {
+        let view = popout_index as u64 + 1;
         let name = tab.name();
         let context = contexts
             .entry(tab)
@@ -1013,6 +1101,7 @@ pub fn run_popout_passes(
         let input = inputs.by_tab.get(&name).cloned().unwrap_or_default();
         let raw_input = pill_editor_core::input::raw_input(&input);
         viewer.scene_rects = vec![None; dock.scene_view_count()];
+        pill_editor_shell::shell::set_pass_view(view);
         let mut output = context.run_ui(raw_input, |ui| {
             // The window has no dock around it, so it draws the one control
             // the dock would give it: the Redock button.
@@ -1020,9 +1109,11 @@ pub fn run_popout_passes(
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(tab.title()).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    send_back = ui
-                        .add(icons::IconButton::new(icons::Icon::ArrowSquareIn, "Redock"))
-                        .clicked();
+                    send_back = icons::add_icon_button(
+                        ui,
+                        icons::IconButton::new(icons::Icon::ArrowSquareIn, "Redock"),
+                    )
+                    .clicked();
                 });
             });
             ui.separator();
@@ -1031,7 +1122,16 @@ pub fn run_popout_passes(
             }
             let mut popout_tab = tab;
             <EditorTabViewer<'_> as TabViewer>::ui(viewer, ui, &mut popout_tab);
+            pill_editor_shell::shell::draw_ui_debugger_blocker(
+                ui,
+                viewer.ui_debugger,
+                viewer.requests,
+                &mut viewer.overlay_regions,
+                view,
+            );
+            pill_editor_shell::shell::paint_ui_debugger_overlay(ui, viewer.ui_debugger, view);
         });
+        pill_editor_shell::shell::set_pass_view(0);
         if redock.contains(&tab) {
             // Its window closes the moment the dock stops listing it, so no
             // frame is built for this pass. Its texture updates are never
@@ -1138,6 +1238,16 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
     // A tab has no horizontal scrolling, so text too long for the room left
     // ends in an ellipsis instead of running past the tab's edge.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    // Everything the tab draws is recorded inside this container, so a picked
+    // element climbs to its tab before its panel.
+    let tab_container = begin_container(|| {
+        RecordedContainer::new(
+            ElementRole::TabBody,
+            tab.name().to_string(),
+            Some(SourceLocation::from_caller(std::panic::Location::caller())),
+            Some(HelperOrigin::new("tab_body", file!(), line!())),
+        )
+    });
     match tab {
         EditorTab::Scene(view) => {
             let view = view as usize;
@@ -1213,6 +1323,9 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
             viewer.pending,
         ),
         EditorTab::ProjectSettings => project_settings_tab(ui, viewer.snapshot, viewer.pending),
+        EditorTab::EditorUiDebugger => {
+            draw_editor_ui_debugger_tab(ui, viewer.ui_debugger, viewer.requests)
+        }
         EditorTab::Console => console_tab(ui, viewer.snapshot, viewer.console_filters),
         EditorTab::Problems => problems_tab(ui, viewer.snapshot, &mut viewer.requests.problem_open),
         EditorTab::Statistics => {
@@ -1223,6 +1336,7 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
     viewer
         .stats
         .record(tab, started.elapsed().as_micros() as f64);
+    end_container(tab_container, ui.min_rect());
 }
 
 /// Runs one module panel's pass: check that its module is alive, draw the
@@ -1307,20 +1421,21 @@ pub fn tab_context_menu(
 ) {
     // Popping a tab out is offered wherever a tab is, docked or floating; the
     // window carries the way back.
-    if ui
-        .add(icons::IconButton::new(
-            icons::Icon::ArrowSquareOut,
-            "Pop Out",
-        ))
-        .clicked()
+    if icons::add_icon_button(
+        ui,
+        icons::IconButton::new(icons::Icon::ArrowSquareOut, "Pop Out"),
+    )
+    .clicked()
     {
         viewer.deferred.tab_popout = Some(tab);
         ui.close();
     }
     if !path.surface.is_main()
-        && ui
-            .add(icons::IconButton::new(icons::Icon::ArrowSquareIn, "Redock"))
-            .clicked()
+        && icons::add_icon_button(
+            ui,
+            icons::IconButton::new(icons::Icon::ArrowSquareIn, "Redock"),
+        )
+        .clicked()
     {
         viewer.deferred.tab_redock = Some(path.surface);
         ui.close();

@@ -158,9 +158,13 @@ pub fn assets_tree(
                 // Both roots sit at the panel's own level: every extension's
                 // resources are listed beside the project's tree, not inside
                 // it.
-                let root_row = ui.selectable_label(
-                    browser.folder == root.key,
-                    icons::rich(icons::Icon::Folder, root.label),
+                let root_row = widgets::record_response(
+                    ElementRole::ListRow,
+                    Some(root.label),
+                    ui.selectable_label(
+                        browser.folder == root.key,
+                        icons::rich(icons::Icon::Folder, root.label),
+                    ),
                 );
                 if root_row.clicked() {
                     browser.open(root.key);
@@ -249,15 +253,26 @@ pub fn folder_tree_rows(
                 let caret = egui::RichText::new(icon.glyph().to_string())
                     .family(egui::FontFamily::Name(icons::FAMILY.into()))
                     .size(ASSETS_TREE_CARET_SIZE);
-                if ui.add(egui::Button::new(caret).frame(false)).clicked() {
+                if widgets::record_response(
+                    ElementRole::Button,
+                    None,
+                    ui.add(egui::Button::new(caret).frame(false)),
+                )
+                .clicked()
+                {
                     caret_clicked = true;
                 }
             } else {
                 ui.add_space(ASSETS_TREE_CARET_WIDTH);
             }
-            let label = ui.selectable_label(
-                browser.folder == path,
-                icons::rich(icons::Icon::Folder, browser::file_name(path)),
+            let folder_label = browser::file_name(path);
+            let label = widgets::record_response(
+                ElementRole::ListRow,
+                Some(folder_label),
+                ui.selectable_label(
+                    browser.folder == path,
+                    icons::rich(icons::Icon::Folder, folder_label),
+                ),
             );
             if label.clicked() {
                 row_clicked = true;
@@ -320,7 +335,13 @@ pub fn assets_path_bar(ui: &mut egui::Ui, browser: &mut ProjectBrowser) {
             }
             if index == last_segment_index {
                 ui.label(egui::RichText::new(label).strong());
-            } else if ui.link(label).clicked() {
+            } else if widgets::record_response(
+                ElementRole::Button,
+                Some(label.as_str()),
+                ui.link(label),
+            )
+            .clicked()
+            {
                 browser.open(path);
             }
         }
@@ -334,13 +355,15 @@ pub fn assets_zoom_bar(ui: &mut egui::Ui, assets: &[AssetListing], browser: &mut
         let item_count = browser::children(assets, &browser.folder).len();
         ui.label(egui::RichText::new(format!("{item_count} items")).weak());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            kit::tooltip::on_hover_text(
+            let tile_size_slider = widgets::record_response(
+                ElementRole::Slider,
+                Some("tile size"),
                 ui.add(
                     egui::Slider::new(&mut browser.tile_size, browser::TILE_SIZE_RANGE)
                         .show_value(false),
                 ),
-                "Tile size",
             );
+            kit::tooltip::on_hover_text(tile_size_slider, "Tile size");
         });
     });
 }

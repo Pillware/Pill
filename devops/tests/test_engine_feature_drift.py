@@ -162,6 +162,20 @@ FRONTENDS = {
         ("pill_editor", ("metrics",)),
         ALL_DYLIBS,
     ),
+    # The editor built with egui's own callstack for the editor UI debugger.
+    # It changes egui's features, so its module builds have to resolve the
+    # same tree; the anchor carries the feature to them.
+    "editor ui debugger": (
+        [
+            "--package",
+            "pill_editor",
+            "--features",
+            "pill_editor/editor_ui_debugger_callstack",
+        ],
+        [],
+        ("pill_editor", ("editor_ui_debugger_callstack",)),
+        ALL_DYLIBS,
+    ),
 }
 
 # One `cargo tree --prefix depth -f "{p}|{f}"` line: depth, package, features.

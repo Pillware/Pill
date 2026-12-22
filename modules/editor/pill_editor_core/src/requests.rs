@@ -31,6 +31,7 @@
 // Current crate
 use crate::commands::CommandInvocation;
 use crate::layout::EditorTab;
+use crate::ui_debugger::SourceLocation;
 
 /// The one-shot requests one shell pass raises for the editor executable.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -53,6 +54,10 @@ pub struct ShellRequests {
     /// pressed. Only the executable owns the window, so a drag of the strip or
     /// a press of one of its buttons crosses as one of these.
     pub window: Vec<WindowControl>,
+    /// The source line the editor UI debugger's Ctrl+click asked to open in
+    /// the code editor. Only the executable knows the configured editor
+    /// command, so the shell hands over the line and it opens it.
+    pub open_source: Option<SourceLocation>,
 }
 
 /// One window control the shell's caption strip asked the executable to run.
@@ -151,6 +156,7 @@ impl ShellRequests {
             && self.pending_tab.is_none()
             && self.invocations.is_empty()
             && self.window.is_empty()
+            && self.open_source.is_none()
     }
 
     /// Queues one window control for the executable.
@@ -180,6 +186,10 @@ mod tests {
             pending_tab: Some(EditorTab::Assets),
             invocations: vec![CommandInvocation::plain("test.run")],
             window: vec![WindowControl::Close],
+            open_source: Some(SourceLocation {
+                file: "shell/rows.rs".to_string(),
+                line: 165,
+            }),
         };
         let drained = requests.drain();
         assert_eq!(drained.problem_open, Some(3));
@@ -193,8 +203,25 @@ mod tests {
             vec![CommandInvocation::plain("test.run")]
         );
         assert_eq!(drained.window, vec![WindowControl::Close]);
+        assert_eq!(
+            drained.open_source,
+            Some(SourceLocation {
+                file: "shell/rows.rs".to_string(),
+                line: 165,
+            })
+        );
         assert!(requests.is_empty());
         assert_eq!(requests, ShellRequests::default());
+    }
+
+    #[test]
+    fn an_open_source_line_alone_keeps_the_requests_from_reading_empty() {
+        let mut requests = ShellRequests::default();
+        requests.open_source = Some(SourceLocation {
+            file: "shell/rows.rs".to_string(),
+            line: 165,
+        });
+        assert!(!requests.is_empty());
     }
 
     #[test]

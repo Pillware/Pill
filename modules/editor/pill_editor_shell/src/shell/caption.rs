@@ -405,10 +405,14 @@ pub fn window_button(
     rect: egui::Rect,
     maximized: bool,
 ) -> bool {
-    let response = ui.interact(
-        rect,
-        egui::Id::new(("pill_editor_shell.caption_button", button.name())),
-        egui::Sense::click(),
+    let response = widgets::record_response(
+        ElementRole::Button,
+        Some(button.name()),
+        ui.interact(
+            rect,
+            egui::Id::new(("pill_editor_shell.caption_button", button.name())),
+            egui::Sense::click(),
+        ),
     );
     let visuals = ui.visuals();
     let text = visuals.text_color();

@@ -104,11 +104,16 @@ pub fn toolbox_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view
     let mut faces = Vec::with_capacity(row_count);
     for (index, item) in drawn.iter().enumerate() {
         let rect = toolbox::item_rect(index, origin);
+        let item_label = item.label(&state);
         let button = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                ui.add_sized(
-                    rect.size(),
-                    egui::Button::new(item.label(&state)).selected(item.active(&state)),
+                widgets::record_response(
+                    ElementRole::Button,
+                    Some(item_label),
+                    ui.add_sized(
+                        rect.size(),
+                        egui::Button::new(item_label).selected(item.active(&state)),
+                    ),
                 )
             })
             .inner;
@@ -137,7 +142,11 @@ pub fn toolbox_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view
         let enabled = viewer.command_states.is_enabled(&command.id, &target);
         let button = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                ui.add_enabled(enabled, egui::Button::new(label.as_str()).selected(checked))
+                widgets::record_response(
+                    ElementRole::Button,
+                    Some(label.as_str()),
+                    ui.add_enabled(enabled, egui::Button::new(label.as_str()).selected(checked)),
+                )
             })
             .inner;
         faces.push(button.rect);

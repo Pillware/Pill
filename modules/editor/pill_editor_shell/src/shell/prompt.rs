@@ -185,7 +185,9 @@ pub fn prompt_buttons(ui: &mut egui::Ui, buttons: &[PromptButton<'_>]) -> Option
             } else {
                 egui::RichText::new(button.label)
             };
-            if ui.button(text).clicked() {
+            if widgets::record_response(ElementRole::Button, Some(button.label), ui.button(text))
+                .clicked()
+            {
                 clicked_button = Some(button_index);
             }
         }

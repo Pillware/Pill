@@ -48,11 +48,12 @@ pub fn console_tab(
         ui.label("Level");
         for (level, name) in CONSOLE_LEVELS {
             let selected = filters.minimum_level == level;
-            if kit::tooltip::on_hover_text(
+            let level_button = widgets::record_response(
+                ElementRole::Button,
+                Some(name),
                 ui.add(egui::Button::selectable(selected, name)),
-                format!("show {name} and above"),
-            )
-            .clicked()
+            );
+            if kit::tooltip::on_hover_text(level_button, format!("show {name} and above")).clicked()
             {
                 filters.minimum_level = level;
             }
@@ -65,17 +66,24 @@ pub fn console_tab(
             ("game", Some(ConsoleChannel::Game)),
         ] {
             let selected = filters.channel == channel;
-            if ui.add(egui::Button::selectable(selected, name)).clicked() {
+            if widgets::record_response(
+                ElementRole::Button,
+                Some(name),
+                ui.add(egui::Button::selectable(selected, name)),
+            )
+            .clicked()
+            {
                 filters.channel = channel;
             }
         }
         ui.separator();
         ui.label("Search");
-        ui.add(
+        let search_field = ui.add(
             egui::TextEdit::singleline(&mut filters.search)
                 .hint_text("substring")
                 .desired_width(160.0),
         );
+        widgets::record_response(ElementRole::TextField, Some("search"), search_field);
     });
     ui.separator();
     // Step 2: The counts line reads as `visible of total`: how many lines the

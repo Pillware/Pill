@@ -181,8 +181,13 @@ pub fn asset_tile(
 ) {
     // Step 1: claim the cell, remember its rectangle, and paint the highlight
     // a selected or hovered tile gets.
-    let (rect, response) = ui.allocate_exact_size(cell, egui::Sense::click_and_drag());
+    let (rect, tile_response) = ui.allocate_exact_size(cell, egui::Sense::click_and_drag());
     let key = row.key();
+    let response = widgets::record_response(
+        ElementRole::Tile,
+        Some(browser::file_name(&key)),
+        tile_response,
+    );
     remember_tile_rect(browser, &key, rect);
     let visuals = ui.visuals().clone();
     let selected = writes.selection.asset.as_deref() == Some(key.as_str());
@@ -433,22 +438,21 @@ pub fn asset_menu_items(
     pending: &mut PendingEditorCommands,
     placements: &mut PlacementHost<'_>,
 ) {
-    if ui
-        .add(icons::IconButton::new(
-            icons::Icon::PencilSimple,
-            "Rename Asset...",
-        ))
-        .clicked()
+    if icons::add_icon_button(
+        ui,
+        icons::IconButton::new(icons::Icon::PencilSimple, "Rename Asset..."),
+    )
+    .clicked()
     {
         assets::open_rename(dialog, selection, &snapshot.assets);
         ui.close();
     }
-    if ui
-        .add_enabled(
-            assets::can_delete(selection, &snapshot.assets),
-            icons::IconButton::new(icons::Icon::Trash, "Delete Asset"),
-        )
-        .clicked()
+    if icons::add_icon_button_enabled(
+        ui,
+        assets::can_delete(selection, &snapshot.assets),
+        icons::IconButton::new(icons::Icon::Trash, "Delete Asset"),
+    )
+    .clicked()
     {
         assets::delete_selection(pending, selection, &snapshot.assets);
         ui.close();
@@ -492,12 +496,11 @@ pub fn asset_container_menu(
     folder: &str,
 ) {
     if !assets::is_read_only_key(&snapshot.assets, folder)
-        && ui
-            .add(icons::IconButton::new(
-                icons::Icon::Plus,
-                "Create New Asset...",
-            ))
-            .clicked()
+        && icons::add_icon_button(
+            ui,
+            icons::IconButton::new(icons::Icon::Plus, "Create New Asset..."),
+        )
+        .clicked()
     {
         assets::open_create(
             dialog,
@@ -507,12 +510,11 @@ pub fn asset_container_menu(
         );
         ui.close();
     }
-    if ui
-        .add(icons::IconButton::new(
-            icons::Icon::FolderOpen,
-            "Open Folder in File Explorer",
-        ))
-        .clicked()
+    if icons::add_icon_button(
+        ui,
+        icons::IconButton::new(icons::Icon::FolderOpen, "Open Folder in File Explorer"),
+    )
+    .clicked()
     {
         pending.reveal(folder.to_owned());
         pill_core::info!(
@@ -587,15 +589,23 @@ pub fn asset_dialog_window(
                     for info in &snapshot.standalone_types {
                         let chosen = *type_name == info.type_name;
                         let marker = if chosen { ">" } else { " " };
-                        let label = format!("{marker} {} (.{})", info.display_name, info.extension);
-                        if ui.selectable_label(chosen, label).clicked() {
+                        let option_label =
+                            format!("{marker} {} (.{})", info.display_name, info.extension);
+                        if widgets::record_response(
+                            ElementRole::ListRow,
+                            Some(option_label.as_str()),
+                            ui.selectable_label(chosen, option_label.as_str()),
+                        )
+                        .clicked()
+                        {
                             *type_name = info.type_name.clone();
                         }
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("Name");
-                        ui.text_edit_singleline(name);
+                        let name_field = ui.text_edit_singleline(name);
+                        widgets::record_response(ElementRole::TextField, Some("name"), name_field);
                     });
                     if *kind != assets::CreateKind::Asset {
                         ui.label(
@@ -628,8 +638,13 @@ pub fn asset_dialog_window(
                         if overwrite.is_none() {
                             *overwrite = Some(keep);
                         }
-                        if kit::tooltip::on_hover_text(
+                        let keep_checkbox = widgets::record_response(
+                            ElementRole::Checkbox,
+                            Some("Keep the existing guid"),
                             ui.checkbox(&mut keep, "Keep the existing guid"),
+                        );
+                        if kit::tooltip::on_hover_text(
+                            keep_checkbox,
                             "Other assets that reference this one stay valid. Untick to write a fresh guid.",
                         )
                         .changed()
@@ -642,7 +657,12 @@ pub fn asset_dialog_window(
                     ui.label(format!("Rename {from}"));
                     ui.separator();
                     ui.label("New name");
-                    ui.text_edit_singleline(name);
+                    let rename_field = ui.text_edit_singleline(name);
+                    widgets::record_response(
+                        ElementRole::TextField,
+                        Some("new name"),
+                        rename_field,
+                    );
                     ui.label(
                         egui::RichText::new("The file keeps its extension.")
                             .weak()
@@ -654,10 +674,22 @@ pub fn asset_dialog_window(
             // Stock buttons, submit first, so the action the dialog exists for
             // is the first the pointer meets.
             ui.horizontal(|ui| {
-                if ui.button(submit_label).clicked() {
+                if widgets::record_response(
+                    ElementRole::Button,
+                    Some(submit_label),
+                    ui.button(submit_label),
+                )
+                .clicked()
+                {
                     submit = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if widgets::record_response(
+                    ElementRole::Button,
+                    Some("Cancel"),
+                    ui.button("Cancel"),
+                )
+                .clicked()
+                {
                     cancel = true;
                 }
             });

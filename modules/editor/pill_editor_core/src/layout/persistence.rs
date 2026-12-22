@@ -44,7 +44,7 @@ use crate::error::LayoutPersistenceError;
 /// back with this version. Any other one - older than the oldest rule, or
 /// newer than this build - is replaced by the default layout, with one log
 /// line.
-pub const LAYOUT_SCHEMA_VERSION: u32 = 14;
+pub const LAYOUT_SCHEMA_VERSION: u32 = 15;
 
 /// The application directory inside the per-user state directory.
 const APPLICATION_DIRECTORY: &str = "RustHybridEcs";
@@ -136,7 +136,7 @@ fn load_from_path(path: &Path) -> EditorDock {
 /// several versions old gets every missing tab in one pass, in tab-strip
 /// order, and no tab the user arranged moves.
 fn migrate(dock: &mut EditorDock) -> Option<u32> {
-    const TAB_ADDITIONS: [(u32, super::EditorTab, super::EditorTab); 4] = [
+    const TAB_ADDITIONS: [(u32, super::EditorTab, super::EditorTab); 5] = [
         (7, super::EditorTab::Assets, super::EditorTab::Console),
         (8, super::EditorTab::Console, super::EditorTab::Problems),
         (9, super::EditorTab::Problems, super::EditorTab::Statistics),
@@ -144,6 +144,11 @@ fn migrate(dock: &mut EditorDock) -> Option<u32> {
             14,
             super::EditorTab::Preferences,
             super::EditorTab::ProjectSettings,
+        ),
+        (
+            14,
+            super::EditorTab::Statistics,
+            super::EditorTab::EditorUiDebugger,
         ),
     ];
     let previous_schema_version = dock.schema_version();
@@ -384,6 +389,69 @@ mod tests {
         for tab in EditorTab::ALL {
             assert!(dock.contains(tab), "{tab:?} is missing from the default");
         }
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// Removes the editor UI debugger tab from a serialized dock document, the
+    /// way a schema-14 document lacks it.
+    fn strip_debugger_tab(dock: &EditorDock) -> serde_json::Value {
+        fn strip_tab(json: &mut serde_json::Value) {
+            match json {
+                serde_json::Value::Array(nodes) => {
+                    for node in nodes {
+                        strip_tab(node);
+                    }
+                }
+                serde_json::Value::Object(fields) => {
+                    if let Some(serde_json::Value::Array(tabs)) = fields.get_mut("tabs") {
+                        tabs.retain(|tab| tab.as_str() != Some("EditorUiDebugger"));
+                    }
+                    for field in fields.values_mut() {
+                        strip_tab(field);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut document =
+            serde_json::to_value(dock.settled()).expect("the dock serializes to a value");
+        strip_tab(&mut document);
+        document
+    }
+
+    /// A schema-14 document has no editor UI debugger tab: the migration adds
+    /// it beside the Statistics tab and writes the document back current.
+    #[test]
+    fn a_schema_14_document_gains_the_editor_ui_debugger_beside_statistics() {
+        let directory = scratch_directory("debugger_tab");
+        let path = directory.join(LAYOUT_FILE);
+        let mut document = strip_debugger_tab(&EditorDock::new());
+        document["schema_version"] = serde_json::Value::from(14);
+        std::fs::write(
+            &path,
+            pill_engine::asset_document::render(&document).expect("the document renders"),
+        )
+        .expect("the document writes");
+
+        assert!(
+            load_from_path(&path).is_current(),
+            "the migrated document is this build's"
+        );
+        assert!(
+            load_from_path(&path).contains(EditorTab::EditorUiDebugger),
+            "the migration did not add the editor UI debugger tab"
+        );
+        assert_eq!(
+            load_from_path(&path)
+                .state()
+                .find_tab(&EditorTab::Statistics)
+                .map(|path| path.node_path()),
+            load_from_path(&path)
+                .state()
+                .find_tab(&EditorTab::EditorUiDebugger)
+                .map(|path| path.node_path()),
+            "the debugger tab did not join the Statistics tab's leaf"
+        );
         std::fs::remove_dir_all(&directory).ok();
     }
 }

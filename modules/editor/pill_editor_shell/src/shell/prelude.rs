@@ -65,8 +65,16 @@ pub use pill_editor_core::session::{
 };
 pub use pill_editor_core::style;
 pub use pill_editor_core::systems;
+pub use pill_editor_core::toggle;
 pub use pill_editor_core::toolbox;
+pub use pill_editor_core::ui_debugger::{
+    begin_container, begin_pass, end_container, end_pass, format_colour, format_margin,
+    format_rect, format_size, is_recording, record_element, record_widget, set_pass_view,
+    show_frame, ContainerHandle, EditorUiDebugger, ElementRole, HelperOrigin, RecordedContainer,
+    RecordedElement, SourceLocation, UiStyleSnapshot,
+};
 pub use pill_editor_core::unsaved_work::{QuitAnswer, QuitPromptState, UnsavedItem, UnsavedWork};
+pub use pill_editor_core::CALLSTACK_AVAILABLE;
 pub use pill_engine::FieldDecorator;
 pub use pill_engine::{pill_hot_fn, Entity, FieldValue, Input};
 pub use serde_json::Value as JsonValue;

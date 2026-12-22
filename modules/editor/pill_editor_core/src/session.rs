@@ -166,6 +166,9 @@ pub struct EditorShellState {
     pub last_run_mode: Option<pill_engine::RunMode>,
     /// The tab that was in front when Play took over, restored on Stop.
     pub tab_before_play: Option<EditorTab>,
+    /// The editor UI debugger: on or off, picking, and the pinned element. It
+    /// starts off every session and is never saved.
+    pub ui_debugger: crate::ui_debugger::EditorUiDebugger,
     /// One egui context per popped-out tab: a popped-out window runs its own
     /// pass, so it needs its own context while the main one runs the dock in
     /// the same frame. The map lives in the session for the same reason the
@@ -1125,6 +1128,7 @@ impl EditorShellState {
             pending_panel_window: None,
             last_run_mode: None,
             tab_before_play: None,
+            ui_debugger: crate::ui_debugger::EditorUiDebugger::default(),
             popout_contexts: std::collections::BTreeMap::new(),
         }
     }

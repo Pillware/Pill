@@ -1482,6 +1482,7 @@ impl EditorWindow {
                 Dump::Resources => self.dump_resources(),
                 Dump::Entities => self.dump_entities(),
                 Dump::Selection => self.dump_selection(),
+                Dump::EditorUiDebugger => self.dump_ui_debugger(),
                 Dump::Field {
                     entity,
                     component,
@@ -1513,6 +1514,7 @@ impl EditorWindow {
                 self.scripted_select_extend(&entity_text, SelectionClick::Range),
             ),
             ScriptedCommand::SelectResource(name) => self.scripted_select_resource(&name),
+            ScriptedCommand::UiDebugger(request) => self.scripted_ui_debugger(request),
             ScriptedCommand::Tool(name) => reject_on_failure(line, self.scripted_tool(name)),
             ScriptedCommand::Extensions { enabled } => self.scripted_extensions(enabled),
             ScriptedCommand::SelectElement { ids, add } => {
@@ -3392,6 +3394,84 @@ impl EditorWindow {
             resource = resource_name,
             "resource selection queued"
         );
+    }
+
+    /// Runs `editor_ui_debugger on|off|pick`: the state the View menu row, F12
+    /// and the debugger tab's own button share.
+    ///
+    /// The state lives in the shell's session, so the next shell pass draws
+    /// for it. The line is logged so a suite can watch the change.
+    pub(super) fn scripted_ui_debugger(&mut self, request: UiDebuggerRequest) {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let Some(shell_state) = world.get_resource_mut::<EditorShellState>() else {
+            return;
+        };
+        match request {
+            UiDebuggerRequest::TurnOn => shell_state.ui_debugger.set_enabled(true),
+            UiDebuggerRequest::TurnOff => shell_state.ui_debugger.set_enabled(false),
+            UiDebuggerRequest::Pick => shell_state.ui_debugger.begin_pick(),
+        }
+        let debugger = &shell_state.ui_debugger;
+        info!(
+            target: telemetry_target::EDITOR,
+            state = debugger.state_name(),
+            picking = debugger.picking,
+            "editor ui debugger"
+        );
+    }
+
+    /// Runs `dump editor_ui_debugger`: whether the debugger is on or picking,
+    /// and the pinned element with its parent containers and source lines.
+    pub(super) fn dump_ui_debugger(&mut self) {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let Some(debugger) = world
+            .get_resource::<EditorShellState>()
+            .map(|shell_state| shell_state.ui_debugger.clone())
+        else {
+            return;
+        };
+        let pinned = debugger.pinned.as_ref();
+        let pinned_source = pinned.map_or("none".to_string(), |pinned| pinned.source.short());
+        info!(
+            target: telemetry_target::EDITOR,
+            enabled = debugger.enabled,
+            picking = debugger.picking,
+            role = pinned.map_or("none", |pinned| pinned.role.name()),
+            label = pinned.and_then(|pinned| pinned.label.as_deref()).unwrap_or("none"),
+            source = pinned_source.as_str(),
+            x = pinned.map_or(0.0, |pinned| pinned.rect.min.x),
+            y = pinned.map_or(0.0, |pinned| pinned.rect.min.y),
+            width = pinned.map_or(0.0, |pinned| pinned.rect.width()),
+            height = pinned.map_or(0.0, |pinned| pinned.rect.height()),
+            selected = debugger.selected,
+            parents = pinned.map_or(0, |pinned| pinned.parents.len()),
+            drawn_by = pinned
+                .and_then(|pinned| pinned.drawn_by)
+                .map_or("none", |origin| origin.name),
+            "[test] editor ui debugger"
+        );
+        for (index, parent) in pinned
+            .into_iter()
+            .flat_map(|pinned| pinned.parents.iter().enumerate())
+        {
+            info!(
+                target: telemetry_target::EDITOR,
+                index,
+                role = parent.role.name(),
+                name = parent.name.as_str(),
+                source = parent
+                    .source
+                    .as_ref()
+                    .map_or("none".to_string(), |source| source.short())
+                    .as_str(),
+                x = parent.rect.min.x,
+                y = parent.rect.min.y,
+                width = parent.rect.width(),
+                height = parent.rect.height(),
+                drawn_by = parent.drawn_by.map_or("none", |origin| origin.name),
+                "[test] ui debugger parent"
+            );
+        }
     }
 
     /// Runs `editor.step` from the scripted channel: it queues one single step,

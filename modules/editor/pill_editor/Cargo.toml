@@ -103,6 +103,12 @@ profiling-fine = [
 # numbers for a benchmark. `host_posture_features` forwards it to every module
 # build anchored on the editor, like the profiling levels.
 metrics = ["pill_player/metrics", "pill_development_host/metrics"]
+# egui's own callstack for the editor UI debugger's pins. `pill.py run --editor
+# --editor-ui-debugger-callstack` turns it on.
+editor_ui_debugger_callstack = [
+    "pill_editor_core/editor_ui_debugger_callstack",
+    "pill_development_host/editor_ui_debugger_callstack",
+]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Shows/hides docked child views without taking focus, and sets the Dock icon.

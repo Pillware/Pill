@@ -270,7 +270,8 @@ pub fn axis_slot(ui: &mut egui::Ui, axis: usize) {
 /// The crop is the child `Ui`'s clip rectangle. It also limits where the child
 /// responds to the pointer, so a press past the field's edge never reaches
 /// this editor. `widget` is the decorator the row model chose, or `None` for
-/// the plain editor.
+/// the plain editor. The field's content starts at its left edge
+/// ([`control_layout`]).
 pub fn fixed_width_field(
     ui: &mut egui::Ui,
     value: &FieldValue,
@@ -283,7 +284,7 @@ pub fn fixed_width_field(
     let mut field = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            .layout(control_layout()),
     );
     field.set_clip_rect(rect.intersect(ui.clip_rect()));
     match widget {

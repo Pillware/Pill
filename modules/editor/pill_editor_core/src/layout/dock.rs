@@ -83,6 +83,9 @@ pub enum EditorTab {
     /// Every setting the project and its modules declare, with where each
     /// value comes from and an edit that writes it back.
     ProjectSettings,
+    /// The editor UI debugger: the element picked from the editor's own UI,
+    /// with its layout and the source line that drew it.
+    EditorUiDebugger,
     /// A panel a module registered: the payload is the panel's slot in the
     /// registry, which stays the same across that module's reload. The tab's
     /// title comes from the registry, which adds a note once the panel's
@@ -92,7 +95,7 @@ pub enum EditorTab {
 
 impl EditorTab {
     /// Every built-in tab, in the order the Window menu lists them.
-    pub const ALL: [EditorTab; 12] = [
+    pub const ALL: [EditorTab; 13] = [
         EditorTab::Scene(0),
         EditorTab::Scene(1),
         EditorTab::Game,
@@ -105,6 +108,7 @@ impl EditorTab {
         EditorTab::Statistics,
         EditorTab::Preferences,
         EditorTab::ProjectSettings,
+        EditorTab::EditorUiDebugger,
     ];
 
     /// The view index, when this is a scene view's tab.
@@ -133,6 +137,7 @@ impl EditorTab {
             EditorTab::Statistics => "Statistics".to_string(),
             EditorTab::Preferences => "Preferences".to_string(),
             EditorTab::ProjectSettings => "Project Settings".to_string(),
+            EditorTab::EditorUiDebugger => "Editor UI Debugger".to_string(),
             // A module panel's title belongs to the registry, not here: the
             // shell asks the registry, because the title changes when the
             // module unloads.
@@ -156,6 +161,7 @@ impl EditorTab {
             EditorTab::Statistics => "statistics".to_string(),
             EditorTab::Preferences => "preferences".to_string(),
             EditorTab::ProjectSettings => "project_settings".to_string(),
+            EditorTab::EditorUiDebugger => "editor_ui_debugger".to_string(),
             EditorTab::Module(_) => "module".to_string(),
         }
     }
@@ -227,6 +233,7 @@ impl<'de> Deserialize<'de> for EditorTab {
                 "Statistics" => Ok(EditorTab::Statistics),
                 "Preferences" => Ok(EditorTab::Preferences),
                 "ProjectSettings" => Ok(EditorTab::ProjectSettings),
+                "EditorUiDebugger" => Ok(EditorTab::EditorUiDebugger),
                 other => Err(D::Error::custom(format!("unknown editor tab {other}"))),
             };
         }
@@ -278,7 +285,8 @@ impl EditorDock {
     /// A dock with the default layout: the game and scene viewports tabbed
     /// together in the center, the entity list as the left column, the
     /// inspector above the system list on the right, and the assets, console,
-    /// problems and statistics tabs as a bottom row across the window.
+    /// problems, statistics and editor UI debugger tabs as a bottom row across
+    /// the window.
     pub fn new() -> Self {
         let mut state = DockState::new(vec![
             EditorTab::Scene(0),
@@ -297,6 +305,7 @@ impl EditorDock {
                 EditorTab::Console,
                 EditorTab::Problems,
                 EditorTab::Statistics,
+                EditorTab::EditorUiDebugger,
             ],
         );
         // Step 2: split the entity column off the upper node. For
@@ -601,7 +610,8 @@ mod tests {
                 EditorTab::Assets,
                 EditorTab::Console,
                 EditorTab::Problems,
-                EditorTab::Statistics
+                EditorTab::Statistics,
+                EditorTab::EditorUiDebugger
             ]
         );
         // The node above splits into the entity column and the rest.
@@ -707,6 +717,7 @@ mod tests {
             EditorTab::Console,
             EditorTab::Problems,
             EditorTab::Statistics,
+            EditorTab::EditorUiDebugger,
             EditorTab::ProjectSettings,
         ] {
             assert!(dock.pop_out(tab), "{tab:?} could not be popped out");

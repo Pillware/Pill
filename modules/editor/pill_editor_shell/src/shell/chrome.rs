@@ -68,6 +68,9 @@ pub fn tab_icon(tab: EditorTab) -> icons::Icon {
         EditorTab::Statistics => icons::Icon::Gear,
         EditorTab::Preferences => icons::Icon::Faders,
         EditorTab::ProjectSettings => icons::Icon::Gear,
+        // A pin marks the element the debugger picked, so the tab carries the
+        // map pin.
+        EditorTab::EditorUiDebugger => icons::Icon::MapPin,
         // A module panel belongs to somebody else. The set has no puzzle-piece
         // glyph for an extension, so the panel uses the four-cell grid.
         EditorTab::Module(_) => icons::Icon::GridFour,
@@ -287,10 +290,16 @@ pub fn floating_popup(
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(anchor.left(), anchor.bottom() + 2.0))
         .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_min_width(width);
-                contents(ui);
-            });
+            show_frame(
+                ui,
+                ElementRole::Frame,
+                "popup",
+                egui::Frame::popup(ui.style()),
+                |ui| {
+                    ui.set_min_width(width);
+                    contents(ui);
+                },
+            );
         });
     claim_pointer(area.response.rect, regions);
     // Step 2: decide whether this frame's press landed outside both the anchor

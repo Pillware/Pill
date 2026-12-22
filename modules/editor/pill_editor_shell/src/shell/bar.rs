@@ -287,11 +287,12 @@ pub fn play_toolbar(
 /// The label is the action's word (`Play`, `Stop`, `Pause`, `Resume`, `Step`)
 /// and the tooltip carries the chord, because the bar has no room for one.
 pub fn play_button(ui: &mut egui::Ui, label: &str, shortcut: &str) -> bool {
-    kit::tooltip::on_hover_text(
+    let response = widgets::record_response(
+        ElementRole::Button,
+        Some(label),
         ui.add(egui::Button::new(label)),
-        format!("{label} ({shortcut})"),
-    )
-    .clicked()
+    );
+    kit::tooltip::on_hover_text(response, format!("{label} ({shortcut})")).clicked()
 }
 
 /// Queues one play control's command, unrecorded, and logs the press.
@@ -317,6 +318,7 @@ pub fn menu_body(
         snapshot: viewer.snapshot,
         selection: viewer.selection,
         commands: &viewer.snapshot.commands,
+        ui_debugger: viewer.ui_debugger.enabled,
     };
     for entry in menubar::entries(menu, &view) {
         match entry {
@@ -329,9 +331,13 @@ pub fn menu_body(
                 enabled,
                 checked,
             } => {
-                let row_response = ui.add_enabled(
-                    enabled,
-                    egui::Button::selectable(checked.unwrap_or(false), label.as_str()),
+                let row_response = widgets::record_response(
+                    ElementRole::Button,
+                    Some(label.as_str()),
+                    ui.add_enabled(
+                        enabled,
+                        egui::Button::selectable(checked.unwrap_or(false), label.as_str()),
+                    ),
                 );
                 let entry_key = format!("{}/{}", menu.name(), label);
                 if session.entries.remember_exact(entry_key, row_response.rect) {
@@ -443,6 +449,15 @@ pub fn run_menu_action(
                 "command requested"
             );
             viewer.requests.invoke(invocation);
+        }
+        // The debugger's toggle flips the session state and brings its tab
+        // forward when it turns on.
+        menubar::MenuAction::ToggleUiDebugger => {
+            viewer.ui_debugger.toggle();
+            log_ui_debugger_state(viewer.ui_debugger);
+            if viewer.ui_debugger.enabled {
+                viewer.requests.pending_tab = Some(EditorTab::EditorUiDebugger);
+            }
         }
         menubar::MenuAction::About => session.about_open = true,
         menubar::MenuAction::Quit => viewer.deferred.quit_requested = true,

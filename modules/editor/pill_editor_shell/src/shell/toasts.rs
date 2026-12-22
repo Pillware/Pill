@@ -118,11 +118,15 @@ pub fn draw_toasts(
             .order(egui::Order::Middle)
             .fixed_pos(egui::pos2(TOAST_LEFT, top))
             .show(context, |ui| {
-                egui::Frame::new()
-                    .fill(style::panel())
-                    .stroke(egui::Stroke::new(1.0, style::line()))
-                    .inner_margin(egui::Margin::symmetric(8, 2))
-                    .show(ui, |ui| {
+                show_frame(
+                    ui,
+                    ElementRole::Frame,
+                    &text,
+                    egui::Frame::new()
+                        .fill(style::panel())
+                        .stroke(egui::Stroke::new(1.0, style::line()))
+                        .inner_margin(egui::Margin::symmetric(8, 2)),
+                    |ui| {
                         ui.set_width(TOAST_WIDTH);
                         // A thin bar in the level's colour down the left edge.
                         let bar = egui::Rect::from_min_size(
@@ -138,7 +142,8 @@ pub fn draw_toasts(
                             ui.colored_label(level_colour(level), level.name());
                             ui.label(egui::RichText::new(&text).color(style::text()));
                         });
-                    });
+                    },
+                );
             });
         let rect = area.response.rect;
         overlay_regions.push(ShellRect {

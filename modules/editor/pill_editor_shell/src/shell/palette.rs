@@ -93,10 +93,14 @@ pub fn palette_window(
         .default_width(PALETTE_WIDTH)
         .show(context, |ui| {
             ui.set_width(PALETTE_WIDTH);
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut palette.query)
-                    .hint_text("Search commands")
-                    .desired_width(f32::INFINITY),
+            let field = widgets::record_response(
+                ElementRole::TextField,
+                Some("Search commands"),
+                ui.add(
+                    egui::TextEdit::singleline(&mut palette.query)
+                        .hint_text("Search commands")
+                        .desired_width(f32::INFINITY),
+                ),
             );
             if !field.has_focus() {
                 field.request_focus();
@@ -128,9 +132,15 @@ pub fn palette_window(
             ui.separator();
             for (index, row) in rows.iter().take(PALETTE_ROWS).enumerate() {
                 let label = format!("{}  -  {}", row.title, row.id);
-                if ui
-                    .add(egui::Button::selectable(index == palette.selected, label))
-                    .clicked()
+                if widgets::record_response(
+                    ElementRole::ListRow,
+                    Some(label.as_str()),
+                    ui.add(egui::Button::selectable(
+                        index == palette.selected,
+                        label.as_str(),
+                    )),
+                )
+                .clicked()
                 {
                     clicked = Some(index);
                 }

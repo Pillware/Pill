@@ -32,8 +32,7 @@ pub fn component_menu_items(
     // Step 1: the Remove row, when the menu was opened on a component heading.
     if let Some(component) = current {
         let label = format!("Remove {}", inspector::short_component_name(component));
-        if ui
-            .add(icons::IconButton::new(icons::Icon::MinusCircle, &label))
+        if icons::add_icon_button(ui, icons::IconButton::new(icons::Icon::MinusCircle, &label))
             .clicked()
         {
             let (command, label) = inspector::component_remove(detail.entity, component);
@@ -52,9 +51,11 @@ pub fn component_menu_items(
             // entity already carries.
             for type_name in addable_components(snapshot, detail) {
                 let short = inspector::short_component_name(type_name);
-                if ui
-                    .add(icons::IconButton::new(icons::Icon::PlusCircle, short))
-                    .clicked()
+                if icons::add_icon_button(
+                    ui,
+                    icons::IconButton::new(icons::Icon::PlusCircle, short),
+                )
+                .clicked()
                 {
                     let (command, label) = inspector::component_add(detail.entity, type_name);
                     pending.push_recorded(vec![command], label, None);
@@ -109,12 +110,11 @@ pub fn scene_context_menu(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui) {
                 // reads correctly for the tool rows a suite drives; a tool
                 // that wants its own face can grow one when the menu reports
                 // icons.
-                if ui
-                    .add(icons::IconButton::new(
-                        icons::Icon::PlusCircle,
-                        &entry.label,
-                    ))
-                    .clicked()
+                if icons::add_icon_button(
+                    ui,
+                    icons::IconButton::new(icons::Icon::PlusCircle, &entry.label),
+                )
+                .clicked()
                 {
                     pending.push_recorded(
                         vec![EditorCommand::RunElementMenu {
@@ -135,7 +135,7 @@ pub fn scene_context_menu(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui) {
         for item in toolbox::TOOL_ROWS {
             let button = icons::IconButton::new(item.icon(&state), item.menu_label(&state))
                 .active(item.active(&state));
-            if ui.add(button).clicked() {
+            if icons::add_icon_button(ui, button).clicked() {
                 pending.push(vec![item.command(&state)]);
                 ui.close();
             }
@@ -147,7 +147,7 @@ pub fn scene_context_menu(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui) {
             toolbox::ToolboxItem::Snap.menu_label(&state),
         )
         .active(toolbox::ToolboxItem::Snap.active(&state));
-        if ui.add(snapping).clicked() {
+        if icons::add_icon_button(ui, snapping).clicked() {
             pending.push(vec![toolbox::ToolboxItem::Snap.command(&state)]);
             ui.close();
         }
@@ -155,7 +155,7 @@ pub fn scene_context_menu(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui) {
         for row in toolbox::SPACE_ROWS {
             let button =
                 icons::IconButton::new(row.icon, row.menu).active(settings.space == row.space);
-            if ui.add(button).clicked() {
+            if icons::add_icon_button(ui, button).clicked() {
                 pending.push(vec![toolbox::space_command(row.space)]);
                 ui.close();
             }
@@ -167,7 +167,7 @@ pub fn scene_context_menu(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui) {
             toolbox::ToolboxItem::Grid.menu_label(&state),
         )
         .active(toolbox::ToolboxItem::Grid.active(&state));
-        if ui.add(grid).clicked() {
+        if icons::add_icon_button(ui, grid).clicked() {
             pending.push(vec![toolbox::ToolboxItem::Grid.command(&state)]);
             ui.close();
         }
@@ -179,7 +179,9 @@ pub fn scene_context_menu(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui) {
                 |ui: &mut egui::Ui,
                  label: &str,
                  view: Option<pill_editor_core::GBufferDebugView>| {
-                    if ui.button(label).clicked() {
+                    if widgets::record_response(ElementRole::Button, Some(label), ui.button(label))
+                        .clicked()
+                    {
                         pending.push(vec![EditorCommand::SetGBufferDebugView { view }]);
                         ui.close();
                     }

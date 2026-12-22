@@ -39,6 +39,9 @@ from .projects import resolve_project_root
 # The frontend crates a run starts.
 PROJECT_PACKAGE = "pill_standalone"
 EDITOR_PACKAGE = "pill_editor"
+# The cargo feature that compiles egui's own callstack into the editor for the
+# editor UI debugger.
+EDITOR_UI_DEBUGGER_CALLSTACK_FEATURE = "editor_ui_debugger_callstack"
 # The cargo feature a window needs: the loop, the input and the renderer
 # attach live behind it.
 RENDERING_FEATURE = "rendering"
@@ -55,6 +58,7 @@ def parse_arguments(argv):
     """
     flags = {
         "editor": False,
+        "editor_ui_debugger_callstack": False,
         "headless": False,
         "local_project_settings": False,
         "print_command": False,
@@ -66,6 +70,8 @@ def parse_arguments(argv):
         argument = argv[index]
         if argument == "--editor":
             flags["editor"] = True
+        elif argument == "--editor-ui-debugger-callstack":
+            flags["editor_ui_debugger_callstack"] = True
         elif argument == "--headless":
             flags["headless"] = True
         elif argument == "--local_project_settings":
@@ -112,7 +118,10 @@ def build_host_command(project_root: Path, flags) -> list:
     that name to pass.
     """
     if flags["editor"]:
-        return ["cargo", "run", "-p", EDITOR_PACKAGE]
+        command = ["cargo", "run", "-p", EDITOR_PACKAGE]
+        if flags["editor_ui_debugger_callstack"]:
+            command += ["--features", EDITOR_UI_DEBUGGER_CALLSTACK_FEATURE]
+        return command
     draws = False
     if not flags["headless"]:
         draws = (

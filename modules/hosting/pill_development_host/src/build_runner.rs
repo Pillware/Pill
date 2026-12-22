@@ -300,11 +300,12 @@ fn host_build_identity() -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{HOST_MODULE_FEATURE_SET}\n{HOST_PROFILING_FEATURE_SET}\nprofile={}\ntarget={}\nbuild_tree={}\nengine_features={}\nspawned_env={spawned_environment_text}",
+        "{HOST_MODULE_FEATURE_SET}\n{HOST_PROFILING_FEATURE_SET}\nprofile={}\ntarget={}\nbuild_tree={}\nengine_features={}\nposture_features={}\nspawned_env={spawned_environment_text}",
         crate::config::host_profile_name(),
         crate::config::host_target_triple().unwrap_or("native"),
         crate::config::MODULE_BUILD_TARGET_DIRECTORY,
-        host_engine_features().join(",")
+        host_engine_features().join(","),
+        host_posture_features().join(",")
     )
 }
 
@@ -728,6 +729,9 @@ fn host_posture_features() -> Vec<&'static str> {
     }
     if cfg!(feature = "metrics") {
         frontend_feature_names.push("metrics");
+    }
+    if cfg!(feature = "editor_ui_debugger_callstack") {
+        frontend_feature_names.push("editor_ui_debugger_callstack");
     }
     frontend_feature_names
 }

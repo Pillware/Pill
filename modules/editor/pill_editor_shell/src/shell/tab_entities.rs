@@ -156,9 +156,7 @@ pub fn entity_menu_items(
     pending: &mut PendingEditorCommands,
     placements: &mut PlacementHost<'_>,
 ) {
-    if ui
-        .add(icons::IconButton::new(icons::Icon::Plus, "New Entity"))
-        .clicked()
+    if icons::add_icon_button(ui, icons::IconButton::new(icons::Icon::Plus, "New Entity")).clicked()
     {
         let (command, label) = entities::entity_create();
         pending.push_recorded(vec![command], label, None);
@@ -169,9 +167,11 @@ pub fn entity_menu_items(
         ui.close();
     }
     if let Some(entity) = entity {
-        if ui
-            .add(icons::IconButton::new(icons::Icon::Trash, "Delete Entity"))
-            .clicked()
+        if icons::add_icon_button(
+            ui,
+            icons::IconButton::new(icons::Icon::Trash, "Delete Entity"),
+        )
+        .clicked()
         {
             let (commands, label) = entities::entity_delete(entity, selection.asset.clone());
             pending.push_recorded(commands, label, None);
@@ -233,9 +233,10 @@ pub fn entities_tab(
             // Step 1: the row itself - its label, then one icon per component
             // the entity carries. The strip is painted, so a press anywhere on
             // it is the row's press.
+            let row_label = entity_row_label(entry);
             let row_icons = entity_row_icons(snapshot, entry);
             let row = ui.horizontal(|ui| {
-                let label = ui.selectable_label(selected, entity_row_label(entry));
+                let label = ui.selectable_label(selected, row_label.as_str());
                 for icon in &row_icons {
                     draw_entity_row_icon(ui, *icon, selected);
                 }
@@ -252,10 +253,14 @@ pub fn entities_tab(
             // One interaction layer senses both a click and a drag: a press
             // that moves carries the entity to a reference field, and a press
             // that does not is the row's click.
-            let row_interaction = ui.interact(
-                row_rect,
-                label_response.id.with("dragged-entity"),
-                egui::Sense::click_and_drag(),
+            let row_interaction = widgets::record_response(
+                ElementRole::ListRow,
+                Some(row_label.as_str()),
+                ui.interact(
+                    row_rect,
+                    label_response.id.with("dragged-entity"),
+                    egui::Sense::click_and_drag(),
+                ),
             );
             row_interaction.dnd_set_drag_payload(DraggedEntity(entity));
             remember_hierarchy_row_rect(session, entity, row_interaction.rect);
@@ -280,7 +285,11 @@ pub fn entities_tab(
         // screen. Its menu can only create an entity; there is no row to
         // delete.
         if reaches_last_row {
-            let empty = ui.allocate_response(empty_area(ui), egui::Sense::click());
+            let empty = widgets::record_response(
+                ElementRole::ListRow,
+                Some("new entity"),
+                ui.allocate_response(empty_area(ui), egui::Sense::click()),
+            );
             context_menu("entities", &empty, overlay_regions, &mut |ui| {
                 entity_menu_items(ui, None, selection, pending, placements)
             });

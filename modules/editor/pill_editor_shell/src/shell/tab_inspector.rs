@@ -236,7 +236,8 @@ pub fn inspector_header(
         row_geometry = Some((icon_rect.union(name.rect), icon_rect.width(), heading.size));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let button = kit::tooltip::on_hover_text(
-                ui.add(
+                icons::add_icon_button(
+                    ui,
                     icons::IconButton::new(icons::Icon::Plus, "")
                         .fixed_size(egui::vec2(24.0, 18.0))
                         .active(session.add_open),
@@ -318,47 +319,53 @@ pub fn inspector_add_popup(
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(anchor.max.x - 220.0, anchor.max.y + 2.0))
         .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_min_width(220.0);
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        if addable.is_empty() {
-                            ui.label(egui::RichText::new("every component is attached").weak());
-                        }
-                        for type_name in &addable {
-                            let response = ui.selectable_label(
-                                false,
-                                icons::rich(
-                                    editor_icons::resolved_component_icon(
-                                        &snapshot.icons,
-                                        type_name,
+            show_frame(
+                ui,
+                ElementRole::Frame,
+                "component menu",
+                egui::Frame::popup(ui.style()),
+                |ui| {
+                    ui.set_min_width(220.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            if addable.is_empty() {
+                                ui.label(egui::RichText::new("every component is attached").weak());
+                            }
+                            for type_name in &addable {
+                                let response = ui.selectable_label(
+                                    false,
+                                    icons::rich(
+                                        editor_icons::resolved_component_icon(
+                                            &snapshot.icons,
+                                            type_name,
+                                        ),
+                                        inspector::component_label(type_name),
                                     ),
-                                    inspector::component_label(type_name),
-                                ),
-                            );
-                            if remember_moved_rect(
-                                &mut session.add_entries,
-                                type_name,
-                                response.rect,
-                            ) {
-                                pill_core::debug!(
-                                    target: telemetry_target::EDITOR,
-                                    component = type_name,
-                                    x = response.rect.min.x,
-                                    y = response.rect.min.y,
-                                    width = response.rect.width(),
-                                    height = response.rect.height(),
-                                    "inspector add entry"
                                 );
+                                if remember_moved_rect(
+                                    &mut session.add_entries,
+                                    type_name,
+                                    response.rect,
+                                ) {
+                                    pill_core::debug!(
+                                        target: telemetry_target::EDITOR,
+                                        component = type_name,
+                                        x = response.rect.min.x,
+                                        y = response.rect.min.y,
+                                        width = response.rect.width(),
+                                        height = response.rect.height(),
+                                        "inspector add entry"
+                                    );
+                                }
+                                if response.clicked() {
+                                    picked = Some((*type_name).to_string());
+                                    ui.close();
+                                }
                             }
-                            if response.clicked() {
-                                picked = Some((*type_name).to_string());
-                                ui.close();
-                            }
-                        }
-                    });
-            });
+                        });
+                },
+            );
         });
     // The popup floats over the panels, so the frame must treat a press inside
     // it as the UI's and never as a scene pick.
@@ -540,9 +547,12 @@ pub fn inspector_section_header(
         egui::Stroke::new(1.0, style::line()),
     );
     ui.add_space(SECTION_LINE_GAP);
-    let frame = egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(0, 2))
-        .show(ui, |ui| {
+    let frame = show_frame(
+        ui,
+        ElementRole::Section,
+        &component.type_name,
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 2)),
+        |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (caret_rect, _) =
@@ -573,7 +583,8 @@ pub fn inspector_section_header(
                     });
                 }
             });
-        });
+        },
+    );
     let rect = frame.response.rect;
     if remember_moved_rect(&mut session.section_rects, &component.type_name, rect) {
         pill_core::debug!(

@@ -79,8 +79,14 @@ pub fn problems_tab(ui: &mut egui::Ui, snapshot: &EditorSnapshot, request: &mut 
                         row.problem.severity.name(),
                         row.problem.message
                     );
-                    let response =
-                        ui.add(egui::Button::new(egui::RichText::new(label).monospace()).wrap());
+                    let problem_button = ui.add(
+                        egui::Button::new(egui::RichText::new(label.as_str()).monospace()).wrap(),
+                    );
+                    let response = widgets::record_response(
+                        ElementRole::Button,
+                        Some(label.as_str()),
+                        problem_button,
+                    );
                     if response.clicked() && row.problem.file.is_some() {
                         *request = Some(index);
                     }

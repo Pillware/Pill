@@ -122,9 +122,13 @@ pub fn layer_picker(
             .selected_text(picked.picker_label())
             .show_ui(ui, |ui| {
                 for (index, layer) in view.layers.iter().enumerate() {
-                    if ui
-                        .selectable_label(index == selected, layer.picker_label())
-                        .clicked()
+                    let layer_label = layer.picker_label();
+                    if widgets::record_response(
+                        ElementRole::ListRow,
+                        Some(layer_label.as_str()),
+                        ui.selectable_label(index == selected, layer_label.as_str()),
+                    )
+                    .clicked()
                     {
                         selected = index;
                         picked = layer.clone();
@@ -213,19 +217,25 @@ pub fn build_target_row(
                     .unwrap_or_else(|| "no embedded device config".to_string()),
             )
             .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(current.is_none(), "no embedded device config")
-                    .clicked()
+                if widgets::record_response(
+                    ElementRole::ListRow,
+                    Some("no embedded device config"),
+                    ui.selectable_label(current.is_none(), "no embedded device config"),
+                )
+                .clicked()
                 {
                     chosen = None;
                 }
                 for embedded_device in &view.embedded_device_configs {
-                    if ui
-                        .selectable_label(
+                    if widgets::record_response(
+                        ElementRole::ListRow,
+                        Some(embedded_device.as_str()),
+                        ui.selectable_label(
                             current.as_deref() == Some(embedded_device.as_str()),
                             embedded_device,
-                        )
-                        .clicked()
+                        ),
+                    )
+                    .clicked()
                     {
                         chosen = Some(embedded_device.clone());
                     }
@@ -255,9 +265,14 @@ pub fn build_target_row(
         ));
         let mut buffer =
             ui.data_mut(|data| data.get_temp_mut_or(buffer_id, target.to_string()).clone());
-        ui.add(egui::TextEdit::singleline(&mut buffer).desired_width(90.0));
+        let rename_field = ui.add(egui::TextEdit::singleline(&mut buffer).desired_width(90.0));
+        widgets::record_response(ElementRole::TextField, Some("target name"), rename_field);
         if kit::tooltip::on_hover_text(
-            ui.add_enabled(buffer != target, egui::Button::new("rename").small()),
+            widgets::record_response(
+                ElementRole::Button,
+                Some("rename"),
+                ui.add_enabled(buffer != target, egui::Button::new("rename").small()),
+            ),
             "Rename this target, keeping everything inside it.",
         )
         .clicked()
@@ -274,7 +289,11 @@ pub fn build_target_row(
         }
         ui.data_mut(|data| data.insert_temp(buffer_id, buffer));
         if kit::tooltip::on_hover_text(
-            ui.small_button("delete"),
+            widgets::record_response(
+                ElementRole::Button,
+                Some("delete"),
+                ui.small_button("delete"),
+            ),
             "Delete this target, with the comment above it.",
         )
         .clicked()
@@ -301,11 +320,13 @@ pub fn add_target_row(
     ui.horizontal(|ui| {
         ui.label("  new");
         let mut buffer = ui.data_mut(|data| data.get_temp_mut_or_default::<String>(buffer_id).clone());
-        ui.add(egui::TextEdit::singleline(&mut buffer).desired_width(90.0));
+        let add_field = ui.add(egui::TextEdit::singleline(&mut buffer).desired_width(90.0));
+        widgets::record_response(ElementRole::TextField, Some("new target"), add_field);
         if kit::tooltip::on_hover_text(
-            ui.add_enabled(
-                !buffer.trim().is_empty(),
-                egui::Button::new("add").small(),
+            widgets::record_response(
+                ElementRole::Button,
+                Some("add"),
+                ui.add_enabled(!buffer.trim().is_empty(), egui::Button::new("add").small()),
             ),
             "Add a target with nothing in it: it uses the frontend's shared settings until a row writes into it.",
         )
@@ -354,13 +375,21 @@ pub fn project_setting_row(
         // and offers no edit, because a file that wrote it would invent
         // hardware.
         let editable = !row.embedded_device_only;
-        let field = ui.add_enabled(
-            editable,
-            egui::TextEdit::singleline(&mut buffer).desired_width(120.0),
+        let value_field = widgets::record_response(
+            ElementRole::TextField,
+            Some(row.label()),
+            ui.add_enabled(
+                editable,
+                egui::TextEdit::singleline(&mut buffer).desired_width(120.0),
+            ),
         );
-        kit::tooltip::on_hover_text(field, row.tooltip());
+        kit::tooltip::on_hover_text(value_field, row.tooltip());
         if kit::tooltip::on_hover_text(
-            ui.add_enabled(editable, egui::Button::new("set").small()),
+            widgets::record_response(
+                ElementRole::Button,
+                Some("set"),
+                ui.add_enabled(editable, egui::Button::new("set").small()),
+            ),
             format!(
                 "Write this value to {} in {}.",
                 layer.block_text(),
@@ -372,9 +401,13 @@ pub fn project_setting_row(
             queue_write(pending, row, directory, buffer.as_str(), layer);
         }
         if kit::tooltip::on_hover_text(
-            ui.add_enabled(
-                editable && (row.project_text.is_some() || row.local_text.is_some()),
-                egui::Button::new("reset").small(),
+            widgets::record_response(
+                ElementRole::Button,
+                Some("reset"),
+                ui.add_enabled(
+                    editable && (row.project_text.is_some() || row.local_text.is_some()),
+                    egui::Button::new("reset").small(),
+                ),
             ),
             format!(
                 "Remove the key from {} in {}.",

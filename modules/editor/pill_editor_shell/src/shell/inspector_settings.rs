@@ -130,11 +130,19 @@ pub fn settings_row_label(key: &str) -> String {
 /// key as its tooltip.
 ///
 /// The caller draws the container's children one level in, under the heading.
+#[track_caller]
 pub fn settings_heading(ui: &mut egui::Ui, key: &str) {
     let name = settings_row_label(key);
-    kit::tooltip::on_hover_text(
-        ui.label(egui::RichText::new(name).color(style::text_muted())),
+    let response = kit::tooltip::on_hover_text(
+        ui.label(egui::RichText::new(&name).color(style::text_muted())),
         key,
+    );
+    record_element(
+        ElementRole::SettingsHeading,
+        Some(&name),
+        response.rect,
+        std::panic::Location::caller(),
+        HelperOrigin::new("settings_heading", file!(), line!()),
     );
 }
 
@@ -142,11 +150,21 @@ pub fn settings_heading(ui: &mut egui::Ui, key: &str) {
 ///
 /// The step is this module's own, because the panel's indent of 16 points is
 /// more than a short settings key needs.
+#[track_caller]
 pub fn settings_level(ui: &mut egui::Ui, add_contents: &mut dyn FnMut(&mut egui::Ui)) {
+    let level_container = begin_container(|| {
+        RecordedContainer::new(
+            ElementRole::SettingsLevel,
+            String::from("settings level"),
+            Some(SourceLocation::from_caller(std::panic::Location::caller())),
+            Some(HelperOrigin::new("settings_level", file!(), line!())),
+        )
+    });
     let previous = ui.spacing().indent;
     ui.spacing_mut().indent = SETTINGS_ROW_INDENT;
-    ui.indent("pill.settings", |ui| add_contents(ui));
+    let response = ui.indent("pill.settings", |ui| add_contents(ui));
     ui.spacing_mut().indent = previous;
+    end_container(level_container, response.response.rect);
 }
 
 /// Draw the settings document's rows: objects and arrays nest their children,
@@ -660,6 +678,7 @@ pub fn remember_list_row_rect(
 ///
 /// What the rows below need travels in [`SettingsWalk`], so the recursion
 /// takes one shared value.
+#[track_caller]
 pub fn asset_settings_row(
     ui: &mut egui::Ui,
     asset_path: &str,

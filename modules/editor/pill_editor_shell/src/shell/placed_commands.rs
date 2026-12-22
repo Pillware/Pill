@@ -278,15 +278,21 @@ pub fn draw_placed_command(
             rect
         }
         None => {
-            let response = ui.add_enabled(enabled, egui::Button::new(label.as_str()));
-            let response = kit::tooltip::on_hover_text(response, hover_text.as_str());
-            if response.clicked() && enabled {
+            let button_response = kit::tooltip::on_hover_text(
+                widgets::record_response(
+                    ElementRole::Button,
+                    Some(label.as_str()),
+                    ui.add_enabled(enabled, egui::Button::new(label.as_str())),
+                ),
+                hover_text.as_str(),
+            );
+            if button_response.clicked() && enabled {
                 invocations.push(CommandInvocation {
                     id: command.id.clone(),
                     target: target.clone(),
                 });
             }
-            response.rect
+            button_response.rect
         }
     };
     Some(rect)
@@ -333,7 +339,8 @@ pub fn draw_placed_menu_row(
         .unwrap_or_else(|| command.title.clone());
     let icon = command.icon.unwrap_or(icons::Icon::Plus);
     let checked = state.and_then(|state| state.checked).unwrap_or(false);
-    let response = ui.add_enabled(
+    let response = icons::add_icon_button_enabled(
+        ui,
         enabled,
         icons::IconButton::new(icon, label.as_str()).active(checked),
     );

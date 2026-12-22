@@ -857,6 +857,7 @@ fn scripted_name(command: &ScriptedCommand) -> &'static str {
         ScriptedCommand::SelectAdd(_) => "select add",
         ScriptedCommand::SelectRange(_) => "select range",
         ScriptedCommand::SelectResource(_) => "select resource",
+        ScriptedCommand::UiDebugger(_) => "editor_ui_debugger",
         // Element ids are the tool layer's own, and the page has no tool layer
         // to hand them out.
         ScriptedCommand::SelectElement { .. } => "select element",

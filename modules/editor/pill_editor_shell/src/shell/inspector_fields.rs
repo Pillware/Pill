@@ -145,6 +145,7 @@ macro_rules! log_row_once {
 /// field's decorators declared, one field with its widget, a vector row
 /// (side-by-side fields with axis labels in the gizmo's colours), or a value
 /// shown read-only.
+#[track_caller]
 pub fn inspector_field_row(
     ui: &mut egui::Ui,
     icons_declared: &editor_icons::IconRegistry,
@@ -545,6 +546,7 @@ pub fn asset_drop_fits(dragged: &str, row_input: &AssetRowInput<'_>) -> bool {
 /// Every choice becomes one recorded `SetFieldAsset` step for the whole
 /// selection. An asset that is not loaded yet is loaded when the step is
 /// applied.
+#[track_caller]
 pub fn inspector_asset_row(
     ui: &mut egui::Ui,
     row_input: AssetRowInput<'_>,
@@ -790,6 +792,7 @@ pub fn inspector_asset_row(
 /// selection. A reference whose entity is gone reads `(missing)` rather than
 /// disappearing: the field still holds the handle, and hiding it would leave
 /// the row looking unset while the stored bytes say otherwise.
+#[track_caller]
 pub fn inspector_entity_row(
     ui: &mut egui::Ui,
     row_input: EntityRowInput<'_>,
@@ -1195,6 +1198,7 @@ pub fn field_widget_name(widget: &inspector::FieldWidget) -> &'static str {
 /// Draws the Inspector's field row: the shared label/control row ([`row`]),
 /// with the field's label on the left and its widget in the control column. A
 /// `[Tooltip]` shows while the pointer rests on the label.
+#[track_caller]
 pub fn inspector_row(
     ui: &mut egui::Ui,
     label: &str,
@@ -1233,6 +1237,7 @@ pub fn vector_slot_width(ui: &egui::Ui, components: usize) -> f32 {
 /// vector in a narrow Inspector. Nothing runs past the panel's edge either way.
 /// `draw_component` draws component `index`'s field in the slot after its
 /// letter.
+#[track_caller]
 pub fn vector_row(
     ui: &mut egui::Ui,
     label: &str,
@@ -1240,29 +1245,45 @@ pub fn vector_row(
     components: usize,
     draw_component: &mut dyn FnMut(&mut egui::Ui, usize),
 ) {
+    let caller = std::panic::Location::caller();
+    let drawn_by = HelperOrigin::new("vector_row", file!(), line!());
+    let row_container = begin_container(|| {
+        RecordedContainer::new(
+            ElementRole::VectorRow,
+            label.to_string(),
+            Some(SourceLocation::from_caller(caller)),
+            Some(drawn_by),
+        )
+    });
     let spacing = ui.spacing().item_spacing.x;
     let control_width = ui.available_width() - label_column_width(ui) - ROW_LABEL_GAP - spacing;
     let beside_label =
         slot_width_within(control_width, components, spacing) >= VECTOR_SLOT_MIN_WIDTH;
     if beside_label {
-        ui.horizontal(|ui| {
-            label_cell(ui, label, tooltip);
+        let response = ui.horizontal(|ui| {
+            draw_label_cell(ui, label_column_width(ui), label, tooltip, caller, drawn_by);
             label_gap(ui);
             vector_slots(ui, components, draw_component);
         });
+        end_container(row_container, response.response.rect);
         return;
     }
-    ui.horizontal(|ui| {
-        label_cell(ui, label, tooltip);
+    let label_line = ui.horizontal(|ui| {
+        draw_label_cell(ui, label_column_width(ui), label, tooltip, caller, drawn_by);
     });
-    ui.horizontal(|ui| {
+    let control_line = ui.horizontal(|ui| {
         ui.add_space(VECTOR_OWN_LINE_INDENT);
         vector_slots(ui, components, draw_component);
     });
+    end_container(
+        row_container,
+        label_line.response.rect.union(control_line.response.rect),
+    );
 }
 
 /// Draws `components` slots across the width left in the row, each an axis
-/// letter and the field `draw_component` draws.
+/// letter and the field `draw_component` draws, with their content at the
+/// slot's left edge ([`control_layout`]).
 pub fn vector_slots(
     ui: &mut egui::Ui,
     components: usize,
@@ -1272,7 +1293,7 @@ pub fn vector_slots(
     for component_index in 0..components {
         ui.allocate_ui_with_layout(
             egui::vec2(slot_width, INSPECTOR_VECTOR_FIELD_HEIGHT),
-            egui::Layout::left_to_right(egui::Align::Center),
+            control_layout(),
             |ui| {
                 axis_slot(ui, component_index);
                 draw_component(ui, component_index);

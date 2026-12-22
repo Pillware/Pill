@@ -14,6 +14,13 @@ path = "src/lib.rs"
 crate-type = ["rlib", "dylib"]
 
 # Pins keep the host's graph-only resolve and a module's resolve the same tree.
+[features]
+# egui's own callstack for every widget it draws, so a pin with no helper line
+# still names the call stack that drew it. Off by default: it changes egui's
+# features for every crate that uses egui and only names shell lines when the
+# loaded module's debug symbols are found.
+editor_ui_debugger_callstack = ["egui/callstack"]
+
 [dependencies]
 pill_core = { path = "../../engine/pill_core" }
 pill_core_macros = { path = "../../engine/pill_core_macros" }

@@ -19,6 +19,8 @@
 //!   value in monospace text.
 //! - [`control_column`]: the column a row's control is drawn in, which never
 //!   lets the control widen the row past the panel's edge.
+//! - [`control_layout`]: the layout a control column and its field slots draw
+//!   their content with, which keeps that content at the column's left edge.
 //!
 //! # Design
 //!
@@ -32,6 +34,10 @@
 //! A row leaves at least [`ROW_LABEL_GAP`] points between the label and its
 //! control, whatever item spacing the panel uses. Rows place standard widgets
 //! at their usual heights.
+//!
+//! A control's content starts at the left edge of the column whatever widget
+//! draws it: a control that fills the column, such as a stretched drag value,
+//! keeps its text and number at the left instead of centring them.
 //!
 //! The Inspector's rows - component fields and asset settings alike - take
 //! the proportional column, so its controls form one column. The tabs that
@@ -81,12 +87,15 @@ pub const WIDE_ROW_LABEL_WIDTH: f32 = 140.0;
 /// The height in points of every row: its label cell and the slot its control
 /// is centred in. It is a few points taller than a standard control, so every
 /// field has the same room above and below it and none is cut at its edge.
-pub const ROW_HEIGHT: f32 = 22.0;
+pub const ROW_HEIGHT: f32 = 24.0;
 
 /// The least space in points a row keeps between its label and its control:
 /// a little more than the panel's own item spacing, so the label reads as
 /// naming the control beside it without drifting away from it.
 pub const ROW_LABEL_GAP: f32 = 8.0;
+
+/// Space before a row's label text, inside its label cell, in points.
+pub const ROW_LABEL_PADDING_LEFT: f32 = 6.0;
 
 /// The label column of a panel `ui` lays out: [`LABEL_COLUMN_FRACTION`] of
 /// the width it has left, between [`LABEL_COLUMN_MIN_WIDTH`] and
@@ -101,9 +110,17 @@ pub fn label_column_width(ui: &egui::Ui) -> f32 {
 /// Draws one row's label in the panel's label column
 /// ([`label_column_width`]), left-aligned and cut off at its edge. `tooltip`
 /// is shown while the pointer rests on it.
+#[track_caller]
 pub fn label_cell(ui: &mut egui::Ui, label: &str, tooltip: Option<&str>) -> egui::Response {
     let width = label_column_width(ui);
-    label_cell_in(ui, width, label, tooltip)
+    draw_label_cell(
+        ui,
+        width,
+        label,
+        tooltip,
+        std::panic::Location::caller(),
+        HelperOrigin::new("label_cell", file!(), line!()),
+    )
 }
 
 /// Draws one row's label in a label column `label_column_width` points wide.
@@ -112,20 +129,46 @@ pub fn label_cell(ui: &mut egui::Ui, label: &str, tooltip: Option<&str>) -> egui
 /// rectangle's left edge. A label given a fixed-size slot by the row itself
 /// would be centered in it, so a short name would drift away from the column
 /// it belongs to.
+#[track_caller]
 pub fn label_cell_in(
     ui: &mut egui::Ui,
     label_column_width: f32,
     label: &str,
     tooltip: Option<&str>,
 ) -> egui::Response {
+    draw_label_cell(
+        ui,
+        label_column_width,
+        label,
+        tooltip,
+        std::panic::Location::caller(),
+        HelperOrigin::new("label_cell_in", file!(), line!()),
+    )
+}
+
+/// Draws and records one label cell, attributed to `caller` and `drawn_by`.
+///
+/// The row helpers pass the caller they captured before entering their layout
+/// closure: a closure does not inherit `#[track_caller]`, so a helper called
+/// inside one would otherwise name the closure's line in this file.
+pub fn draw_label_cell(
+    ui: &mut egui::Ui,
+    label_column_width: f32,
+    label: &str,
+    tooltip: Option<&str>,
+    caller: &'static std::panic::Location<'static>,
+    drawn_by: HelperOrigin,
+) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(label_column_width, ROW_HEIGHT),
         egui::Sense::hover(),
     );
+    record_element(ElementRole::LabelCell, Some(label), rect, caller, drawn_by);
+    let text_rect = rect.with_min_x((rect.min.x + ROW_LABEL_PADDING_LEFT).min(rect.max.x));
     let mut label_response = ui
         .new_child(
             egui::UiBuilder::new()
-                .max_rect(rect)
+                .max_rect(text_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         )
         .add(egui::Label::new(egui::RichText::new(label).color(style::text_muted())).truncate());
@@ -146,6 +189,7 @@ pub fn label_gap(ui: &mut egui::Ui) {
 /// Draws one label-and-control row in the panel's label column
 /// ([`label_column_width`]): `label` on the left, then whatever `draw_control`
 /// draws in the control column, which runs to the panel's right edge.
+#[track_caller]
 pub fn row(
     ui: &mut egui::Ui,
     label: &str,
@@ -153,11 +197,23 @@ pub fn row(
     draw_control: &mut dyn FnMut(&mut egui::Ui),
 ) {
     let width = label_column_width(ui);
-    row_in(ui, width, label, tooltip, draw_control);
+    draw_row_in(
+        ui,
+        width,
+        label,
+        tooltip,
+        draw_control,
+        std::panic::Location::caller(),
+        HelperOrigin::new("row", file!(), line!()),
+    );
 }
 
 /// Draws one label-and-control row whose label column is `label_column_width`
 /// points wide.
+///
+/// The row is a container for the UI debugger: its label cell and control
+/// column are recorded inside it, so a picked element climbs to the row.
+#[track_caller]
 pub fn row_in(
     ui: &mut egui::Ui,
     label_column_width: f32,
@@ -165,22 +221,83 @@ pub fn row_in(
     tooltip: Option<&str>,
     draw_control: &mut dyn FnMut(&mut egui::Ui),
 ) {
-    ui.horizontal(|ui| {
-        label_cell_in(ui, label_column_width, label, tooltip);
-        label_gap(ui);
-        control_column(ui, draw_control);
+    draw_row_in(
+        ui,
+        label_column_width,
+        label,
+        tooltip,
+        draw_control,
+        std::panic::Location::caller(),
+        HelperOrigin::new("row_in", file!(), line!()),
+    );
+}
+
+/// Draws one row whose call site `caller` and drawing helper [`HelperOrigin`]
+/// are already captured, and records the row, its label cell and its control
+/// column as drawn by that helper.
+pub fn draw_row_in(
+    ui: &mut egui::Ui,
+    label_column_width: f32,
+    label: &str,
+    tooltip: Option<&str>,
+    draw_control: &mut dyn FnMut(&mut egui::Ui),
+    caller: &'static std::panic::Location<'static>,
+    drawn_by: HelperOrigin,
+) {
+    let row_container = begin_container(|| {
+        RecordedContainer::new(
+            ElementRole::Row,
+            label.to_string(),
+            Some(SourceLocation::from_caller(caller)),
+            Some(drawn_by),
+        )
     });
+    let response = ui.horizontal(|ui| {
+        draw_label_cell(ui, label_column_width, label, tooltip, caller, drawn_by);
+        label_gap(ui);
+        draw_control_column(ui, draw_control, caller, drawn_by);
+    });
+    end_container(row_container, response.response.rect);
+}
+
+/// The layout a row's control column and its field slots draw their content
+/// with: left to right, centred in the row's height, and aligned to the left
+/// along the row.
+///
+/// egui's own horizontal layout centres a widget's content inside the space
+/// the widget was given, so a control that fills its column - a stretched
+/// drag value, a slider's value box - would draw its text in the middle. The
+/// control column keeps that content at the column's left edge.
+pub fn control_layout() -> egui::Layout {
+    egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min)
 }
 
 /// Draws a row's control in a column exactly as wide as the room left in the
 /// row, and claims exactly that width.
 ///
-/// A control laid out wider than the column is cut at the column's edge, but
-/// it never widens the row: a row that grew would widen the whole panel, every
-/// row after it would be laid out to the wider width, and the panel's own edge
-/// would cut them all. The column is as tall as its control, and at least
-/// [`ROW_HEIGHT`].
+/// The control's content stays at the column's left edge, whatever widget
+/// draws it ([`control_layout`]). A control laid out wider than the column is
+/// cut at the column's edge, but it never widens the row: a row that grew
+/// would widen the whole panel, every row after it would be laid out to the
+/// wider width, and the panel's own edge would cut them all. The column is as
+/// tall as its control, and at least [`ROW_HEIGHT`].
+#[track_caller]
 pub fn control_column(ui: &mut egui::Ui, draw_control: &mut dyn FnMut(&mut egui::Ui)) {
+    draw_control_column(
+        ui,
+        draw_control,
+        std::panic::Location::caller(),
+        HelperOrigin::new("control_column", file!(), line!()),
+    );
+}
+
+/// Draws and records one control column, attributed to `caller` and `drawn_by`.
+pub fn draw_control_column(
+    ui: &mut egui::Ui,
+    draw_control: &mut dyn FnMut(&mut egui::Ui),
+    caller: &'static std::panic::Location<'static>,
+    drawn_by: HelperOrigin,
+) {
     let width = ui.available_width().max(0.0);
     // The control is centred in one row's height; a taller one (a text box of
     // several lines) grows the column downwards. Only the sides are clipped.
@@ -188,7 +305,7 @@ pub fn control_column(ui: &mut egui::Ui, draw_control: &mut dyn FnMut(&mut egui:
     let mut control = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(column_rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            .layout(control_layout()),
     );
     let parent_clip = ui.clip_rect();
     control.set_clip_rect(egui::Rect::from_x_y_ranges(
@@ -196,20 +313,65 @@ pub fn control_column(ui: &mut egui::Ui, draw_control: &mut dyn FnMut(&mut egui:
         parent_clip.y_range(),
     ));
     draw_control(&mut control);
-    let height = control.min_rect().height().max(ROW_HEIGHT);
-    ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let height: f32 = control.min_rect().height().max(ROW_HEIGHT);
+    let (allocated_rect, _) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    record_element(
+        ElementRole::ControlColumn,
+        None,
+        allocated_rect,
+        caller,
+        drawn_by,
+    );
 }
 
 /// Draws one read-only row: the label, then `value` in monospace text.
+#[track_caller]
 pub fn value_row(ui: &mut egui::Ui, label: &str, value: &str) {
     let width = label_column_width(ui);
-    value_row_in(ui, width, label, value);
+    draw_value_row(
+        ui,
+        width,
+        label,
+        value,
+        std::panic::Location::caller(),
+        HelperOrigin::new("value_row", file!(), line!()),
+    );
 }
 
 /// Draws one read-only row whose label column is `label_column_width` points
 /// wide.
+#[track_caller]
 pub fn value_row_in(ui: &mut egui::Ui, label_column_width: f32, label: &str, value: &str) {
-    row_in(ui, label_column_width, label, None, &mut |ui| {
-        ui.monospace(value);
-    });
+    draw_value_row(
+        ui,
+        label_column_width,
+        label,
+        value,
+        std::panic::Location::caller(),
+        HelperOrigin::new("value_row_in", file!(), line!()),
+    );
+}
+
+/// Draws one read-only row whose call site `caller` and drawing helper
+/// [`HelperOrigin`] are already captured.
+pub fn draw_value_row(
+    ui: &mut egui::Ui,
+    label_column_width: f32,
+    label: &str,
+    text: &str,
+    caller: &'static std::panic::Location<'static>,
+    drawn_by: HelperOrigin,
+) {
+    draw_row_in(
+        ui,
+        label_column_width,
+        label,
+        None,
+        &mut |ui| {
+            ui.monospace(text);
+        },
+        caller,
+        drawn_by,
+    );
 }

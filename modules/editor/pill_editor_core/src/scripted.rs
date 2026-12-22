@@ -217,6 +217,9 @@ pub enum ScriptedCommand {
     /// `select resource <name>` - move the shared selection onto an editable
     /// world resource.
     SelectResource(String),
+    /// `editor_ui_debugger on|off|pick` - turn the editor UI debugger on or
+    /// off, or arm its picker.
+    UiDebugger(UiDebuggerRequest),
     /// `select element <id>[,<id>…]` / `select element add <id>` - select
     /// elements of the primary entity, replacing the element selection or
     /// extending it.
@@ -430,6 +433,18 @@ pub enum ScriptedCommand {
     DragOut(String),
 }
 
+/// What an `editor_ui_debugger` line asks of the editor UI debugger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiDebuggerRequest {
+    /// Turn the debugger on.
+    TurnOn,
+    /// Turn the debugger off, forgetting the pinned element.
+    TurnOff,
+    /// Turn the debugger on with the picker armed: the next click pins an
+    /// element.
+    Pick,
+}
+
 /// What a `palette` line asks of the command palette.
 ///
 /// The command changes the palette's state, not its pixels. The popup's own
@@ -518,6 +533,9 @@ pub enum Dump {
     Entities,
     /// `dump selection` - the selected entities, primary last.
     Selection,
+    /// `dump editor_ui_debugger` - whether the debugger is on or picking, and
+    /// the pinned element with its parent containers and source lines.
+    EditorUiDebugger,
     /// `dump resources` - the editable world resources and their values.
     Resources,
     /// `dump field <entity> <component> <field>` - one component field's value.
@@ -1032,6 +1050,23 @@ impl ScriptedCommand {
                 let dump = dump(&mut cursor)?;
                 Ok(ScriptedCommand::Dump(dump))
             }
+            "editor_ui_debugger" => {
+                let action = cursor.word().ok_or_else(|| {
+                    ParseError::new("editor_ui_debugger needs on, off or pick")
+                })?;
+                cursor.finish(verb)?;
+                let request = match action {
+                    "on" => UiDebuggerRequest::TurnOn,
+                    "off" => UiDebuggerRequest::TurnOff,
+                    "pick" => UiDebuggerRequest::Pick,
+                    other => {
+                        return Err(ParseError::new(format!(
+                            "editor_ui_debugger needs on, off or pick, got '{other}'"
+                        )));
+                    }
+                };
+                Ok(ScriptedCommand::UiDebugger(request))
+            }
             "browser" => {
                 let folder = cursor.text("browser needs a folder path or root")?;
                 Ok(ScriptedCommand::Browser(folder))
@@ -1351,6 +1386,7 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
         "resources" => Dump::Resources,
         "entities" => Dump::Entities,
         "selection" => Dump::Selection,
+        "editor_ui_debugger" => Dump::EditorUiDebugger,
         "field" => {
             let reason = "dump field needs an entity, a component and a field";
             let entity = cursor.word().ok_or_else(|| ParseError::new(reason))?;
@@ -2263,6 +2299,22 @@ mod tests {
                 command: ScriptedCommand::Dump(Dump::Resources),
             },
             Accept {
+                line: "dump editor_ui_debugger",
+                command: ScriptedCommand::Dump(Dump::EditorUiDebugger),
+            },
+            Accept {
+                line: "editor_ui_debugger on",
+                command: ScriptedCommand::UiDebugger(UiDebuggerRequest::TurnOn),
+            },
+            Accept {
+                line: "editor_ui_debugger off",
+                command: ScriptedCommand::UiDebugger(UiDebuggerRequest::TurnOff),
+            },
+            Accept {
+                line: "editor_ui_debugger pick",
+                command: ScriptedCommand::UiDebugger(UiDebuggerRequest::Pick),
+            },
+            Accept {
                 line: "dump browser",
                 command: ScriptedCommand::Dump(Dump::Browser),
             },
@@ -2828,6 +2880,14 @@ mod tests {
             Refuse {
                 line: "edit asset move \"res/my file.mat",
                 reason: "path opens a quote it never closes",
+            },
+            Refuse {
+                line: "editor_ui_debugger",
+                reason: "editor_ui_debugger needs on, off or pick",
+            },
+            Refuse {
+                line: "editor_ui_debugger toggle",
+                reason: "editor_ui_debugger needs on, off or pick, got 'toggle'",
             },
         ];
         for case in refused {

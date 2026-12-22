@@ -24,8 +24,8 @@ use pill_editor_shell::shell::*;
 
 /// Draws the Systems tab: the Pause/Resume and Step buttons and the count of
 /// enabled systems, then one row per registered system. A row shows the
-/// system's name and the module that owns it, with an `on`/`off` button that
-/// queues the recorded, undoable toggle.
+/// system's name and the module that owns it, with an `off`/`on` toggle whose
+/// clicked segment queues the recorded, undoable toggle of the picked state.
 #[pill_hot_fn]
 pub fn systems_tab(
     ui: &mut egui::Ui,
@@ -58,15 +58,18 @@ pub fn systems_tab(
                 &row_label,
                 Some(row_label.as_str()),
                 &mut |ui| {
-                    if ui
-                        .add(icons::IconButton::new(
-                            icons::Icon::Power,
-                            systems::system_state_label(system.enabled),
-                        ))
-                        .clicked()
+                    let mut enabled = system.enabled;
+                    if toggle::add_toggle_button(
+                        ui,
+                        toggle::ToggleButton::new(
+                            systems::system_state_label(false),
+                            systems::system_state_label(true),
+                            &mut enabled,
+                        ),
+                    )
+                    .changed()
                     {
-                        let (command, label) =
-                            systems::system_toggle(system.index, !system.enabled);
+                        let (command, label) = systems::system_toggle(system.index, enabled);
                         pending.push_recorded(vec![command], label, None);
                     }
                 },

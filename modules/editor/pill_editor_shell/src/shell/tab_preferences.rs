@@ -180,7 +180,7 @@ pub fn preferences_tab(
             for item in toolbox::TOOL_ROWS {
                 let button = icons::IconButton::new(item.icon(&state), item.label(&state))
                     .active(item.active(&state));
-                if ui.add(button).clicked() {
+                if icons::add_icon_button(ui, button).clicked() {
                     pending.push(vec![item.command(&state)]);
                 }
             }
@@ -189,7 +189,7 @@ pub fn preferences_tab(
             for row in toolbox::SPACE_ROWS {
                 let button = icons::IconButton::new(row.icon, row.short)
                     .active(snapshot.gizmo.space == row.space);
-                if ui.add(button).clicked() {
+                if icons::add_icon_button(ui, button).clicked() {
                     pending.push(vec![toolbox::space_command(row.space)]);
                 }
             }
@@ -198,7 +198,7 @@ pub fn preferences_tab(
                 toolbox::ToolboxItem::Snap.label(&state),
             )
             .active(toolbox::ToolboxItem::Snap.active(&state));
-            if ui.add(snap).clicked() {
+            if icons::add_icon_button(ui, snap).clicked() {
                 pending.push(vec![toolbox::ToolboxItem::Snap.command(&state)]);
             }
         });
