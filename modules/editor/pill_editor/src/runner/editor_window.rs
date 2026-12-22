@@ -181,9 +181,9 @@ pub(super) struct EditorWindow {
     /// Whether the drag guides were drawn last frame. The log line appears
     /// when this changes, not every frame.
     pub(super) gizmo_guides: Option<bool>,
-    /// The last logged gizmo anchor header (mode, space, frame name, x and y).
-    /// The log line appears when it changes, and on the heartbeat.
-    pub(super) gizmo_logged: Option<(GizmoMode, GizmoSpace, Option<String>, i32, i32)>,
+    /// The last logged gizmo anchor header. The log line appears when it
+    /// changes, and on the heartbeat.
+    pub(super) gizmo_logged: Option<GizmoAnchorSignature>,
     /// The asset browser's rows. They refresh on a cadence and at once after
     /// any file command, and the Assets tab draws them.
     pub(super) asset_entries: Vec<AssetListing>,
@@ -470,6 +470,20 @@ pub(super) enum ScriptedDragStage {
 /// projected in, then each element's id, its pixels in that view and whether
 /// the selection holds it. The rows are logged again only when this changes.
 pub(super) type ElementLogSignature = (usize, Vec<(u64, i32, i32, bool)>);
+
+/// What the gizmo anchor log last reported: the entity, the mode, the space,
+/// the tool frame's name, the anchor's pixels and whether snapping is on. The
+/// line is logged again when any of these changes, so a toggle shows on its
+/// own frame instead of at the heartbeat.
+pub(super) type GizmoAnchorSignature = (
+    Entity,
+    GizmoMode,
+    GizmoSpace,
+    Option<String>,
+    i32,
+    i32,
+    bool,
+);
 
 /// A marquee drag in progress: where the press in empty space went down, where
 /// the pointer is now, and whether it has moved far enough to be a drag.
