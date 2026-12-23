@@ -89,7 +89,7 @@ def run_material_and_entity_references_steps(state: StepState) -> None:
     # material row. The Assets tab is brought to the front first: the grid
     # only draws - and so only logs its tiles - while it is visible.
     begin = session.length()
-    session.send("tab assets")
+    session.send("panel assets")
     session.send("browser materials")
     tile_pattern = (
         re.escape(REFERENCE_TILE_RECT_TOKEN)
@@ -336,7 +336,7 @@ def run_material_and_entity_references_steps(state: StepState) -> None:
     # from the logs. The rows log their rectangles the first time they are
     # drawn, and the tab body keeps drawing while another tab is in front,
     # so the dragged row's rectangle is already there.
-    session.send("tab entities")
+    session.send("panel entities")
     hierarchy_row_pattern = (
         log_layout.message_then_fields_pattern(re.escape(HIERARCHY_ROW_RECT_TOKEN), r"\s+entity=")
         + re.escape(picked_target)
@@ -540,7 +540,7 @@ def run_material_and_entity_references_steps(state: StepState) -> None:
             "the {} section expanded".format(component.rsplit("::", 1)[-1]),
             begin,
         )
-    session.send("tab assets")
+    session.send("panel assets")
     wait_for_frame_advance(session, "a frame drawn after the tab switch")
     print_ok("an entity reference was picked, cleared, dropped and went missing")
 

@@ -20,7 +20,7 @@ from core.editor_log_tokens import (
     CLIPBOARD_WRITTEN_TOKEN,
     DOCK_DUMP_PATTERN,
     DOCK_POPOUT_TOKEN,
-    EGUI_TAB_UNDOCKED_TOKEN,
+    EGUI_PANEL_UNDOCKED_TOKEN,
     ENTITIES_DUMP_TOKEN,
     LAYOUT_SAVED_TOKEN,
     POPOUT_CLOSED_TOKEN,
@@ -51,7 +51,7 @@ def run_tail_steps(state: StepState) -> None:
     session = state.session
 
     assert re.search(
-        log_layout.message_then_fields_pattern(re.escape(DOCK_POPOUT_TOKEN), r'\s+tab="assets"'), state.survived
+        log_layout.message_then_fields_pattern(re.escape(DOCK_POPOUT_TOKEN), r'\s+panel="assets"'), state.survived
     ), "the reload lost the popped-out tab: {}".format(state.survived[-600:])
 
     # A window the reloaded generation opens presents like any other: the
@@ -59,13 +59,13 @@ def run_tail_steps(state: StepState) -> None:
     begin = session.length()
     session.send("popout systems")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_OPENED_TOKEN), r'\s+tab="systems"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_OPENED_TOKEN), r'\s+panel="systems"'),
         60,
         "the reloaded shell opened a pop-out window",
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+tab="systems"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+panel="systems"'),
         60,
         "the reloaded shell's pop-out presented a frame",
         begin,
@@ -75,7 +75,7 @@ def run_tail_steps(state: StepState) -> None:
     session.send("popout systems redock")
     session.send("popout assets redock")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_CLOSED_TOKEN), r'\s+tab="assets"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_CLOSED_TOKEN), r'\s+panel="assets"'),
         60,
         "the surviving pop-out redocked",
         begin,
@@ -92,7 +92,7 @@ def run_tail_steps(state: StepState) -> None:
         re.escape(PROJECT_RELOAD_TOKEN), reloads + 1, 240, "project reload"
     )
     after = session.request(
-        "dump tabs", DOCK_DUMP_PATTERN, 30, "dock dump after project reload"
+        "dump dock", DOCK_DUMP_PATTERN, 30, "dock dump after project reload"
     )
     assert re.search(r"surfaces=2\b", after), (
         "the project reload reset the dock: {}".format(after)
@@ -126,7 +126,7 @@ def run_tail_steps(state: StepState) -> None:
     # configured code editor command - here a stub that records its
     # arguments - with `file:line` as the last argument.
     problems_begin = session.length()
-    session.send("tab problems")
+    session.send("panel problems")
     session.send("dump problems")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(PROBLEMS_DUMP_TOKEN), r"\s+count=([1-9][0-9]*)"),
@@ -186,12 +186,12 @@ def run_tail_steps(state: StepState) -> None:
     )
     before = occurrence_count(session, view_one)
     session.send("undock scene2")
-    session.wait_for_match(log_layout.message_then_fields_pattern(re.escape(EGUI_TAB_UNDOCKED_TOKEN), r'\s+tab="scene2"'),
+    session.wait_for_match(log_layout.message_then_fields_pattern(re.escape(EGUI_PANEL_UNDOCKED_TOKEN), r'\s+panel="scene2"'),
         30,
         "second viewport undock",
     )
     third = session.request(
-        "dump tabs",
+        "dump dock",
         DOCK_DUMP_PATTERN,
         30,
         "dock dump after the second viewport's undock",

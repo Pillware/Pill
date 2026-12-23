@@ -55,7 +55,7 @@ use crate::assets::AssetDialog;
 use crate::boundary::SCENE_VIEWS_MAX;
 use crate::browser::ProjectBrowser;
 use crate::editor_state::InspectorState;
-use crate::layout::{EditorDock, EditorTab};
+use crate::layout::{EditorDock, EditorPanel};
 use crate::notices::NoticeLevel;
 use crate::requests::ShellRequests;
 
@@ -166,7 +166,7 @@ pub struct EditorShellState {
     /// leaving Play from a frame that is merely playing.
     pub last_run_mode: Option<pill_engine::RunMode>,
     /// The tab that was in front when Play took over, restored on Stop.
-    pub tab_before_play: Option<EditorTab>,
+    pub panel_before_play: Option<EditorPanel>,
     /// The editor UI debugger: on or off, picking, and the pinned element. It
     /// starts off every session and is never saved.
     pub ui_debugger: crate::ui_debugger::EditorUiDebugger,
@@ -175,7 +175,7 @@ pub struct EditorShellState {
     /// the same frame. The map lives in the session for the same reason the
     /// main context does: a shell reload must find each window's widget state
     /// where it left it.
-    pub popout_contexts: std::collections::BTreeMap<EditorTab, Context>,
+    pub popout_contexts: std::collections::BTreeMap<EditorPanel, Context>,
 }
 
 /// One window a panel asked the shell for.
@@ -274,25 +274,26 @@ impl PanelWindowSession {
     }
 }
 
-/// One tab's measured cost, smoothed so a single slow frame does not dominate.
+/// One dock panel's measured cost, smoothed so a single slow frame does not
+/// dominate.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TabTiming {
-    /// Which tab.
-    pub tab: EditorTab,
+pub struct DockPanelTiming {
+    /// Which panel.
+    pub panel: EditorPanel,
     /// The exponentially weighted mean of one body pass, in microseconds.
     pub micros: f64,
     /// How many passes were measured.
     pub passes: u64,
 }
 
-/// The timings the Statistics tab reads.
+/// The timings the Statistics panel reads.
 ///
-/// Written by the shell's own pass, read by the tab: the measurement is the
-/// shell's, so the tab cannot inflate what it reports by drawing itself.
+/// Written by the shell's own pass, read by the panel: the measurement is the
+/// shell's, so the panel cannot inflate what it reports by drawing itself.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StatisticsSession {
-    /// One entry per tab drawn since the session began, in first-drawn order.
-    pub tabs: Vec<TabTiming>,
+    /// One entry per panel drawn since the session began, in first-drawn order.
+    pub panels: Vec<DockPanelTiming>,
     /// The whole shell pass's smoothed time, in microseconds.
     pub shell_micros: f64,
     /// Completed shell passes.
@@ -306,15 +307,15 @@ impl StatisticsSession {
     /// catches up with a real change in about twenty passes.
     const WEIGHT: f64 = 0.05;
 
-    /// Fold one tab body's time into its entry.
-    pub fn record(&mut self, tab: EditorTab, micros: f64) {
-        match self.tabs.iter_mut().find(|entry| entry.tab == tab) {
+    /// Fold one panel body's time into its entry.
+    pub fn record(&mut self, panel: EditorPanel, micros: f64) {
+        match self.panels.iter_mut().find(|entry| entry.panel == panel) {
             Some(entry) => {
                 entry.micros = smooth_sample(entry.micros, micros, Self::WEIGHT);
                 entry.passes += 1;
             }
-            None => self.tabs.push(TabTiming {
-                tab,
+            None => self.panels.push(DockPanelTiming {
+                panel,
                 micros,
                 passes: 1,
             }),
@@ -327,11 +328,11 @@ impl StatisticsSession {
         self.shell_passes += 1;
     }
 
-    /// One tab's smoothed time, or zero when it was never drawn.
-    pub fn tab_micros(&self, tab: EditorTab) -> f64 {
-        self.tabs
+    /// One panel's smoothed time, or zero when it was never drawn.
+    pub fn panel_micros(&self, panel: EditorPanel) -> f64 {
+        self.panels
             .iter()
-            .find(|entry| entry.tab == tab)
+            .find(|entry| entry.panel == panel)
             .map_or(0.0, |entry| entry.micros)
     }
 }
@@ -1131,7 +1132,7 @@ impl EditorShellState {
             panel_windows: PanelWindowSession::default(),
             pending_panel_window: None,
             last_run_mode: None,
-            tab_before_play: None,
+            panel_before_play: None,
             ui_debugger: crate::ui_debugger::EditorUiDebugger::default(),
             popout_contexts: std::collections::BTreeMap::new(),
         }

@@ -41,7 +41,7 @@ const AXIS_LINE_WIDTH: f32 = 2.0;
 /// the circle orbits. The figure floats over the scene's child window, so its
 /// rectangles join the frame's overlay regions.
 #[pill_hot_fn]
-pub fn navigation_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view: usize) {
+pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view: usize) {
     // Step 1: The camera this view draws with, and the figure that follows from
     // it. A view the executable has not published yet draws the default camera.
     let camera = viewer
@@ -286,7 +286,7 @@ mod tests {
             let mut navigation_session = NavigationSession::default();
             let mut rendered = egui_context.run_ui(egui::RawInput::default(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    let mut viewer = EditorTabViewer {
+                    let mut viewer = EditorPanelViewer {
                         snapshot: &snapshot,
                         selection: &mut EditorSelection::default(),
                         ui_debugger: &mut EditorUiDebugger::default(),
@@ -303,7 +303,7 @@ mod tests {
                         game_rect: None,
                         overlay_regions: Vec::new(),
                         frames_per_second: 60.0,
-                        active_tabs: &[],
+                        active_panels: &[],
                         deferred: &mut FrameRequests::default(),
                         console_filters: &mut ConsoleFilterSettings::default(),
                         requests: &mut ShellRequests::default(),

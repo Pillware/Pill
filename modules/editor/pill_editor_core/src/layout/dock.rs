@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - [`EditorTab`]: the editor's built-in tabs - the scene views' and the
+//! - [`EditorPanel`]: the editor's built-in tabs - the scene views' and the
 //!   game viewport's placeholders, entities, systems, inspector, assets,
 //!   console, problems, statistics and preferences - with their titles and
 //!   wire names.
@@ -12,7 +12,7 @@
 //!   the schema version its documents carry, and
 //!   [`EditorDock::settled`], which replaces the placeholder rectangles of a
 //!   layout that has not been drawn yet with finite ones.
-//! - [`activate_tab`]: bringing a tab to the front of its group, for the
+//! - [`activate_panel`]: bringing a tab to the front of its group, for the
 //!   Window menu and the scripted `tab` command.
 //!
 //! # Design
@@ -53,7 +53,7 @@ pub const INSPECTOR_COLUMN_FRACTION: f32 = 0.4;
 /// The enum is serialized into the saved layout, so adding a tab is a
 /// schema change (`LAYOUT_SCHEMA_VERSION`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
-pub enum EditorTab {
+pub enum EditorPanel {
     /// A scene view's placeholder: the shell measures this tab's body and
     /// draws nothing, so that view's child window shows through. The payload
     /// is the view's index, which is what pairs the tab with a child window,
@@ -93,28 +93,28 @@ pub enum EditorTab {
     Module(u16),
 }
 
-impl EditorTab {
+impl EditorPanel {
     /// Every built-in tab, in the order the Window menu lists them.
-    pub const ALL: [EditorTab; 13] = [
-        EditorTab::Scene(0),
-        EditorTab::Scene(1),
-        EditorTab::Game,
-        EditorTab::Entities,
-        EditorTab::Systems,
-        EditorTab::Inspector,
-        EditorTab::Assets,
-        EditorTab::Console,
-        EditorTab::Problems,
-        EditorTab::Statistics,
-        EditorTab::Preferences,
-        EditorTab::ProjectSettings,
-        EditorTab::EditorUiDebugger,
+    pub const ALL: [EditorPanel; 13] = [
+        EditorPanel::Scene(0),
+        EditorPanel::Scene(1),
+        EditorPanel::Game,
+        EditorPanel::Entities,
+        EditorPanel::Systems,
+        EditorPanel::Inspector,
+        EditorPanel::Assets,
+        EditorPanel::Console,
+        EditorPanel::Problems,
+        EditorPanel::Statistics,
+        EditorPanel::Preferences,
+        EditorPanel::ProjectSettings,
+        EditorPanel::EditorUiDebugger,
     ];
 
     /// The view index, when this is a scene view's tab.
     pub fn scene_view(self) -> Option<u8> {
         match self {
-            EditorTab::Scene(index) => Some(index),
+            EditorPanel::Scene(index) => Some(index),
             _ => None,
         }
     }
@@ -125,23 +125,23 @@ impl EditorTab {
     /// second and later ones build their own name.
     pub fn title(self) -> String {
         match self {
-            EditorTab::Scene(0) => "Scene".to_string(),
-            EditorTab::Scene(index) => format!("Scene {}", index as u16 + 1),
-            EditorTab::Game => "Game".to_string(),
-            EditorTab::Entities => "Entities".to_string(),
-            EditorTab::Systems => "Systems".to_string(),
-            EditorTab::Inspector => "Inspector".to_string(),
-            EditorTab::Assets => "Assets".to_string(),
-            EditorTab::Console => "Console".to_string(),
-            EditorTab::Problems => "Problems".to_string(),
-            EditorTab::Statistics => "Statistics".to_string(),
-            EditorTab::Preferences => "Preferences".to_string(),
-            EditorTab::ProjectSettings => "Project Settings".to_string(),
-            EditorTab::EditorUiDebugger => "Editor UI Debugger".to_string(),
+            EditorPanel::Scene(0) => "Scene".to_string(),
+            EditorPanel::Scene(index) => format!("Scene {}", index as u16 + 1),
+            EditorPanel::Game => "Game".to_string(),
+            EditorPanel::Entities => "Entities".to_string(),
+            EditorPanel::Systems => "Systems".to_string(),
+            EditorPanel::Inspector => "Inspector".to_string(),
+            EditorPanel::Assets => "Assets".to_string(),
+            EditorPanel::Console => "Console".to_string(),
+            EditorPanel::Problems => "Problems".to_string(),
+            EditorPanel::Statistics => "Statistics".to_string(),
+            EditorPanel::Preferences => "Preferences".to_string(),
+            EditorPanel::ProjectSettings => "Project Settings".to_string(),
+            EditorPanel::EditorUiDebugger => "Editor UI Debugger".to_string(),
             // A module panel's title belongs to the registry, not here: the
             // shell asks the registry, because the title changes when the
             // module unloads.
-            EditorTab::Module(_) => "Module".to_string(),
+            EditorPanel::Module(_) => "Module".to_string(),
         }
     }
 
@@ -149,32 +149,32 @@ impl EditorTab {
     /// `scene2` for the second view and on.
     pub fn name(self) -> String {
         match self {
-            EditorTab::Scene(0) => "scene".to_string(),
-            EditorTab::Scene(index) => format!("scene{}", index as u16 + 1),
-            EditorTab::Game => "game".to_string(),
-            EditorTab::Entities => "entities".to_string(),
-            EditorTab::Systems => "systems".to_string(),
-            EditorTab::Inspector => "inspector".to_string(),
-            EditorTab::Assets => "assets".to_string(),
-            EditorTab::Console => "console".to_string(),
-            EditorTab::Problems => "problems".to_string(),
-            EditorTab::Statistics => "statistics".to_string(),
-            EditorTab::Preferences => "preferences".to_string(),
-            EditorTab::ProjectSettings => "project_settings".to_string(),
-            EditorTab::EditorUiDebugger => "editor_ui_debugger".to_string(),
-            EditorTab::Module(_) => "module".to_string(),
+            EditorPanel::Scene(0) => "scene".to_string(),
+            EditorPanel::Scene(index) => format!("scene{}", index as u16 + 1),
+            EditorPanel::Game => "game".to_string(),
+            EditorPanel::Entities => "entities".to_string(),
+            EditorPanel::Systems => "systems".to_string(),
+            EditorPanel::Inspector => "inspector".to_string(),
+            EditorPanel::Assets => "assets".to_string(),
+            EditorPanel::Console => "console".to_string(),
+            EditorPanel::Problems => "problems".to_string(),
+            EditorPanel::Statistics => "statistics".to_string(),
+            EditorPanel::Preferences => "preferences".to_string(),
+            EditorPanel::ProjectSettings => "project_settings".to_string(),
+            EditorPanel::EditorUiDebugger => "editor_ui_debugger".to_string(),
+            EditorPanel::Module(_) => "module".to_string(),
         }
     }
 
     /// The panel slot, when this is a module panel's tab.
     pub fn module_slot(self) -> Option<u16> {
         match self {
-            EditorTab::Module(slot) => Some(slot),
+            EditorPanel::Module(slot) => Some(slot),
             _ => None,
         }
     }
 
-    /// The tab a wire name names: the inverse of [`EditorTab::name`].
+    /// The tab a wire name names: the inverse of [`EditorPanel::name`].
     ///
     /// The scripted channel and the frontend's popout windows share this
     /// parser, so a name that parses in one place parses in the other. A
@@ -183,26 +183,26 @@ impl EditorTab {
     /// `scene3`: the printed number is one more than the view's index,
     /// because a person counts views from one. Returns `None` for a name no
     /// tab answers to.
-    pub fn from_wire(name: &str) -> Option<EditorTab> {
+    pub fn from_wire(name: &str) -> Option<EditorPanel> {
         if let Some(slot_text) = name.strip_prefix("module:") {
-            return slot_text.parse().ok().map(EditorTab::Module);
+            return slot_text.parse().ok().map(EditorPanel::Module);
         }
         if let Some(view_number_text) = name.strip_prefix("scene") {
             if view_number_text.is_empty() {
-                return Some(EditorTab::Scene(0));
+                return Some(EditorPanel::Scene(0));
             }
             return view_number_text
                 .parse::<u16>()
                 .ok()
                 .and_then(|view_number| view_number.checked_sub(1))
                 .and_then(|index| u8::try_from(index).ok())
-                .map(EditorTab::Scene);
+                .map(EditorPanel::Scene);
         }
-        EditorTab::ALL.into_iter().find(|tab| tab.name() == name)
+        EditorPanel::ALL.into_iter().find(|tab| tab.name() == name)
     }
 }
 
-impl<'de> Deserialize<'de> for EditorTab {
+impl<'de> Deserialize<'de> for EditorPanel {
     /// Reads a tab from the saved layout: either the form this build writes
     /// (`{Scene: 2}`, `Game`) or a bare name an older document holds
     /// (`Scene`, `SecondScene`). A bare name reads as a tab without an
@@ -216,28 +216,28 @@ impl<'de> Deserialize<'de> for EditorTab {
         D: serde::Deserializer<'de>,
     {
         use serde::de::Error as _;
-        let serialized_tab = serde_json::Value::deserialize(deserializer)?;
-        if let Some(name) = serialized_tab.as_str() {
+        let serialized_panel = serde_json::Value::deserialize(deserializer)?;
+        if let Some(name) = serialized_panel.as_str() {
             return match name {
                 // The two scene viewports an older document names without an
                 // index.
-                "Scene" => Ok(EditorTab::Scene(0)),
-                "SecondScene" => Ok(EditorTab::Scene(1)),
-                "Game" => Ok(EditorTab::Game),
-                "Entities" => Ok(EditorTab::Entities),
-                "Systems" => Ok(EditorTab::Systems),
-                "Inspector" => Ok(EditorTab::Inspector),
-                "Assets" => Ok(EditorTab::Assets),
-                "Console" => Ok(EditorTab::Console),
-                "Problems" => Ok(EditorTab::Problems),
-                "Statistics" => Ok(EditorTab::Statistics),
-                "Preferences" => Ok(EditorTab::Preferences),
-                "ProjectSettings" => Ok(EditorTab::ProjectSettings),
-                "EditorUiDebugger" => Ok(EditorTab::EditorUiDebugger),
+                "Scene" => Ok(EditorPanel::Scene(0)),
+                "SecondScene" => Ok(EditorPanel::Scene(1)),
+                "Game" => Ok(EditorPanel::Game),
+                "Entities" => Ok(EditorPanel::Entities),
+                "Systems" => Ok(EditorPanel::Systems),
+                "Inspector" => Ok(EditorPanel::Inspector),
+                "Assets" => Ok(EditorPanel::Assets),
+                "Console" => Ok(EditorPanel::Console),
+                "Problems" => Ok(EditorPanel::Problems),
+                "Statistics" => Ok(EditorPanel::Statistics),
+                "Preferences" => Ok(EditorPanel::Preferences),
+                "ProjectSettings" => Ok(EditorPanel::ProjectSettings),
+                "EditorUiDebugger" => Ok(EditorPanel::EditorUiDebugger),
                 other => Err(D::Error::custom(format!("unknown editor tab {other}"))),
             };
         }
-        let Some((name, index)) = serialized_tab
+        let Some((name, index)) = serialized_panel
             .as_object()
             .and_then(|object| object.iter().next())
             .and_then(|(name, index)| Some((name.as_str(), index.as_u64()?)))
@@ -249,8 +249,8 @@ impl<'de> Deserialize<'de> for EditorTab {
         let index = u16::try_from(index)
             .map_err(|_| D::Error::custom(format!("editor tab {name} is out of range")))?;
         match name {
-            "Scene" => Ok(EditorTab::Scene(index as u8)),
-            "Module" => Ok(EditorTab::Module(index)),
+            "Scene" => Ok(EditorPanel::Scene(index as u8)),
+            "Module" => Ok(EditorPanel::Module(index)),
             other => Err(D::Error::custom(format!(
                 "editor tab {other} takes no index"
             ))),
@@ -276,9 +276,9 @@ pub struct EditorDock {
     /// The tabs popped out into their own OS windows. A popped-out tab is
     /// *not* in the dock tree; redocking puts it back in the focused leaf.
     #[serde(default)]
-    popouts: Vec<EditorTab>,
+    popouts: Vec<EditorPanel>,
     /// The dock's tabs and splits.
-    state: DockState<EditorTab>,
+    state: DockState<EditorPanel>,
 }
 
 impl EditorDock {
@@ -289,9 +289,9 @@ impl EditorDock {
     /// the window.
     pub fn new() -> Self {
         let mut state = DockState::new(vec![
-            EditorTab::Scene(0),
-            EditorTab::Scene(1),
-            EditorTab::Game,
+            EditorPanel::Scene(0),
+            EditorPanel::Scene(1),
+            EditorPanel::Game,
         ]);
         let tree = state.main_surface_mut();
         // Step 1: split the bottom row off the root first, because it spans
@@ -301,11 +301,11 @@ impl EditorDock {
             NodeIndex::root(),
             1.0 - BOTTOM_ROW_FRACTION,
             vec![
-                EditorTab::Assets,
-                EditorTab::Console,
-                EditorTab::Problems,
-                EditorTab::Statistics,
-                EditorTab::EditorUiDebugger,
+                EditorPanel::Assets,
+                EditorPanel::Console,
+                EditorPanel::Problems,
+                EditorPanel::Statistics,
+                EditorPanel::EditorUiDebugger,
             ],
         );
         // Step 2: split the entity column off the upper node. For
@@ -314,12 +314,12 @@ impl EditorDock {
         // slot on the left to the new node, so this fraction is the column's
         // own share.
         let [middle, _entities] =
-            tree.split_left(upper, SIDE_COLUMN_FRACTION, vec![EditorTab::Entities]);
+            tree.split_left(upper, SIDE_COLUMN_FRACTION, vec![EditorPanel::Entities]);
         // Step 3: split the right column off the middle node at the share of
         // what is left that makes it as wide as the entity column.
         let center_fraction = 1.0 - SIDE_COLUMN_FRACTION / (1.0 - SIDE_COLUMN_FRACTION);
         let [_center, right_column] =
-            tree.split_right(middle, center_fraction, vec![EditorTab::Inspector]);
+            tree.split_right(middle, center_fraction, vec![EditorPanel::Inspector]);
         // Step 4: stack the inspector above the systems list in the right
         // column. `split_below`'s fraction goes to the node already there,
         // so the inspector keeps it, and the systems list - with the
@@ -328,9 +328,9 @@ impl EditorDock {
             right_column,
             INSPECTOR_COLUMN_FRACTION,
             vec![
-                EditorTab::Systems,
-                EditorTab::Preferences,
-                EditorTab::ProjectSettings,
+                EditorPanel::Systems,
+                EditorPanel::Preferences,
+                EditorPanel::ProjectSettings,
             ],
         );
         Self {
@@ -344,13 +344,13 @@ impl EditorDock {
     /// The dock state, for reading. `egui_dock` edits the tree while it
     /// draws, so the shell goes through [`EditorDock::state_mut`] instead and
     /// this handle is for queries.
-    pub fn state(&self) -> &DockState<EditorTab> {
+    pub fn state(&self) -> &DockState<EditorPanel> {
         &self.state
     }
 
     /// The dock state, mutably: the shell runs the tabs through this, and
     /// `egui_dock` applies drags and closes to it directly.
-    pub fn state_mut(&mut self) -> &mut DockState<EditorTab> {
+    pub fn state_mut(&mut self) -> &mut DockState<EditorPanel> {
         &mut self.state
     }
 
@@ -366,7 +366,7 @@ impl EditorDock {
     }
 
     /// Whether `tab` is docked somewhere: the main surface or a window.
-    pub fn contains(&self, tab: EditorTab) -> bool {
+    pub fn contains(&self, tab: EditorPanel) -> bool {
         // `DockState::find_tab` reports the surface and node holding the tab.
         self.state.find_tab(&tab).is_some()
     }
@@ -379,14 +379,14 @@ impl EditorDock {
     /// frontend keeps one window, surface and camera per view index for the
     /// whole session, so a new tab on a reused index would take over the
     /// closed view's window and camera.
-    pub fn next_scene_view(&self) -> EditorTab {
+    pub fn next_scene_view(&self) -> EditorPanel {
         let highest_view_index = self
             .state
             .iter_all_tabs()
             .filter_map(|(_path, tab)| tab.scene_view())
             .chain(self.popouts.iter().filter_map(|tab| tab.scene_view()))
             .max();
-        EditorTab::Scene(highest_view_index.map_or(0, |index| index.saturating_add(1)))
+        EditorPanel::Scene(highest_view_index.map_or(0, |index| index.saturating_add(1)))
     }
 
     /// How many scene view slots the dock needs: one past its highest view
@@ -429,19 +429,19 @@ impl EditorDock {
     }
 
     /// The tabs popped out into their own OS windows.
-    pub fn popouts(&self) -> &[EditorTab] {
+    pub fn popouts(&self) -> &[EditorPanel] {
         &self.popouts
     }
 
     /// Whether `tab` is currently popped out.
-    pub fn is_popped_out(&self, tab: EditorTab) -> bool {
+    pub fn is_popped_out(&self, tab: EditorPanel) -> bool {
         self.popouts.contains(&tab)
     }
 
     /// Pops `tab` out into its own window: it leaves the dock tree, so the
     /// dock stops drawing it, and joins `popouts` so the next save remembers
     /// it. Reports whether the tab was docked and moved.
-    pub fn pop_out(&mut self, tab: EditorTab) -> bool {
+    pub fn pop_out(&mut self, tab: EditorPanel) -> bool {
         if self.popouts.contains(&tab) {
             return false;
         }
@@ -462,7 +462,7 @@ impl EditorDock {
 
     /// Puts a popped-out `tab` back into the focused leaf and reports whether
     /// it was popped out.
-    pub fn redock(&mut self, tab: EditorTab) -> bool {
+    pub fn redock(&mut self, tab: EditorPanel) -> bool {
         let Some(index) = self.popouts.iter().position(|popped| *popped == tab) else {
             return false;
         };
@@ -487,7 +487,7 @@ impl EditorDock {
                 .get(slot as usize)
                 .and_then(|id| panel_ids.iter().position(|known| known == id))
                 .map_or(u16::MAX, |index| index as u16);
-            *tab = EditorTab::Module(resolved_slot);
+            *tab = EditorPanel::Module(resolved_slot);
         }
         self.set_panel_ids(panel_ids.to_vec());
     }
@@ -545,7 +545,7 @@ fn finite_rect(rect: Rect) -> Rect {
 /// `set_active_tab` takes the tab's index inside its leaf; focusing the node
 /// needs the tab's whole path, because a node index only addresses the
 /// surface whose tree holds it - a floating surface's tree is separate.
-pub fn activate_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) -> bool {
+pub fn activate_panel(dock: &mut DockState<EditorPanel>, tab: EditorPanel) -> bool {
     let Some(path) = dock.find_tab(&tab) else {
         return false;
     };
@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn the_default_layout_holds_every_tab() {
         let dock = EditorDock::new();
-        for tab in EditorTab::ALL {
+        for tab in EditorPanel::ALL {
             assert!(
                 dock.contains(tab),
                 "{tab:?} is missing from the default layout"
@@ -582,7 +582,7 @@ mod tests {
         let dock = EditorDock::new();
         let state = dock.state();
         let surface = SurfaceIndex::main();
-        let tabs_at = |index: NodeIndex| -> Vec<EditorTab> {
+        let tabs_at = |index: NodeIndex| -> Vec<EditorPanel> {
             state[surface][index]
                 .get_leaf()
                 .expect("the layout index points at a leaf")
@@ -607,11 +607,11 @@ mod tests {
         assert_eq!(
             tabs_at(root.right()),
             vec![
-                EditorTab::Assets,
-                EditorTab::Console,
-                EditorTab::Problems,
-                EditorTab::Statistics,
-                EditorTab::EditorUiDebugger
+                EditorPanel::Assets,
+                EditorPanel::Console,
+                EditorPanel::Problems,
+                EditorPanel::Statistics,
+                EditorPanel::EditorUiDebugger
             ]
         );
         // The node above splits into the entity column and the rest.
@@ -620,7 +620,7 @@ mod tests {
             state[surface][upper].is_horizontal(),
             "the entity column is not a side split"
         );
-        assert_eq!(tabs_at(upper.left()), vec![EditorTab::Entities]);
+        assert_eq!(tabs_at(upper.left()), vec![EditorPanel::Entities]);
         // The rest splits into the scene center and the system column. The
         // two scene viewports and the game view share the center group.
         let rest = upper.right();
@@ -630,7 +630,11 @@ mod tests {
         );
         assert_eq!(
             tabs_at(rest.left()),
-            vec![EditorTab::Scene(0), EditorTab::Scene(1), EditorTab::Game]
+            vec![
+                EditorPanel::Scene(0),
+                EditorPanel::Scene(1),
+                EditorPanel::Game
+            ]
         );
         // The right column stacks the inspector above the systems list,
         // with the preferences form and the project settings tabbed beside
@@ -640,13 +644,13 @@ mod tests {
             state[surface][column].is_vertical(),
             "the inspector is not stacked above the systems list"
         );
-        assert_eq!(tabs_at(column.left()), vec![EditorTab::Inspector]);
+        assert_eq!(tabs_at(column.left()), vec![EditorPanel::Inspector]);
         assert_eq!(
             tabs_at(column.right()),
             vec![
-                EditorTab::Systems,
-                EditorTab::Preferences,
-                EditorTab::ProjectSettings
+                EditorPanel::Systems,
+                EditorPanel::Preferences,
+                EditorPanel::ProjectSettings
             ]
         );
         // Each side column ends up one `SIDE_COLUMN_FRACTION` of the window's
@@ -669,7 +673,7 @@ mod tests {
         // the worst case and must round-trip.
         let json = serde_json::to_string(&dock.settled()).expect("serialize the dock");
         let restored: EditorDock = serde_json::from_str(&json).expect("deserialize the dock");
-        for tab in EditorTab::ALL {
+        for tab in EditorPanel::ALL {
             assert!(restored.contains(tab));
         }
         assert_eq!(restored.schema_version(), dock.schema_version());
@@ -678,53 +682,53 @@ mod tests {
     #[test]
     fn popping_a_tab_out_removes_it_from_the_tree_and_remembers_it() {
         let mut dock = EditorDock::new();
-        assert!(dock.pop_out(EditorTab::Inspector));
+        assert!(dock.pop_out(EditorPanel::Inspector));
         assert!(
-            !dock.contains(EditorTab::Inspector),
+            !dock.contains(EditorPanel::Inspector),
             "the tab is still docked"
         );
-        assert_eq!(dock.popouts(), [EditorTab::Inspector]);
+        assert_eq!(dock.popouts(), [EditorPanel::Inspector]);
         // Popping the same tab out twice changes nothing: it is already in
         // `popouts`, so the second call returns false straight away.
-        assert!(!dock.pop_out(EditorTab::Inspector));
+        assert!(!dock.pop_out(EditorPanel::Inspector));
     }
 
     #[test]
     fn a_popped_out_tab_redocks_into_the_focused_leaf() {
         let mut dock = EditorDock::new();
-        assert!(dock.pop_out(EditorTab::Inspector));
-        assert!(dock.redock(EditorTab::Inspector));
+        assert!(dock.pop_out(EditorPanel::Inspector));
+        assert!(dock.redock(EditorPanel::Inspector));
         assert!(
-            dock.contains(EditorTab::Inspector),
+            dock.contains(EditorPanel::Inspector),
             "the tab did not come back"
         );
         assert!(dock.popouts().is_empty(), "the dock still lists a pop-out");
         // A tab that was never popped out has nothing to redock.
-        assert!(!dock.redock(EditorTab::Console));
+        assert!(!dock.redock(EditorPanel::Console));
     }
 
     #[test]
     fn the_last_docked_tab_is_never_popped_out() {
         let mut dock = EditorDock::new();
         for tab in [
-            EditorTab::Scene(0),
-            EditorTab::Scene(1),
-            EditorTab::Game,
-            EditorTab::Entities,
-            EditorTab::Systems,
-            EditorTab::Preferences,
-            EditorTab::Inspector,
-            EditorTab::Console,
-            EditorTab::Problems,
-            EditorTab::Statistics,
-            EditorTab::EditorUiDebugger,
-            EditorTab::ProjectSettings,
+            EditorPanel::Scene(0),
+            EditorPanel::Scene(1),
+            EditorPanel::Game,
+            EditorPanel::Entities,
+            EditorPanel::Systems,
+            EditorPanel::Preferences,
+            EditorPanel::Inspector,
+            EditorPanel::Console,
+            EditorPanel::Problems,
+            EditorPanel::Statistics,
+            EditorPanel::EditorUiDebugger,
+            EditorPanel::ProjectSettings,
         ] {
             assert!(dock.pop_out(tab), "{tab:?} could not be popped out");
         }
         assert_eq!(dock.state().iter_all_tabs().count(), 1);
         assert!(
-            !dock.pop_out(EditorTab::Assets),
+            !dock.pop_out(EditorPanel::Assets),
             "the last docked tab left the dock without a leaf to return to"
         );
     }
@@ -734,99 +738,109 @@ mod tests {
         let mut dock = EditorDock::new();
         // The default layout opens two views, so the third is the highest
         // slot.
-        dock.state_mut().push_to_focused_leaf(EditorTab::Scene(2));
+        dock.state_mut().push_to_focused_leaf(EditorPanel::Scene(2));
         assert_eq!(dock.scene_view_count(), 3);
-        assert!(dock.pop_out(EditorTab::Scene(2)));
+        assert!(dock.pop_out(EditorPanel::Scene(2)));
         // The view left the tree but its slot stays, so the frontend keeps
         // its window and the next view does not take its index.
         assert_eq!(dock.scene_view_count(), 3);
-        assert_eq!(dock.next_scene_view(), EditorTab::Scene(3));
+        assert_eq!(dock.next_scene_view(), EditorPanel::Scene(3));
     }
 
     #[test]
     fn activating_a_tab_brings_it_to_its_leaf_s_front() {
         let mut dock = EditorDock::new();
-        assert!(activate_tab(dock.state_mut(), EditorTab::Systems));
+        assert!(activate_panel(dock.state_mut(), EditorPanel::Systems));
         let path = dock
             .state()
-            .find_tab(&EditorTab::Systems)
+            .find_tab(&EditorPanel::Systems)
             .expect("the systems tab is in the default dock");
         let leaf = dock.state()[path.surface][path.node]
             .get_leaf()
             .expect("the tab sits in a leaf");
         let active = leaf.tabs[leaf.active.0];
-        assert_eq!(active, EditorTab::Systems);
+        assert_eq!(active, EditorPanel::Systems);
     }
 
     #[test]
     fn activating_a_tab_the_dock_lacks_reports_it() {
-        let mut state = DockState::new(vec![EditorTab::Scene(0)]);
-        assert!(!activate_tab(&mut state, EditorTab::Systems));
-        assert!(activate_tab(&mut state, EditorTab::Scene(0)));
+        let mut state = DockState::new(vec![EditorPanel::Scene(0)]);
+        assert!(!activate_panel(&mut state, EditorPanel::Systems));
+        assert!(activate_panel(&mut state, EditorPanel::Scene(0)));
     }
 
     #[test]
     fn a_new_scene_view_takes_the_next_index() {
         let dock = EditorDock::new();
-        assert_eq!(dock.next_scene_view(), EditorTab::Scene(2));
+        assert_eq!(dock.next_scene_view(), EditorPanel::Scene(2));
         let mut dock = dock;
-        dock.state_mut().push_to_focused_leaf(EditorTab::Scene(2));
-        assert_eq!(dock.next_scene_view(), EditorTab::Scene(3));
+        dock.state_mut().push_to_focused_leaf(EditorPanel::Scene(2));
+        assert_eq!(dock.next_scene_view(), EditorPanel::Scene(3));
         assert_eq!(dock.scene_view_count(), 3);
     }
 
     #[test]
     fn a_second_view_survives_as_its_own_tab_and_title() {
         let dock = EditorDock::new();
-        assert!(dock.contains(EditorTab::Scene(0)));
-        assert!(dock.contains(EditorTab::Scene(1)));
-        assert_eq!(EditorTab::Scene(0).title(), "Scene");
-        assert_eq!(EditorTab::Scene(1).title(), "Scene 2");
-        assert_eq!(EditorTab::Scene(2).title(), "Scene 3");
-        assert_eq!(EditorTab::Scene(0).name(), "scene");
-        assert_eq!(EditorTab::Scene(1).name(), "scene2");
-        assert_eq!(EditorTab::Scene(2).name(), "scene3");
+        assert!(dock.contains(EditorPanel::Scene(0)));
+        assert!(dock.contains(EditorPanel::Scene(1)));
+        assert_eq!(EditorPanel::Scene(0).title(), "Scene");
+        assert_eq!(EditorPanel::Scene(1).title(), "Scene 2");
+        assert_eq!(EditorPanel::Scene(2).title(), "Scene 3");
+        assert_eq!(EditorPanel::Scene(0).name(), "scene");
+        assert_eq!(EditorPanel::Scene(1).name(), "scene2");
+        assert_eq!(EditorPanel::Scene(2).name(), "scene3");
     }
 
     #[test]
     fn an_older_document_reads_its_unit_named_tabs() {
         // The unit-name form a stored document may hold: a bare variant
         // name, read as a tab rather than dropped, so the layout survives.
-        let tab: EditorTab = serde_json::from_str("\"Scene\"").expect("the legacy scene tab");
-        assert_eq!(tab, EditorTab::Scene(0));
-        let tab: EditorTab =
+        let tab: EditorPanel = serde_json::from_str("\"Scene\"").expect("the legacy scene tab");
+        assert_eq!(tab, EditorPanel::Scene(0));
+        let tab: EditorPanel =
             serde_json::from_str("\"SecondScene\"").expect("the legacy second tab");
-        assert_eq!(tab, EditorTab::Scene(1));
-        let tab: EditorTab = serde_json::from_str("\"Systems\"").expect("a legacy unit tab");
-        assert_eq!(tab, EditorTab::Systems);
-        let tab: EditorTab = serde_json::from_str("{\"Scene\":3}").expect("an indexed scene tab");
-        assert_eq!(tab, EditorTab::Scene(3));
-        let tab: EditorTab = serde_json::from_str("{\"Module\":2}").expect("an indexed panel tab");
-        assert_eq!(tab, EditorTab::Module(2));
+        assert_eq!(tab, EditorPanel::Scene(1));
+        let tab: EditorPanel = serde_json::from_str("\"Systems\"").expect("a legacy unit tab");
+        assert_eq!(tab, EditorPanel::Systems);
+        let tab: EditorPanel = serde_json::from_str("{\"Scene\":3}").expect("an indexed scene tab");
+        assert_eq!(tab, EditorPanel::Scene(3));
+        let tab: EditorPanel =
+            serde_json::from_str("{\"Module\":2}").expect("an indexed panel tab");
+        assert_eq!(tab, EditorPanel::Module(2));
         // An unknown name is a refusal, not a silently dropped tab.
-        assert!(serde_json::from_str::<EditorTab>("\"Nonsense\"").is_err());
-        assert!(serde_json::from_str::<EditorTab>("{\"Game\":1}").is_err());
+        assert!(serde_json::from_str::<EditorPanel>("\"Nonsense\"").is_err());
+        assert!(serde_json::from_str::<EditorPanel>("{\"Game\":1}").is_err());
     }
 
     #[test]
     fn every_tab_parses_back_from_the_name_it_logs() {
         // The parser and the writer are one contract: a name in a log line, a
         // scripted command or a window title has to reach its tab again.
-        for tab in EditorTab::ALL {
+        for tab in EditorPanel::ALL {
             let name = tab.name();
-            assert_eq!(EditorTab::from_wire(&name), Some(tab), "{name}");
+            assert_eq!(EditorPanel::from_wire(&name), Some(tab), "{name}");
         }
         // A module panel's tab carries its slot, because the bare word names
         // none of them.
-        assert_eq!(EditorTab::from_wire("module:3"), Some(EditorTab::Module(3)));
-        assert_eq!(EditorTab::from_wire("module:0"), Some(EditorTab::Module(0)));
+        assert_eq!(
+            EditorPanel::from_wire("module:3"),
+            Some(EditorPanel::Module(3))
+        );
+        assert_eq!(
+            EditorPanel::from_wire("module:0"),
+            Some(EditorPanel::Module(0))
+        );
         // Scene views count from one: `scene` is the first, `scene4` the
         // fourth.
-        assert_eq!(EditorTab::from_wire("scene"), Some(EditorTab::Scene(0)));
-        assert_eq!(EditorTab::from_wire("scene4"), Some(EditorTab::Scene(3)));
+        assert_eq!(EditorPanel::from_wire("scene"), Some(EditorPanel::Scene(0)));
+        assert_eq!(
+            EditorPanel::from_wire("scene4"),
+            Some(EditorPanel::Scene(3))
+        );
         // A name no tab answers to is a refusal, not a guess.
-        assert_eq!(EditorTab::from_wire("module"), None);
-        assert_eq!(EditorTab::from_wire("scene0"), None);
-        assert_eq!(EditorTab::from_wire("nonsense"), None);
+        assert_eq!(EditorPanel::from_wire("module"), None);
+        assert_eq!(EditorPanel::from_wire("scene0"), None);
+        assert_eq!(EditorPanel::from_wire("nonsense"), None);
     }
 }

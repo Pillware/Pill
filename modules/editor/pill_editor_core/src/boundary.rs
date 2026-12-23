@@ -237,7 +237,7 @@ impl Default for EditorShellInput {
 #[derive(Clone, Debug, Default)]
 pub struct EguiPopoutInputs {
     /// Each popped-out tab's input, keyed by the tab's wire name.
-    pub by_tab: std::collections::BTreeMap<String, EditorShellInput>,
+    pub by_panel: std::collections::BTreeMap<String, EditorShellInput>,
 }
 
 impl Resource for EguiPopoutInputs {
@@ -337,10 +337,10 @@ pub struct EditorShellFrame {
     pub pressed_badge: Option<pill_engine::Entity>,
 }
 
-/// One popped-out tab's frame: which tab it draws, and the pass's output.
+/// One popped-out panel's frame: which panel it draws, and the pass's output.
 pub struct PopoutFrame {
-    /// The tab's wire name, which is also its window's identity.
-    pub tab: String,
+    /// The panel's wire name, which is also its window's identity.
+    pub panel: String,
     /// The window's title, as the shell wants it shown.
     pub title: String,
     /// The pass's output, in the same shape the main window's frame takes.
@@ -561,7 +561,7 @@ mod tests {
             ImageDelta::full(image(), egui::TextureOptions::NEAREST),
         );
         frame.popout_frames.push(PopoutFrame {
-            tab: "assets".to_string(),
+            panel: "assets".to_string(),
             title: "Pill Editor - Assets".to_string(),
             frame: Box::new(popout),
         });

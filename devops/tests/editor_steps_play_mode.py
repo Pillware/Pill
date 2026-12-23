@@ -16,8 +16,8 @@ from core.editor_log_tokens import (
     PLAY_DUMP_TOKEN,
     PLAY_ENTERED_TOKEN,
     PLAY_EXITED_TOKEN,
-    PLAY_FOCUSED_GAME_TAB_TOKEN,
-    PLAY_RESTORED_TAB_TOKEN,
+    PLAY_FOCUSED_GAME_PANEL_TOKEN,
+    PLAY_RESTORED_PANEL_TOKEN,
     PLAY_TOGGLED_TOKEN,
     PLAY_TOOLBAR_RECT_TOKEN,
     PROBE_CREATE_TOKEN,
@@ -88,7 +88,7 @@ def run_play_mode_steps(state: StepState) -> None:
         begin,
     )
     session.wait(
-        re.escape(PLAY_FOCUSED_GAME_TAB_TOKEN),
+        re.escape(PLAY_FOCUSED_GAME_PANEL_TOKEN),
         30,
         "the Game tab came forward",
         begin,
@@ -359,7 +359,7 @@ def run_play_mode_steps(state: StepState) -> None:
         begin,
     )
     session.wait(
-        re.escape(PLAY_RESTORED_TAB_TOKEN),
+        re.escape(PLAY_RESTORED_PANEL_TOKEN),
         30,
         "the tab that was in front came back",
         begin,

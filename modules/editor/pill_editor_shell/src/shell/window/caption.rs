@@ -149,7 +149,7 @@ pub fn caption_bar(
     context: &egui::Context,
     session: &MenubarSession,
     input: &EditorShellInput,
-    viewer: &mut EditorTabViewer<'_>,
+    viewer: &mut EditorPanelViewer<'_>,
 ) {
     let strip = caption_strip(context.content_rect());
     let cells = button_cells(strip);
@@ -283,7 +283,7 @@ pub fn caption_title(ui: &mut egui::Ui, rect: egui::Rect, title: &str) {
 pub fn caption_edges(
     context: &egui::Context,
     input: &EditorShellInput,
-    viewer: &mut EditorTabViewer<'_>,
+    viewer: &mut EditorPanelViewer<'_>,
 ) {
     if input.maximized {
         return;

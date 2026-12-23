@@ -13,7 +13,7 @@ from core.editor_log_tokens import (
     DOCK_POPOUT_TOKEN,
     EDITOR_THEME_APPLIED_TOKEN,
     EDITOR_SHELL_LOADED_TOKEN,
-    EGUI_TAB_UNDOCKED_TOKEN,
+    EGUI_PANEL_UNDOCKED_TOKEN,
     EXTENSION_RELOAD_TOKEN,
     FIELD_TOKEN,
     HISTORY_PUSH_TOKEN,
@@ -82,12 +82,12 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
 
     # Step 5: the dock rearranges - an undocked tab becomes a second
     # dock surface - through the scripted channel.
-    session.send("dump tabs")
+    session.send("dump dock")
     dump = session.wait_for_match(DOCK_DUMP_PATTERN, 30, "dock dump")
     assert re.search(r"surfaces=1\b", dump), f"the dock did not start with one surface: {dump}"
     session.send("undock entities")
-    session.wait_for_match(re.escape(EGUI_TAB_UNDOCKED_TOKEN), 30, "undock")
-    session.send("dump tabs")
+    session.wait_for_match(re.escape(EGUI_PANEL_UNDOCKED_TOKEN), 30, "undock")
+    session.send("dump dock")
     second = session.wait_occurrence(DOCK_DUMP_PATTERN, 2, 30, "dock dump after undock")
     assert re.search(r"surfaces=2\b", second), (
         "the undocked tab did not become a second dock surface: {}".format(second)
@@ -102,28 +102,28 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     begin = session.length()
     session.send("popout inspector")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_MOVED_TOKEN), r'\s+tab="inspector"\s+redock=false'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_MOVED_TOKEN), r'\s+panel="inspector"\s+redock=false'),
         30,
         "the Inspector popped out",
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_OPENED_TOKEN), r'\s+tab="inspector"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_OPENED_TOKEN), r'\s+panel="inspector"'),
         60,
         "the pop-out window opened",
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+tab="inspector"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+panel="inspector"'),
         60,
         "the pop-out window presented a frame",
         begin,
     )
     popout_dump = session.request(
-        "dump tabs", DOCK_DUMP_PATTERN, 30, "dock dump with a pop-out"
+        "dump dock", DOCK_DUMP_PATTERN, 30, "dock dump with a pop-out"
     )
     assert re.search(
-        log_layout.message_then_fields_pattern(re.escape(DOCK_POPOUT_TOKEN), r'\s+tab="inspector"'), popout_dump
+        log_layout.message_then_fields_pattern(re.escape(DOCK_POPOUT_TOKEN), r'\s+panel="inspector"'), popout_dump
     ), "the dock did not report the popped-out tab: {}".format(popout_dump[-600:])
     held = [
         tabs
@@ -137,18 +137,18 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     begin = session.length()
     session.send("popout inspector redock")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_MOVED_TOKEN), r'\s+tab="inspector"\s+redock=true'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_MOVED_TOKEN), r'\s+panel="inspector"\s+redock=true'),
         30,
         "the Inspector redocked",
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_CLOSED_TOKEN), r'\s+tab="inspector"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_CLOSED_TOKEN), r'\s+panel="inspector"'),
         60,
         "the pop-out window closed",
         begin,
     )
-    back = session.request("dump tabs", DOCK_DUMP_PATTERN, 30, "dock dump after redock")
+    back = session.request("dump dock", DOCK_DUMP_PATTERN, 30, "dock dump after redock")
     assert any(
         "inspector" in tabs[3].split(",")
         for tabs in re.findall(DOCK_LEAF_PATTERN, back)
@@ -168,7 +168,7 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+tab="scene"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+panel="scene"'),
         60,
         "the scene pop-out presented a frame",
         begin,
@@ -181,7 +181,7 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_CLOSED_TOKEN), r'\s+tab="scene"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_CLOSED_TOKEN), r'\s+panel="scene"'),
         60,
         "the scene pop-out closed",
         begin,
@@ -194,13 +194,13 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     begin = session.length()
     session.send("popout assets")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_MOVED_TOKEN), r'\s+tab="assets"\s+redock=false'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_MOVED_TOKEN), r'\s+panel="assets"\s+redock=false'),
         30,
         "the Assets tab popped out",
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+tab="assets"'),
+        log_layout.message_then_fields_pattern(re.escape(POPOUT_PRESENTED_TOKEN), r'\s+panel="assets"'),
         60,
         "the Assets pop-out presented a frame",
         begin,
@@ -243,11 +243,11 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     session.wait(
         HOT_PATCH_LIVE_PATTERN.format("entities_panel"),
         180,
-        "the tab body patched live",
+        "the panel body patched live",
         begin,
     )
     highest = wait_for_frames_past(session, highest, 120, "frame counter continued")
-    print_ok(f"tab body patched live, frame counter continued past {highest}")
+    print_ok(f"panel body patched live, frame counter continued past {highest}")
 
     # The Systems tab's body names `icons` and `systems` by bare name, both
     # of which only `shell::prelude::*` publishes: a patch crate replaying
@@ -275,12 +275,12 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     session.wait(
         HOT_PATCH_LIVE_PATTERN.format("systems_panel"),
         180,
-        "the Systems tab body patched live",
+        "the Systems panel body patched live",
         begin,
     )
     highest = wait_for_frames_past(session, highest, 120, "frame counter continued")
     print_ok(
-        "Systems tab body patched live, frame counter continued past "
+        "Systems panel body patched live, frame counter continued past "
         f"{highest}"
     )
 
@@ -301,26 +301,26 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     )
     print_ok("frame body patched live")
 
-    # The tab dispatch itself: this body lived in `impl TabViewer for
-    # EditorTabViewer<'_>` until it moved to the free `tab_body`, and the
+    # The panel dispatch itself: this body lived in `impl TabViewer for
+    # EditorPanelViewer<'_>` until it moved to the free `panel_body`, and the
     # scanner refuses an impl header carrying a lifetime, so a patch could
     # never address it there. The probe sits in the Scene arm, the first
     # one, where a statement is legal. This anchor is in the shell's own
-    # file, so it carries that file's endings rather than the tab body's:
+    # file, so it carries that file's endings rather than the panel body's:
     # the two are written by different tools and need not agree.
     shell_newline = "\r\n" if "\r\n" in state.original_source else "\n"
     dispatch_anchor = shell_newline.join(
         (
-            "        EditorTab::Scene(view) => {",
+            "        EditorPanel::Scene(view) => {",
             "            let view = view as usize;",
         )
     )
-    assert dispatch_anchor in patched_frame, "the tab dispatch moved; update the step"
+    assert dispatch_anchor in patched_frame, "the panel dispatch moved; update the step"
     patched_dispatch = patched_frame.replace(
         dispatch_anchor,
         shell_newline.join(
             (
-                "        EditorTab::Scene(view) => {",
+                "        EditorPanel::Scene(view) => {",
                 "            // A patch probe: one statement, inside the dispatch only.",
                 "            let _hot_dispatch_probe = 0u8;",
                 "            let view = view as usize;",
@@ -331,14 +331,14 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     begin = session.length()
     session.edit_source(state.shell_source, patched_dispatch)
     session.wait(
-        HOT_PATCH_LIVE_PATTERN.format("tab_body"),
+        HOT_PATCH_LIVE_PATTERN.format("panel_body"),
         180,
-        "the tab dispatch patched live",
+        "the panel dispatch patched live",
         begin,
     )
     highest = wait_for_frames_past(session, highest, 120, "frame counter continued")
     print_ok(
-        "tab dispatch patched live, frame counter continued past "
+        "panel dispatch patched live, frame counter continued past "
         f"{highest}"
     )
 
@@ -387,7 +387,7 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         toast_start,
     )
     after = session.request(
-        "dump tabs", DOCK_DUMP_PATTERN, 30, "dock dump after shell reload"
+        "dump dock", DOCK_DUMP_PATTERN, 30, "dock dump after shell reload"
     )
     assert re.search(r"surfaces=2\b", after), (
         "the shell reload reset the dock: {}".format(after)
@@ -421,7 +421,7 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         "the reloaded shell claimed the pop-out's context",
     )
     survived = session.request(
-        "dump tabs", DOCK_DUMP_PATTERN, 30, "dock dump after the reload"
+        "dump dock", DOCK_DUMP_PATTERN, 30, "dock dump after the reload"
     )
 
     state.begin = begin

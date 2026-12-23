@@ -29,7 +29,7 @@ from core.editor_log_tokens import (
     DOCK_DUMP_PATTERN,
     DOCK_LEAF_PATTERN,
     EDITOR_SHELL_LOADED_TOKEN,
-    EGUI_TAB_UNDOCKED_TOKEN,
+    EGUI_PANEL_UNDOCKED_TOKEN,
     ENTITIES_DUMP_TOKEN,
     ENTITY_ROW_TOKEN,
     FIELD_TOKEN,
@@ -178,7 +178,7 @@ def step_11_layout_survives_restart(
         restart.wait_for_match(re.escape(EDITOR_SHELL_LOADED_TOKEN), 120, "restart shell load"
         )
         restored = restart.request(
-            "dump tabs", DOCK_DUMP_PATTERN, 60, "the restored dock"
+            "dump dock", DOCK_DUMP_PATTERN, 60, "the restored dock"
         )
         assert re.search(r"surfaces=3\b", restored), (
             "the rearranged dock did not survive the restart: {}".format(restored)
@@ -344,7 +344,7 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
         )
         written_before = recovery_file.stat().st_mtime_ns
         recovered.send("undock entities")
-        recovered.wait_for_match(re.escape(EGUI_TAB_UNDOCKED_TOKEN), 60, "the recovery undock"
+        recovered.wait_for_match(re.escape(EGUI_PANEL_UNDOCKED_TOKEN), 60, "the recovery undock"
         )
         deadline = time.time() + 30
         while time.time() < deadline and recovery_file.stat().st_mtime_ns == written_before:
@@ -381,7 +381,7 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
                 "the recovered state",
             )
             restored = survivor.request(
-                "dump tabs", DOCK_DUMP_PATTERN, 60, "the recovered dock"
+                "dump dock", DOCK_DUMP_PATTERN, 60, "the recovered dock"
             )
             assert re.search(r"surfaces=2\b", restored), (
                 "the rearranged dock did not come back from the recovery document: {}".format(
@@ -503,10 +503,10 @@ def step_13_no_overlay_posture(binary: Path, project: str) -> None:
         )
         # Docks: a tab is activated and undocked, and the dock reports the
         # second surface it became.
-        plain.send("tab statistics")
+        plain.send("panel statistics")
         plain.send("undock statistics")
         dock = plain.request(
-            "dump tabs", DOCK_DUMP_PATTERN, 60, "the dock in that posture"
+            "dump dock", DOCK_DUMP_PATTERN, 60, "the dock in that posture"
         )
         surfaces = re.search(DOCK_DUMP_PATTERN, dock)
         assert surfaces and int(surfaces.group(1)) >= 2, (
@@ -565,7 +565,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
         # Docking it draws it every frame, which is what the slow body needs to
         # cross the 120-frame budget.
         begin = panels.length()
-        panels.send("tab module:{}".format(slot))
+        panels.send("panel module:{}".format(slot))
         panels.wait(
             re.escape(PANEL_OVER_BUDGET_TOKEN), 180, "the over-budget panel", begin
         )
@@ -628,7 +628,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
             "the Spline Tool did not register: {}".format(dump[-800:])
         )
         spline_slot = spline.group(1)
-        panels.send("tab module:{}".format(spline_slot))
+        panels.send("panel module:{}".format(spline_slot))
         # The tab has to be drawn before its panel has a timing: the dump that
         # reads it is retried until it does, rather than raced.
         def drawn_panel(_text: str):
@@ -735,7 +735,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
         # The confirmation lives on the demo panel's tab, so that tab comes to
         # the front first: `panel window` stands in for clicking the panel's
         # own button, and a button is only clickable while its tab is shown.
-        panels.send("tab module:{}".format(slot))
+        panels.send("panel module:{}".format(slot))
         begin = panels.length()
         panels.send("panel window {} demo.confirm".format(slot))
         panels.wait(
@@ -888,7 +888,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
         # Float the tab and leave: the layout writes the panel id beside it.
         panels.send("undock module:{}".format(slot))
         dock = panels.request(
-            "dump tabs", DOCK_DUMP_PATTERN, 60, "the panel dock"
+            "dump dock", DOCK_DUMP_PATTERN, 60, "the panel dock"
         )
         surfaces = re.search(DOCK_DUMP_PATTERN, dock)
         assert surfaces and int(surfaces.group(1)) >= 2, dock[-600:]
@@ -921,7 +921,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
             "the panel restart",
         )
         dump = panels_restart.request(
-            "dump tabs", DOCK_DUMP_PATTERN, 60, "the restored panel dock"
+            "dump dock", DOCK_DUMP_PATTERN, 60, "the restored panel dock"
         )
         assert any(
             "module" in match.group(4)

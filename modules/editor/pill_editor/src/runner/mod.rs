@@ -65,7 +65,7 @@ use pill_editor_core::history::CommandHistory;
 use pill_editor_core::hooks::{EditorHookRegistry, EditorHookRequests, HookNotices};
 use pill_editor_core::inspector;
 use pill_editor_core::layout::{
-    layout_directory, EditorTab, BOTTOM_ROW_FRACTION, SIDE_COLUMN_FRACTION,
+    layout_directory, EditorPanel, BOTTOM_ROW_FRACTION, SIDE_COLUMN_FRACTION,
 };
 use pill_editor_core::navigation::{self, SceneCameraRequest};
 use pill_editor_core::notices::{EditorNotices, Notice, NoticeLevel, ProblemRow};
@@ -1995,7 +1995,7 @@ impl EditorWindow {
             debugger.enabled
         };
         if enabled {
-            self.activate_tab(EditorTab::EditorUiDebugger);
+            self.activate_panel(EditorPanel::EditorUiDebugger);
         }
     }
 
@@ -4153,7 +4153,7 @@ impl EditorWindow {
     }
 
     /// Float a dock tab into its own egui window, through the shell's state.
-    fn undock_tab(&mut self, tab: EditorTab) {
+    fn undock_panel(&mut self, tab: EditorPanel) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
@@ -4169,8 +4169,8 @@ impl EditorWindow {
         let Some(location) = dock.find_tab(&tab) else {
             warn!(
                 target: telemetry_target::EDITOR,
-                tab = tab.name(),
-                "undock needs the tab in the dock"
+                panel = tab.name(),
+                "undock needs the panel in the dock"
             );
             return;
         };
@@ -4178,9 +4178,9 @@ impl EditorWindow {
         let index = dock.detach_tab(location, rect);
         info!(
             target: telemetry_target::EDITOR,
-            tab = tab.name(),
+            panel = tab.name(),
             surface = index.0,
-            "tab undocked"
+            "panel undocked"
         );
     }
 
@@ -4188,20 +4188,20 @@ impl EditorWindow {
     /// state: the scripted channel's stand-in for clicking a tab button.
     /// The game viewport depends on it - only the tab that is drawn reports
     /// a rectangle - and so do the suite's checks of the other tabs.
-    fn activate_tab(&mut self, tab: EditorTab) {
+    fn activate_panel(&mut self, tab: EditorPanel) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "tab activation needs the shell module's state"
+                "panel activation needs the shell module's state"
             );
             return;
         };
-        if pill_editor_core::layout::activate_tab(state.dock.state_mut(), tab) {
+        if pill_editor_core::layout::activate_panel(state.dock.state_mut(), tab) {
             info!(
                 target: telemetry_target::EDITOR,
-                tab = tab.name(),
-                "tab activated"
+                panel = tab.name(),
+                "panel activated"
             );
         } else if tab.module_slot().is_some() {
             // A module panel starts outside the dock: the layout is the user's,
@@ -4210,29 +4210,29 @@ impl EditorWindow {
             state.dock.state_mut().push_to_focused_leaf(tab);
             info!(
                 target: telemetry_target::EDITOR,
-                tab = tab.name(),
-                "module tab docked"
+                panel = tab.name(),
+                "module panel docked"
             );
         } else if tab.scene_view().is_some() {
             // A scene view's tab is docked the moment it is asked for: a view
             // the person added has no other way in.
             state.dock.state_mut().push_to_focused_leaf(tab);
-            pill_editor_core::layout::activate_tab(state.dock.state_mut(), tab);
+            pill_editor_core::layout::activate_panel(state.dock.state_mut(), tab);
             info!(
                 target: telemetry_target::EDITOR,
-                tab = tab.name(),
-                "scene tab docked"
+                panel = tab.name(),
+                "scene panel docked"
             );
         } else {
             // The menu named a tab the dock no longer holds: a panel the
             // person closed. Naming it is a request to show it again, so it
             // comes back to the focused leaf instead of being dropped.
             state.dock.state_mut().push_to_focused_leaf(tab);
-            pill_editor_core::layout::activate_tab(state.dock.state_mut(), tab);
+            pill_editor_core::layout::activate_panel(state.dock.state_mut(), tab);
             info!(
                 target: telemetry_target::EDITOR,
-                tab = tab.name(),
-                "tab docked"
+                panel = tab.name(),
+                "panel docked"
             );
         }
     }
@@ -4264,8 +4264,8 @@ impl EditorWindow {
                 HistoryRequest::Redo => self.scripted_redo(),
             }
         }
-        if let Some(tab) = requests.pending_tab {
-            self.activate_tab(tab);
+        if let Some(tab) = requests.pending_panel {
+            self.activate_panel(tab);
         }
         if let Some(index) = requests.problem_open {
             self.open_problem(index);

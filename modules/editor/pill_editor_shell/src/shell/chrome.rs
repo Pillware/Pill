@@ -24,9 +24,9 @@ use pill_editor_shell::shell::*;
 /// active tab's accent line and the redock a tab menu asks for.
 pub mod dock_chrome;
 
-pub use dock_chrome::apply_tab_redock;
-pub use dock_chrome::paint_active_tab_underline;
-pub use dock_chrome::tab_icon;
+pub use dock_chrome::apply_panel_redock;
+pub use dock_chrome::paint_active_panel_underline;
+pub use dock_chrome::panel_icon;
 
 /// The [`overlay_regions`] module: the rectangles the frame reports as the
 /// UI's, so a press on them is never a scene pick.

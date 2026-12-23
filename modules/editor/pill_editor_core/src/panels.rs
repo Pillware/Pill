@@ -354,7 +354,7 @@ impl PanelRegistry {
     /// Returns the title to show for a slot: the panel's own while it is
     /// alive, its title with " (module not loaded)" added once its module is
     /// gone, and "Module panel" for a slot the registry does not hold.
-    pub fn tab_title(&self, slot: u16) -> String {
+    pub fn panel_title(&self, slot: u16) -> String {
         match self.get(slot) {
             Some(entry) if entry.alive() => entry.title.clone(),
             Some(entry) => format!("{} (module not loaded)", entry.title),
@@ -467,7 +467,7 @@ mod tests {
         );
         assert_eq!(registry.len(), 1);
         assert!(registry.get(slot).is_some_and(|entry| entry.epoch > epoch));
-        assert_eq!(registry.tab_title(slot), "A again");
+        assert_eq!(registry.panel_title(slot), "A again");
     }
 
     #[test]
@@ -480,7 +480,7 @@ mod tests {
         drop(marker);
         assert!(!registry.alive(slot));
         assert!(registry.draw_of(slot).is_none());
-        assert_eq!(registry.tab_title(slot), "A (module not loaded)");
+        assert_eq!(registry.panel_title(slot), "A (module not loaded)");
         assert_eq!(registry.len(), 1);
     }
 
@@ -505,6 +505,6 @@ mod tests {
         assert!(registry.is_empty());
         assert!(registry.draw_of(9).is_none());
         assert!(!registry.alive(9));
-        assert_eq!(registry.tab_title(9), "Module panel");
+        assert_eq!(registry.panel_title(9), "Module panel");
     }
 }

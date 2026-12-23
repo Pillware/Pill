@@ -22,7 +22,7 @@ from core.editor_log_tokens import (
     SCENE_GRID_TOKEN,
     SCENE_RECT_PATTERN,
     SELECTION_CHANGED_TOKEN,
-    TAB_ACTIVATED_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
     VIEWPORT_DUMP_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
@@ -53,9 +53,9 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     # Back to the first viewport's tab: the steps below read the primary
     # scene's viewport and its dock.
     begin = session.length()
-    session.send("tab scene")
+    session.send("panel scene")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="scene"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="scene"'),
         30,
         "the scene tab back again",
         begin,
@@ -106,7 +106,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
 
     # Step 4h: the menu bar - the pill mark and the six titles
     # above the dock. Every item runs the action its panel runs, so the
-    # assertions are the same tokens: a tab activated, a recorded create
+    # assertions are the same tokens: a panel activated, a recorded create
     # and its undo, the snapping switch.
     bar = session.find(MENU_BAR_RECT_PATTERN)
     assert bar, "the menu bar never reported its rectangle"
@@ -134,7 +134,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     begin = session.length()
     menu_click(session, "window", "Systems", "Systems")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="systems"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="systems"'),
         30,
         "the Window menu activated the Systems tab",
         begin,
@@ -190,11 +190,11 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     # section per component (a caret, a duotone icon, the label), typed
     # rows, and the Add Component button in the tab's top-right.
     begin = session.length()
-    session.send("tab inspector")
+    session.send("panel inspector")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="inspector"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="inspector"'),
         30,
-        "the Inspector tab shown",
+        "the Inspector panel shown",
         begin,
     )
     # A live handle: the rows heartbeat names the entity the Inspector
@@ -348,11 +348,11 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     # `ShowcaseComponent`, so the step picks one the way the scene
     # selection step does.
     begin = session.length()
-    session.send("tab inspector")
+    session.send("panel inspector")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="inspector"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="inspector"'),
         30,
-        "the Inspector tab shown again",
+        "the Inspector panel shown again",
         begin,
     )
     scenes = session.request(

@@ -34,7 +34,7 @@ use pill_editor_shell::shell::*;
 /// panel's rectangle and every row's rectangle are logged whenever the panel
 /// moves, and the scripted suite clicks the centre of the logged rows.
 #[pill_hot_fn]
-pub fn toolbox_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view: usize) {
+pub fn toolbox_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view: usize) {
     // Step 1: Read the settings the rows show, then place the panel at its
     // dragged origin or at the viewport's default corner.
     let viewport = ui.max_rect();
@@ -234,7 +234,7 @@ mod tests {
         ) {
             run_pass_with(context, events, &mut |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    let mut viewer = EditorTabViewer {
+                    let mut viewer = EditorPanelViewer {
                         snapshot,
                         selection: &mut EditorSelection::default(),
                         ui_debugger: &mut EditorUiDebugger::default(),
@@ -251,7 +251,7 @@ mod tests {
                         game_rect: None,
                         overlay_regions: Vec::new(),
                         frames_per_second: 60.0,
-                        active_tabs: &[],
+                        active_panels: &[],
                         deferred: &mut FrameRequests::default(),
                         console_filters: &mut ConsoleFilterSettings::default(),
                         requests: &mut ShellRequests::default(),
@@ -352,7 +352,7 @@ mod tests {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    let mut viewer = EditorTabViewer {
+                    let mut viewer = EditorPanelViewer {
                         snapshot: &snapshot,
                         selection: &mut EditorSelection::default(),
                         ui_debugger: &mut EditorUiDebugger::default(),
@@ -369,7 +369,7 @@ mod tests {
                         game_rect: None,
                         overlay_regions: Vec::new(),
                         frames_per_second: 60.0,
-                        active_tabs: &[],
+                        active_panels: &[],
                         deferred: &mut FrameRequests::default(),
                         console_filters: &mut ConsoleFilterSettings::default(),
                         requests: &mut ShellRequests::default(),

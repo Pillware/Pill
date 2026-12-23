@@ -133,7 +133,7 @@ pub fn component_menu_items(
 /// snapshot's settings say so. A click queues a `SetGizmoTool` edit for a tool,
 /// a space or snapping, and a `SetGrid` edit for the grid.
 #[pill_hot_fn]
-pub fn scene_context_menu(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui) {
+pub fn scene_context_menu(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui) {
     let settings = viewer.snapshot.gizmo;
     let state = toolbox::ToolboxState {
         gizmo: settings,

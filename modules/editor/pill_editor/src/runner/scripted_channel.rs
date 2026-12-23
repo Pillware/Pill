@@ -683,7 +683,7 @@ impl EditorWindow {
                 micros = timing.map(|timing| timing.micros).unwrap_or(0.0),
                 passes = timing.map(|timing| timing.passes).unwrap_or(0),
                 slow = panel_budget.is_slow(slot as u16),
-                title = registry.tab_title(slot as u16).as_str(),
+                title = registry.panel_title(slot as u16).as_str(),
                 "[test] panel"
             );
         }
@@ -908,16 +908,16 @@ impl EditorWindow {
             fps = stats.frames_per_second,
             shell_us = stats.shell_micros,
             passes = stats.shell_passes,
-            tabs = stats.tabs.len(),
+            panels = stats.panels.len(),
             "[test] stats"
         );
-        for entry in &stats.tabs {
+        for entry in &stats.panels {
             info!(
                 target: telemetry_target::EDITOR,
-                name = entry.tab.name(),
+                name = entry.panel.name(),
                 us = entry.micros,
                 passes = entry.passes,
-                "[test] stats tab"
+                "[test] stats panel"
             );
         }
     }
@@ -957,7 +957,7 @@ impl EditorWindow {
     /// Logs the dock's layout for the suite's assertions: the surface count,
     /// one line per leaf (a dock area that holds a group of tabs) and one line
     /// per popped-out tab.
-    pub(super) fn dump_tabs(&mut self) {
+    pub(super) fn dump_dock(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(shell_state) = world.get_resource::<EditorShellState>() else {
             warn!(
@@ -981,28 +981,28 @@ impl EditorWindow {
             .iter_all_nodes()
             .filter_map(|(path, node)| match node {
                 pill_editor_core::egui_dock::Node::Leaf(leaf) => {
-                    let tab_names = leaf
+                    let panel_names = leaf
                         .tabs
                         .iter()
                         .map(|tab| tab.name())
                         .collect::<Vec<_>>()
                         .join(",");
-                    let active_tab_name = leaf
+                    let active_panel_name = leaf
                         .tabs
                         .get(leaf.active.0)
                         .map_or_else(String::new, |tab| tab.name().to_string());
-                    Some((path.surface.0, path.node.0, active_tab_name, tab_names))
+                    Some((path.surface.0, path.node.0, active_panel_name, panel_names))
                 }
                 _ => None,
             })
             .collect();
-        for (surface, node, active_tab_name, tab_names) in leaves {
+        for (surface, node, active_panel_name, panel_names) in leaves {
             info!(
                 target: telemetry_target::EDITOR,
                 surface,
                 node,
-                active = %active_tab_name,
-                tabs = %tab_names,
+                active = %active_panel_name,
+                panels = %panel_names,
                 "egui dock leaf"
             );
         }
@@ -1017,7 +1017,7 @@ impl EditorWindow {
         for tab in popouts {
             info!(
                 target: telemetry_target::EDITOR,
-                tab = tab.as_str(),
+                panel = tab.as_str(),
                 "egui dock popout"
             );
         }
@@ -1376,8 +1376,8 @@ impl EditorWindow {
                 info!(target: telemetry_target::EDITOR, "quit requested");
                 self.request_quit();
             }
-            ScriptedCommand::Undock(tab) => self.undock_tab(tab),
-            ScriptedCommand::ActivateTab(tab) => self.activate_tab(tab),
+            ScriptedCommand::Undock(tab) => self.undock_panel(tab),
+            ScriptedCommand::ActivatePanel(tab) => self.activate_panel(tab),
             ScriptedCommand::Palette(request) => self.scripted_palette(request),
             ScriptedCommand::ConsoleFilter(level) => self.scripted_console_filter(&level),
             ScriptedCommand::ConsoleSearch(text) => self.scripted_console_search(text),
@@ -1461,7 +1461,7 @@ impl EditorWindow {
             ScriptedCommand::GBuffer(view) => self.set_gbuffer_debug_view(view),
             ScriptedCommand::Key(chord) => self.inject_key(&chord),
             ScriptedCommand::Dump(dump) => match dump {
-                Dump::Tabs => self.dump_tabs(),
+                Dump::Dock => self.dump_dock(),
                 Dump::Scenes => self.dump_scenes(),
                 Dump::Viewport => self.dump_viewport(),
                 Dump::Grid => self.dump_grid(),
@@ -1615,8 +1615,8 @@ impl EditorWindow {
             ScriptedCommand::NewSceneView => {
                 reject_on_failure(line, self.scripted_new_scene_view())
             }
-            ScriptedCommand::Popout { tab, redock } => {
-                reject_on_failure(line, self.scripted_popout(tab, redock))
+            ScriptedCommand::Popout { panel, redock } => {
+                reject_on_failure(line, self.scripted_popout(panel, redock))
             }
             ScriptedCommand::Step => self.scripted_step(),
             ScriptedCommand::EntityCreate => self.scripted_entity_create(),
@@ -2691,10 +2691,10 @@ impl EditorWindow {
                 pill_editor_core::boundary::SCENE_VIEWS_MAX
             ));
         }
-        self.activate_tab(tab);
+        self.activate_panel(tab);
         info!(
             target: telemetry_target::EDITOR,
-            tab = tab.name().as_str(),
+            panel = tab.name().as_str(),
             view = tab.scene_view().unwrap_or_default(),
             "scene view added"
         );
@@ -3038,8 +3038,8 @@ impl EditorWindow {
     ///
     /// Returns a message for the game view, which is the primary surface's
     /// window, and when the tab is already docked or already out.
-    pub(super) fn scripted_popout(&mut self, tab: EditorTab, redock: bool) -> Result<(), String> {
-        if tab == EditorTab::Game {
+    pub(super) fn scripted_popout(&mut self, tab: EditorPanel, redock: bool) -> Result<(), String> {
+        if tab == EditorPanel::Game {
             return Err("the game view is the primary surface's window".to_string());
         }
         let world = self.host.host_mut().engine_mut().world_mut();
@@ -3060,13 +3060,13 @@ impl EditorWindow {
         if did_move {
             info!(
                 target: telemetry_target::EDITOR,
-                tab = tab.name().as_str(),
+                panel = tab.name().as_str(),
                 redock,
                 "popout moved"
             );
         } else {
             return Err(format!(
-                "the {} tab is already {}",
+                "the {} panel is already {}",
                 tab.name(),
                 if redock { "docked" } else { "out" }
             ));

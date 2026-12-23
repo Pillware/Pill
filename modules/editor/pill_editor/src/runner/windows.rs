@@ -663,30 +663,30 @@ impl EditorWindow {
         frames: &mut [pill_editor_core::boundary::PopoutFrame],
     ) {
         for frame in frames.iter() {
-            if self.popouts.contains_key(&frame.tab) {
+            if self.popouts.contains_key(&frame.panel) {
                 continue;
             }
-            self.open_popout(event_loop, &frame.tab, &frame.title);
+            self.open_popout(event_loop, &frame.panel, &frame.title);
         }
         // A tab that redocked (or was closed) loses its window.
-        let live_tabs: Vec<String> = frames.iter().map(|frame| frame.tab.clone()).collect();
-        let stale_tabs: Vec<String> = self
+        let live_panels: Vec<String> = frames.iter().map(|frame| frame.panel.clone()).collect();
+        let stale_panels: Vec<String> = self
             .popouts
             .keys()
-            .filter(|tab| !live_tabs.contains(tab))
+            .filter(|tab| !live_panels.contains(tab))
             .cloned()
             .collect();
-        for tab in stale_tabs {
+        for tab in stale_panels {
             if self.popouts.remove(&tab).is_some() {
                 info!(
                     target: telemetry_target::EDITOR,
-                    tab = tab.as_str(),
+                    panel = tab.as_str(),
                     "popout closed"
                 );
             }
         }
         for frame in frames.iter() {
-            let Some(popout) = self.popouts.get(&frame.tab) else {
+            let Some(popout) = self.popouts.get(&frame.panel) else {
                 continue;
             };
             // A popped-out Scene tab reports its viewport in the pop-out's own
@@ -721,7 +721,7 @@ impl EditorWindow {
             }
         }
         for frame in frames.iter_mut() {
-            let Some(popout) = self.popouts.get_mut(&frame.tab) else {
+            let Some(popout) = self.popouts.get_mut(&frame.panel) else {
                 continue;
             };
             let textures = std::mem::take(&mut frame.frame.textures);
@@ -741,14 +741,14 @@ impl EditorWindow {
                         popout.presented = true;
                         info!(
                             target: telemetry_target::EDITOR,
-                            tab = frame.tab.as_str(),
+                            panel = frame.panel.as_str(),
                             "popout presented"
                         );
                     }
                 }
                 Err(error) => warn!(
                     target: telemetry_target::EDITOR,
-                    tab = frame.tab.as_str(),
+                    panel = frame.panel.as_str(),
                     error = %error,
                     "popout frame failed"
                 ),
@@ -767,7 +767,7 @@ impl EditorWindow {
             Err(error) => {
                 warn!(
                     target: telemetry_target::EDITOR,
-                    tab,
+                    panel = tab,
                     error = %error,
                     "popout window refused"
                 );
@@ -788,7 +788,7 @@ impl EditorWindow {
             Err(error) => {
                 warn!(
                     target: telemetry_target::EDITOR,
-                    tab,
+                    panel = tab,
                     error = %error,
                     "popout surface refused"
                 );
@@ -802,7 +802,7 @@ impl EditorWindow {
         );
         info!(
             target: telemetry_target::EDITOR,
-            tab,
+            panel = tab,
             width = size.width,
             height = size.height,
             "popout opened"
@@ -847,7 +847,7 @@ impl EditorWindow {
             return;
         };
         for (tab, width, height, scale_factor, focused) in geometry {
-            let record = inputs.by_tab.entry(tab).or_default();
+            let record = inputs.by_panel.entry(tab).or_default();
             record.screen_size = pill_core::math::Vector2f::new(width.max(1.0), height.max(1.0));
             record.scale_factor = scale_factor;
             record.focused = focused;
@@ -867,13 +867,13 @@ impl EditorWindow {
         // name.
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(state) = world.get_resource_mut::<EditorShellState>() {
-            if let Some(editor_tab) = EditorTab::from_wire(tab) {
-                state.dock.redock(editor_tab);
+            if let Some(editor_panel) = EditorPanel::from_wire(tab) {
+                state.dock.redock(editor_panel);
             }
         }
         info!(
             target: telemetry_target::EDITOR,
-            tab,
+            panel = tab,
             "popout closed"
         );
     }
@@ -890,7 +890,7 @@ impl EditorWindow {
         let Some(inputs) = world.get_resource_mut::<EguiPopoutInputs>() else {
             return;
         };
-        let record = inputs.by_tab.entry(tab.to_string()).or_default();
+        let record = inputs.by_panel.entry(tab.to_string()).or_default();
         match &event {
             InputEvent::CursorMoved { .. } => record.cursor = cursor,
             InputEvent::CursorLeft => record.cursor = None,
@@ -907,7 +907,7 @@ impl EditorWindow {
         }
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(inputs) = world.get_resource_mut::<EguiPopoutInputs>() {
-            for record in inputs.by_tab.values_mut() {
+            for record in inputs.by_panel.values_mut() {
                 record.events.clear();
             }
         }

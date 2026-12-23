@@ -49,7 +49,7 @@ pub fn palette_window(
     context: &egui::Context,
     palette: &mut PaletteState,
     session: &mut MenubarSession,
-    viewer: &mut EditorTabViewer<'_>,
+    viewer: &mut EditorPanelViewer<'_>,
 ) {
     if !palette.open {
         return;
@@ -184,7 +184,7 @@ pub fn palette_window(
 pub fn run_selected(
     palette: &mut PaletteState,
     session: &mut MenubarSession,
-    viewer: &mut EditorTabViewer<'_>,
+    viewer: &mut EditorPanelViewer<'_>,
     rows: &[CommandView],
 ) {
     let Some(row) = rows.get(palette.selected) else {

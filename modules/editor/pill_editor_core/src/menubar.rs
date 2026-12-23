@@ -23,7 +23,7 @@ use crate::assets;
 use crate::commands::{CommandInvocation, CommandView};
 use crate::editor_state::{EditorCommand, EditorSelection, EditorSnapshot};
 use crate::entities;
-use crate::layout::EditorTab;
+use crate::layout::EditorPanel;
 use crate::systems;
 use crate::toolbox::{ToolboxItem, ToolboxState};
 
@@ -178,7 +178,7 @@ pub enum MenuAction {
     /// Redo the newest undone step.
     Redo,
     /// Bring a dock tab to the front.
-    ActivateTab(EditorTab),
+    ActivatePanel(EditorPanel),
     /// Dock one more scene view, with its own camera and toolbox.
     NewSceneView,
     /// Start a play session, or stop the one that is running. The toolbar's
@@ -360,8 +360,8 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
             enabled = assets::can_write_meta(view.selection, &view.snapshot.assets);
             MenuAction::WriteAssetMeta
         }
-        "editor.preferences_open" => MenuAction::ActivateTab(EditorTab::Preferences),
-        "editor.project_settings_open" => MenuAction::ActivateTab(EditorTab::ProjectSettings),
+        "editor.preferences_open" => MenuAction::ActivatePanel(EditorPanel::Preferences),
+        "editor.project_settings_open" => MenuAction::ActivatePanel(EditorPanel::ProjectSettings),
         "editor.ui_debugger_toggle" => {
             checked = Some(view.ui_debugger);
             MenuAction::ToggleUiDebugger
@@ -428,9 +428,9 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
         // command inbox. A built-in with no action keeps no row.
         id => match id
             .strip_prefix("editor.window_")
-            .and_then(|name| EditorTab::ALL.into_iter().find(|tab| tab.name() == name))
+            .and_then(|name| EditorPanel::ALL.into_iter().find(|tab| tab.name() == name))
         {
-            Some(tab) => MenuAction::ActivateTab(tab),
+            Some(tab) => MenuAction::ActivatePanel(tab),
             None if !command.is_builtin() => {
                 MenuAction::Invoke(CommandInvocation::plain(command.id.clone()))
             }
@@ -765,7 +765,7 @@ mod tests {
         // The new-view row comes first, then one row per tab in the tab
         // strip's order.
         let mut expected: Vec<String> = vec!["New Scene View".to_string()];
-        expected.extend(EditorTab::ALL.iter().map(|tab| tab.title()));
+        expected.extend(EditorPanel::ALL.iter().map(|tab| tab.title()));
         assert_eq!(labels(&menu_entries), expected);
         assert!(matches!(
             menu_entries[0],
@@ -774,10 +774,10 @@ mod tests {
                 ..
             }
         ));
-        for (entry, tab) in menu_entries.iter().skip(1).zip(EditorTab::ALL.iter()) {
+        for (entry, tab) in menu_entries.iter().skip(1).zip(EditorPanel::ALL.iter()) {
             match entry {
                 MenuEntry::Action {
-                    action: MenuAction::ActivateTab(activated),
+                    action: MenuAction::ActivatePanel(activated),
                     ..
                 } => assert_eq!(activated, tab),
                 _ => panic!("a window row must activate its tab"),

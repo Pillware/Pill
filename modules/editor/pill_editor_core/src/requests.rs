@@ -30,7 +30,7 @@
 
 // Current crate
 use crate::commands::CommandInvocation;
-use crate::layout::EditorTab;
+use crate::layout::EditorPanel;
 use crate::ui_debugger::SourceLocation;
 
 /// The one-shot requests one shell pass raises for the editor executable.
@@ -46,7 +46,7 @@ pub struct ShellRequests {
     pub history: Vec<HistoryRequest>,
     /// The dock tab a menu item asked to show. A tab the dock no longer holds
     /// is re-docked by the executable rather than dropped.
-    pub pending_tab: Option<EditorTab>,
+    pub pending_panel: Option<EditorPanel>,
     /// The commands a click asked the owning modules to run, in click order.
     /// The executable moves them into [`crate::commands::CommandInbox`].
     pub invocations: Vec<CommandInvocation>,
@@ -153,7 +153,7 @@ impl ShellRequests {
     pub fn is_empty(&self) -> bool {
         self.problem_open.is_none()
             && self.history.is_empty()
-            && self.pending_tab.is_none()
+            && self.pending_panel.is_none()
             && self.invocations.is_empty()
             && self.window.is_empty()
             && self.open_source.is_none()
@@ -183,7 +183,7 @@ mod tests {
         let mut requests = ShellRequests {
             problem_open: Some(3),
             history: vec![HistoryRequest::Undo, HistoryRequest::Redo],
-            pending_tab: Some(EditorTab::Assets),
+            pending_panel: Some(EditorPanel::Assets),
             invocations: vec![CommandInvocation::plain("test.run")],
             window: vec![WindowControl::Close],
             open_source: Some(SourceLocation {
@@ -197,7 +197,7 @@ mod tests {
             drained.history,
             vec![HistoryRequest::Undo, HistoryRequest::Redo]
         );
-        assert_eq!(drained.pending_tab, Some(EditorTab::Assets));
+        assert_eq!(drained.pending_panel, Some(EditorPanel::Assets));
         assert_eq!(
             drained.invocations,
             vec![CommandInvocation::plain("test.run")]

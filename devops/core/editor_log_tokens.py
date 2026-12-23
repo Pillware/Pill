@@ -61,7 +61,7 @@ EDITOR_SHELL_LOADED_TOKEN = "pill_editor_shell loaded"
 SHELL_CONTEXT_CLAIMED_TOKEN = "shell context claimed"
 EGUI_ROWS_TOKEN = "egui shell rows"
 EGUI_DOCK_DUMP_TOKEN = "egui dock dump"
-EGUI_TAB_UNDOCKED_TOKEN = "tab undocked"
+EGUI_PANEL_UNDOCKED_TOKEN = "panel undocked"
 SCENE_SURFACE_TOKEN = "scene surface attached"
 SCENE_VIEW_ADDED_TOKEN = "scene view added"
 SCENE_VIEW_OPENED_TOKEN = "scene view opened"
@@ -120,8 +120,8 @@ PLAY_REFUSED_TOKEN = "[engine] play refused"
 PLAY_TOGGLED_TOKEN = "play toggled"
 PLAY_TOOLBAR_RECT_TOKEN = "play toolbar rect"
 PLAY_CONTROL_TOKEN = "play control"
-PLAY_FOCUSED_GAME_TAB_TOKEN = "play focused the game tab"
-PLAY_RESTORED_TAB_TOKEN = "play restored the tab"
+PLAY_FOCUSED_GAME_PANEL_TOKEN = "play focused the game panel"
+PLAY_RESTORED_PANEL_TOKEN = "play restored the panel"
 PLAY_RESTORED_CAMERAS_TOKEN = "play restored the cameras"
 PLAY_DUMP_TOKEN = "[test] play"
 
@@ -185,7 +185,7 @@ PROBLEMS_DUMP_TOKEN = "[test] problems"
 PROBLEM_ROW_TOKEN = "[test] problem row"
 PROBLEM_OPENED_TOKEN = "problem opened"
 STATS_DUMP_TOKEN = "[test] stats"
-STATS_TAB_TOKEN = "[test] stats tab"
+STATS_PANEL_TOKEN = "[test] stats panel"
 CADENCE_DUMP_TOKEN = "[test] cadence"
 REDRAW_ON_DEMAND_TOKEN = "redraw on demand"
 NO_OVERLAY_TOKEN = "no overlay posture"
@@ -428,7 +428,7 @@ EDITOR_FONT_REFUSED_TOKEN = "font refused"
 GIZMO_PREFERENCES_WRITTEN_TOKEN = "gizmo preferences written"
 HISTORY_TRIMMED_TOKEN = "history trimmed"
 GAME_VIEW_RECT_TOKEN = "game view rect"
-TAB_ACTIVATED_TOKEN = "tab activated"
+PANEL_ACTIVATED_TOKEN = "panel activated"
 POPOUT_MOVED_TOKEN = "popout moved"
 POPOUT_OPENED_TOKEN = "popout opened"
 POPOUT_CLOSED_TOKEN = "popout closed"
@@ -489,9 +489,9 @@ TRANSFORM_COMPONENT = "TransformComponent"
 # not a prefix line, so its spaces belong to the message and it is not built
 # through `log_layout`.
 HOT_PATCH_LIVE_PATTERN = (
-    # The shell is split file-per-tab, so a body's path
-    # carries its module: `...::shell::panels::entities_panel::entities_panel`.
-    re.escape(HOT_PATCH_TOKEN) + r" \S*::shell::(?:\w+::)?{} LIVE \d+ ms"
+    # The shell is split into folders, so a body's path carries its module
+    # chain: `...::shell::panels::entities_panel::entities_panel`.
+    re.escape(HOT_PATCH_TOKEN) + r" \S*::shell::(?:\w+::)*{} LIVE \d+ ms"
 )
 
 # The rows heartbeat's runtime values, in the field order the shell logs them.
@@ -502,7 +502,7 @@ DOCK_DUMP_PATTERN = log_layout.message_then_fields_pattern(re.escape(EGUI_DOCK_D
 # One leaf of the dock dump: the surface and node that hold it, the tab in
 # front and every tab it holds, in draw order.
 DOCK_LEAF_PATTERN = (
-    log_layout.message_then_fields_pattern(re.escape(LAYOUT_LEAF_TOKEN), r"\s+surface=(\d+)\s+node=(\d+)\s+active=([a-z0-9]*)\s+tabs=([a-z0-9,]*)")
+    log_layout.message_then_fields_pattern(re.escape(LAYOUT_LEAF_TOKEN), r"\s+surface=(\d+)\s+node=(\d+)\s+active=([a-z0-9]*)\s+panels=([a-z0-9,]*)")
 )
 # The scene view rect's runtime values, in the field order the frontend logs
 # them: view, x, y, width, height, visible.

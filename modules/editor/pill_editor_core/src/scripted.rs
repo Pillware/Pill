@@ -35,7 +35,7 @@ use pill_engine::KeyCode;
 // Current crate
 use crate::camera::CameraNavigation;
 use crate::gizmo::GizmoMode;
-use crate::layout::EditorTab;
+use crate::layout::EditorPanel;
 
 // =============================================================================
 // The command
@@ -96,10 +96,10 @@ pub enum ScriptedCommand {
         /// The window id the panel chooses.
         id: String,
     },
-    /// `undock <tab>` - float a dock tab into its own window.
-    Undock(EditorTab),
-    /// `tab <tab>` - bring a dock tab to the front.
-    ActivateTab(EditorTab),
+    /// `undock <panel>` - float a dock panel into its own window.
+    Undock(EditorPanel),
+    /// `panel <panel>` - bring a dock panel to the front.
+    ActivatePanel(EditorPanel),
     /// `click <x> <y>` - a left press and release at a point.
     Click {
         /// The point's x in physical pixels.
@@ -391,11 +391,11 @@ pub enum ScriptedCommand {
         /// The candidate's path, as the Assets panel lists it.
         candidate: String,
     },
-    /// `popout <tab>` - move a tab into its own OS window. Add `redock` to put
-    /// the tab back in the dock instead.
+    /// `popout <panel>` - move a panel into its own OS window. Add `redock` to
+    /// put the panel back in the dock instead.
     Popout {
-        /// The tab to move.
-        tab: EditorTab,
+        /// The panel to move.
+        panel: EditorPanel,
         /// Whether to put the tab back in the dock instead of floating it.
         redock: bool,
     },
@@ -468,8 +468,8 @@ pub enum PaletteRequest {
 /// Which piece of editor state a `dump` logs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Dump {
-    /// `dump tabs` - the dock's surfaces and their tabs.
-    Tabs,
+    /// `dump dock` - the dock's surfaces and their panels.
+    Dock,
     /// `dump scenes` - the scene view rectangles and the game view's.
     Scenes,
     /// `dump viewport` - the active view, the interaction state, the hovered
@@ -816,31 +816,26 @@ impl ScriptedCommand {
                 Ok(ScriptedCommand::Quit)
             }
             "undock" => {
-                let editor_tab = tab(&mut cursor, "undock needs a tab")?;
+                let editor_panel = panel(&mut cursor, "undock needs a panel")?;
                 cursor.finish(verb)?;
-                Ok(ScriptedCommand::Undock(editor_tab))
+                Ok(ScriptedCommand::Undock(editor_panel))
             }
-            "tab" => {
-                let editor_tab = tab(&mut cursor, "tab needs a tab name")?;
-                cursor.finish(verb)?;
-                Ok(ScriptedCommand::ActivateTab(editor_tab))
-            }
-            // `popout <tab>` moves a tab into its own OS window, and
+            // `popout <panel>` moves a panel into its own OS window, and
             // `popout <tab> redock` moves it back into the dock.
             "popout" => {
-                let editor_tab = tab(&mut cursor, "popout needs a tab name")?;
+                let editor_panel = panel(&mut cursor, "popout needs a panel name")?;
                 let redock = match cursor.word() {
                     Some("redock") => true,
                     Some(other) => {
                         return Err(ParseError::new(format!(
-                            "popout takes a tab name and optionally 'redock', not '{other}'"
+                            "popout takes a panel name and optionally 'redock', not '{other}'"
                         )))
                     }
                     None => false,
                 };
                 cursor.finish(verb)?;
                 Ok(ScriptedCommand::Popout {
-                    tab: editor_tab,
+                    panel: editor_panel,
                     redock,
                 })
             }
@@ -986,9 +981,15 @@ impl ScriptedCommand {
                         value,
                     })
                 }
-                _ => Err(ParseError::new(
-                    "panel needs `unload <module>`, `restore <module>`, `window <slot> <id>` or `field <component> <field> <value>`",
-                )),
+                other => match other.and_then(panel_by_name) {
+                    Some(editor_panel) => {
+                        cursor.finish("panel")?;
+                        Ok(ScriptedCommand::ActivatePanel(editor_panel))
+                    }
+                    None => Err(ParseError::new(
+                        "panel needs a dock panel name or `unload <module>`, `restore <module>`, `window <slot> <id>` or `field <component> <field> <value>`",
+                    )),
+                },
             },
             // `palette <query>` opens the palette with the query typed in,
             // and `palette run` and `palette close` drive the open palette.
@@ -1355,7 +1356,7 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
         .word()
         .ok_or_else(|| ParseError::new("unknown dump target"))?;
     let requested_dump = match target {
-        "tabs" => Dump::Tabs,
+        "dock" => Dump::Dock,
         "scenes" => Dump::Scenes,
         "viewport" => Dump::Viewport,
         "grid" => Dump::Grid,
@@ -2015,10 +2016,10 @@ fn unquote(text: &str) -> String {
 /// # Errors
 ///
 /// Returns `reason` when the next word is missing or is not a tab name.
-fn tab(cursor: &mut Cursor<'_>, reason: &str) -> Result<EditorTab, ParseError> {
+fn panel(cursor: &mut Cursor<'_>, reason: &str) -> Result<EditorPanel, ParseError> {
     cursor
         .word()
-        .and_then(tab_by_name)
+        .and_then(panel_by_name)
         .ok_or_else(|| ParseError::new(reason))
 }
 
@@ -2049,11 +2050,11 @@ fn point(cursor: &mut Cursor<'_>, reason: &str) -> Result<(f32, f32), ParseError
 
 /// The tab a scripted name selects.
 ///
-/// It reads the name with [`EditorTab::from_wire`], the parser every side of
+/// It reads the name with [`EditorPanel::from_wire`], the parser every side of
 /// the editor shares. A name this channel accepts is therefore a name the
 /// dock and the popout map accept.
-fn tab_by_name(name: &str) -> Option<EditorTab> {
-    EditorTab::from_wire(name)
+fn panel_by_name(name: &str) -> Option<EditorPanel> {
+    EditorPanel::from_wire(name)
 }
 
 /// The tool a scripted name selects.
@@ -2110,23 +2111,23 @@ mod tests {
             },
             Accept {
                 line: "undock entities",
-                command: ScriptedCommand::Undock(EditorTab::Entities),
+                command: ScriptedCommand::Undock(EditorPanel::Entities),
             },
             Accept {
-                line: "tab inspector",
-                command: ScriptedCommand::ActivateTab(EditorTab::Inspector),
+                line: "panel inspector",
+                command: ScriptedCommand::ActivatePanel(EditorPanel::Inspector),
             },
             Accept {
-                line: "tab scene",
-                command: ScriptedCommand::ActivateTab(EditorTab::Scene(0)),
+                line: "panel scene",
+                command: ScriptedCommand::ActivatePanel(EditorPanel::Scene(0)),
             },
             Accept {
-                line: "tab scene2",
-                command: ScriptedCommand::ActivateTab(EditorTab::Scene(1)),
+                line: "panel scene2",
+                command: ScriptedCommand::ActivatePanel(EditorPanel::Scene(1)),
             },
             Accept {
-                line: "tab scene3",
-                command: ScriptedCommand::ActivateTab(EditorTab::Scene(2)),
+                line: "panel scene3",
+                command: ScriptedCommand::ActivatePanel(EditorPanel::Scene(2)),
             },
             Accept {
                 line: "command editor.scene_new_view",
@@ -2147,14 +2148,14 @@ mod tests {
             Accept {
                 line: "popout inspector",
                 command: ScriptedCommand::Popout {
-                    tab: EditorTab::Inspector,
+                    panel: EditorPanel::Inspector,
                     redock: false,
                 },
             },
             Accept {
                 line: "popout inspector redock",
                 command: ScriptedCommand::Popout {
-                    tab: EditorTab::Inspector,
+                    panel: EditorPanel::Inspector,
                     redock: true,
                 },
             },
@@ -2259,8 +2260,8 @@ mod tests {
                 command: ScriptedCommand::Key(unmodified_chord(KeyCode::Delete)),
             },
             Accept {
-                line: "dump tabs",
-                command: ScriptedCommand::Dump(Dump::Tabs),
+                line: "dump dock",
+                command: ScriptedCommand::Dump(Dump::Dock),
             },
             Accept {
                 line: "dump scenes",
@@ -2807,7 +2808,7 @@ mod tests {
             },
             Refuse {
                 line: "undock nowhere",
-                reason: "undock needs a tab",
+                reason: "undock needs a panel",
             },
             Refuse {
                 line: "click 10",

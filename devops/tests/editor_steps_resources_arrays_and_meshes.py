@@ -23,7 +23,7 @@ from core.editor_log_tokens import (
     SELECTION_RESTORED_TOKEN,
     SHOWCASE_COMPONENT,
     STATS_DUMP_TOKEN,
-    STATS_TAB_TOKEN,
+    STATS_PANEL_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
@@ -44,13 +44,13 @@ def run_resources_arrays_and_meshes_steps(state: StepState) -> None:
     # tab body and its own pass, so the tab's rows are measurements - and
     # the tabs this suite has opened already must have non-zero times.
     stats_begin = session.length()
-    session.send("tab statistics")
+    session.send("panel statistics")
     session.send("dump stats")
     session.wait(re.escape(STATS_DUMP_TOKEN), 30, "the statistics dump", stats_begin)
     measured = {
         match.group(1): float(match.group(2))
         for match in re.finditer(
-            log_layout.message_then_fields_pattern(re.escape(STATS_TAB_TOKEN), r'\s+name="(\w+)"\s+us=([0-9.]+)\s+passes=\d+'),
+            log_layout.message_then_fields_pattern(re.escape(STATS_PANEL_TOKEN), r'\s+name="(\w+)"\s+us=([0-9.]+)\s+passes=\d+'),
             session.read_since(stats_begin),
         )
     }

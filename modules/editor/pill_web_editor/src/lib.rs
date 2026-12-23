@@ -775,7 +775,7 @@ fn run_scripted_command(
                 render_graph_json.unwrap_or("null")
             );
         }
-        ScriptedCommand::Dump(Dump::Tabs) => {
+        ScriptedCommand::Dump(Dump::Dock) => {
             let (entities, systems) = engine
                 .world()
                 .get_resource::<EditorSnapshot>()
@@ -838,7 +838,7 @@ fn scripted_name(command: &ScriptedCommand) -> &'static str {
         ScriptedCommand::PanelField { .. } => "panel field",
         ScriptedCommand::Command { .. } => "command",
         ScriptedCommand::Undock(_) => "undock",
-        ScriptedCommand::ActivateTab(_) => "tab",
+        ScriptedCommand::ActivatePanel(_) => "panel",
         ScriptedCommand::Click { .. } => "click",
         ScriptedCommand::RightClick { .. } => "rclick",
         ScriptedCommand::Drag { .. } => "drag",

@@ -36,7 +36,7 @@ use crate::error::LayoutPersistenceError;
 /// The schema of the dock-layout document this build writes and accepts.
 ///
 /// Raise it whenever the tab set changes, or whenever the document carries
-/// something new beside the dock tree: `EditorTab` is written into the
+/// something new beside the dock tree: `EditorPanel` is written into the
 /// document, so a reader has to understand the tab values, the `panel_ids`
 /// list and the `popouts` list.
 ///
@@ -136,19 +136,23 @@ fn load_from_path(path: &Path) -> EditorDock {
 /// several versions old gets every missing tab in one pass, in tab-strip
 /// order, and no tab the user arranged moves.
 fn migrate(dock: &mut EditorDock) -> Option<u32> {
-    const TAB_ADDITIONS: [(u32, super::EditorTab, super::EditorTab); 5] = [
-        (7, super::EditorTab::Assets, super::EditorTab::Console),
-        (8, super::EditorTab::Console, super::EditorTab::Problems),
-        (9, super::EditorTab::Problems, super::EditorTab::Statistics),
+    const TAB_ADDITIONS: [(u32, super::EditorPanel, super::EditorPanel); 5] = [
+        (7, super::EditorPanel::Assets, super::EditorPanel::Console),
+        (8, super::EditorPanel::Console, super::EditorPanel::Problems),
         (
-            14,
-            super::EditorTab::Preferences,
-            super::EditorTab::ProjectSettings,
+            9,
+            super::EditorPanel::Problems,
+            super::EditorPanel::Statistics,
         ),
         (
             14,
-            super::EditorTab::Statistics,
-            super::EditorTab::EditorUiDebugger,
+            super::EditorPanel::Preferences,
+            super::EditorPanel::ProjectSettings,
+        ),
+        (
+            14,
+            super::EditorPanel::Statistics,
+            super::EditorPanel::EditorUiDebugger,
         ),
     ];
     let previous_schema_version = dock.schema_version();
@@ -167,7 +171,7 @@ fn migrate(dock: &mut EditorDock) -> Option<u32> {
 /// Append `tab` to the leaf that holds `anchor` (the tab group it is docked
 /// in), or to the focused leaf when the anchor is not docked, so an unusual
 /// layout keeps the rest of its tabs.
-fn append_beside(dock: &mut EditorDock, anchor: super::EditorTab, tab: super::EditorTab) {
+fn append_beside(dock: &mut EditorDock, anchor: super::EditorPanel, tab: super::EditorPanel) {
     let leaf_path = dock
         .state_mut()
         .find_tab(&anchor)
@@ -282,7 +286,7 @@ fn editor_state_directory() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::EditorTab;
+    use crate::layout::EditorPanel;
 
     /// A dock-layout document saved by `egui_dock` 0.17, whose node model
     /// differs from this build's: a real saved file, not a hand-written
@@ -312,7 +316,7 @@ mod tests {
         let dock = load_from_path(&path);
 
         assert!(dock.is_current());
-        for tab in EditorTab::ALL {
+        for tab in EditorPanel::ALL {
             assert!(dock.contains(tab), "{tab:?} is missing from the default");
         }
         std::fs::remove_dir_all(&directory).ok();
@@ -325,17 +329,17 @@ mod tests {
         // A dock that differs from the default, so a load that fell back to
         // `EditorDock::new()` could not pass this test.
         let mut saved = EditorDock::new();
-        saved.pop_out(EditorTab::Console);
+        saved.pop_out(EditorPanel::Console);
         save_to_path(&saved, path.clone()).expect("the layout saves");
 
         let loaded = load_from_path(&path);
 
         assert_eq!(loaded.schema_version(), LAYOUT_SCHEMA_VERSION);
         assert!(
-            loaded.is_popped_out(EditorTab::Console),
+            loaded.is_popped_out(EditorPanel::Console),
             "the loaded layout lost the popped-out tab"
         );
-        for tab in EditorTab::ALL {
+        for tab in EditorPanel::ALL {
             assert_eq!(
                 saved.state().find_tab(&tab),
                 loaded.state().find_tab(&tab),
@@ -354,13 +358,13 @@ mod tests {
         let path = directory.join(LAYOUT_FILE);
         save_to_path(&EditorDock::new(), path.clone()).expect("the first save");
         let mut popped_out_dock = EditorDock::new();
-        popped_out_dock.pop_out(EditorTab::Console);
+        popped_out_dock.pop_out(EditorPanel::Console);
         save_to_path(&popped_out_dock, path.clone()).expect("the second save");
 
         let loaded = load_from_path(&path);
 
         assert!(
-            loaded.is_popped_out(EditorTab::Console),
+            loaded.is_popped_out(EditorPanel::Console),
             "the second save did not land"
         );
         assert!(
@@ -386,7 +390,7 @@ mod tests {
         let dock = load_from_path(&path);
 
         assert!(dock.is_current());
-        for tab in EditorTab::ALL {
+        for tab in EditorPanel::ALL {
             assert!(dock.contains(tab), "{tab:?} is missing from the default");
         }
         std::fs::remove_dir_all(&directory).ok();
@@ -394,12 +398,12 @@ mod tests {
 
     /// Removes the editor UI debugger tab from a serialized dock document, the
     /// way a schema-14 document lacks it.
-    fn strip_debugger_tab(dock: &EditorDock) -> serde_json::Value {
-        fn strip_tab(json: &mut serde_json::Value) {
+    fn strip_debugger_panel(dock: &EditorDock) -> serde_json::Value {
+        fn strip_panel(json: &mut serde_json::Value) {
             match json {
                 serde_json::Value::Array(nodes) => {
                     for node in nodes {
-                        strip_tab(node);
+                        strip_panel(node);
                     }
                 }
                 serde_json::Value::Object(fields) => {
@@ -407,7 +411,7 @@ mod tests {
                         tabs.retain(|tab| tab.as_str() != Some("EditorUiDebugger"));
                     }
                     for field in fields.values_mut() {
-                        strip_tab(field);
+                        strip_panel(field);
                     }
                 }
                 _ => {}
@@ -415,7 +419,7 @@ mod tests {
         }
         let mut document =
             serde_json::to_value(dock.settled()).expect("the dock serializes to a value");
-        strip_tab(&mut document);
+        strip_panel(&mut document);
         document
     }
 
@@ -425,7 +429,7 @@ mod tests {
     fn a_schema_14_document_gains_the_editor_ui_debugger_beside_statistics() {
         let directory = scratch_directory("debugger_tab");
         let path = directory.join(LAYOUT_FILE);
-        let mut document = strip_debugger_tab(&EditorDock::new());
+        let mut document = strip_debugger_panel(&EditorDock::new());
         document["schema_version"] = serde_json::Value::from(14);
         std::fs::write(
             &path,
@@ -438,17 +442,17 @@ mod tests {
             "the migrated document is this build's"
         );
         assert!(
-            load_from_path(&path).contains(EditorTab::EditorUiDebugger),
+            load_from_path(&path).contains(EditorPanel::EditorUiDebugger),
             "the migration did not add the editor UI debugger tab"
         );
         assert_eq!(
             load_from_path(&path)
                 .state()
-                .find_tab(&EditorTab::Statistics)
+                .find_tab(&EditorPanel::Statistics)
                 .map(|path| path.node_path()),
             load_from_path(&path)
                 .state()
-                .find_tab(&EditorTab::EditorUiDebugger)
+                .find_tab(&EditorPanel::EditorUiDebugger)
                 .map(|path| path.node_path()),
             "the debugger tab did not join the Statistics tab's leaf"
         );

@@ -553,7 +553,7 @@ mod tests {
                 egui::Margin::ZERO,
             ),
             build_container(
-                ElementRole::TabBody,
+                ElementRole::PanelBody,
                 "Inspector",
                 Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 400.0)),
                 egui::Margin::ZERO,

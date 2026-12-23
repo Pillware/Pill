@@ -30,7 +30,7 @@ from core.editor_log_tokens import (
     SYSTEMS_DUMP_TOKEN,
     SYSTEM_EDIT_QUEUED_TOKEN,
     SYSTEM_ROW_PATTERN,
-    TAB_ACTIVATED_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
     TRANSFORM_COMPONENT,
 )
 from editor_step_areas import StepArea, StepContext
@@ -414,10 +414,10 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     # been reported by an earlier area, and a second identical report never
     # comes.
     begin = session.length()
-    session.send("tab entities")
+    session.send("panel entities")
     session.wait(
         log_layout.message_then_fields_pattern(
-            re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="entities"'
+            re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="entities"'
         ),
         60,
         "the Entities tab came to the front",

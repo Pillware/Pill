@@ -33,7 +33,7 @@
 //! they share live in the `test_support` module.
 //!
 //! That rule has a shape too: the scanner refuses an `impl` header containing
-//! `<` or `where`, so a method in `impl TabViewer for EditorTabViewer<'_>` is
+//! `<` or `where`, so a method in `impl TabViewer for EditorPanelViewer<'_>` is
 //! never addressable and no body inside it can be patched. Such a method
 //! forwards to a `#[pill_hot_fn] pub fn` beside the impl, and the body lives
 //! there.
@@ -125,7 +125,7 @@ pub mod test_support;
 /// is compiled as its own crate, and the generated source builds this value
 /// through the package path. The rule is the crate header's: everything a hot
 /// function's body names must be reachable from outside.
-pub struct EditorTabViewer<'a> {
+pub struct EditorPanelViewer<'a> {
     /// The engine data the tabs read.
     pub snapshot: &'a EditorSnapshot,
     /// The shared selection the tabs read and write.
@@ -174,7 +174,7 @@ pub struct EditorTabViewer<'a> {
     /// The active tab of each leaf this pass, one entry per leaf. The tab bar
     /// draws its accent underline under these tabs only, so an unselected tab
     /// keeps the strip's neutral line.
-    pub active_tabs: &'a [EditorTab],
+    pub active_panels: &'a [EditorPanel],
     /// What the pass could not do while the dock and its tabs were borrowed:
     /// pop a tab out or re-dock one, open a new scene view, hand a dragged
     /// tile to the OS, or quit. Each request is written where it is raised and
@@ -248,29 +248,29 @@ pub struct EditorTabViewer<'a> {
 // addressed, and an edit to one reloads the shell. Each method is therefore one
 // call, and the body lives in the `#[pill_hot_fn]` function below it, which a
 // patch crate can compile.
-impl TabViewer for EditorTabViewer<'_> {
-    type Tab = EditorTab;
+impl TabViewer for EditorPanelViewer<'_> {
+    type Tab = EditorPanel;
 
     /// The dock needs one stable id per tab to key its widgets on.
     fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
-        egui::Id::new(("pill_editor_shell.tab", *tab))
+        egui::Id::new(("pill_editor_shell.panel", *tab))
     }
 
-    /// The tab's title in the dock; the work happens in [`tab_title`].
+    /// The tab's title in the dock; the work happens in [`panel_title`].
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
-        tab_title(self, *tab)
+        panel_title(self, *tab)
     }
 
-    /// The tab's body; the work happens in [`tab_body`].
+    /// The tab's body; the work happens in [`panel_body`].
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
-        tab_body(self, ui, *tab);
+        panel_body(self, ui, *tab);
     }
 
     /// The dock tab's menu content. After it, the dock adds its own Eject
     /// (into a window) and Close rows; a floating window's tab gets a Redock
     /// row here, which brings the surface's tabs back into the dock.
     fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab, path: NodePath) {
-        tab_context_menu(self, ui, *tab, path);
+        panel_context_menu(self, ui, *tab, path);
     }
 
     /// The tab button hook. The active tab's accent underline is painted here,
@@ -278,13 +278,13 @@ impl TabViewer for EditorTabViewer<'_> {
     /// all of them. A right-click that opens the tab menu is logged here, once
     /// per click: the menu content itself runs every frame it is open.
     fn on_tab_button(&mut self, tab: &mut Self::Tab, response: &egui::Response) {
-        tab_button(self, *tab, response);
+        panel_button(self, *tab, response);
     }
 
     /// The scene and game tabs keep their bodies transparent: the scene and
     /// game child windows show through them from under the overlay.
     fn clear_background(&self, tab: &Self::Tab) -> bool {
-        !matches!(tab, EditorTab::Scene(_) | EditorTab::Game)
+        !matches!(tab, EditorPanel::Scene(_) | EditorPanel::Game)
     }
 
     /// The scene and game tabs' bodies are viewports; they never scroll. Every
@@ -293,7 +293,7 @@ impl TabViewer for EditorTabViewer<'_> {
     /// the right edge.
     fn scroll_bars(&self, tab: &Self::Tab) -> [bool; 2] {
         match tab {
-            EditorTab::Scene(_) | EditorTab::Game => [false, false],
+            EditorPanel::Scene(_) | EditorPanel::Game => [false, false],
             _ => [false, true],
         }
     }
@@ -446,20 +446,20 @@ pub fn run_frame(
                     .state()
                     .iter_leaves()
                     .find_map(|(_path, leaf)| leaf.tabs.get(leaf.active.0).copied());
-                state.tab_before_play = in_front.filter(|tab| *tab != EditorTab::Game);
-                state.requests.pending_tab = Some(EditorTab::Game);
+                state.panel_before_play = in_front.filter(|tab| *tab != EditorPanel::Game);
+                state.requests.pending_panel = Some(EditorPanel::Game);
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
-                    tab = "game",
-                    "play focused the game tab"
+                    panel = "game",
+                    "play focused the game panel"
                 );
             }
-        } else if let Some(tab) = state.tab_before_play.take() {
-            state.requests.pending_tab = Some(tab);
+        } else if let Some(tab) = state.panel_before_play.take() {
+            state.requests.pending_panel = Some(tab);
             pill_core::info!(
                 target: telemetry_target::EDITOR,
-                tab = tab.name(),
-                "play restored the tab"
+                panel = tab.name(),
+                "play restored the panel"
             );
         }
     }
@@ -499,7 +499,7 @@ pub fn run_frame(
     // Only a leaf's active tab gets the accent underline, and the dock draws
     // its own line under every tab in one colour. The pass therefore reads
     // which tabs are active before the dock paints them.
-    let active_tabs: Vec<EditorTab> = dock
+    let active_panels: Vec<EditorPanel> = dock
         .state()
         .iter_leaves()
         .filter_map(|(_path, leaf)| leaf.tabs.get(leaf.active.0).copied())
@@ -513,7 +513,7 @@ pub fn run_frame(
     // Named through the package path rather than as a file-local item: a hot
     // patch compiles this body in a crate of its own, where only the package's
     // public items exist (the crate header has the details).
-    let mut viewer = pill_editor_shell::shell::EditorTabViewer {
+    let mut viewer = pill_editor_shell::shell::EditorPanelViewer {
         snapshot,
         selection,
         ui_debugger,
@@ -530,7 +530,7 @@ pub fn run_frame(
         hot_badge: None,
         pressed_badge: None,
         frames_per_second: shell_input.frames_per_second,
-        active_tabs: &active_tabs,
+        active_panels: &active_panels,
         console_filters,
         requests: shell_requests,
         stats,
@@ -746,9 +746,9 @@ pub fn run_frame(
 /// and the frontend places that view's surface there.
 pub fn run_popout_passes(
     dock: &mut pill_editor_core::layout::EditorDock,
-    contexts: &mut std::collections::BTreeMap<EditorTab, egui::Context>,
+    contexts: &mut std::collections::BTreeMap<EditorPanel, egui::Context>,
     inputs: &pill_editor_core::boundary::EguiPopoutInputs,
-    viewer: &mut EditorTabViewer<'_>,
+    viewer: &mut EditorPanelViewer<'_>,
 ) -> Vec<pill_editor_core::boundary::PopoutFrame> {
     let mut frames = Vec::new();
     // Redock requests are applied after the loop: the dock cannot be borrowed
@@ -767,7 +767,7 @@ pub fn run_popout_passes(
             .clone();
         // A window the frontend has not reported yet gets a default record:
         // an empty event list, so the pass draws without interaction.
-        let input = inputs.by_tab.get(&name).cloned().unwrap_or_default();
+        let input = inputs.by_panel.get(&name).cloned().unwrap_or_default();
         let raw_input = pill_editor_core::input::raw_input(&input);
         viewer.scene_rects = vec![None; dock.scene_view_count()];
         pill_editor_shell::shell::set_pass_view(view);
@@ -790,7 +790,7 @@ pub fn run_popout_passes(
                 redock.push(tab);
             }
             let mut popout_tab = tab;
-            <EditorTabViewer<'_> as TabViewer>::ui(viewer, ui, &mut popout_tab);
+            <EditorPanelViewer<'_> as TabViewer>::ui(viewer, ui, &mut popout_tab);
             pill_editor_shell::shell::draw_ui_debugger_blocker(
                 ui,
                 viewer.ui_debugger,
@@ -812,7 +812,7 @@ pub fn run_popout_passes(
         frame.scene_rects = std::mem::take(&mut viewer.scene_rects);
         frame.overlay_regions = std::mem::take(&mut viewer.overlay_regions);
         frames.push(pill_editor_core::boundary::PopoutFrame {
-            tab: name,
+            panel: name,
             title: format!("Pill Editor - {}", tab.title()),
             frame: Box::new(frame),
         });
@@ -821,7 +821,7 @@ pub fn run_popout_passes(
         if dock.redock(tab) {
             pill_core::info!(
                 target: telemetry_target::EDITOR,
-                tab = tab.name().as_str(),
+                panel = tab.name().as_str(),
                 "popout returned"
             );
         }
@@ -880,17 +880,17 @@ pub fn panel_feed(snapshot: &EditorSnapshot, panels: &PanelRegistry) -> PanelFee
 /// module unloads. A panel that went over its frame budget gets a `(slow)` mark
 /// that no other tab carries.
 #[pill_hot_fn]
-pub fn tab_title(viewer: &mut EditorTabViewer<'_>, tab: EditorTab) -> egui::WidgetText {
+pub fn panel_title(viewer: &mut EditorPanelViewer<'_>, tab: EditorPanel) -> egui::WidgetText {
     if let Some(slot) = tab.module_slot() {
-        let title = viewer.panels.tab_title(slot);
+        let title = viewer.panels.panel_title(slot);
         let label = if viewer.panel_budget.is_slow(slot) {
             format!("{} (slow)", title)
         } else {
             title
         };
-        return icons::rich(tab_icon(tab), label.as_str()).into();
+        return icons::rich(panel_icon(tab), label.as_str()).into();
     }
-    icons::rich(tab_icon(tab), tab.title().as_str()).into()
+    icons::rich(panel_icon(tab), tab.title().as_str()).into()
 }
 
 /// Draws one active tab's body and records how long it took.
@@ -898,11 +898,11 @@ pub fn tab_title(viewer: &mut EditorTabViewer<'_>, tab: EditorTab) -> egui::Widg
 /// Every tab is timed here because the Statistics tab exists to show
 /// measurements, not estimates.
 #[pill_hot_fn]
-pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: EditorTab) {
+pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: EditorPanel) {
     // One Tracy zone per tab, named for it: the same closure the Statistics tab
     // times, on the profiler's timeline. The name formats only when a profiler
     // is connected.
-    let _zone = pill_core::profile_scope!("tab: {}", tab.name());
+    let _zone = pill_core::profile_scope!("panel: {}", tab.name());
     let started = pill_core::platform::Instant::now();
     // A tab has no horizontal scrolling, so text too long for the room left
     // ends in an ellipsis instead of running past the tab's edge.
@@ -911,14 +911,14 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
     // element climbs to its tab before its panel.
     let tab_container = begin_container(|| {
         RecordedContainer::new(
-            ElementRole::TabBody,
+            ElementRole::PanelBody,
             tab.name().to_string(),
             Some(SourceLocation::from_caller(std::panic::Location::caller())),
-            Some(HelperOrigin::new("tab_body", file!(), line!())),
+            Some(HelperOrigin::new("panel_body", file!(), line!())),
         )
     });
     match tab {
-        EditorTab::Scene(view) => {
+        EditorPanel::Scene(view) => {
             let view = view as usize;
             if let Some(slot) = viewer.scene_rects.get_mut(view) {
                 *slot = Some(scene_body_rect(ui));
@@ -932,14 +932,14 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
             let gizmo_label = viewer.gizmo_label;
             scene_drag_label(ui, gizmo_label, view, &mut viewer.overlay_regions);
         }
-        EditorTab::Game => {
+        EditorPanel::Game => {
             // The game viewport is the primary surface's child window: a hole,
             // measured like a scene tab, with no menu and no overlay chips - it
             // is the project's own view. The capture hint is the one thing over
             // it, and it takes no pointer.
             viewer.game_rect = Some(draw_game_tab(ui, viewer.game_capture));
         }
-        EditorTab::Entities => entities_panel(
+        EditorPanel::Entities => entities_panel(
             ui,
             viewer.snapshot,
             viewer.selection,
@@ -953,8 +953,8 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
                 invocations: &mut viewer.requests.invocations,
             },
         ),
-        EditorTab::Systems => systems_panel(ui, viewer.snapshot, viewer.pending),
-        EditorTab::Inspector => inspector_panel(
+        EditorPanel::Systems => systems_panel(ui, viewer.snapshot, viewer.pending),
+        EditorPanel::Inspector => inspector_panel(
             ui,
             viewer.snapshot,
             &*viewer.selection,
@@ -968,7 +968,7 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
                 invocations: &mut viewer.requests.invocations,
             },
         ),
-        EditorTab::Assets => {
+        EditorPanel::Assets => {
             // One bundle of the handles the Assets tab writes through, the same
             // shape a grid tile gets (see `AssetTileWrites`).
             let mut writes = AssetTileWrites {
@@ -988,24 +988,24 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
             };
             assets_panel(ui, viewer.snapshot, viewer.browser, &mut writes);
         }
-        EditorTab::Preferences => preferences_panel(
+        EditorPanel::Preferences => preferences_panel(
             ui,
             viewer.snapshot,
             viewer.preferences_draft,
             viewer.pending,
         ),
-        EditorTab::ProjectSettings => project_settings_panel(ui, viewer.snapshot, viewer.pending),
-        EditorTab::EditorUiDebugger => {
+        EditorPanel::ProjectSettings => project_settings_panel(ui, viewer.snapshot, viewer.pending),
+        EditorPanel::EditorUiDebugger => {
             draw_editor_ui_debugger_panel(ui, viewer.ui_debugger, viewer.requests)
         }
-        EditorTab::Console => console_panel(ui, viewer.snapshot, viewer.console_filters),
-        EditorTab::Problems => {
+        EditorPanel::Console => console_panel(ui, viewer.snapshot, viewer.console_filters),
+        EditorPanel::Problems => {
             problems_panel(ui, viewer.snapshot, &mut viewer.requests.problem_open)
         }
-        EditorTab::Statistics => {
+        EditorPanel::Statistics => {
             statistics_panel(ui, viewer.snapshot, viewer.stats, viewer.frames_per_second)
         }
-        EditorTab::Module(slot) => draw_module_panel(viewer, ui, slot),
+        EditorPanel::Module(slot) => draw_module_panel(viewer, ui, slot),
     }
     viewer
         .stats
@@ -1021,7 +1021,7 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
 /// module's liveness marker is alive; when the marker is gone the tab says so
 /// instead.
 #[pill_hot_fn]
-pub fn draw_module_panel(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, slot: u16) {
+pub fn draw_module_panel(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, slot: u16) {
     let Some(draw) = viewer.panels.draw_of(slot) else {
         ui.vertical_centered(|ui| {
             ui.add_space(12.0);
@@ -1054,7 +1054,7 @@ pub fn draw_module_panel(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, sl
         answer: viewer.panel_answer.as_ref(),
         commands: viewer.panel_commands,
     };
-    // Timed here rather than reusing `tab_body`'s clock: the panel budget is a
+    // Timed here rather than reusing `panel_body`'s clock: the panel budget is a
     // per-slot measurement over its own draw, not the tab's total.
     let started = pill_core::platform::Instant::now();
     draw(ui, &mut context);
@@ -1087,10 +1087,10 @@ pub fn draw_module_panel(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, sl
 /// The dock tab's menu rows: Pop Out wherever a tab is, Redock on a floating
 /// surface.
 #[pill_hot_fn]
-pub fn tab_context_menu(
-    viewer: &mut EditorTabViewer<'_>,
+pub fn panel_context_menu(
+    viewer: &mut EditorPanelViewer<'_>,
     ui: &mut egui::Ui,
-    tab: EditorTab,
+    tab: EditorPanel,
     path: NodePath,
 ) {
     // Popping a tab out is offered wherever a tab is, docked or floating; the
@@ -1101,7 +1101,7 @@ pub fn tab_context_menu(
     )
     .clicked()
     {
-        viewer.deferred.tab_popout = Some(tab);
+        viewer.deferred.panel_popout = Some(tab);
         ui.close();
     }
     if !path.surface.is_main()
@@ -1111,7 +1111,7 @@ pub fn tab_context_menu(
         )
         .clicked()
     {
-        viewer.deferred.tab_redock = Some(path.surface);
+        viewer.deferred.panel_redock = Some(path.surface);
         ui.close();
     }
     // This menu's frame belongs to the dock, so only the content drawn here is
@@ -1129,11 +1129,15 @@ pub fn tab_context_menu(
 /// The tab button hook: the active tab's accent underline, and the tab menu's
 /// once-per-click log.
 #[pill_hot_fn]
-pub fn tab_button(viewer: &mut EditorTabViewer<'_>, tab: EditorTab, response: &egui::Response) {
-    if viewer.active_tabs.contains(&tab) {
-        paint_active_tab_underline(response);
+pub fn panel_button(
+    viewer: &mut EditorPanelViewer<'_>,
+    tab: EditorPanel,
+    response: &egui::Response,
+) {
+    if viewer.active_panels.contains(&tab) {
+        paint_active_panel_underline(response);
     }
     if response.secondary_clicked() {
-        log_context_menu("tab");
+        log_context_menu("panel");
     }
 }

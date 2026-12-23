@@ -22,7 +22,7 @@ from core.editor_log_tokens import (
     EDITOR_WINDOW_CREATED_TOKEN,
     EDITOR_SHELL_LOADED_TOKEN,
     ENGINE_COMMANDS_APPLIED_TOKEN,
-    TAB_ACTIVATED_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
 )
 from core.editor_session import EditorSession
 from editor_step_areas import StepArea, StepContext
@@ -120,13 +120,13 @@ def _drive_settings(state: "StepState", session) -> None:
         # area carries the editor's own startup, which takes about half a
         # minute on a cold build.
         begin = session.length()
-        session.send("tab project_settings")
+        session.send("panel project_settings")
         session.wait(
             log_layout.message_then_fields_pattern(
-                re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="project_settings"'
+                re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="project_settings"'
             ),
             90,
-            "the Project Settings tab activated",
+            "the Project Settings panel activated",
             begin,
         )
         print_ok("the Project Settings tab opens")

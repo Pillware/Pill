@@ -22,7 +22,7 @@ from core.editor_log_tokens import (
     ENTITY_ROW_TOKEN,
     INSPECTOR_ADD_RECT_PATTERN,
     INSPECTOR_ADD_RECT_TOKEN,
-    TAB_ACTIVATED_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
     UI_DEBUGGER_DUMP_PATTERN,
     UI_DEBUGGER_DUMP_TOKEN,
     UI_DEBUGGER_PARENT_PATTERN,
@@ -101,13 +101,13 @@ def _drive_debugger(session) -> None:
     entity = first_entity(session)
     begin = session.length()
     session.send(f"select entity {entity}")
-    session.send("tab inspector")
+    session.send("panel inspector")
     session.wait(
         log_layout.message_then_fields_pattern(
-            re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="inspector"'
+            re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="inspector"'
         ),
         90,
-        "the Inspector tab activated",
+        "the Inspector panel activated",
         begin,
     )
     session.wait(re.escape(INSPECTOR_ADD_RECT_TOKEN), 90, "the Inspector add rectangle", begin)
@@ -168,10 +168,10 @@ def _drive_debugger(session) -> None:
             len(parents), summary.group(11), dumped
         )
     )
-    assert any(parent[1] == "tab-body" and parent[2] == "inspector" for parent in parents), (
+    assert any(parent[1] == "panel-body" and parent[2] == "inspector" for parent in parents), (
         "the Inspector's tab body is not the pin's parent:\n" + dumped
     )
-    assert any(parent[8] == "tab_body" for parent in parents), (
+    assert any(parent[8] == "panel_body" for parent in parents), (
         "no parent names the helper that drew it:\n" + dumped
     )
     print_ok("the dump lists the pin's {} parent containers".format(len(parents)))

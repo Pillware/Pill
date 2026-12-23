@@ -136,8 +136,8 @@ PRESENT_TIME_METRIC = "engine.present_time_ms"
 GPU_TOTAL_METRIC = "renderer.gpu_ms"
 
 # The editor's answers to the scripted commands this benchmark sends.
-TAB_ACTIVATED_PATTERN = re.compile(r"tab activated")
-STATS_DUMP_PATTERN = re.compile(r"\[test\] stats(?! tab)")
+PANEL_ACTIVATED_PATTERN = re.compile(r"panel activated")
+STATS_DUMP_PATTERN = re.compile(r"\[test\] stats(?! panel)")
 STATS_SHELL_MICROSECONDS_PATTERN = re.compile(r"\bshell_us=(\d+)")
 STATS_FRAMES_PER_SECOND_PATTERN = re.compile(r"\bfps=([0-9.]+)")
 RENDER_GRAPH_DUMP_PATTERN = re.compile(r"\[test\] render graph(?! unwritten)")
@@ -150,10 +150,10 @@ LOG_TOKENS = [
         "Where the measuring starts; the tab switches wait for it.",
     ),
     LogToken(
-        "tab_activated",
+        "panel_activated",
         "a viewport tab brought to the front",
-        TAB_ACTIVATED_PATTERN,
-        "Confirms each `tab <name>` switch reached the dock before its window is measured.",
+        PANEL_ACTIVATED_PATTERN,
+        "Confirms each `panel <name>` switch reached the dock before its window is measured.",
     ),
     LogToken(
         "stats_dump",
@@ -287,7 +287,7 @@ def measure_tab_window(
 ) -> TabWindow:
     arguments = context.arguments
     tab_label = describe_tab(tab_name)
-    channel.send_and_wait(f"tab {tab_name}", TAB_ACTIVATED_PATTERN, f"the {tab_label} tab brought to the front")
+    channel.send_and_wait(f"panel {tab_name}", PANEL_ACTIVATED_PATTERN, f"the {tab_label} tab brought to the front")
     time.sleep(arguments.settle_seconds)
     # Everything recorded before this read belongs to the switch, not to the window.
     reader.read_new()
@@ -420,7 +420,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--tabs",
         default=DEFAULT_TABS,
-        help=f"comma-separated viewport tabs to bring to the front, as `tab <name>` names them (default: {DEFAULT_TABS})",
+        help=f"comma-separated viewport tabs to bring to the front, as `panel <name>` names them (default: {DEFAULT_TABS})",
     )
     parser.add_argument(
         "--window-seconds",

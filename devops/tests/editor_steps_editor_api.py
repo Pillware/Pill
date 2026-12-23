@@ -43,7 +43,7 @@ from core.editor_log_tokens import (
     PROJECT_RELOAD_TOKEN,
     SCENE_SAVED_TOKEN,
     SELECTION_CHANGED_TOKEN,
-    TAB_ACTIVATED_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
     TEST_COMMAND_INVOKED_TOKEN,
     VIEWPORT_DUMP_TOKEN,
 )
@@ -434,13 +434,13 @@ def _module_commands(session: EditorSession, entity: str) -> None:
 def _module_header_button(session: EditorSession, entity: str) -> None:
     """Clicks the button a module placed on a component's Inspector header."""
     begin = session.length()
-    session.send("tab inspector")
+    session.send("panel inspector")
     session.wait(
         log_layout.message_then_fields_pattern(
-            re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="inspector"'
+            re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="inspector"'
         ),
         30,
-        "the Inspector tab shown",
+        "the Inspector panel shown",
         begin,
     )
     session.send("select entity {}".format(entity))

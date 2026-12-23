@@ -386,7 +386,7 @@ pub enum ElementRole {
     /// A frame around content.
     Frame,
     /// One dock tab's body.
-    TabBody,
+    PanelBody,
     /// An Inspector section.
     Section,
     /// A button the shell draws directly.
@@ -418,7 +418,7 @@ impl ElementRole {
             Self::SettingsHeading => "settings-heading",
             Self::SettingsLevel => "settings-level",
             Self::Frame => "frame",
-            Self::TabBody => "tab-body",
+            Self::PanelBody => "panel-body",
             Self::Section => "section",
             Self::Button => "button",
             Self::ListRow => "list-row",
@@ -766,7 +766,7 @@ mod tests {
             drawn_by: Some(row_in_origin()),
             parents: vec![
                 RecordedContainer::new(ElementRole::Section, "Transform".to_string(), None, None),
-                RecordedContainer::new(ElementRole::TabBody, "inspector".to_string(), None, None),
+                RecordedContainer::new(ElementRole::PanelBody, "inspector".to_string(), None, None),
             ],
             view: 0,
         }
@@ -864,7 +864,7 @@ mod tests {
         assert_eq!(ElementRole::Row.name(), "row");
         assert_eq!(ElementRole::IconButton.name(), "icon-button");
         assert_eq!(ElementRole::ToggleButton.name(), "toggle-button");
-        assert_eq!(ElementRole::TabBody.name(), "tab-body");
+        assert_eq!(ElementRole::PanelBody.name(), "panel-body");
     }
 
     fn build_container_rect(min_x: f32) -> Rect {
@@ -922,7 +922,7 @@ mod tests {
         begin_pass(&debugger);
         let mut open_handles = Vec::new();
         open_handles.push(begin_container(|| {
-            RecordedContainer::new(ElementRole::TabBody, "Assets".to_string(), None, None)
+            RecordedContainer::new(ElementRole::PanelBody, "Assets".to_string(), None, None)
         }));
         open_handles.push(begin_container(|| {
             RecordedContainer::new(ElementRole::Row, "Strength".to_string(), None, None)
@@ -953,9 +953,9 @@ mod tests {
             build_container_rect(0.0),
             "the parent's rectangle is filled in when the tab body closes"
         );
-        let closed_tab = &debugger.containers[1];
-        assert_eq!(closed_tab.role, ElementRole::TabBody);
-        assert!(closed_tab.parents.is_empty());
+        let closed_panel = &debugger.containers[1];
+        assert_eq!(closed_panel.role, ElementRole::PanelBody);
+        assert!(closed_panel.parents.is_empty());
     }
 
     #[test]
@@ -1034,7 +1034,7 @@ mod tests {
         begin_pass(&debugger);
         let mut open_handles = Vec::new();
         open_handles.push(begin_container(|| {
-            RecordedContainer::new(ElementRole::TabBody, "Inspector".to_string(), None, None)
+            RecordedContainer::new(ElementRole::PanelBody, "Inspector".to_string(), None, None)
         }));
         open_handles.push(begin_container(|| {
             RecordedContainer::new(ElementRole::Section, "Transform".to_string(), None, None)

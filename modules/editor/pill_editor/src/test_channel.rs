@@ -172,8 +172,8 @@ mod tests {
         append_to_file(&path, "quit\n");
         assert_eq!(channel.poll(), vec!["quit".to_string()]);
         assert!(channel.poll().is_empty(), "a handled line runs once");
-        append_to_file(&path, "tab scene\n");
-        assert_eq!(channel.poll(), vec!["tab scene".to_string()]);
+        append_to_file(&path, "panel scene\n");
+        assert_eq!(channel.poll(), vec!["panel scene".to_string()]);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -183,8 +183,8 @@ mod tests {
         let mut channel = open_channel(&path);
         append_to_file(&path, "click 1 2\nquit\n");
         assert_eq!(channel.poll().len(), 2);
-        std::fs::write(&path, "tab scene\n").expect("the test channel file rewrites");
-        assert_eq!(channel.poll(), vec!["tab scene".to_string()]);
+        std::fs::write(&path, "panel scene\n").expect("the test channel file rewrites");
+        assert_eq!(channel.poll(), vec!["panel scene".to_string()]);
         let _ = std::fs::remove_file(&path);
     }
 }

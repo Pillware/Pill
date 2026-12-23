@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::drain::HistoryDirection;
 use crate::editor_state::EditorCommand;
 use crate::hooks::events::FieldEditPhase;
-use crate::layout::EditorTab;
+use crate::layout::EditorPanel;
 
 // =============================================================================
 // Keys and chords
@@ -848,8 +848,8 @@ fn builtin_commands() -> Vec<CommandSpec> {
         // tab's own context menu is the only place that knows which tab, so
         // neither command takes a menu path or a chord. The shell draws that
         // menu itself.
-        CommandSpec::new("editor.popout_tab", "Pop Out Panel"),
-        CommandSpec::new("editor.redock_tab", "Redock Popped Panels"),
+        CommandSpec::new("editor.popout_panel", "Pop Out Panel"),
+        CommandSpec::new("editor.redock_panel", "Redock Popped Panels"),
         CommandSpec::new("editor.command_palette", "Command Palette")
             .bind(Blender, "f3")
             .bind(Unity, "ctrl+shift+p")
@@ -1030,10 +1030,10 @@ fn builtin_commands() -> Vec<CommandSpec> {
             .menu(&["Window", "New Scene View"])
             .separator(),
     ];
-    // Window: one row per built-in tab, in `EditorTab::ALL` order, and the id
+    // Window: one row per built-in tab, in `EditorPanel::ALL` order, and the id
     // names the tab it activates. A scene view's title carries its number
     // (`Scene`, `Scene 2`, ...), and a module panel has no row.
-    for tab in EditorTab::ALL {
+    for tab in EditorPanel::ALL {
         let title = tab.title();
         commands.push(
             CommandSpec::new(&format!("editor.window_{}", tab.name()), title.as_str())

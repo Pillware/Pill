@@ -55,7 +55,7 @@ use pill_editor_shell::shell::*;
 /// Each field holds one request: a tab that asked to pop out or come back, a
 /// menu item that asked for one more scene view or a quit, a tile drag that
 /// left the windows. The tabs and menus write the value where they raise the
-/// request, through `EditorTabViewer::deferred`, and this stage reads it back
+/// request, through `EditorPanelViewer::deferred`, and this stage reads it back
 /// from there. So a request has one home, and nothing is copied between the
 /// pass and the stage that applies it.
 #[derive(Default)]
@@ -65,10 +65,10 @@ pub struct FrameRequests {
     /// executable does it.
     pub drag_out: Option<String>,
     /// The tab a tab menu asked to move out into its own window.
-    pub tab_popout: Option<EditorTab>,
+    pub panel_popout: Option<EditorPanel>,
     /// The floating surface whose tabs a tab menu asked to bring back into
     /// the dock.
-    pub tab_redock: Option<SurfaceIndex>,
+    pub panel_redock: Option<SurfaceIndex>,
     /// Whether the Window menu asked for one more scene view.
     pub new_scene_view: bool,
     /// Whether a menu asked the editor to quit. The executable saves the dock
@@ -93,14 +93,14 @@ pub struct FrameRequests {
 #[allow(clippy::too_many_arguments)]
 pub fn settle_pass(
     dock: &mut pill_editor_core::layout::EditorDock,
-    popout_contexts: &mut std::collections::BTreeMap<EditorTab, egui::Context>,
+    popout_contexts: &mut std::collections::BTreeMap<EditorPanel, egui::Context>,
     popout_inputs: &pill_editor_core::boundary::EguiPopoutInputs,
     windows: &mut PanelWindowSession,
     window_ping: &mut Option<(u16, String)>,
     toasts: &mut ToastSession,
     panels: &PanelRegistry,
     frame_index: u64,
-    viewer: &mut EditorTabViewer<'_>,
+    viewer: &mut EditorPanelViewer<'_>,
     mut shell_frame: EditorShellFrame,
 ) -> EditorShellFrame {
     // Step 1: keep the context of a tab only while it is popped out.
@@ -112,19 +112,19 @@ pub fn settle_pass(
     // Step 3: the tab a tab menu asked to pop out. The dock was borrowed
     // while that menu drew, so the move waits until now, after the passes
     // that draw the tab in the dock.
-    if let Some(tab) = viewer.deferred.tab_popout {
+    if let Some(tab) = viewer.deferred.panel_popout {
         if dock.pop_out(tab) {
             pill_core::info!(
                 target: telemetry_target::EDITOR,
-                tab = tab.name().as_str(),
+                panel = tab.name().as_str(),
                 "popout moved"
             );
         }
     }
     // Step 4: a re-dock follows the pop-out, because both change the dock
     // tree, and neither may change it while a widget draws from it.
-    if let Some(surface) = viewer.deferred.tab_redock {
-        pill_editor_shell::shell::apply_tab_redock(dock.state_mut(), surface);
+    if let Some(surface) = viewer.deferred.panel_redock {
+        pill_editor_shell::shell::apply_panel_redock(dock.state_mut(), surface);
     }
     // Step 5: the Window menu's "New Scene View". It waits for the same
     // reason, and the executable activates the tab through its own path.
@@ -133,16 +133,16 @@ pub fn settle_pass(
         if dock.contains(tab) {
             // Already docked: bring that tab to the front instead of adding
             // a view.
-            viewer.requests.pending_tab = Some(tab);
+            viewer.requests.pending_panel = Some(tab);
         } else if dock.can_open_scene_view() {
             dock.state_mut().push_to_focused_leaf(tab);
             pill_core::info!(
                 target: telemetry_target::EDITOR,
-                tab = tab.name().as_str(),
+                panel = tab.name().as_str(),
                 view = tab.scene_view().unwrap_or_default(),
                 "scene view added"
             );
-            viewer.requests.pending_tab = Some(tab);
+            viewer.requests.pending_panel = Some(tab);
         } else {
             pill_core::warn!(
                 target: telemetry_target::EDITOR,
@@ -171,7 +171,7 @@ pub fn settle_pass(
             continue;
         }
         entry.toasted = true;
-        let title = panels.tab_title(entry.slot);
+        let title = panels.panel_title(entry.slot);
         let text = format!(
             "Panel {} is over its frame budget ({:.1} ms)",
             title,

@@ -307,7 +307,7 @@ pub fn draw_game_capture_hint(ui: &mut egui::Ui, capture: &ShellGameCapture) {
 /// The state a hover and a press produce leaves through the frame
 /// ([`EditorShellFrame::hot_badge`] and its pressed sibling), which the
 /// executable applies to the next icons it publishes.
-pub fn scene_badges(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view: usize) {
+pub fn scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view: usize) {
     // Step 1: collect this view's badges. A view with none draws nothing.
     let badges: Vec<ShellBadge> = viewer
         .badges

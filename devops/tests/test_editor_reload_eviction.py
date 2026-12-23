@@ -137,7 +137,7 @@ def run_reload_steps(binary: Path) -> None:
         report_no_unmapping(session.read_log())
         # The scripted request needs a live frame pass to answer, so it proves
         # the editor is not merely still resident but still drawing.
-        session.request("dump tabs", DOCK_DUMP_PATTERN, 60, "the dock after the reloads")
+        session.request("dump dock", DOCK_DUMP_PATTERN, 60, "the dock after the reloads")
         print_ok("the editor answered after every reload")
     finally:
         SCENE_PROJECT_SCENE_RS.write_bytes(original_source)

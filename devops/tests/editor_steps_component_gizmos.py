@@ -33,7 +33,7 @@ from core.editor_log_tokens import (
     GIZMOS_STATE_TOKEN,
     HISTORY_PUSH_TOKEN,
     PROJECT_RELOAD_TOKEN,
-    TAB_ACTIVATED_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
@@ -71,17 +71,17 @@ def read_gizmos(session):
 
 
 def front_view(session) -> None:
-    """Brings the first scene view's tab to the front, so its window takes clicks.
+    """Brings the first scene view's panel to the front, so its window takes clicks.
 
     A scene view is a child window of its own, so only the frontmost one
     receives a click at coordinates the panel logs in.
     """
     begin = session.length()
-    session.send("tab scene")
+    session.send("panel scene")
     session.wait(
-        message_pattern(TAB_ACTIVATED_TOKEN, r'\s+tab="scene"'),
+        message_pattern(PANEL_ACTIVATED_TOKEN, r'\s+panel="scene"'),
         30,
-        "the first scene view's tab",
+        "the first scene view's panel",
         begin,
     )
 

@@ -51,7 +51,7 @@ pub fn menu_bar(
     ui: &mut egui::Ui,
     session: &mut MenubarSession,
     mark: &egui::TextureHandle,
-    viewer: &mut EditorTabViewer<'_>,
+    viewer: &mut EditorPanelViewer<'_>,
 ) {
     let style = ui.ctx().global_style();
     let mark_tint = style.visuals.text_color();
@@ -171,7 +171,7 @@ pub fn play_band_corners(radius: egui::CornerRadius) -> egui::CornerRadius {
 /// the band sits in the panel's layer, under them. Its width comes from the
 /// group's last placement, so the first frame of a session - before a group has
 /// ever been placed - draws none.
-pub fn play_band(ui: &egui::Ui, session: &MenubarSession, viewer: &EditorTabViewer<'_>) {
+pub fn play_band(ui: &egui::Ui, session: &MenubarSession, viewer: &EditorPanelViewer<'_>) {
     let Some(colour) =
         pill_editor_core::style::caption_line(&viewer.snapshot.theme, viewer.snapshot.run_mode)
     else {
@@ -200,7 +200,7 @@ pub fn play_band(ui: &egui::Ui, session: &MenubarSession, viewer: &EditorTabView
 pub fn play_toolbar(
     ui: &mut egui::Ui,
     session: &mut MenubarSession,
-    viewer: &mut EditorTabViewer<'_>,
+    viewer: &mut EditorPanelViewer<'_>,
 ) {
     let run_mode = viewer.snapshot.run_mode;
     let paused = viewer.snapshot.paused;
@@ -315,7 +315,7 @@ pub fn play_button(ui: &mut egui::Ui, icon: icons::Icon, label: &str, shortcut: 
 }
 
 /// Queues one play control's command, unrecorded, and logs the press.
-pub fn run_play_control(control: &str, command: EditorCommand, viewer: &mut EditorTabViewer<'_>) {
+pub fn run_play_control(control: &str, command: EditorCommand, viewer: &mut EditorPanelViewer<'_>) {
     viewer.pending.push(vec![command]);
     pill_core::info!(
         target: telemetry_target::EDITOR,
@@ -330,7 +330,7 @@ pub fn menu_body(
     ui: &mut egui::Ui,
     menu: menubar::Menu,
     session: &mut MenubarSession,
-    viewer: &mut EditorTabViewer<'_>,
+    viewer: &mut EditorPanelViewer<'_>,
 ) {
     // Step 1: Build the view the model reads and draw the rows it returns.
     let view = menubar::MenuView {
@@ -399,7 +399,7 @@ pub fn run_menu_action(
     label: &str,
     action: menubar::MenuAction,
     session: &mut MenubarSession,
-    viewer: &mut EditorTabViewer<'_>,
+    viewer: &mut EditorPanelViewer<'_>,
 ) {
     // Step 1: Run the action the row carries.
     match action {
@@ -447,7 +447,7 @@ pub fn run_menu_action(
             .requests
             .history
             .push(pill_editor_core::requests::HistoryRequest::Redo),
-        menubar::MenuAction::ActivateTab(tab) => viewer.requests.pending_tab = Some(tab),
+        menubar::MenuAction::ActivatePanel(tab) => viewer.requests.pending_panel = Some(tab),
         // Play and Stop share one action, the same way the toolbar's first
         // button does.
         menubar::MenuAction::TogglePlay => {
@@ -475,7 +475,7 @@ pub fn run_menu_action(
             viewer.ui_debugger.toggle();
             log_ui_debugger_state(viewer.ui_debugger);
             if viewer.ui_debugger.enabled {
-                viewer.requests.pending_tab = Some(EditorTab::EditorUiDebugger);
+                viewer.requests.pending_panel = Some(EditorPanel::EditorUiDebugger);
             }
         }
         menubar::MenuAction::About => session.about_open = true,
@@ -659,7 +659,7 @@ mod tests {
                 let mut clipboard = pill_editor_core::clipboard::EditorClipboard::default();
                 let mut previews = pill_editor_core::session::PreviewStates::default();
                 let mut selection = EditorSelection::default();
-                let mut viewer = EditorTabViewer {
+                let mut viewer = EditorPanelViewer {
                     snapshot,
                     selection: &mut selection,
                     ui_debugger: debugger,
@@ -676,7 +676,7 @@ mod tests {
                     hot_badge: None,
                     pressed_badge: None,
                     frames_per_second: 60.0,
-                    active_tabs: &[],
+                    active_panels: &[],
                     deferred: &mut deferred,
                     console_filters: &mut console_filters,
                     requests: &mut requests,
@@ -759,7 +759,7 @@ mod tests {
         let mut clipboard = pill_editor_core::clipboard::EditorClipboard::default();
         let mut previews = pill_editor_core::session::PreviewStates::default();
         let mut selection = EditorSelection::default();
-        let mut viewer = EditorTabViewer {
+        let mut viewer = EditorPanelViewer {
             snapshot,
             selection: &mut selection,
             ui_debugger: &mut EditorUiDebugger::default(),
@@ -776,7 +776,7 @@ mod tests {
             hot_badge: None,
             pressed_badge: None,
             frames_per_second: 60.0,
-            active_tabs: &[],
+            active_panels: &[],
             deferred: &mut deferred,
             console_filters: &mut console_filters,
             requests: &mut requests,

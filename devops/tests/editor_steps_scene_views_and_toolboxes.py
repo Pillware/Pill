@@ -25,7 +25,7 @@ from core.editor_log_tokens import (
     SCENE_VIEW_ADDED_TOKEN,
     SCENE_VIEW_OPENED_TOKEN,
     SCENE_VIEW_RECT_TOKEN,
-    TAB_ACTIVATED_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
     TOOLBOX_ITEM_TOKEN,
     TOOLBOX_MOVED_TOKEN,
     TOOLBOX_RECT_TOKEN,
@@ -160,11 +160,11 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
         )
 
     begin = session.length()
-    session.send("tab game")
+    session.send("panel game")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="game"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="game"'),
         30,
-        "the game tab activated",
+        "the game panel activated",
         begin,
     )
     game = wait_game_rect(True, "the game viewport placed and visible")
@@ -179,9 +179,9 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
     )
     print_ok("the scene viewports hide behind the game tab")
     begin = session.length()
-    session.send("tab scene")
+    session.send("panel scene")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="scene"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="scene"'),
         30,
         "the scene tab back",
         begin,
@@ -396,11 +396,11 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
     # The second viewport carries its own toolbox, parked at its own
     # default corner (each scene view keeps its own position).
     begin = session.length()
-    session.send("tab scene2")
+    session.send("panel scene2")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="scene2"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="scene2"'),
         30,
-        "the second viewport's tab activated",
+        "the second viewport's panel activated",
         begin,
     )
     session.wait(
@@ -420,9 +420,9 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
     )
     assert second_panel != panel_after, "the two viewports share one toolbox position"
     begin = session.length()
-    session.send("tab scene")
+    session.send("panel scene")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="scene"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="scene"'),
         30,
         "the scene tab back",
         begin,
@@ -442,9 +442,9 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
     # the one camera navigation addresses, and navigation moves only
     # that view's camera.
     begin = session.length()
-    session.send("tab scene2")
+    session.send("panel scene2")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="scene2"'),
+        log_layout.message_then_fields_pattern(re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="scene2"'),
         30,
         "the second viewport shown again",
         begin,
@@ -537,7 +537,7 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
     begin = session.length()
     session.send("command editor.scene_new_view")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(SCENE_VIEW_ADDED_TOKEN), r'\s+tab="scene3"\s+view=2\b'),
+        log_layout.message_then_fields_pattern(re.escape(SCENE_VIEW_ADDED_TOKEN), r'\s+panel="scene3"\s+view=2\b'),
         30,
         "the third scene view",
         begin,

@@ -83,16 +83,16 @@ pub fn statistics_panel(
         &snapshot.problems.len().to_string(),
     );
     ui.separator();
-    if stats.tabs.is_empty() {
-        ui.weak("No tab measured yet");
+    if stats.panels.is_empty() {
+        ui.weak("No panel measured yet");
         return;
     }
-    ui.label(egui::RichText::new("per-tab body time").strong());
-    for entry in &stats.tabs {
+    ui.label(egui::RichText::new("per-panel body time").strong());
+    for entry in &stats.panels {
         row_in(
             ui,
             WIDE_ROW_LABEL_WIDTH,
-            &entry.tab.title(),
+            &entry.panel.title(),
             None,
             &mut |ui| {
                 ui.monospace(format!("{:.0} us", entry.micros));

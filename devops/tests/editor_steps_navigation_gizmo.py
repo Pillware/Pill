@@ -30,7 +30,7 @@ from core.editor_log_tokens import (
     NAVIGATION_SNAP_FINISHED_TOKEN,
     NAVIGATION_SNAP_STARTED_TOKEN,
     NAVIGATION_ZOOM_TOKEN,
-    TAB_ACTIVATED_TOKEN,
+    PANEL_ACTIVATED_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import print_ok, StepState
@@ -52,13 +52,13 @@ def message_pattern(token: str, fields: str) -> str:
 
 
 def front_view(session) -> None:
-    """Brings the first scene view's tab to the front, so its figure takes clicks."""
+    """Brings the first scene view's panel to the front, so its figure takes clicks."""
     begin = session.length()
-    session.send("tab scene")
+    session.send("panel scene")
     session.wait(
-        message_pattern(TAB_ACTIVATED_TOKEN, r'\s+tab="scene"'),
+        message_pattern(PANEL_ACTIVATED_TOKEN, r'\s+panel="scene"'),
         30,
-        "the first scene view's tab",
+        "the first scene view's panel",
         begin,
     )
 

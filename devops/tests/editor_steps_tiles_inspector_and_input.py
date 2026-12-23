@@ -325,7 +325,7 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     # so the assertions are the request line and then the finished image.
     session.send("edit preference editor.render_asset_previews true")
     session.send("browser textures")
-    session.send("tab assets")
+    session.send("panel assets")
     preview_begin = session.length()
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(PREVIEW_REQUESTED_TOKEN), r'\s+path="[^"]+\.png"'),
@@ -429,7 +429,7 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     # Inspector goes back on top of the column the grid shared, whose rows
     # the steps below read.
     session.send("edit preference editor.render_asset_previews false")
-    session.send("tab inspector")
+    session.send("panel inspector")
 
     # The Inspector draws one subject at a time: the editor opens with none,
     # an asset pick replaces the entity, and the entity pick replaces the
@@ -914,7 +914,7 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     # Step 3a4: the Console panel. The tab reads the
     # telemetry capture ring, so the project's own log line is in the game
     # channel; the filters narrow what it draws.
-    session.send("tab console")
+    session.send("panel console")
     begin = session.length()
     session.send("dump console")
     session.wait(re.escape(CONSOLE_DUMP_TOKEN), 30, "the console dump", begin)
