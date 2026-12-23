@@ -74,6 +74,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 # `#[implement]`'s generated code names `windows_core` directly.
 windows-core = "0.62"

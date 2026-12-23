@@ -679,6 +679,7 @@ impl EditorWindow {
             let drawn_frames = std::rc::Rc::new(std::cell::Cell::new(0_u32));
             let drawn_frames_in_tick = std::rc::Rc::clone(&drawn_frames);
             let tick = Box::new(move || {
+                super::window_messages::pump_window_messages();
                 let inner_size = window_for_tick.inner_size();
                 let mut splash = splash_for_tick.borrow_mut();
                 splash.resize((inner_size.width.max(1), inner_size.height.max(1)));
@@ -1028,7 +1029,10 @@ impl EditorWindow {
             true,
         )));
         let splash_for_tick = Rc::clone(&splash);
-        let tick = Box::new(move || splash_for_tick.borrow_mut().draw());
+        let tick = Box::new(move || {
+            super::window_messages::pump_window_messages();
+            splash_for_tick.borrow_mut().draw();
+        });
         // Step 1: the splash's first frame, so the window is never left holding
         // nothing between the last editor frame and the release.
         splash.borrow_mut().draw();

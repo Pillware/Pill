@@ -145,6 +145,7 @@ mod tool_fixture;
 mod transform_gizmo;
 mod window_frame;
 mod window_icon;
+mod window_messages;
 mod windows;
 
 // What this file's methods use from the module that owns the element half.
