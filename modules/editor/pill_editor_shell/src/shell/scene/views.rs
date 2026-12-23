@@ -442,6 +442,7 @@ mod tests {
             sections: &mut sections,
             browser: &mut browser,
             inspector: &mut inspector,
+            reveal: &mut RevealSession::default(),
             scene_rects: vec![None; 2],
             game_rect: None,
             overlay_regions: Vec::new(),

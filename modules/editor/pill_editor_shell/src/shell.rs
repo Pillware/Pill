@@ -91,6 +91,7 @@ pub use panels::entities_panel::entity_rows;
 pub use panels::entities_panel::remember_entity_row_icons;
 pub use panels::entities_panel::remember_hierarchy_row_rect;
 pub use panels::entities_panel::DraggedEntity;
+pub use panels::entities_panel::EntitiesPanelSession;
 pub use panels::inspector::*;
 pub use panels::preferences_panel::gizmo_mode_label;
 pub use panels::preferences_panel::gizmo_space_label;
@@ -148,6 +149,9 @@ pub struct EditorPanelViewer<'a> {
     pub sections: &'a mut section::SectionSession,
     /// The Inspector's collapsed sections and its logged geometry.
     pub inspector: &'a mut InspectorSession,
+    /// The reveal in progress: the Assets and Entities tabs scroll the item a
+    /// focus request names into view and outline it.
+    pub reveal: &'a mut RevealSession,
     /// The Assets tab's project browser: the folder its grid lists, the
     /// tree's open folders and the tile size.
     pub browser: &'a mut ProjectBrowser,
@@ -484,6 +488,7 @@ pub fn run_frame(
         popout_contexts,
         previews,
         ui_debugger,
+        reveal,
         ..
     } = state;
     // The grid reports what it drew, so the executable asks for previews of
@@ -520,6 +525,7 @@ pub fn run_frame(
         sections,
         browser,
         inspector,
+        reveal,
         scene_rects: vec![None; dock.scene_view_count()],
         game_rect: None,
         overlay_regions: Vec::new(),
@@ -950,7 +956,10 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
             viewer.selection,
             viewer.pending,
             &mut viewer.overlay_regions,
-            viewer.inspector,
+            &mut EntitiesPanelSession {
+                inspector: viewer.inspector,
+                reveal: viewer.reveal,
+            },
             &mut PlacementHost {
                 commands: &viewer.snapshot.commands,
                 states: viewer.command_states,
@@ -984,6 +993,7 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
                 drag_out: &mut viewer.deferred.drag_out,
                 previews: viewer.previews,
                 unsaved_paths: viewer.unsaved_asset_paths,
+                reveal: viewer.reveal,
                 placements: &mut PlacementHost {
                     commands: &viewer.snapshot.commands,
                     states: viewer.command_states,

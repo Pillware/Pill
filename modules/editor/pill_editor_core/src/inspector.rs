@@ -1130,6 +1130,18 @@ pub fn asset_candidates<'a>(
     picker_candidates(listing, &[], asset_type).0
 }
 
+/// The key the listing row of `path` is named by, so a reference field's
+/// focus button can show that row in the Assets panel.
+///
+/// Answers `None` when the listing holds no row for the path: a reference to a
+/// missing file, or one the store builds in code, has no row to show.
+pub fn find_listing_key_for_path(listing: &[AssetListing], path: &str) -> Option<String> {
+    listing
+        .iter()
+        .find(|row| row.path == path)
+        .map(|row| row.key().to_string())
+}
+
 /// Whether a scripted or typed value names "no reference": the word that
 /// clears an asset or entity reference field.
 pub fn is_cleared_reference(text: &str) -> bool {

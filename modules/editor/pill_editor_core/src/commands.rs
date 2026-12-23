@@ -1449,6 +1449,10 @@ pub struct PendingEditorCommands {
     /// order. Not commands either: moving a selection changes nothing in the
     /// world, and only the executable owns the panel's open folder.
     pub focuses: Vec<String>,
+    /// Entities the shell asked the editor to show in the Entities panel, in
+    /// request order. Not commands either: revealing a row changes nothing in
+    /// the world, and only the executable owns the panels.
+    pub entity_focuses: Vec<Entity>,
     /// Camera moves the shell asked a scene view for, with the view they belong
     /// to, in request order.
     ///
@@ -1510,8 +1514,9 @@ impl PendingEditorCommands {
         std::mem::take(&mut self.reveals)
     }
 
-    /// Asks the editor to show `key` in the Assets panel: the selection moves
-    /// to the asset and the panel opens the folder that holds it.
+    /// Asks the editor to show `key` in the Assets panel: the panel opens the
+    /// folder that holds the asset and flashes it, without moving the
+    /// selection.
     pub fn focus_asset(&mut self, key: impl Into<String>) {
         self.focuses.push(key.into());
     }
@@ -1519,6 +1524,17 @@ impl PendingEditorCommands {
     /// Takes the focus requests that are waiting for the executable.
     pub fn take_focuses(&mut self) -> Vec<String> {
         std::mem::take(&mut self.focuses)
+    }
+
+    /// Asks the editor to show `entity` in the Entities panel: the panel
+    /// scrolls its row into view and flashes it, without moving the selection.
+    pub fn focus_entity(&mut self, entity: Entity) {
+        self.entity_focuses.push(entity);
+    }
+
+    /// Takes the entity focus requests that are waiting for the executable.
+    pub fn take_entity_focuses(&mut self) -> Vec<Entity> {
+        std::mem::take(&mut self.entity_focuses)
     }
 
     /// Asks one scene view's camera to do something. `view` is the scene view's
@@ -1951,5 +1967,26 @@ mod tests {
         assert_eq!(invocation.entity(), Some(entity));
         assert_eq!(invocation.component(), Some("GadgetComponent"));
         assert_eq!(CommandTarget::default(), CommandTarget::None);
+    }
+
+    /// A focus request queues no command: it only asks the executable to show
+    /// the item in its panel, so the selection it never touches stays put.
+    #[test]
+    fn a_focus_request_queues_no_command() {
+        let mut pending = PendingEditorCommands::default();
+        pending.focus_asset("materials/cube.material");
+        let entity = Entity::from_raw(3, 0);
+        pending.focus_entity(entity);
+        assert!(
+            pending.batches.is_empty(),
+            "a focus request is no edit to apply"
+        );
+        assert_eq!(
+            pending.take_focuses(),
+            vec!["materials/cube.material".to_string()]
+        );
+        assert_eq!(pending.take_entity_focuses(), vec![entity]);
+        assert!(pending.take_focuses().is_empty(), "a taken request is gone");
+        assert!(pending.take_entity_focuses().is_empty());
     }
 }

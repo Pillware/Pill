@@ -14,6 +14,9 @@
 //!   boolean inside a single track, the chosen value filled.
 //! - Provide the value slider ([`slider`]): one track filled up to the value,
 //!   with a grip at the fill's right edge and the value text at the right end.
+//! - Provide the reference field ([`reference_field`]): the row every panel
+//!   picks an asset, an entity or a settings reference with, its buttons and
+//!   its dropdown, which floats in the shared popup ([`popup`]).
 //! - Own the dock layout: the tab set, the default layout and versioned
 //!   persistence through `egui_dock`'s state ([`layout`]).
 //! - Own the editor's snapshots of the engine and the commands it applies to
@@ -165,6 +168,9 @@ pub mod panels;
 pub mod placements;
 /// The editor state a play session keeps aside and puts back at Stop.
 pub mod play_session;
+/// The floating popup a control opens under itself: a picker, a dropdown or a
+/// colour chooser, with the close rule every one of them shares.
+pub mod popup;
 /// The Preferences tab's shared vocabulary: the file's editable keys and their
 /// parsing.
 pub mod preferences;
@@ -178,6 +184,9 @@ pub mod problems;
 pub mod project_settings;
 /// The comment-preserving line editor the settings tab writes with.
 pub mod project_settings_file;
+/// The reference field every panel picks an asset, an entity or a settings
+/// reference with: its row, its dropdown and the buttons beside it.
+pub mod reference_field;
 /// The requests one shell pass raises for the editor executable.
 pub mod requests;
 /// The world resources the Inspector can show and edit.

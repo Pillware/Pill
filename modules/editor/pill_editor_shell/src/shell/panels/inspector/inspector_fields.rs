@@ -33,31 +33,6 @@ use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
 // =============================================================================
-// Constants
-// =============================================================================
-
-/// Width of each small button beside a reference row's button (clear, pick).
-pub const ASSET_ROW_CLEAR_WIDTH: f32 = 24.0;
-
-/// The size every small button beside a reference row's button is drawn at,
-/// so the room the row keeps for it is exactly the room it takes.
-pub fn side_button_size() -> egui::Vec2 {
-    egui::vec2(ASSET_ROW_CLEAR_WIDTH, ROW_HEIGHT)
-}
-
-/// The width a reference row's main button takes: what is left after
-/// `side_buttons` small buttons and the gap before each, never less than
-/// [`CONTROL_MIN_WIDTH`].
-pub fn reference_button_width(ui: &egui::Ui, side_buttons: usize) -> f32 {
-    let spacing = ui.spacing().item_spacing.x;
-    (ui.available_width() - side_buttons as f32 * (ASSET_ROW_CLEAR_WIDTH + spacing))
-        .max(CONTROL_MIN_WIDTH)
-}
-
-/// Height an asset or entity picker's list scrolls within.
-pub const ASSET_PICKER_HEIGHT: f32 = 180.0;
-
-// =============================================================================
 // Types
 // =============================================================================
 
@@ -541,6 +516,53 @@ pub fn asset_drop_fits(dragged: &str, row_input: &AssetRowInput<'_>) -> bool {
     files.iter().any(|candidate| candidate.key() == dragged)
 }
 
+/// The rows an asset reference's dropdown offers: the listing's files of the
+/// field's type, then the store's own assets built in code, each marked with
+/// whether it is the row's current value.
+///
+/// A module's own resource wears the engine group, so its name reads apart
+/// from the project's, and explains itself on hover.
+pub fn collect_asset_picker_candidates(
+    row_input: &AssetRowInput<'_>,
+    label: &AssetReferenceLabel,
+) -> Vec<reference_field::ReferenceCandidate<String>> {
+    let (files, built) = inspector::picker_candidates(
+        row_input.assets,
+        row_input.engine_assets,
+        row_input.asset_type,
+    );
+    let mut candidates = Vec::with_capacity(files.len() + built.len());
+    for listing in files {
+        let from_module = !listing.root.is_empty();
+        candidates.push(reference_field::ReferenceCandidate {
+            picked_value: listing.path.clone(),
+            name: listing.path.clone(),
+            icon: assets_tiles::asset_type_icon(row_input.icons_declared, listing.kind.text()),
+            group: from_module.then_some(reference_field::ENGINE_GROUP),
+            focus: Some(listing.key().to_string()),
+            is_current: matches!(label, AssetReferenceLabel::Named(name) if *name == listing.path),
+            is_pickable: true,
+            note: from_module.then(|| format!("Shipped with the {} module", listing.root)),
+        });
+    }
+    for built_asset in built {
+        candidates.push(reference_field::ReferenceCandidate {
+            picked_value: built_asset
+                .guid
+                .clone()
+                .unwrap_or_else(|| built_asset.name.clone()),
+            name: built_asset.name.clone(),
+            icon: assets_tiles::asset_type_icon(row_input.icons_declared, &built_asset.kind),
+            group: Some(reference_field::ENGINE_GROUP),
+            focus: None,
+            is_current: matches!(label, AssetReferenceLabel::Named(name) if *name == built_asset.name),
+            is_pickable: true,
+            note: None,
+        });
+    }
+    candidates
+}
+
 /// Draws one asset reference row.
 ///
 /// The row is a button naming the referenced asset, which opens a picker of
@@ -591,7 +613,7 @@ pub fn inspector_asset_row(
     // `Some(None)` clears the reference and `Some(Some(path))` points it at an
     // asset. The choice is queued once, after the row has drawn.
     let mut chosen: Option<Option<String>> = None;
-    let mut button_rects = None;
+    let mut field_response = None;
     let row_label_text = match row_input.component.values.get(row_input.index) {
         Some(value) => row_label(
             row_input.field,
@@ -603,179 +625,87 @@ pub fn inspector_asset_row(
         None => row_input.field.to_owned(),
     };
     inspector_row(ui, &row_label_text, row_input.tooltip, &mut |ui| {
-        let width = reference_button_width(ui, 1);
-        let color = match label {
-            AssetReferenceLabel::Named(_) => style::text(),
-            _ => style::text_muted(),
+        let candidates = if session.reference_picker.open_key.as_deref() == Some(key.as_str()) {
+            collect_asset_picker_candidates(&row_input, &label)
+        } else {
+            Vec::new()
         };
-        let icon = assets_tiles::asset_type_icon(
-            row_input.icons_declared,
-            row_input.asset_type.unwrap_or_default(),
-        );
-        let response = ui.add_sized(
-            egui::vec2(width, ROW_HEIGHT),
-            egui::Button::new(icons::rich(icon, &text).color(color)).truncate(),
-        );
-        // A file dragged out of the Assets tab can be dropped on this button,
-        // but only a file of the field's own asset type. While one hovers, the
-        // row is outlined in the selection colour when the drop fits and in the
-        // danger colour when it does not, so a near miss on the neighbouring
-        // row is visible before the release.
-        if let Some(dragged) = response.dnd_hover_payload::<String>() {
-            let stroke = if asset_drop_fits(&dragged, &row_input) {
-                ui.visuals().selection.stroke
-            } else {
-                egui::Stroke::new(ui.visuals().selection.stroke.width, style::danger())
-            };
-            ui.painter()
-                .rect_stroke(response.rect, 2.0, stroke, egui::StrokeKind::Inside);
-        }
-        if let Some(dragged) = response.dnd_release_payload::<String>() {
-            if asset_drop_fits(&dragged, &row_input) {
-                chosen = Some(Some((*dragged).clone()));
-            } else {
-                pill_core::debug!(
-                    target: telemetry_target::EDITOR,
-                    entity = %row_input.entity,
-                    field = row_input.field,
-                    asset_type = row_input.asset_type.unwrap_or_default(),
-                    asset = dragged.as_str(),
-                    "asset drop refused: wrong asset type"
-                );
+        let focus_key = match &label {
+            AssetReferenceLabel::Named(name) => {
+                inspector::find_listing_key_for_path(row_input.assets, name)
             }
-        }
-        if response.clicked() {
-            session.asset_picker = match session.asset_picker.as_deref() {
-                Some(open) if open == key => None,
-                _ => Some(key.clone()),
-            };
-            session.asset_search.clear();
-        }
-        button_rects = Some((response.rect, response.interact_rect));
-        if kit::tooltip::on_hover_text(
-            ui.add_enabled_ui(!matches!(label, AssetReferenceLabel::Unset), |ui| {
-                ui.add_sized(side_button_size(), egui::Button::new("x").small())
-            })
-            .inner,
-            "Clear the reference",
-        )
-        .clicked()
-        {
-            chosen = Some(None);
-        }
-    });
-    if let Some((rect, interact_rect)) = button_rects {
-        remember_asset_row_rect(session, &key, rect, interact_rect.contains(rect.center()));
-    }
-
-    // Step 3: draw the picker while it is open. It holds a search box and the
-    // field's candidates, with `None` first. It floats over the rows below and
-    // claims its rectangle, so a click in it is the picker's, not the scene's.
-    if session.asset_picker.as_deref() == Some(key.as_str()) {
-        if let Some((rect, _)) = button_rects {
-            let picker_id = egui::Id::new(("pill_editor_shell.asset_picker", key.as_str()));
-            let popup = floating_popup(
-                ui,
-                picker_id,
-                rect,
-                rect.width().max(180.0),
-                overlay_regions,
-                &mut |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut session.asset_search)
-                            .hint_text("Search assets")
-                            .desired_width(f32::INFINITY),
-                    );
-                    let search = session.asset_search.to_lowercase();
-                    let (files, built) = inspector::picker_candidates(
-                        row_input.assets,
-                        row_input.engine_assets,
-                        row_input.asset_type,
-                    );
-                    egui::ScrollArea::vertical()
-                        .max_height(ASSET_PICKER_HEIGHT)
-                        .show(ui, |ui| {
-                            if ui.selectable_label(false, "None").clicked() {
-                                chosen = Some(None);
-                            }
-                            for candidate in files
-                                .into_iter()
-                                .filter(|candidate| candidate.path.to_lowercase().contains(&search))
-                            {
-                                let current = matches!(&label, AssetReferenceLabel::Named(name)
-                                    if *name == candidate.path);
-                                ui.horizontal(|ui| {
-                                    // A row under a module root is a file the
-                                    // engine ships, not one of the project's.
-                                    // The badge is the only sign of that: a
-                                    // module's resource path reads like any
-                                    // other path.
-                                    let from_module = !candidate.root.is_empty();
-                                    if from_module {
-                                        engine_badge(ui);
-                                    }
-                                    let mut row = ui.selectable_label(current, &candidate.path);
-                                    if from_module {
-                                        row = kit::tooltip::on_hover_text(
-                                            row,
-                                            format!("Shipped with the {} module", candidate.root),
-                                        );
-                                    }
-                                    if row.clicked() {
-                                        chosen = Some(Some(candidate.path.clone()));
-                                    }
-                                    // The same "show in the Assets panel" button
-                                    // the asset-settings picker offers. The
-                                    // picker stays open, so looking an asset up
-                                    // does not throw the edit away.
-                                    if kit::tooltip::on_hover_text(
-                                        ui.small_button("o"),
-                                        "Show this asset in the Assets panel",
-                                    )
-                                    .clicked()
-                                    {
-                                        pending.focus_asset(candidate.key());
-                                    }
-                                });
-                            }
-                            // The store's own assets, built in code, which no
-                            // folder walk finds. A row is picked by its guid
-                            // when it has one, and otherwise by the name it was
-                            // added under; the field write resolves either one
-                            // through the store.
-                            for candidate in built
-                                .into_iter()
-                                .filter(|candidate| candidate.name.to_lowercase().contains(&search))
-                            {
-                                let current = matches!(&label, AssetReferenceLabel::Named(name)
-                                    if *name == candidate.name);
-                                ui.horizontal(|ui| {
-                                    engine_badge(ui);
-                                    if ui.selectable_label(current, &candidate.name).clicked() {
-                                        chosen = Some(Some(
-                                            candidate
-                                                .guid
-                                                .clone()
-                                                .unwrap_or_else(|| candidate.name.clone()),
-                                        ));
-                                    }
-                                });
-                            }
-                        });
+            _ => None,
+        };
+        let outcome = reference_field::draw_reference_field(
+            ui,
+            reference_field::ReferenceField {
+                field_id: egui::Id::new(("pill_editor_shell.asset_row", key.as_str())),
+                key: key.as_str(),
+                display: reference_field::ReferenceValue {
+                    text: &text,
+                    icon: assets_tiles::asset_type_icon(
+                        row_input.icons_declared,
+                        row_input.asset_type.unwrap_or_default(),
+                    ),
+                    is_muted: !matches!(label, AssetReferenceLabel::Named(_)),
+                    is_set: !matches!(label, AssetReferenceLabel::Unset),
+                    is_clearable: true,
+                    row_height: ROW_HEIGHT,
+                    focus: focus_key,
                 },
-            );
-            // A press outside the picker closes it, a rule the popup helper
-            // applies to every picker. The press that opened this one landed on
-            // the row, so it does not close it again.
-            if popup.pressed_outside {
-                session.asset_picker = None;
-            }
+                focus_icon: icons::Icon::FileMagnifyingGlass,
+                search_hint: "Search assets",
+                allow_none: true,
+                candidates: &candidates,
+                side_button: None,
+                drop_handler: Some(&mut |ui, response| {
+                    if let Some(dragged) = response.dnd_hover_payload::<String>() {
+                        let stroke = if asset_drop_fits(&dragged, &row_input) {
+                            ui.visuals().selection.stroke
+                        } else {
+                            egui::Stroke::new(ui.visuals().selection.stroke.width, style::danger())
+                        };
+                        ui.painter().rect_stroke(
+                            response.rect,
+                            2.0,
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if let Some(dragged) = response.dnd_release_payload::<String>() {
+                        if asset_drop_fits(&dragged, &row_input) {
+                            return Some((*dragged).clone());
+                        }
+                        pill_core::debug!(
+                            target: telemetry_target::EDITOR,
+                            entity = %row_input.entity,
+                            field = row_input.field,
+                            asset_type = row_input.asset_type.unwrap_or_default(),
+                            asset = dragged.as_str(),
+                            "asset drop refused: wrong asset type"
+                        );
+                    }
+                    None
+                }),
+            },
+            &mut session.reference_picker,
+            overlay_regions,
+        );
+        match outcome.action {
+            Some(reference_field::ReferenceAction::Pick(path)) => chosen = Some(Some(path)),
+            Some(reference_field::ReferenceAction::Clear) => chosen = Some(None),
+            Some(reference_field::ReferenceAction::Focus(focus)) => pending.focus_asset(focus),
+            None => {}
         }
+        field_response = Some(outcome.field_response);
+    });
+    if let Some(response) = field_response {
+        let is_visible = response.interact_rect.contains(response.rect.center());
+        remember_asset_row_rect(session, &key, response.rect, is_visible);
     }
 
     // Step 4: queue the reference the row chose, as one recorded step.
     if let Some(reference) = chosen {
-        session.asset_picker = None;
         let (commands, label, coalesce_key) = inspector::selection_asset_edit(
             row_input.targets,
             row_input.entity,
@@ -835,7 +765,7 @@ pub fn inspector_entity_row(
     // one. The choice is queued once, after the row has drawn.
     let mut chosen: Option<Option<Entity>> = None;
     let mut scene_pick_armed = false;
-    let mut button_rects = None;
+    let mut field_response = None;
     let row_label_text = match row_input.component.values.get(row_input.index) {
         Some(value) => row_label(
             row_input.field,
@@ -847,105 +777,95 @@ pub fn inspector_entity_row(
         None => row_input.field.to_owned(),
     };
     inspector_row(ui, &row_label_text, row_input.tooltip, &mut |ui| {
-        let width = reference_button_width(ui, 2);
-        let color = match label {
-            EntityReferenceLabel::Live(_) => style::text(),
-            _ => style::text_muted(),
-        };
-        let response = ui.add_sized(
-            egui::vec2(width, ROW_HEIGHT),
-            egui::Button::new(icons::rich(icons::Icon::TreeStructure, &text).color(color))
-                .truncate(),
-        );
-        if response.dnd_hover_payload::<DraggedEntity>().is_some() {
-            ui.painter().rect_stroke(
-                response.rect,
-                2.0,
-                ui.visuals().selection.stroke,
-                egui::StrokeKind::Inside,
-            );
-        }
-        if let Some(dragged) = response.dnd_release_payload::<DraggedEntity>() {
-            chosen = Some(Some(dragged.0));
-        }
-        if response.clicked() {
-            session.entity_picker = match session.entity_picker.as_deref() {
-                Some(open) if open == key => None,
-                _ => Some(key.clone()),
+        let candidates: Vec<reference_field::ReferenceCandidate<Entity>> =
+            if session.reference_picker.open_key.as_deref() == Some(key.as_str()) {
+                inspector::entity_candidates(row_input.scene)
+                    .into_iter()
+                    .map(|candidate| reference_field::ReferenceCandidate {
+                        picked_value: candidate.entity,
+                        name: candidate.display.clone(),
+                        icon: icons::Icon::TreeStructure,
+                        group: None,
+                        focus: Some(candidate.display.clone()),
+                        is_current: matches!(&label, EntityReferenceLabel::Live(name)
+                            if *name == candidate.display),
+                        is_pickable: true,
+                        note: None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
             };
-            session.entity_search.clear();
-        }
-        button_rects = Some((response.rect, response.interact_rect));
-        if kit::tooltip::on_hover_text(
-            ui.add_sized(side_button_size(), egui::Button::new("+").small()),
-            "Pick the reference by clicking it in the scene",
-        )
-        .clicked()
-        {
-            scene_pick_armed = true;
-        }
-        if kit::tooltip::on_hover_text(
-            ui.add_enabled_ui(!matches!(label, EntityReferenceLabel::Unset), |ui| {
-                ui.add_sized(side_button_size(), egui::Button::new("x").small())
-            })
-            .inner,
-            "Clear the reference",
-        )
-        .clicked()
-        {
-            chosen = Some(None);
-        }
-    });
-    if let Some((rect, interact_rect)) = button_rects {
-        remember_entity_row_rect(session, &key, rect, interact_rect.contains(rect.center()));
-    }
-
-    // Step 3: draw the picker while it is open: a search box over the scene's
-    // entities, with `None` first.
-    if session.entity_picker.as_deref() == Some(key.as_str()) {
-        if let Some((rect, _)) = button_rects {
-            let picker_id = egui::Id::new(("pill_editor_shell.entity_picker", key.as_str()));
-            let popup = floating_popup(
-                ui,
-                picker_id,
-                rect,
-                rect.width().max(180.0),
-                overlay_regions,
-                &mut |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut session.entity_search)
-                            .hint_text("Search entities")
-                            .desired_width(f32::INFINITY),
-                    );
-                    let search = session.entity_search.to_lowercase();
-                    egui::ScrollArea::vertical()
-                        .max_height(ASSET_PICKER_HEIGHT)
-                        .show(ui, |ui| {
-                            if ui.selectable_label(false, "None").clicked() {
-                                chosen = Some(None);
-                            }
-                            for candidate in inspector::entity_candidates(row_input.scene) {
-                                if !candidate.display.to_lowercase().contains(&search) {
-                                    continue;
-                                }
-                                let current = matches!(&label, EntityReferenceLabel::Live(name)
-                                    if *name == candidate.display);
-                                if ui.selectable_label(current, &candidate.display).clicked() {
-                                    chosen = Some(Some(candidate.entity));
-                                }
-                            }
-                        });
+        let outcome = reference_field::draw_reference_field(
+            ui,
+            reference_field::ReferenceField {
+                field_id: egui::Id::new(("pill_editor_shell.entity_row", key.as_str())),
+                key: key.as_str(),
+                display: reference_field::ReferenceValue {
+                    text: &text,
+                    icon: icons::Icon::TreeStructure,
+                    is_muted: !matches!(label, EntityReferenceLabel::Live(_)),
+                    is_set: !matches!(label, EntityReferenceLabel::Unset),
+                    is_clearable: true,
+                    row_height: ROW_HEIGHT,
+                    focus: match &label {
+                        EntityReferenceLabel::Live(name) => Some(name.clone()),
+                        _ => None,
+                    },
                 },
-            );
-            // A press outside the picker closes it, the rule the popup helper
-            // applies. The press that opened this one landed on the row.
-            if popup.pressed_outside {
-                session.entity_picker = None;
+                focus_icon: icons::Icon::MagnifyingGlass,
+                search_hint: "Search entities",
+                allow_none: true,
+                candidates: &candidates,
+                side_button: Some(&mut |ui| {
+                    if kit::tooltip::on_hover_text(
+                        ui.add_sized(
+                            egui::vec2(reference_field::REFERENCE_SIDE_BUTTON_WIDTH, ROW_HEIGHT),
+                            egui::Button::new("+").small(),
+                        ),
+                        "Pick the reference by clicking it in the scene",
+                    )
+                    .clicked()
+                    {
+                        scene_pick_armed = true;
+                    }
+                }),
+                drop_handler: Some(&mut |ui, response| {
+                    if response.dnd_hover_payload::<DraggedEntity>().is_some() {
+                        ui.painter().rect_stroke(
+                            response.rect,
+                            2.0,
+                            ui.visuals().selection.stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    response
+                        .dnd_release_payload::<DraggedEntity>()
+                        .map(|dragged| dragged.0)
+                }),
+            },
+            &mut session.reference_picker,
+            overlay_regions,
+        );
+        match outcome.action {
+            Some(reference_field::ReferenceAction::Pick(entity)) => chosen = Some(Some(entity)),
+            Some(reference_field::ReferenceAction::Clear) => chosen = Some(None),
+            Some(reference_field::ReferenceAction::Focus(label)) => {
+                // A focus request names the entity by its Hierarchy label.
+                if let Ok(Some(entity)) = inspector::parse_entity_reference(&label) {
+                    pending.focus_entity(entity);
+                }
             }
+            None => {}
         }
+        field_response = Some(outcome.field_response);
+    });
+    if let Some(response) = field_response {
+        let is_visible = response.interact_rect.contains(response.rect.center());
+        remember_entity_row_rect(session, &key, response.rect, is_visible);
     }
 
-    // Step 4: queue what the row asked for. A press on the target button arms
+    // Step 3: queue what the row asked for. A press on the target button arms
     // a scene click first; a reference the picker or a drop chose is queued
     // after it.
     if scene_pick_armed {
@@ -960,7 +880,6 @@ pub fn inspector_entity_row(
     }
 
     if let Some(reference) = chosen {
-        session.entity_picker = None;
         let (commands, label, coalesce_key) = inspector::selection_entity_edit(
             row_input.targets,
             row_input.entity,
@@ -1378,6 +1297,7 @@ mod tests {
                             drag_out,
                             previews: &mut previews,
                             unsaved_paths: &[],
+                            reveal: &mut RevealSession::default(),
                             placements: &mut PlacementHost {
                                 commands: &[],
                                 states: &pill_editor_core::placements::CommandStates::default(),

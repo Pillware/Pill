@@ -42,16 +42,15 @@ pub use inspector_panel::VECTOR_SLOT_MIN_WIDTH;
 /// a component declares, the row model and the control each row draws.
 pub mod inspector_fields;
 
+pub use inspector_fields::collect_asset_picker_candidates;
 pub use inspector_fields::field_widget_name;
 pub use inspector_fields::has_field_editor;
 pub use inspector_fields::inspector_entity_row;
 pub use inspector_fields::inspector_field_row;
 pub use inspector_fields::inspector_row;
 pub use inspector_fields::is_scalar_field;
-pub use inspector_fields::reference_button_width;
 pub use inspector_fields::remember_entity_row_rect;
 pub use inspector_fields::remember_entity_row_text;
-pub use inspector_fields::side_button_size;
 pub use inspector_fields::slot_width_within;
 pub use inspector_fields::vector_row;
 pub use inspector_fields::vector_slot_width;
@@ -66,7 +65,6 @@ pub use inspector_widgets::build_field_edit;
 pub use inspector_widgets::component_rows;
 pub use inspector_widgets::draw_float_field;
 pub use inspector_widgets::draw_inspector_color_field;
-pub use inspector_widgets::engine_badge;
 pub use inspector_widgets::enum_edit;
 pub use inspector_widgets::fixed_width_field;
 pub use inspector_widgets::format_field_value;
@@ -84,6 +82,8 @@ pub mod inspector_settings;
 
 pub use inspector_settings::asset_settings_row;
 pub use inspector_settings::asset_settings_rows;
+pub use inspector_settings::build_settings_reference_field_id;
+pub use inspector_settings::collect_settings_reference_candidates;
 pub use inspector_settings::settings_commit;
 pub use inspector_settings::SettingsWalk;
 

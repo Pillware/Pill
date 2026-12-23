@@ -299,6 +299,7 @@ mod tests {
                         sections: &mut section::SectionSession::default(),
                         browser: &mut ProjectBrowser::default(),
                         inspector: &mut InspectorSession::default(),
+                        reveal: &mut RevealSession::default(),
                         scene_rects: Vec::new(),
                         game_rect: None,
                         overlay_regions: Vec::new(),

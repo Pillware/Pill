@@ -82,7 +82,7 @@ use pill_editor_core::scripted::{
     AssetEdit, Dump, KeyChord, PaletteRequest, ScriptedCommand, ScriptedTarget, ToolbarAction,
     UiDebuggerRequest,
 };
-use pill_editor_core::session::EditorShellState;
+use pill_editor_core::session::{EditorShellState, RevealTarget};
 use pill_editor_core::state_watch::StateFileWatch;
 use pill_editor_core::style::{
     layers_text, merge_layers, ThemeLayer, ThemeLayerInfo, UserThemeSelection,
@@ -2962,37 +2962,53 @@ impl EditorWindow {
         }
     }
 
-    /// Carry out every queued focus request: the selection moves to the asset
-    /// and the Assets panel opens the folder that holds it.
+    /// Carry out every queued focus request: the panel that lists the target
+    /// comes forward, its folder or list is opened and the target flashes,
+    /// without the selection moving.
     ///
-    /// The shell cannot do either. The selection is a world resource, and the
-    /// open folder lives in the session the shell only borrows for one pass, so
-    /// the request comes here. Handling it in one place also produces the one
-    /// log line a suite can read.
+    /// The shell cannot do any of it. The selection is a world resource, the
+    /// open folder and the flash live in the session the shell only borrows for
+    /// one pass, and the panel that comes forward is the dock's. Handling it in
+    /// one place also produces the one log line a suite can read.
     fn apply_focuses(&mut self) {
-        let focus_keys = {
+        let (focus_keys, entity_focuses) = {
             let world = self.host.host_mut().engine_mut().world_mut();
-            world
-                .get_resource_mut::<PendingEditorCommands>()
-                .map(|pending| pending.take_focuses())
-                .unwrap_or_default()
+            match world.get_resource_mut::<PendingEditorCommands>() {
+                Some(pending) => (pending.take_focuses(), pending.take_entity_focuses()),
+                None => (Vec::new(), Vec::new()),
+            }
         };
         for key in focus_keys {
-            let world = self.host.host_mut().engine_mut().world_mut();
-            if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
-                selection.select_asset(key.clone());
-            }
-            if let Some(state) = world.get_resource_mut::<EditorShellState>() {
+            self.activate_panel(EditorPanel::Assets);
+            let assets_world = self.host.host_mut().engine_mut().world_mut();
+            if let Some(state) = assets_world.get_resource_mut::<EditorShellState>() {
                 let folder = key
                     .rsplit_once('/')
                     .map(|(parent, _)| parent.to_string())
                     .unwrap_or_default();
                 state.browser.open(&folder);
+                state
+                    .reveal
+                    .start(RevealTarget::Asset(key.clone()), Instant::now());
             }
             info!(
                 target: telemetry_target::EDITOR,
                 path = key.as_str(),
                 "asset focused in the panel"
+            );
+        }
+        for entity in entity_focuses {
+            self.activate_panel(EditorPanel::Entities);
+            let entities_world = self.host.host_mut().engine_mut().world_mut();
+            if let Some(state) = entities_world.get_resource_mut::<EditorShellState>() {
+                state
+                    .reveal
+                    .start(RevealTarget::Entity(entity), Instant::now());
+            }
+            info!(
+                target: telemetry_target::EDITOR,
+                entity = %entity,
+                "entity focused in the panel"
             );
         }
     }

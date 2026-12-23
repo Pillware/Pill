@@ -202,6 +202,23 @@ pub fn entity_menu_items(
     }
 }
 
+/// The width of the outline a reveal paints around an entity row, in points.
+pub const REVEAL_ROW_STROKE_WIDTH: f32 = 2.0;
+
+/// The session state the Entities tab writes through: the row rectangles the
+/// suites aim at and the reveal flash a focus request starts.
+///
+/// One bundle keeps [`entities_panel`]'s argument list short enough for
+/// clippy's argument budget, the way [`AssetTileWrites`] does for the Assets
+/// tab.
+pub struct EntitiesPanelSession<'a> {
+    /// The Inspector session whose entity-row rectangles the tab remembers.
+    pub inspector: &'a mut InspectorSession,
+    /// The reveal in progress: a flashing row is scrolled to once and
+    /// outlined while its flash runs.
+    pub reveal: &'a mut RevealSession,
+}
+
 /// Draws one Entities row: one selectable rectangle as wide as the tab, with
 /// the row's label at its left and its component icons at its right.
 ///
@@ -302,13 +319,19 @@ pub fn entities_panel(
     selection: &mut EditorSelection,
     pending: &mut PendingEditorCommands,
     overlay_regions: &mut Vec<ShellRect>,
-    session: &mut InspectorSession,
+    session: &mut EntitiesPanelSession<'_>,
     placements: &mut PlacementHost<'_>,
 ) {
+    let EntitiesPanelSession { inspector, reveal } = session;
     let total_rows = snapshot.entities.len();
     let row_height = entity_row_height(ui);
+    let mut flash = reveal.poll_flash(pill_core::platform::Instant::now());
     egui::ScrollArea::vertical().show_rows(ui, row_height, total_rows, |ui, visible_rows| {
         let reaches_last_row = visible_rows.end == total_rows;
+        if flash.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(REVEAL_REPAINT_MILLIS));
+        }
         // Step 1: the entity rows on screen.
         for entry in &snapshot.entities[visible_rows] {
             let entity = entry.entity;
@@ -322,12 +345,33 @@ pub fn entities_panel(
                 Some(row_label.as_str()),
                 draw_entity_row(ui, &row_label, &row_icons, selected, row_height),
             );
-            remember_entity_row_icons(session, entity, &row_icons);
+            remember_entity_row_icons(inspector, entity, &row_icons);
             // One interaction layer senses both a click and a drag: a press
             // that moves carries the entity to a reference field, and a press
             // that does not is the row's click.
             row_interaction.dnd_set_drag_payload(DraggedEntity(entity));
-            remember_hierarchy_row_rect(session, entity, row_interaction.rect);
+            remember_hierarchy_row_rect(inspector, entity, row_interaction.rect);
+            // A reveal flashes the row a focus request named: it is scrolled
+            // into view once and outlined in the selection colour, faded as
+            // the flash runs out. The selection stays where it was.
+            if let Some((row_flash, part_left)) = flash.as_mut() {
+                if row_flash.target == RevealTarget::Entity(entity) {
+                    if !row_flash.has_scrolled {
+                        ui.scroll_to_rect(row_interaction.rect, Some(egui::Align::Center));
+                        row_flash.has_scrolled = true;
+                    }
+                    let stroke = egui::Stroke::new(
+                        REVEAL_ROW_STROKE_WIDTH,
+                        icons::with_alpha(ui.visuals().selection.stroke.color, *part_left),
+                    );
+                    ui.painter().rect_stroke(
+                        row_interaction.rect,
+                        egui::CornerRadius::ZERO,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
             if row_interaction.clicked() {
                 let selection_click = ui.input(|input| click_from_modifiers(&input.modifiers));
                 // The list's own order, which a Shift-click reads to select a
@@ -512,7 +556,10 @@ mod tests {
                             &mut selection,
                             &mut pending,
                             &mut regions,
-                            &mut session,
+                            &mut EntitiesPanelSession {
+                                inspector: &mut session,
+                                reveal: &mut RevealSession::default(),
+                            },
                             &mut PlacementHost {
                                 commands: &[],
                                 states: &pill_editor_core::placements::CommandStates::default(),
@@ -580,6 +627,97 @@ mod tests {
             row_right_edge - icon_right_edges[0] <= 16.0,
             "the icon strip ends at the row's right edge: icons end at {}, row ends at {row_right_edge}",
             icon_right_edges[0]
+        );
+    }
+
+    /// A focus request's reveal outlines the entity's row in the selection
+    /// colour, scrolling it into view once, and the selection stays where it
+    /// was.
+    #[test]
+    fn a_flashing_entity_row_is_outlined_and_the_selection_stays() {
+        let flashing = Entity::from_raw(1, 0);
+        let other = Entity::from_raw(2, 0);
+        let snapshot = EditorSnapshot {
+            entities: vec![
+                EntityListEntry {
+                    entity: other,
+                    display: "2v0".to_string(),
+                    component_count: 0,
+                    archetype_label: String::new(),
+                    component_types: Vec::new(),
+                },
+                EntityListEntry {
+                    entity: flashing,
+                    display: "1v0".to_string(),
+                    component_count: 0,
+                    archetype_label: String::new(),
+                    component_types: Vec::new(),
+                },
+            ],
+            ..EditorSnapshot::default()
+        };
+        let mut selection = EditorSelection::default();
+        selection.set_entities(vec![other]);
+        let egui_context = egui::Context::default();
+        style::apply(&egui_context);
+        let mut pending = PendingEditorCommands::default();
+        let mut regions = Vec::new();
+        let mut inspector = InspectorSession::default();
+        let mut reveal = RevealSession::default();
+        reveal.start(
+            RevealTarget::Entity(flashing),
+            pill_core::platform::Instant::now(),
+        );
+        let mut strokes = Vec::new();
+        for _ in 0..2 {
+            let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.allocate_ui(egui::vec2(240.0, 200.0), |ui| {
+                        entities_panel(
+                            ui,
+                            &snapshot,
+                            &mut selection,
+                            &mut pending,
+                            &mut regions,
+                            &mut EntitiesPanelSession {
+                                inspector: &mut inspector,
+                                reveal: &mut reveal,
+                            },
+                            &mut PlacementHost {
+                                commands: &[],
+                                states: &pill_editor_core::placements::CommandStates::default(),
+                                draws: &pill_editor_core::placements::CommandDraws::default(),
+                                invocations: &mut Vec::new(),
+                            },
+                        );
+                    });
+                });
+            });
+            frame_output.textures_delta.clear();
+            strokes = collect_painted_stroke_rects(&frame_output.shapes);
+        }
+        let row_rect = inspector
+            .hierarchy_row_rects
+            .get(&flashing.to_string())
+            .expect("the row records its rectangle");
+        assert!(
+            strokes
+                .iter()
+                .any(|(rect, width)| *rect == row_rect && *width == REVEAL_ROW_STROKE_WIDTH),
+            "the flashing row is outlined: {strokes:?} against {row_rect:?}"
+        );
+        assert_eq!(
+            selection.entities(),
+            &[other],
+            "the reveal leaves the selection alone"
+        );
+        assert!(
+            reveal
+                .current
+                .as_ref()
+                .expect("the flash still runs")
+                .has_scrolled,
+            "the reveal scrolled its row into view"
         );
     }
 }

@@ -9,10 +9,12 @@
 //!   and the indent the walk shares with the reference rows, so
 //!   `parameters.pbr_base.Color` draws a `parameters` heading, a `pbr_base`
 //!   heading and a `Color` row.
-//! - `reference_row` and `reference_picker`: one row per reference field the
-//!   asset's type declares, and the popup that picks a new target. The same
-//!   row serves a material's shader and its texture slots, driven by the
-//!   snapshot's answers rather than by knowing a renderer type.
+//! - `reference_row`: one row per reference field the asset's type declares,
+//!   drawn through the shared reference field
+//!   (`pill_editor_core::reference_field`), with the rows its dropdown offers
+//!   built by `collect_settings_reference_candidates`. The same row serves a
+//!   material's shader and its texture slots, driven by the snapshot's answers
+//!   rather than by knowing a renderer type.
 //! - `reference_list_rows`, `reference_list_entry_row` and `list_drag_update`:
 //!   a reference family as a list a person reorders by dragging its rows, such
 //!   as a rendering chain's pass list.
@@ -391,8 +393,8 @@ pub fn reference_list_entry_row(
                         .map(Some);
                 }
                 if button.clicked() {
-                    walk.session.settings_picker = Some(key.to_string());
-                    walk.session.settings_search.clear();
+                    walk.session.reference_picker.open_key = Some(key.to_string());
+                    walk.session.reference_picker.search.clear();
                     pill_core::info!(
                         target: telemetry_target::EDITOR,
                         slot = key,
@@ -415,12 +417,32 @@ pub fn reference_list_entry_row(
             },
         )
         .response;
-    if walk.session.settings_picker.as_deref() == Some(key) {
-        if let Some(rect) = button_rect {
-            if let Some(reference) = reference_picker(ui, field, rect, walk) {
-                walk.session.settings_picker = None;
-                chosen = Some(reference);
-            }
+    if let Some(rect) = button_rect {
+        let candidates = if walk.session.reference_picker.open_key.as_deref() == Some(key) {
+            collect_settings_reference_candidates(walk, field)
+        } else {
+            Vec::new()
+        };
+        let outcome = reference_field::draw_reference_dropdown(
+            ui,
+            reference_field::ReferenceDropdown {
+                field_id: build_settings_reference_field_id(key),
+                key,
+                search_hint: "Search assets",
+                allow_none: false,
+                is_set: field.guid.is_some(),
+                focus_icon: icons::Icon::FileMagnifyingGlass,
+                candidates: &candidates,
+            },
+            rect,
+            &mut walk.session.reference_picker,
+            walk.overlay_regions,
+        );
+        match outcome {
+            Some(reference_field::ReferenceAction::Pick(guid)) => chosen = Some(Some(guid)),
+            Some(reference_field::ReferenceAction::Clear) => chosen = Some(None),
+            Some(reference_field::ReferenceAction::Focus(focus)) => walk.pending.focus_asset(focus),
+            None => {}
         }
     }
     if remove_clicked {
@@ -487,18 +509,39 @@ pub fn list_append_row(
                     .map(Some);
             }
             if button.clicked() {
-                walk.session.settings_picker = Some(field.key.clone());
-                walk.session.settings_search.clear();
+                walk.session.reference_picker.open_key = Some(field.key.clone());
+                walk.session.reference_picker.search.clear();
             }
             button_rect = Some(button.rect);
         },
     );
-    if walk.session.settings_picker.as_deref() == Some(field.key.as_str()) {
-        if let Some(rect) = button_rect {
-            if let Some(reference) = reference_picker(ui, field, rect, walk) {
-                walk.session.settings_picker = None;
-                chosen = Some(reference);
-            }
+    if let Some(rect) = button_rect {
+        let candidates =
+            if walk.session.reference_picker.open_key.as_deref() == Some(field.key.as_str()) {
+                collect_settings_reference_candidates(walk, field)
+            } else {
+                Vec::new()
+            };
+        let outcome = reference_field::draw_reference_dropdown(
+            ui,
+            reference_field::ReferenceDropdown {
+                field_id: build_settings_reference_field_id(&field.key),
+                key: field.key.as_str(),
+                search_hint: "Search assets",
+                allow_none: false,
+                is_set: field.guid.is_some(),
+                focus_icon: icons::Icon::FileMagnifyingGlass,
+                candidates: &candidates,
+            },
+            rect,
+            &mut walk.session.reference_picker,
+            walk.overlay_regions,
+        );
+        match outcome {
+            Some(reference_field::ReferenceAction::Pick(guid)) => chosen = Some(Some(guid)),
+            Some(reference_field::ReferenceAction::Clear) => chosen = Some(None),
+            Some(reference_field::ReferenceAction::Focus(focus)) => walk.pending.focus_asset(focus),
+            None => {}
         }
     }
     if let Some(reference) = chosen {
@@ -940,15 +983,15 @@ pub fn reference_path<'a>(
 }
 
 /// Draw one reference field: the referenced asset's path (or its guid, when
-/// the listing no longer holds it), a clear button, a drop target and a picker
-/// over the rows of the type the field accepts.
+/// the listing no longer holds it), the focus button, the clear button, a drop
+/// target and a picker over the rows of the type the field accepts.
 ///
 /// Every choice writes the chosen asset's guid in the shape the document
 /// already uses: the object form for a nested reference, the bare string for a
 /// texture slot. A field the document does not hold yet writes the object
 /// form. The same row serves a material's shader and its declared slots,
 /// because what differs between them is data. A list entry draws through
-/// [`reference_list_entry_row`], which keeps this row's picker.
+/// [`reference_list_entry_row`], which opens the same dropdown.
 pub fn reference_row(
     ui: &mut egui::Ui,
     asset_path: &str,
@@ -960,30 +1003,46 @@ pub fn reference_row(
     let label = settings_row_label(key);
     let text = reference_text(field);
     let mut chosen: Option<Option<String>> = None;
-    let mut button_rect = None;
     row(ui, &label, Some(key), &mut |ui| {
-        // The picker takes what the row has left beside its clear button, so
-        // the two stay on one line however narrow the panel is. A wrapped run
-        // would drop the picker, and then the clear button, onto rows of their
-        // own.
-        let clear_width = inspector_fields::ASSET_ROW_CLEAR_WIDTH;
-        let spacing = ui.spacing().item_spacing.x;
-        let button_width = (ui.available_width() - clear_width - spacing).max(CONTROL_MIN_WIDTH);
-        let response = ui.add_sized(
-            egui::vec2(button_width, ROW_HEIGHT),
-            egui::Button::new(icons::rich(icons::Icon::Code, &text)).truncate(),
+        let assets = walk.assets;
+        let candidates = if walk.session.reference_picker.open_key.as_deref() == Some(key) {
+            collect_settings_reference_candidates(walk, field)
+        } else {
+            Vec::new()
+        };
+        let outcome = reference_field::draw_reference_field(
+            ui,
+            reference_field::ReferenceField {
+                field_id: build_settings_reference_field_id(key),
+                key,
+                display: reference_field::ReferenceValue {
+                    text: &text,
+                    icon: icons::Icon::Code,
+                    is_muted: false,
+                    is_set: field.guid.is_some(),
+                    is_clearable: true,
+                    row_height: ROW_HEIGHT,
+                    focus: reference_path(field, assets)
+                        .and_then(|path| inspector::find_listing_key_for_path(assets, path)),
+                },
+                focus_icon: icons::Icon::FileMagnifyingGlass,
+                search_hint: "Search assets",
+                allow_none: reference_family(field).is_none(),
+                candidates: &candidates,
+                side_button: None,
+                drop_handler: Some(&mut |_ui, response| {
+                    dropped_asset_path(response).and_then(|dropped| {
+                        assets
+                            .iter()
+                            .find(|row| row.key() == dropped)
+                            .and_then(|row| row.guid.clone())
+                    })
+                }),
+            },
+            &mut walk.session.reference_picker,
+            walk.overlay_regions,
         );
-        if let Some(dropped) = dropped_asset_path(&response) {
-            chosen = walk
-                .assets
-                .iter()
-                .find(|row| row.key() == dropped)
-                .and_then(|row| row.guid.clone())
-                .map(Some);
-        }
-        if response.clicked() {
-            walk.session.settings_picker = Some(key.to_string());
-            walk.session.settings_search.clear();
+        if outcome.field_response.clicked() {
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 slot = key,
@@ -991,33 +1050,15 @@ pub fn reference_row(
                 "settings reference picker"
             );
         }
-        button_rect = Some(response.rect);
-        let clear = kit::tooltip::on_hover_text(
-            ui.add_enabled_ui(field.guid.is_some(), |ui| {
-                ui.add_sized(
-                    egui::vec2(clear_width, ROW_HEIGHT),
-                    egui::Button::new("x").small(),
-                )
-            })
-            .inner,
-            "Clear the reference",
-        );
-        if clear.clicked() {
-            chosen = Some(None);
+        match outcome.action {
+            Some(reference_field::ReferenceAction::Pick(guid)) => chosen = Some(Some(guid)),
+            Some(reference_field::ReferenceAction::Clear) => chosen = Some(None),
+            Some(reference_field::ReferenceAction::Focus(focus)) => walk.pending.focus_asset(focus),
+            None => {}
         }
     });
 
-    if walk.session.settings_picker.as_deref() == Some(key) {
-        if let Some(rect) = button_rect {
-            if let Some(reference) = reference_picker(ui, field, rect, walk) {
-                walk.session.settings_picker = None;
-                chosen = Some(reference);
-            }
-        }
-    }
-
     if let Some(reference) = chosen {
-        walk.session.settings_picker = None;
         let value = match reference {
             Some(guid) if field.nested => serde_json::json!({ "guid": guid }),
             Some(guid) => JsonValue::String(guid),
@@ -1027,121 +1068,61 @@ pub fn reference_row(
     }
 }
 
-/// Draw the picker a reference opens under its row: every asset of the field's
-/// target type that the listing holds, then the store's own entries, each with
-/// the focus affordance that shows a candidate in the Assets panel.
+/// The id the reference field of the settings key `key` draws its buttons and
+/// its dropdown under.
+pub fn build_settings_reference_field_id(key: &str) -> egui::Id {
+    egui::Id::new(("pill_editor_shell.settings_reference", key))
+}
+
+/// The rows a settings reference's dropdown offers: every asset of the field's
+/// target type that the listing holds, then the store's own assets built in
+/// code, each marked with whether it is the field's current value.
 ///
-/// Returns the choice made this frame: `Some(None)` clears the reference, and
-/// `Some(Some(guid))` points it somewhere. The session's picker stays open
-/// until the caller takes the choice. A list entry's picker offers no `None`,
-/// because an entry leaves a list through its row's remove button, not by
-/// being emptied in place.
-pub fn reference_picker(
-    ui: &mut egui::Ui,
+/// Only a listing row that carries a guid can be picked; a row that cannot is
+/// offered dimmed, explaining itself on hover.
+pub fn collect_settings_reference_candidates(
+    walk: &SettingsWalk<'_>,
     field: &AssetReferenceField,
-    anchor: egui::Rect,
-    walk: &mut SettingsWalk<'_>,
-) -> Option<Option<String>> {
-    let key = field.key.as_str();
+) -> Vec<reference_field::ReferenceCandidate<String>> {
     let current_path = reference_path(field, walk.assets);
-    let clearable = reference_family(field).is_none();
-    let mut chosen: Option<Option<String>> = None;
-    let picker_id = egui::Id::new(("pill_editor_shell.reference_picker", key.to_string()));
-    let popup = floating_popup(
-        ui,
-        picker_id,
-        anchor,
-        anchor.width().max(180.0),
-        walk.overlay_regions,
-        &mut |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(inspector_fields::ASSET_PICKER_HEIGHT)
-                .show(ui, |ui| {
-                    if clearable && ui.selectable_label(field.guid.is_none(), "None").clicked() {
-                        chosen = Some(None);
-                    }
-                    let (files, built) = inspector::picker_candidates(
-                        walk.assets,
-                        walk.engine_assets,
-                        Some(&field.target),
-                    );
-                    for candidate in files {
-                        let current = current_path == Some(candidate.path.as_str());
-                        ui.horizontal(|ui| {
-                            // A module's own resource wears the engine badge,
-                            // so a person sees where it comes from. Only a row
-                            // that carries a guid can be picked, and a row
-                            // that cannot explains itself on hover instead of
-                            // taking the click.
-                            let from_module = !candidate.root.is_empty();
-                            if from_module {
-                                engine_badge(ui);
-                            }
-                            let pickable = candidate.guid.is_some();
-                            let row = ui.add_enabled_ui(pickable, |ui| {
-                                ui.selectable_label(current, &candidate.path).clicked()
-                            });
-                            if row.inner {
-                                chosen = candidate.guid.clone().map(Some);
-                            }
-                            if !pickable {
-                                kit::tooltip::on_hover_text(
-                                    row.response,
-                                    "Shipped with the engine, so its settings are read-only",
-                                );
-                            }
-                            // The focus button: a single click shows the
-                            // candidate in the Assets panel, which moves the
-                            // selection and opens its folder, while the picker
-                            // stays open, so browsing does not throw the edit
-                            // away. A double click also makes the asset the
-                            // Inspector's subject and closes the picker.
-                            let focus = kit::tooltip::on_hover_text(
-                                ui.small_button("o"),
-                                "Show this asset in the Assets panel",
-                            );
-                            if focus.double_clicked() {
-                                walk.pending.focus_asset(candidate.key());
-                                walk.session.settings_picker = None;
-                                pill_core::info!(
-                                    target: telemetry_target::EDITOR,
-                                    path = candidate.path.as_str(),
-                                    "asset focused"
-                                );
-                            } else if focus.clicked() {
-                                walk.pending.focus_asset(candidate.key());
-                            }
-                        });
-                    }
-                    // The store's own assets have no file, so there is no
-                    // folder to reveal. Choosing one writes its guid, or the
-                    // name it was added under, which the field write resolves
-                    // through the store.
-                    for candidate in built {
-                        let current = field.guid.as_deref() == candidate.guid.as_deref();
-                        ui.horizontal(|ui| {
-                            engine_badge(ui);
-                            if ui.selectable_label(current, &candidate.name).clicked() {
-                                chosen = Some(Some(
-                                    candidate
-                                        .guid
-                                        .clone()
-                                        .unwrap_or_else(|| candidate.name.clone()),
-                                ));
-                            }
-                        });
-                    }
-                });
-        },
-    );
-    // A press outside the picker and its button closes it, whichever button it
-    // was: a picker that only closes by picking fights the person who changed
-    // their mind. The press that opened it landed on the button, so it never
-    // closes the picker it just opened.
-    if popup.pressed_outside {
-        walk.session.settings_picker = None;
+    let (files, built) =
+        inspector::picker_candidates(walk.assets, walk.engine_assets, Some(&field.target));
+    let mut candidates = Vec::with_capacity(files.len() + built.len());
+    for listing in files {
+        let from_module = !listing.root.is_empty();
+        let pickable = listing.guid.is_some();
+        let note = if pickable {
+            from_module.then(|| format!("Shipped with the {} module", listing.root))
+        } else {
+            Some("Shipped with the engine, so its settings are read-only".to_string())
+        };
+        candidates.push(reference_field::ReferenceCandidate {
+            picked_value: listing.guid.clone().unwrap_or_default(),
+            name: listing.path.clone(),
+            icon: assets_tiles::asset_type_icon(walk.icons_declared, listing.kind.text()),
+            group: from_module.then_some(reference_field::ENGINE_GROUP),
+            focus: Some(listing.key().to_string()),
+            is_current: current_path == Some(listing.path.as_str()),
+            is_pickable: pickable,
+            note,
+        });
     }
-    chosen
+    for built_asset in built {
+        candidates.push(reference_field::ReferenceCandidate {
+            picked_value: built_asset
+                .guid
+                .clone()
+                .unwrap_or_else(|| built_asset.name.clone()),
+            name: built_asset.name.clone(),
+            icon: assets_tiles::asset_type_icon(walk.icons_declared, &built_asset.kind),
+            group: Some(reference_field::ENGINE_GROUP),
+            focus: None,
+            is_current: field.guid.as_deref() == built_asset.guid.as_deref(),
+            is_pickable: true,
+            note: None,
+        });
+    }
+    candidates
 }
 
 /// Returns the guid of the listing row a path names.

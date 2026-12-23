@@ -18,8 +18,6 @@
 //!   fields as plain display rows.
 //! - The read-only row and the value formatters, which the inspector's rows
 //!   and the asset settings rows draw.
-//! - `engine_badge`: the mark a picker row wears when its asset comes from the
-//!   engine rather than the project.
 //! - `draw_inspector_color_field`: the shared colour field, with its picker claimed as an
 //!   overlay region so a press inside it is never a scene pick.
 //!
@@ -442,22 +440,6 @@ pub fn component_rows(detail: &EntityDetail) -> Vec<(String, Vec<(String, String
             (component.type_name.clone(), fields)
         })
         .collect()
-}
-
-/// The badge a picker puts on a row whose asset is not one of the project's
-/// own files: a store asset built in code (a rendering chain's built-in pass, the
-/// renderer's default material) or a file under a module root.
-///
-/// Public like every helper the shell re-exports, so a patch crate reaches it
-/// through the package path.
-pub fn engine_badge(ui: &mut egui::Ui) {
-    let background = ui.visuals().extreme_bg_color;
-    ui.label(
-        egui::RichText::new("engine")
-            .small()
-            .color(style::text_muted())
-            .background_color(background),
-    );
 }
 
 /// Draws the shared colour field (`value_field::draw_color_field`) and adds its open

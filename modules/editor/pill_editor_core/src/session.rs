@@ -9,8 +9,9 @@
 //!   geometry ([`MenubarSession`]), the Inspector's rows and geometry
 //!   ([`InspectorSession`]), the toolbox ([`ToolboxSession`]), the command
 //!   palette ([`PaletteState`]), the toasts ([`ToastSession`]), the windows
-//!   modules open ([`PanelWindowSession`]) and the asset previews
-//!   ([`PreviewStates`]).
+//!   modules open ([`PanelWindowSession`]), the asset previews
+//!   ([`PreviewStates`]) and the reveal flash a focus request starts
+//!   ([`RevealSession`]).
 //! - Own the measurements the Statistics tab and the log read
 //!   ([`StatisticsSession`], [`PanelBudget`]) and the two log-once caches
 //!   ([`LoggedRects`], [`LoggedTexts`]).
@@ -48,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 // External crates
 use egui::{Context, Pos2, Rect, TextureHandle};
-use pill_engine::Resource;
+use pill_engine::{Entity, Resource};
 
 // Current crate
 use crate::assets::AssetDialog;
@@ -81,9 +82,77 @@ pub const PANEL_BUDGET_MICROS: f32 = 4000.0;
 /// slow panel.
 pub const PANEL_BUDGET_FRAMES: u32 = 120;
 
+/// How long a reveal keeps its highlight on screen, in seconds.
+pub const REVEAL_FLASH_SECONDS: f32 = 1.2;
+
+/// How often a panel asks for another frame while a reveal flashes, in
+/// milliseconds: often enough for the fade to read as smooth.
+pub const REVEAL_REPAINT_MILLIS: u64 = 16;
+
 // =============================================================================
 // Types
 // =============================================================================
+
+/// What a reveal points at: the item a focus button asked a panel to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RevealTarget {
+    /// An asset, by its listing key.
+    Asset(String),
+    /// An entity, by its handle.
+    Entity(Entity),
+}
+
+/// One reveal in progress: what the panel flashes, when it started and whether
+/// it has already scrolled it into view.
+#[derive(Clone, Debug)]
+pub struct RevealFlash {
+    /// What the panel flashes.
+    pub target: RevealTarget,
+    /// When the request arrived.
+    pub started: pill_core::platform::Instant,
+    /// Whether the panel that lists the target has scrolled it into view. A
+    /// reveal scrolls once, so the person can scroll away again.
+    pub has_scrolled: bool,
+}
+
+/// The reveal in progress, if one is.
+///
+/// A focus button asks the panel that lists a reference's owner to show it: the
+/// panel scrolls it into view and outlines it for [`REVEAL_FLASH_SECONDS`], and
+/// the selection stays where it was. The flash is session state in the world
+/// resource, so the executable can start it and a shell reload finds it.
+#[derive(Clone, Debug, Default)]
+pub struct RevealSession {
+    /// The flash in progress, if one is: the last request, until it expires.
+    pub current: Option<RevealFlash>,
+}
+
+impl RevealSession {
+    /// Starts a flash on `target` at `now`, replacing one still running.
+    pub fn start(&mut self, target: RevealTarget, now: pill_core::platform::Instant) {
+        self.current = Some(RevealFlash {
+            target,
+            started: now,
+            has_scrolled: false,
+        });
+    }
+
+    /// Answers the flash still running at `now` with the part of it still to
+    /// run, between 0 and 1, and drops a flash whose time is up.
+    pub fn poll_flash(
+        &mut self,
+        now: pill_core::platform::Instant,
+    ) -> Option<(&mut RevealFlash, f32)> {
+        let part_left = self.current.as_ref().map(|flash| {
+            1.0 - now.saturating_duration_since(flash.started).as_secs_f32() / REVEAL_FLASH_SECONDS
+        })?;
+        if part_left <= 0.0 {
+            self.current = None;
+            return None;
+        }
+        self.current.as_mut().map(|flash| (flash, part_left))
+    }
+}
 
 /// The egui shell's session: the reload handle, the pass scratch, the
 /// measurements and the two requests the shell and the executable exchange.
@@ -171,6 +240,9 @@ pub struct EditorShellState {
     /// main context does: a shell reload must find each window's widget state
     /// where it left it.
     pub popout_contexts: std::collections::BTreeMap<EditorPanel, Context>,
+    /// The reveal in progress: the assets or entities panel flashes the one
+    /// item a focus button asked for, without selecting it.
+    pub reveal: RevealSession,
 }
 
 /// One window a panel asked the shell for.
@@ -845,10 +917,10 @@ pub struct InspectorSession {
     /// Each asset reference row's last logged text, keyed the same way: the
     /// row logs again whenever it draws a different asset.
     pub asset_row_texts: LoggedTexts<String>,
-    /// The `component.field` whose asset picker is open, if one is.
-    pub asset_picker: Option<String>,
-    /// The open asset picker's search text.
-    pub asset_search: String,
+    /// The reference row whose dropdown is open, and its search text: the
+    /// shared reference field's picker state, which the asset, entity and
+    /// settings rows all draw through.
+    pub reference_picker: crate::reference_field::ReferencePickerState,
     /// Each entity reference row's last logged rectangle, keyed by
     /// `entity.component.field`: what a suite drags an
     /// entity onto.
@@ -856,15 +928,6 @@ pub struct InspectorSession {
     /// Each entity reference row's last logged text, keyed the same way: the
     /// row logs again whenever it draws a different entity.
     pub entity_row_texts: LoggedTexts<String>,
-    /// The `component.field` whose entity picker is open, if one is.
-    pub entity_picker: Option<String>,
-    /// The open entity picker's search text.
-    pub entity_search: String,
-    /// The settings-document key (`textures.albedo`) whose picker is open, if
-    /// one is.
-    pub settings_picker: Option<String>,
-    /// The open settings picker's search text.
-    pub settings_search: String,
     /// Each reference-list row's last logged rectangle, keyed by
     /// `asset:family[index]`: what a suite drags to reorder a list.
     pub settings_row_rects: LoggedRects<String>,
@@ -1129,6 +1192,7 @@ impl EditorShellState {
             panel_before_play: None,
             ui_debugger: crate::ui_debugger::EditorUiDebugger::default(),
             popout_contexts: std::collections::BTreeMap::new(),
+            reveal: RevealSession::default(),
         }
     }
 }
@@ -1253,5 +1317,53 @@ mod tests {
         let seen = BTreeSet::new();
         logged.forget_missing(&seen);
         assert!(logged.is_empty());
+    }
+
+    /// A reveal flashes for its own seconds, then drops; its panel scrolls it
+    /// into view once.
+    #[test]
+    fn a_reveal_flashes_for_its_seconds_and_scrolls_once() {
+        let mut reveal = RevealSession::default();
+        let started = pill_core::platform::Instant::now();
+        assert!(reveal.poll_flash(started).is_none(), "no request, no flash");
+        reveal.start(
+            RevealTarget::Asset("materials/cube.material".to_string()),
+            started,
+        );
+        let (flash, part_left) = reveal.poll_flash(started).expect("the flash just started");
+        assert_eq!(
+            flash.target,
+            RevealTarget::Asset("materials/cube.material".to_string())
+        );
+        assert!(
+            (part_left - 1.0).abs() < 0.01,
+            "a fresh flash has all its time left: {part_left}"
+        );
+        assert!(!flash.has_scrolled, "the panel has not scrolled yet");
+        flash.has_scrolled = true;
+        let halfway = started
+            .checked_add(std::time::Duration::from_secs_f32(
+                REVEAL_FLASH_SECONDS * 0.5,
+            ))
+            .expect("a half-flash later is an instant");
+        let (middle_flash, middle_left) =
+            reveal.poll_flash(halfway).expect("the flash runs halfway");
+        assert!(
+            (middle_left - 0.5).abs() < 0.05,
+            "half the time is left at the half: {middle_left}"
+        );
+        assert!(middle_flash.has_scrolled, "the scroll is remembered");
+        let after = started
+            .checked_add(std::time::Duration::from_secs_f32(
+                REVEAL_FLASH_SECONDS + 0.05,
+            ))
+            .expect("after the flash is an instant");
+        assert!(reveal.poll_flash(after).is_none(), "the flash is over");
+        assert!(reveal.current.is_none(), "an expired flash is dropped");
+
+        let entity = Entity::from_raw(7, 0);
+        reveal.start(RevealTarget::Entity(entity), started);
+        let (entity_flash, _) = reveal.poll_flash(started).expect("an entity flash starts");
+        assert_eq!(entity_flash.target, RevealTarget::Entity(entity));
     }
 }

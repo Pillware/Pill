@@ -167,11 +167,16 @@ pub enum Icon {
     Stop,
     /// A left-turning arc: reset a stored value to its default.
     ArrowArcLeft,
+    /// A sheet with a magnifier: show the referenced asset in the Assets
+    /// panel.
+    FileMagnifyingGlass,
+    /// A cross: clear a reference.
+    X,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 43] = [
+    pub const ALL: [Icon; 45] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -215,6 +220,8 @@ impl Icon {
         Icon::Perspective,
         Icon::Stop,
         Icon::ArrowArcLeft,
+        Icon::FileMagnifyingGlass,
+        Icon::X,
     ];
 
     /// The icon's codepoint in the vendored fonts: the regular font draws
@@ -264,6 +271,8 @@ impl Icon {
             Icon::Perspective => 0xebe6,
             Icon::Stop => 0xe46c,
             Icon::ArrowArcLeft => 0xe014,
+            Icon::FileMagnifyingGlass => 0xe238,
+            Icon::X => 0xe4f6,
         }
     }
 
@@ -313,6 +322,8 @@ impl Icon {
             Icon::Perspective => "perspective",
             Icon::Stop => "stop",
             Icon::ArrowArcLeft => "arrow-arc-left",
+            Icon::FileMagnifyingGlass => "file-magnifying-glass",
+            Icon::X => "x",
         }
     }
 

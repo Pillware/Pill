@@ -85,11 +85,17 @@ pub struct AssetTileWrites<'a> {
     pub unsaved_paths: &'a [String],
     /// The commands modules placed in an asset file's menu.
     pub placements: &'a mut PlacementHost<'a>,
+    /// The reveal in progress: the tile it names is scrolled to once and
+    /// outlined while the flash runs.
+    pub reveal: &'a mut RevealSession,
 }
 
 /// The radius of the dot that marks a tile with unsaved module work, in
 /// points.
 pub const ASSETS_TILE_UNSAVED_DOT_RADIUS: f32 = 3.5;
+
+/// The width of the outline a reveal paints around a tile, in points.
+pub const ASSETS_TILE_REVEAL_STROKE_WIDTH: f32 = 2.0;
 
 // =============================================================================
 // Free Functions
@@ -272,6 +278,34 @@ pub fn asset_tile(
     );
     ui.painter()
         .galley(label_origin, label, visuals.text_color());
+    // A reveal flashes the tile a focus request named: it is scrolled into
+    // view once and outlined in the selection colour, faded as the flash runs
+    // out. The selection stays where it was.
+    if let Some((flash, part_left)) = writes
+        .reveal
+        .poll_flash(pill_core::platform::Instant::now())
+    {
+        if let RevealTarget::Asset(target) = &flash.target {
+            if *target == key {
+                if !flash.has_scrolled {
+                    response.scroll_to_me(Some(egui::Align::Center));
+                    flash.has_scrolled = true;
+                }
+                let stroke = egui::Stroke::new(
+                    ASSETS_TILE_REVEAL_STROKE_WIDTH,
+                    icons::with_alpha(visuals.selection.stroke.color, part_left),
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    ASSETS_TILE_CORNER_RADIUS,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(REVEAL_REPAINT_MILLIS));
+    }
     // Step 3: answer the clicks - select the row, open a folder, open a scene.
     if response.clicked() {
         select_asset(writes.selection, &key);

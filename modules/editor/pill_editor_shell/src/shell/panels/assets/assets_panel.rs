@@ -468,6 +468,7 @@ pub fn assets_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::assets_tiles::ASSETS_TILE_REVEAL_STROKE_WIDTH;
     use crate::shell::test_support::*;
     use pill_engine::Engine;
 
@@ -558,6 +559,7 @@ mod tests {
                         drag_out: &mut drag_out,
                         previews: &mut previews,
                         unsaved_paths: &[],
+                        reveal: &mut RevealSession::default(),
                         placements: &mut PlacementHost {
                             commands: &[],
                             states: &pill_editor_core::placements::CommandStates::default(),
@@ -596,6 +598,85 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["models/nested", "models/cube.obj"],
             "the grid lists the open folder's own children"
+        );
+    }
+
+    /// A focus request's reveal outlines the asset's tile in the selection
+    /// colour, scrolling it into view once, and the selection stays where it
+    /// was.
+    #[test]
+    fn a_flashing_asset_tile_is_outlined_and_the_selection_stays() {
+        let engine = Engine::new();
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        snapshot.assets = browser_fixture();
+        let mut browser = ProjectBrowser::default();
+        assert!(browser.open("models"));
+        let mut selection = EditorSelection::default();
+        let mut dialog: Option<AssetDialog> = None;
+        let mut pending = PendingEditorCommands::default();
+        let mut drag_out: Option<String> = None;
+        let mut regions = Vec::new();
+        let mut previews = pill_editor_core::session::PreviewStates::default();
+        let mut reveal = RevealSession::default();
+        reveal.start(
+            RevealTarget::Asset("models/cube.obj".to_string()),
+            pill_core::platform::Instant::now(),
+        );
+        let egui_context = egui::Context::default();
+        style::apply(&egui_context);
+        let mut strokes = Vec::new();
+        for _ in 0..2 {
+            let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut writes = AssetTileWrites {
+                        selection: &mut selection,
+                        dialog: &mut dialog,
+                        pending: &mut pending,
+                        overlay_regions: &mut regions,
+                        drag_out: &mut drag_out,
+                        previews: &mut previews,
+                        unsaved_paths: &[],
+                        reveal: &mut reveal,
+                        placements: &mut PlacementHost {
+                            commands: &[],
+                            states: &pill_editor_core::placements::CommandStates::default(),
+                            draws: &pill_editor_core::placements::CommandDraws::default(),
+                            invocations: &mut Vec::new(),
+                        },
+                    };
+                    assets_grid(ui, &snapshot, &mut browser, &mut writes);
+                });
+            });
+            frame_output.textures_delta.clear();
+            strokes = collect_painted_stroke_rects(&frame_output.shapes);
+        }
+        let corners = browser
+            .tile_rects
+            .iter()
+            .find(|(path, _)| path == "models/cube.obj")
+            .map(|(_, corners)| *corners)
+            .expect("the tile records its rectangle");
+        let tile_rect = egui::Rect::from_min_max(
+            egui::pos2(corners[0], corners[1]),
+            egui::pos2(corners[2], corners[3]),
+        );
+        assert!(
+            strokes.iter().any(
+                |(rect, width)| *rect == tile_rect && *width == ASSETS_TILE_REVEAL_STROKE_WIDTH
+            ),
+            "the flashing tile is outlined: {strokes:?} against {tile_rect:?}"
+        );
+        assert_eq!(
+            selection.asset, None,
+            "the reveal leaves the selection alone"
+        );
+        assert!(
+            reveal
+                .current
+                .as_ref()
+                .expect("the flash still runs")
+                .has_scrolled,
+            "the reveal scrolled its tile into view"
         );
     }
 }

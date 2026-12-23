@@ -33,8 +33,8 @@ pub use dock_chrome::panel_icon;
 pub mod overlay_regions;
 
 pub use overlay_regions::claim_pointer;
+pub use overlay_regions::draw_floating_popup;
 pub use overlay_regions::empty_area;
-pub use overlay_regions::floating_popup;
 pub use overlay_regions::mark_menu_region;
 pub use overlay_regions::FloatingPopup;
 

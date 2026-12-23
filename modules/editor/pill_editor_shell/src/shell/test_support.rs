@@ -6,6 +6,8 @@
 //!   fixed screen with events, clearing the texture deltas epaint would drop.
 //! - [`collect_painted_text_rects`] and [`collect_painted_texts`]: the text
 //!   shapes a pass painted and their rectangles.
+//! - [`collect_painted_stroke_rects`]: the rectangles a pass outlined, with
+//!   the width of each outline.
 //! - [`draw_inspector_in_tab`]: the Inspector panel drawn in a fixed-size panel.
 //! - [`key_press`] and [`click_at`]: the synthetic key and pointer events.
 //! - [`browser_fixture`]: the asset listing the Assets panel tests draw.
@@ -115,6 +117,33 @@ pub fn collect_painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Stri
         collect_nested(std::slice::from_ref(&clipped.shape), &mut painted_texts);
     }
     painted_texts
+}
+
+/// The rectangles a pass outlined, with the width of each outline, at every
+/// nesting depth. A test reads from these where a reveal flashed its outline.
+#[cfg(test)]
+pub fn collect_painted_stroke_rects(
+    shapes: &[egui::epaint::ClippedShape],
+) -> Vec<(egui::Rect, f32)> {
+    fn collect_nested(
+        nested_shapes: &[egui::epaint::Shape],
+        collected_strokes: &mut Vec<(egui::Rect, f32)>,
+    ) {
+        for shape in nested_shapes {
+            match shape {
+                egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => {
+                    collected_strokes.push((rect.rect, rect.stroke.width));
+                }
+                egui::Shape::Vec(children) => collect_nested(children, collected_strokes),
+                _ => {}
+            }
+        }
+    }
+    let mut painted_strokes = Vec::new();
+    for clipped in shapes {
+        collect_nested(std::slice::from_ref(&clipped.shape), &mut painted_strokes);
+    }
+    painted_strokes
 }
 
 /// Draws the Inspector tab in a fixed-size tab the way the dock draws it - a

@@ -42,6 +42,8 @@ pub use entities_panel::entity_rows;
 pub use entities_panel::remember_entity_row_icons;
 pub use entities_panel::remember_hierarchy_row_rect;
 pub use entities_panel::DraggedEntity;
+pub use entities_panel::EntitiesPanelSession;
+pub use entities_panel::REVEAL_ROW_STROKE_WIDTH;
 
 /// The [`problems_panel`] module: build errors and warnings, grouped by module.
 pub mod problems_panel;
@@ -157,7 +159,10 @@ mod tests {
                     &mut selection,
                     &mut pending,
                     &mut regions,
-                    &mut inspector_session,
+                    &mut EntitiesPanelSession {
+                        inspector: &mut inspector_session,
+                        reveal: &mut RevealSession::default(),
+                    },
                     &mut PlacementHost {
                         commands: &[],
                         states: &pill_editor_core::placements::CommandStates::default(),
@@ -189,6 +194,7 @@ mod tests {
                         drag_out: &mut drag_out,
                         previews: &mut previews,
                         unsaved_paths: &[],
+                        reveal: &mut RevealSession::default(),
                         placements: &mut PlacementHost {
                             commands: &[],
                             states: &pill_editor_core::placements::CommandStates::default(),
@@ -249,7 +255,10 @@ mod tests {
                     &mut selection,
                     &mut pending,
                     &mut regions,
-                    &mut inspector_session,
+                    &mut EntitiesPanelSession {
+                        inspector: &mut inspector_session,
+                        reveal: &mut RevealSession::default(),
+                    },
                     &mut PlacementHost {
                         commands: &[],
                         states: &pill_editor_core::placements::CommandStates::default(),
@@ -276,6 +285,7 @@ mod tests {
                     drag_out: &mut drag_out,
                     previews: &mut previews,
                     unsaved_paths: &[],
+                    reveal: &mut RevealSession::default(),
                     placements: &mut PlacementHost {
                         commands: &[],
                         states: &pill_editor_core::placements::CommandStates::default(),
