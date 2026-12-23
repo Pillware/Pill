@@ -657,6 +657,9 @@ impl Engine {
         let mut world = World::new();
         world.insert_resource(crate::time::Time::new());
         world.insert_resource(crate::input::Input::new());
+        // The cursor a game asks the host for; a host that applies it in a
+        // Game view reads the value after the frame.
+        world.insert_resource(crate::cursor::CursorRequest::default());
         world.insert_resource(crate::asset::AssetManager::new());
         // The world's restore counter, in the form a system can read. It
         // starts at zero and only a play session's Stop moves it.
@@ -3473,6 +3476,39 @@ mod tests {
             world.get_resource::<KeptResource>().map(|kept| kept.0),
             Some(11),
             "a kept resource keeps its play-time value"
+        );
+    }
+
+    /// The cursor a game asks for is game state: the request a session wrote
+    /// is discarded at Stop, and the engine's default is back afterwards.
+    #[test]
+    fn a_play_session_restores_the_cursor_request() {
+        let mut engine = Engine::new();
+        engine.set_run_mode(crate::engine::RunMode::Editing);
+        assert_eq!(
+            engine
+                .world()
+                .get_resource::<crate::cursor::CursorRequest>(),
+            Some(&crate::cursor::CursorRequest::default()),
+            "the engine inserts the default request"
+        );
+
+        engine.enter_play().expect("a plain world copies");
+        if let Some(request) = engine
+            .world_mut()
+            .get_resource_mut::<crate::cursor::CursorRequest>()
+        {
+            request.mode = crate::cursor::CursorMode::Locked;
+            request.visible = false;
+        }
+
+        assert!(engine.exit_play());
+        assert_eq!(
+            engine
+                .world()
+                .get_resource::<crate::cursor::CursorRequest>(),
+            Some(&crate::cursor::CursorRequest::default()),
+            "Stop puts the edit world's request back"
         );
     }
 

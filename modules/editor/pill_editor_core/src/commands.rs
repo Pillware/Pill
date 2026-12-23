@@ -87,6 +87,7 @@ pub enum KeyName {
     Right,
     Up,
     Down,
+    F1,
     F3,
     F5,
     F6,
@@ -137,6 +138,7 @@ impl KeyName {
             Self::Right => K::ArrowRight,
             Self::Up => K::ArrowUp,
             Self::Down => K::ArrowDown,
+            Self::F1 => K::F1,
             Self::F3 => K::F3,
             Self::F5 => K::F5,
             Self::F6 => K::F6,
@@ -187,6 +189,7 @@ impl KeyName {
             K::ArrowRight => Self::Right,
             K::ArrowUp => Self::Up,
             K::ArrowDown => Self::Down,
+            K::F1 => Self::F1,
             K::F3 => Self::F3,
             K::F5 => Self::F5,
             K::F6 => Self::F6,
@@ -324,6 +327,7 @@ impl FromStr for KeyName {
             "right" => Some(Self::Right),
             "up" => Some(Self::Up),
             "down" => Some(Self::Down),
+            "f1" => Some(Self::F1),
             "f3" => Some(Self::F3),
             "f5" => Some(Self::F5),
             "f6" => Some(Self::F6),
@@ -951,6 +955,16 @@ fn builtin_commands() -> Vec<CommandSpec> {
             .bind(Unity, "f10")
             .bind(Godot, "f6")
             .bind(Unreal, "f10"),
+        // Gives the keyboard and mouse back to the editor while the game
+        // holds them. F1 binds it in every preset; the keybindings file
+        // rebinds it for a project that uses F1 for something of its own. No
+        // menu row: the key works while the game has the pointer, when the
+        // menu cannot be reached.
+        CommandSpec::new("editor.game_input_release", "Release Game Input")
+            .bind(Blender, "f1")
+            .bind(Unity, "f1")
+            .bind(Godot, "f1")
+            .bind(Unreal, "f1"),
         // The editor UI debugger's toggle: a development tool, behind the
         // simulation group's rule. F12 binds it in every preset and fires
         // globally, so it works while a field has the keyboard focus.
@@ -1756,6 +1770,41 @@ mod tests {
             serde_json::from_str(r#"{ "overrides": { "editor.pause_toggle": [] } }"#).unwrap();
         registry.apply_file(&keybindings);
         assert!(registry.effective_chords(pause_command_id).is_empty());
+    }
+
+    /// The game input release command answers to F1 in every preset, F1 is
+    /// free there, and a keybindings override rebinds it like any other
+    /// command.
+    #[test]
+    fn the_release_command_answers_to_f1_in_every_preset() {
+        let mut registry = CommandRegistry::with_builtins();
+        let release_command_id = "editor.game_input_release";
+        for preset in ["blender", "unity", "godot", "unreal"] {
+            let keybindings: KeybindingsFile =
+                serde_json::from_str(&format!(r#"{{ "preset": "{preset}" }}"#)).unwrap();
+            assert!(registry.apply_file(&keybindings).is_empty());
+            assert_eq!(
+                registry.effective_chords(release_command_id),
+                vec![Chord::plain(KeyName::F1)],
+                "the release command answers to F1 in {preset}"
+            );
+            assert!(registry.conflicts().is_empty(), "F1 is free in {preset}");
+        }
+        let overrides: KeybindingsFile =
+            serde_json::from_str(r#"{ "overrides": { "editor.game_input_release": ["ctrl+r"] } }"#)
+                .unwrap();
+        assert!(registry.apply_file(&overrides).is_empty());
+        assert_eq!(
+            registry.effective_chords(release_command_id),
+            vec![Chord::with(KeyName::R, true, false, false)]
+        );
+        assert_eq!(
+            registry
+                .resolve(pill_engine::KeyCode::F1, pill_engine::Modifiers::default())
+                .map(|spec| spec.id.as_str()),
+            None,
+            "the override takes F1 away from the release command"
+        );
     }
 
     #[test]

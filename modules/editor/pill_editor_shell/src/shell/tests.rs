@@ -607,6 +607,41 @@ fn drawing_every_tab_body_queues_nothing() {
     );
 }
 
+/// The Game view's body is the hole the child window fills, and a captured
+/// game shows a hint naming its release key. The hint takes no space from the
+/// view and claims nothing on the pointer's path.
+#[test]
+fn the_game_tab_shows_the_capture_hint_without_claiming_the_pointer() {
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let capture = ShellGameCapture {
+        release_key: "f1".to_string(),
+    };
+    let mut plain_rect = None;
+    let mut captured_rect = None;
+    let mut painted_texts = Vec::new();
+    for _ in 0..2 {
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                plain_rect = Some(draw_game_tab(ui, None));
+                captured_rect = Some(draw_game_tab(ui, Some(&capture)));
+            });
+        });
+        frame_output.textures_delta.clear();
+        painted_texts = collect_painted_texts(&frame_output.shapes);
+    }
+    assert_eq!(
+        plain_rect, captured_rect,
+        "the hint takes no space from the game view"
+    );
+    assert!(
+        painted_texts
+            .iter()
+            .any(|(text, _)| *text == format_game_capture_hint(&capture)),
+        "the capture hint was not painted: {painted_texts:?}"
+    );
+}
+
 /// The Add list the popup and the component menu share offers only components
 /// that are registered as addable and that the entity does not carry yet.
 #[test]
@@ -1986,6 +2021,7 @@ fn the_toolbox_rows_fill_their_width() {
                     badges: &[],
                     marquee: None,
                     gizmo_label: None,
+                    game_capture: None,
                     unsaved_asset_paths: &[],
                 };
                 toolbox_overlay(&mut viewer, ui, 0);
@@ -2103,6 +2139,7 @@ fn the_toolbox_rows_fill_their_width() {
                     badges: &[],
                     marquee: None,
                     gizmo_label: None,
+                    game_capture: None,
                     unsaved_asset_paths: &[],
                 };
                 toolbox_overlay(&mut viewer, ui, 0);
@@ -3594,6 +3631,7 @@ fn the_navigation_gizmo_draws_axis_lines_and_plain_negative_balls() {
                     badges: &[],
                     marquee: None,
                     gizmo_label: None,
+                    game_capture: None,
                     unsaved_asset_paths: &[],
                 };
                 let viewport = ui.max_rect();

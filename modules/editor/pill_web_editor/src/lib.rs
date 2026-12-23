@@ -450,6 +450,9 @@ impl WebEditorApplication {
                     // The drag value label belongs to the same desktop scene
                     // gestures, so the browser leaves it empty too.
                     gizmo_label: None,
+                    // The browser build captures no game input, so the Game
+                    // view shows no release hint.
+                    game_capture: None,
                     // The page drives the editor through
                     // `window.pillEditor.command`, so the shell's row
                     // rectangles are logged for a suite to read.

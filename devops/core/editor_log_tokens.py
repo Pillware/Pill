@@ -390,6 +390,14 @@ ICON_RESOLVED_TOKEN = "[test] icon resolved"
 # carries, in the order its archetype holds them.
 ENTITY_ROW_ICONS_TOKEN = "entity row icons"
 PAUSE_TOGGLED_TOKEN = "pause toggled"
+# The game viewport holding the keyboard and mouse during a session, and the
+# release that hands them back to the editor. The capture line carries how it
+# started (`via=click` or `via=script`), the release line why it ended.
+GAME_INPUT_CAPTURED_TOKEN = "game input captured"
+GAME_INPUT_RELEASED_TOKEN = "game input released"
+# The cursor the editor applied to the game view's window: its mode and whether
+# it is drawn, logged when the applied cursor changes.
+GAME_CURSOR_TOKEN = "game cursor"
 STEP_QUEUED_TOKEN = "step queued"
 SYSTEM_EDIT_QUEUED_TOKEN = "system edit queued"
 CONTEXT_MENU_TOKEN = "context menu"

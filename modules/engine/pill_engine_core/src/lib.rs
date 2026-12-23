@@ -189,7 +189,7 @@ pub use services::profiling_trace::{
     ProfilingChannel, ProfilingError, ProfilingFrame, ProfilingManager, ProfilingSample,
     ProfilingStorage, ProfilingTrace, TraceBuilder,
 };
-pub use services::{diagnostics, input, profiling, profiling_trace, time};
+pub use services::{cursor, diagnostics, input, profiling, profiling_trace, time};
 
 // The hot_reload group's modules, under the names callers have always used.
 pub use hot_reload::{hot_patch, persistence};
@@ -228,6 +228,7 @@ pub use scene::scene::{
     load_scene, save_scene, Scene, SceneDocument, SceneEntity, SceneLoad, SceneSave,
 };
 pub use scene::startup_scene::{apply_startup_scene, queue_startup_scene, StartupScene};
+pub use services::cursor::{CursorMode, CursorRequest};
 pub use services::input::{
     ButtonState, GamepadAxis, GamepadButton, Input, InputEvent, KeyCode, Modifiers, MouseButton,
     PlayerId, RumbleRequest, ScrollDelta,

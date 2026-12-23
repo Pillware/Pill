@@ -148,6 +148,7 @@ fn run_toolbar_pass_with_debugger(
                 badges: &[],
                 marquee: None,
                 gizmo_label: None,
+                game_capture: None,
                 unsaved_asset_paths: &[],
             };
             play_toolbar(ui, session, &mut viewer);
@@ -255,6 +256,7 @@ fn run_control(
         badges: &[],
         marquee: None,
         gizmo_label: None,
+        game_capture: None,
         unsaved_asset_paths: &[],
     };
     run_play_control(control, command, &mut viewer);

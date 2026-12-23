@@ -174,6 +174,9 @@ pub use resource_section::{queue_edit as queue_resource_edit, resource_section};
 /// their overlay chips.
 pub mod views;
 
+pub use views::draw_game_capture_hint;
+pub use views::draw_game_tab;
+pub use views::format_game_capture_hint;
 pub use views::frame_counter_rect;
 pub use views::scene_badges;
 pub use views::scene_body_rect;
@@ -570,6 +573,8 @@ pub struct EditorTabViewer<'a> {
     pub marquee: Option<ShellMarquee>,
     /// The value a gizmo drag is showing beside its handles, when a drag runs.
     pub gizmo_label: Option<&'a ShellGizmoLabel>,
+    /// The hint the Game view shows while the game holds the input.
+    pub game_capture: Option<&'a ShellGameCapture>,
     /// The states the modules published for their commands.
     pub command_states: &'a CommandStates,
     /// The draw functions the modules registered for a free-form place.
@@ -888,6 +893,7 @@ pub fn run_frame(
         badges: &shell_input.badges,
         marquee: shell_input.marquee,
         gizmo_label: shell_input.gizmo_label.as_ref(),
+        game_capture: shell_input.game_capture.as_ref(),
         command_states,
         command_draws,
         unsaved_asset_paths: &unsaved_asset_paths,
@@ -1271,8 +1277,9 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
         EditorTab::Game => {
             // The game viewport is the primary surface's child window: a hole,
             // measured like a scene tab, with no menu and no overlay chips - it
-            // is the project's own view.
-            viewer.game_rect = Some(scene_body_rect(ui));
+            // is the project's own view. The capture hint is the one thing over
+            // it, and it takes no pointer.
+            viewer.game_rect = Some(draw_game_tab(ui, viewer.game_capture));
         }
         EditorTab::Entities => entities_tab(
             ui,

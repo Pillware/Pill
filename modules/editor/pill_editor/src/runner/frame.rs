@@ -139,6 +139,7 @@ impl EditorWindow {
         // shell input record below borrows the world from `self`.
         let marquee = self.shell_marquee();
         let gizmo_label = self.shell_gizmo_label();
+        let game_capture = self.shell_game_capture();
         // Step 2g: fill the shell boundary's input record for this frame.
         if let Some(shell_input) = self
             .host
@@ -190,6 +191,7 @@ impl EditorWindow {
                 badges: self.badges.clone(),
                 marquee,
                 gizmo_label,
+                game_capture,
                 // Only the scripted channel needs the shell's row geometry
                 // logged, so a person's editor logs none of it.
                 scripted: self.test_channel.is_some(),
@@ -335,6 +337,9 @@ impl EditorWindow {
         // the game moves it, and a restored pose reaches the renderer on the
         // next frame's camera publish.
         self.track_play_cameras();
+        // Step 4b: a capture ends with the session it belonged to: Stop and
+        // Pause hand the input back to the editor.
+        self.track_game_capture();
         // Step 5: publish the world resources the frame draws and picks with.
         // The selection's outline set and the same selection as the engine's
         // gizmo pass sees it are written only when they change. Then come the
@@ -365,6 +370,10 @@ impl EditorWindow {
         // the shared selection. The outline is published again on the next
         // frame.
         self.drain_scene_picks();
+        // Step 7a: the cursor the session asked for reaches the game view's
+        // window now that the frame has run; a released capture keeps a free,
+        // visible cursor.
+        self.apply_game_cursor();
         // Step 7a: the asset previews the renderer read back, and the next one
         // to ask for.
         self.apply_asset_previews();

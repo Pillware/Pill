@@ -617,9 +617,13 @@ impl EditorWindow {
         }
     }
 
-    /// Logs the play session's state: the run mode, the pause flag and the
-    /// world's restore epoch, which moves on every Stop.
+    /// Logs the play session's state: the run mode, the pause flag, whether
+    /// the game holds the input, and the world's restore epoch, which moves on
+    /// every Stop.
     pub(super) fn dump_play(&mut self) {
+        let capture = self.game_capture;
+        let cursor = super::game_capture::cursor_mode_name(self.applied_game_cursor.mode);
+        let cursor_visible = self.applied_game_cursor.visible;
         let engine = self.host.host_mut().engine_mut();
         let mode = match engine.run_mode() {
             pill_engine_core::RunMode::Editing => "editing",
@@ -637,6 +641,9 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             mode,
             paused = engine.systems_paused(),
+            capture,
+            cursor,
+            cursor_visible,
             restore_epoch = engine.world().restore_epoch(),
             undo,
             redo,
@@ -1601,6 +1608,10 @@ impl EditorWindow {
             ScriptedCommand::Play => self.scripted_play(),
             ScriptedCommand::Stop => self.scripted_stop(),
             ScriptedCommand::PlayToggle => self.scripted_play_toggle(),
+            ScriptedCommand::GameInputCapture => {
+                reject_on_failure(line, self.scripted_game_input_capture())
+            }
+            ScriptedCommand::GameInputRelease => self.scripted_game_input_release(),
             ScriptedCommand::NewSceneView => {
                 reject_on_failure(line, self.scripted_new_scene_view())
             }
@@ -2951,6 +2962,34 @@ impl EditorWindow {
             pill_engine_core::RunMode::Playing => EditorCommand::ExitPlay,
         };
         self.queue_play_command(command);
+    }
+
+    /// Runs `editor.game_input_capture` from the scripted channel: the same
+    /// capture a click in the Game view starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when no session is playing or its systems are paused:
+    /// a click catches nothing then, and neither does this.
+    pub(super) fn scripted_game_input_capture(&mut self) -> Result<(), String> {
+        let (run_mode, paused) = {
+            let engine = self.host.host().engine();
+            (engine.run_mode(), engine.systems_paused())
+        };
+        if run_mode != pill_engine_core::RunMode::Playing {
+            return Err("the game input capture needs a playing session".to_string());
+        }
+        if paused {
+            return Err("the game input capture needs running systems".to_string());
+        }
+        self.enter_game_capture("script");
+        Ok(())
+    }
+
+    /// Runs `editor.game_input_release` from the scripted channel: the same
+    /// release the F1 command runs.
+    pub(super) fn scripted_game_input_release(&mut self) {
+        self.release_game_input("script");
     }
 
     /// Queues one play command for the frame boundary to apply.

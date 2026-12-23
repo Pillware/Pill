@@ -82,6 +82,16 @@ pub(super) struct EditorWindow {
     /// The run mode the last frame saw, so entering and leaving a session is
     /// noticed exactly once.
     pub(super) last_run_mode: Option<pill_engine_core::RunMode>,
+    /// Whether the game child window holds the keyboard and mouse: a left
+    /// press in its window while a session plays starts it, and the release
+    /// command, Stop, Pause, focus loss or a reload ends it.
+    pub(super) game_capture: bool,
+    /// Whether the engine's systems were paused when the last frame looked, so
+    /// Pause is noticed exactly once.
+    pub(super) last_paused: bool,
+    /// The cursor the game view's window holds, as the editor last applied
+    /// it: free and visible until a capture asks for more.
+    pub(super) applied_game_cursor: pill_engine_core::CursorRequest,
     /// The viewport the last scene press activated. The gizmo, the camera
     /// shortcuts and the scripted viewport commands all address it.
     pub(super) active_view: usize,
@@ -845,6 +855,12 @@ impl EditorWindow {
             camera_snaps,
             play_cameras: None,
             last_run_mode: None,
+            game_capture: false,
+            last_paused: false,
+            applied_game_cursor: pill_engine_core::CursorRequest {
+                mode: pill_engine_core::CursorMode::Free,
+                visible: true,
+            },
             active_view: 0,
             left_down: vec![false; DEFAULT_SCENE_VIEWS],
             camera_drag: None,

@@ -129,6 +129,12 @@ pub struct EditorShellInput {
     /// which value was measured and where it belongs on screen; the shell
     /// draws the chip over the viewport, on the scene tab alone.
     pub gizmo_label: Option<ShellGizmoLabel>,
+    /// The hint the Game view shows while the game holds the keyboard and
+    /// mouse, naming the key that releases them.
+    ///
+    /// The executable owns the capture and the keymap, so only it knows the
+    /// key; the shell draws the hint over the Game view's hole.
+    pub game_capture: Option<ShellGameCapture>,
     /// Whether a scripted channel drives this run.
     ///
     /// The Inspector logs a rectangle for every row so a suite can drop an
@@ -163,6 +169,14 @@ pub struct ShellMarquee {
     pub view: usize,
     /// The drag's rectangle, in the main window's logical points.
     pub rect: ShellRect,
+}
+
+/// The hint the Game view shows while the game holds the keyboard and mouse.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellGameCapture {
+    /// The key that releases the input, as the keybindings file spells it,
+    /// such as `f1`.
+    pub release_key: String,
 }
 
 /// The value one gizmo drag shows beside its handles.
@@ -207,6 +221,7 @@ impl Default for EditorShellInput {
             badges: Vec::new(),
             marquee: None,
             gizmo_label: None,
+            game_capture: None,
             scripted: false,
         }
     }

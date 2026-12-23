@@ -137,6 +137,7 @@ mod assets_pipeline;
 mod editor_window;
 mod element_tools;
 mod frame;
+mod game_capture;
 #[cfg(target_os = "macos")]
 mod macos_child_window;
 mod scripted_channel;
@@ -715,9 +716,14 @@ impl ApplicationHandler for EditorApplication {
             }
             WindowEvent::Focused(focused) => {
                 // A window that loses focus will not report the matching
-                // release, so no interaction may stay in progress.
+                // release, so no interaction may stay in progress. A game
+                // capture ends with the focus: the keys reach the focused
+                // window only, so a session that lost it no longer has input.
                 if !focused {
                     editor.cancel_interactions("focus lost");
+                    if is_main || is_game {
+                        editor.release_game_input("focus");
+                    }
                 }
                 if is_main {
                     editor.focused = focused;
@@ -741,9 +747,13 @@ impl ApplicationHandler for EditorApplication {
                         alt: state.alt_key(),
                     };
                 }
-                if let WindowEvent::KeyboardInput { event, .. } = &other {
-                    editor.gizmo_shortcut(event);
-                }
+                // A key the editor kept while the game holds the input is the
+                // editor's alone; the routing below skips its press so the
+                // game never sees it.
+                let consumed_shortcut = match &other {
+                    WindowEvent::KeyboardInput { event, .. } => editor.gizmo_shortcut(event),
+                    _ => None,
+                };
                 // A file dragged in from the OS. Every editor window reports
                 // it, so the scene views cannot hide the drop, and the
                 // executable turns it into an import. These events carry no
@@ -828,7 +838,25 @@ impl ApplicationHandler for EditorApplication {
                     // shell whichever window reported it: a dialog or an
                     // overlay chip can sit over the game's window, and the
                     // window it covers would otherwise take the press.
-                    let over_ui = carries_pointer(&event) && editor.pointer_is_ui();
+                    // While the game holds the input the shell's drawing over
+                    // its window takes nothing: the game owns the mouse.
+                    let over_ui =
+                        carries_pointer(&event) && !editor.game_capture && editor.pointer_is_ui();
+                    if is_game {
+                        editor.consider_game_capture(&event, is_game, over_ui);
+                    }
+                    if let Some(consumed) = consumed_shortcut {
+                        let is_consumed_press = matches!(
+                            &event,
+                            InputEvent::Key {
+                                key,
+                                state: ButtonState::Pressed,
+                            } if is_game && *key == consumed
+                        );
+                        if is_consumed_press {
+                            continue;
+                        }
+                    }
                     if let Some(tab) = &popout_tab {
                         editor.popout_event(tab, event);
                         continue;
@@ -1894,8 +1922,10 @@ impl EditorWindow {
         }
         // A tool that owns an element selection hears the key before the
         // keybindings do: it can take the chord or answer with recorded
-        // commands. Every other key falls through to the binding below.
-        if self.tool_element_key(key) {
+        // commands. Every other key falls through to the binding below. While
+        // the game holds the input a tool hears nothing: the keys that reach
+        // the keymap then are the game's.
+        if !self.game_capture && self.tool_element_key(key) {
             return true;
         }
         let world = self.host.host_mut().engine_mut().world_mut();
@@ -1907,6 +1937,12 @@ impl EditorWindow {
         let Some(command) = resolved_command_id else {
             return false;
         };
+        // While the game holds the input the editor keeps the release command
+        // and Play/Pause on a chord with a modifier; every other key is the
+        // game's.
+        if self.game_capture && !game_capture::game_shortcut_kept(&command, modifiers) {
+            return false;
+        }
         // While the editor UI debugger is picking, the picker owns the
         // editor's input: a shortcut does nothing except the debugger's own
         // toggle, which turns it off.
@@ -1927,6 +1963,7 @@ impl EditorWindow {
                 CommandAction::Step => self.scripted_step(),
                 CommandAction::PlayToggle => self.scripted_play_toggle(),
                 CommandAction::ToggleUiDebugger => self.toggle_ui_debugger(),
+                CommandAction::GameInputRelease => self.release_game_input("shortcut"),
             }
         } else {
             // The registry only resolves ids something registered, so an id
@@ -4038,6 +4075,9 @@ impl EditorWindow {
                             "panel source reloaded"
                         );
                     }
+                    // A swapping module must not hold the keyboard and mouse:
+                    // the input goes back to the editor for the reload.
+                    self.release_game_input("reload");
                 }
                 HostNotice::PatchFailed { function, detail } => {
                     self.notices.problems.retain(|row| row.module != *function);
@@ -5385,6 +5425,8 @@ enum CommandAction {
     PlayToggle,
     /// Turn the editor UI debugger on or off.
     ToggleUiDebugger,
+    /// Give the keyboard and mouse back to the editor.
+    GameInputRelease,
 }
 
 /// What an invocation is about, as the log line spells it.
@@ -5438,6 +5480,7 @@ fn command_action(command_id: &str) -> Option<CommandAction> {
         "editor.step" => Some(CommandAction::Step),
         "editor.play_toggle" => Some(CommandAction::PlayToggle),
         "editor.ui_debugger_toggle" => Some(CommandAction::ToggleUiDebugger),
+        "editor.game_input_release" => Some(CommandAction::GameInputRelease),
         _ => None,
     }
 }
@@ -5913,6 +5956,16 @@ mod tests {
     fn only_the_game_window_feeds_the_game() {
         assert_eq!(route_event(true, false), EventRoute::Game);
         assert_eq!(route_event(false, false), EventRoute::Shell);
+    }
+
+    /// The game input release command is the executable's own action, so the
+    /// key reaches the runner rather than falling through to a module.
+    #[test]
+    fn the_release_command_maps_to_its_action() {
+        assert_eq!(
+            command_action("editor.game_input_release"),
+            Some(CommandAction::GameInputRelease)
+        );
     }
 
     /// A pointer over the shell's own drawing belongs to the shell even when

@@ -407,6 +407,12 @@ pub enum ScriptedCommand {
     Stop,
     /// `command editor.play_toggle` - Play when editing, Stop when playing.
     PlayToggle,
+    /// `command editor.game_input_capture` - give the game the keyboard and
+    /// mouse, as a click in the Game view does.
+    GameInputCapture,
+    /// `command editor.game_input_release` - give the keyboard and mouse back
+    /// to the editor.
+    GameInputRelease,
     /// `command editor.step` - run one frame while paused.
     Step,
     /// `command editor.entity_create` - the recorded New Entity edit.
@@ -1668,6 +1674,8 @@ fn command(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
         "editor.play" => ScriptedCommand::Play,
         "editor.stop" => ScriptedCommand::Stop,
         "editor.play_toggle" => ScriptedCommand::PlayToggle,
+        "editor.game_input_capture" => ScriptedCommand::GameInputCapture,
+        "editor.game_input_release" => ScriptedCommand::GameInputRelease,
         "editor.step" => ScriptedCommand::Step,
         "editor.entity_create" => ScriptedCommand::EntityCreate,
         "editor.entity_delete" => ScriptedCommand::EntityDelete,
@@ -2692,6 +2700,14 @@ mod tests {
             Accept {
                 line: "command editor.play_toggle",
                 command: ScriptedCommand::PlayToggle,
+            },
+            Accept {
+                line: "command editor.game_input_capture",
+                command: ScriptedCommand::GameInputCapture,
+            },
+            Accept {
+                line: "command editor.game_input_release",
+                command: ScriptedCommand::GameInputRelease,
             },
             Accept {
                 line: "command editor.step",

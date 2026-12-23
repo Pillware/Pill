@@ -236,24 +236,26 @@ impl EditorWindow {
     /// The command registry owns which key means what, so a preset or a
     /// keybindings override changes the editor without a restart. A key with
     /// no binding does nothing here, so the rest of the editor and the game
-    /// still receive it.
-    pub(super) fn gizmo_shortcut(&mut self, event: &winit::event::KeyEvent) {
+    /// still receive it. Returns the key when the command ran while the game
+    /// held the input: the press then belongs to the editor alone and the
+    /// caller keeps it from the game.
+    pub(super) fn gizmo_shortcut(&mut self, event: &winit::event::KeyEvent) -> Option<KeyCode> {
         if event.state != winit::event::ElementState::Pressed || event.repeat {
-            return;
+            return None;
         }
         let winit::keyboard::PhysicalKey::Code(code) = event.physical_key else {
-            return;
+            return None;
         };
-        let Some(key) = pill_input::winit_events::key_code(code) else {
-            return;
-        };
+        let key = pill_input::winit_events::key_code(code)?;
         let held_modifiers = EngineModifiers {
             shift: self.modifiers.shift,
             control: self.modifiers.control,
             alt: self.modifiers.alt,
             super_key: false,
         };
-        self.run_bound_command(key, held_modifiers);
+        let was_captured = self.game_capture;
+        let ran_command = self.run_bound_command(key, held_modifiers);
+        (was_captured && ran_command).then_some(key)
     }
 
     /// Switches the gizmo's mode; the keyboard shortcuts and the scripted

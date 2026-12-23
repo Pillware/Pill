@@ -10,6 +10,8 @@ import re
 from core import log_layout
 from core.editor_log_tokens import (
     ENGINE_COMMANDS_APPLIED_TOKEN,
+    GAME_INPUT_CAPTURED_TOKEN,
+    GAME_INPUT_RELEASED_TOKEN,
     PAUSE_TOGGLED_TOKEN,
     PLAY_DUMP_TOKEN,
     PLAY_ENTERED_TOKEN,
@@ -26,6 +28,7 @@ from core.editor_log_tokens import (
     PROJECT_RELOAD_TOKEN,
     STEP_QUEUED_TOKEN,
 )
+from core.editor_session import ScriptedCommandRejected
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
     StepState,
@@ -213,6 +216,120 @@ def run_play_mode_steps(state: StepState) -> None:
     )
     print_ok("play mode: a reload during the session leaves the playing world and the held edit world alone")
 
+    # Step 4c: the game holds the keyboard and mouse while the session plays.
+    # The scripted capture starts the same capture a click in the Game view
+    # starts and the release verb gives the input back; the play dump reports
+    # the capture. Pause ends a capture and Resuming does not start one again.
+    dump = play_dump(session, "the session before a capture")
+    assert "capture=false" in dump, "the session started out captured: {}".format(dump)
+
+    begin = session.length()
+    session.send("command editor.game_input_capture")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(GAME_INPUT_CAPTURED_TOKEN), r'\s+via="script"'
+        ),
+        30,
+        "the game input was captured",
+        begin,
+    )
+    dump = play_dump(session, "the captured session")
+    assert "capture=true" in dump, "the capture did not reach the play dump: {}".format(dump)
+    assert 'cursor="confined"' in dump, (
+        "a capture that asked for nothing did not confine the cursor: {}".format(dump)
+    )
+    assert "cursor_visible=true" in dump, (
+        "the confined cursor was hidden: {}".format(dump)
+    )
+    print_ok("play mode: the scripted capture takes the input and confines the cursor")
+
+    begin = session.length()
+    session.send("command editor.game_input_release")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(GAME_INPUT_RELEASED_TOKEN), r'\s+reason="script"'
+        ),
+        30,
+        "the game input was released",
+        begin,
+    )
+    dump = play_dump(session, "the released session")
+    assert "capture=false" in dump, "the release did not reach the play dump: {}".format(dump)
+    assert 'cursor="free"' in dump, "the release left the cursor confined: {}".format(dump)
+    assert "cursor_visible=true" in dump, (
+        "the release hid the cursor: {}".format(dump)
+    )
+
+    begin = session.length()
+    session.send("command editor.game_input_capture")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(GAME_INPUT_CAPTURED_TOKEN), r'\s+via="script"'
+        ),
+        30,
+        "the game input was captured again",
+        begin,
+    )
+    begin = session.length()
+    session.send("command editor.pause_toggle")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(PAUSE_TOGGLED_TOKEN), r"\s+paused=true"
+        ),
+        30,
+        "the pause toggle reached the engine",
+        begin,
+    )
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(GAME_INPUT_RELEASED_TOKEN), r'\s+reason="pause"'
+        ),
+        30,
+        "Pause released the game input",
+        begin,
+    )
+    refusal = None
+    try:
+        session.request(
+            "command editor.game_input_capture",
+            re.escape(GAME_INPUT_CAPTURED_TOKEN),
+            30,
+            "the capture while paused",
+        )
+    except ScriptedCommandRejected as error:
+        refusal = error
+    assert refusal is not None, "a paused session accepted the game input capture"
+    assert "running systems" in refusal.reason, (
+        "unexpected capture refusal: {}".format(refusal.reason)
+    )
+    begin = session.length()
+    session.send("command editor.pause_toggle")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(PAUSE_TOGGLED_TOKEN), r"\s+paused=false"
+        ),
+        30,
+        "the resume toggle reached the engine",
+        begin,
+    )
+    dump = play_dump(session, "the resumed session")
+    assert "capture=false" in dump, "Resume captured the game input again: {}".format(dump)
+    print_ok(
+        "play mode: Pause releases the game input, a paused session refuses it and Resume leaves it released"
+    )
+
+    # A capture still held when Stop arrives is released by the Stop.
+    begin = session.length()
+    session.send("command editor.game_input_capture")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(GAME_INPUT_CAPTURED_TOKEN), r'\s+via="script"'
+        ),
+        30,
+        "the game input was captured before Stop",
+        begin,
+    )
+
     # Step 5: Stop. The engine puts the edit world back, the shell reports the
     # mode, restores the tab and puts the cameras back.
     begin = session.length()
@@ -223,6 +340,14 @@ def run_play_mode_steps(state: StepState) -> None:
         ),
         60,
         "the session exited",
+        begin,
+    )
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(GAME_INPUT_RELEASED_TOKEN), r'\s+reason="stop"'
+        ),
+        30,
+        "Stop released the game input",
         begin,
     )
     session.wait(
@@ -242,6 +367,8 @@ def run_play_mode_steps(state: StepState) -> None:
     dump = play_dump(session, "the restored run mode")
     assert 'mode="editing"' in dump, "Stop did not switch the run mode back: {}".format(dump)
     assert "restore_epoch=1" in dump, "Stop did not announce its restore: {}".format(dump)
+    assert "capture=false" in dump, "Stop left the game holding the input: {}".format(dump)
+    assert 'cursor="free"' in dump, "Stop left the cursor confined: {}".format(dump)
     wait_for_entity_count(session, entities_before, "the edit world's entities")
     print_ok("play mode: Stop restores the world, the epoch and the tab")
 
@@ -323,14 +450,15 @@ def wait_for_probe(session, token: str, fields: str, since: int) -> str:
 
 
 def play_dump(session, label: str) -> str:
-    """One `dump play` round-trip: the mode, the pause flag, the epoch and the
-    history's depths."""
+    """One `dump play` round-trip: the mode, the pause and capture flags, the
+    cursor the game view holds, the epoch and the history's depths."""
     begin = session.length()
     session.send("dump play")
     session.wait(
         log_layout.message_then_fields_pattern(
             re.escape(PLAY_DUMP_TOKEN),
-            r"\s+mode=\"(\w+)\"\s+paused=(\w+)\s+restore_epoch=(\d+)\s+undo=(\d+)\s+redo=(\d+)",
+            r"\s+mode=\"(\w+)\"\s+paused=(\w+)\s+capture=(\w+)\s+cursor=\"(\w+)\"\s+"
+            r"cursor_visible=(\w+)\s+restore_epoch=(\d+)\s+undo=(\d+)\s+redo=(\d+)",
         ),
         30,
         label,

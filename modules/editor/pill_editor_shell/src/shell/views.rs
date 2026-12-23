@@ -6,6 +6,8 @@
 //! - The measured scene body rectangle the frontend places the scene's child
 //!   window at, and the game view's own rectangle.
 //! - The per-viewport overlay chip (the frame counter) and the region it marks.
+//! - The Game view's body and the hint naming the key that releases the game's
+//!   input, which takes no pointer.
 //! - The entity badges: the mark each entity gets, the shadow under it, and
 //!   the pick region it marks.
 //! - The value a gizmo drag shows beside its handles, and the chip it draws in.
@@ -224,6 +226,71 @@ pub fn frame_counter_rect(ui: &egui::Ui) -> egui::Rect {
         ),
         egui::vec2(SCENE_COUNTER_WIDTH, SCENE_COUNTER_HEIGHT),
     )
+}
+
+/// The height of the Game view's capture hint chip, in logical points.
+pub const GAME_CAPTURE_HINT_HEIGHT: f32 = 20.0;
+
+/// The gap, in logical points, between the capture hint chip and the Game
+/// view's edges.
+pub const GAME_CAPTURE_HINT_MARGIN: f32 = 10.0;
+
+/// The padding on each side of the capture hint chip's text, in logical
+/// points.
+const GAME_CAPTURE_HINT_PADDING: f32 = 6.0;
+
+/// Draws the Game tab's body: measures the hole the game's child window fills
+/// and puts the capture hint over it while the game holds the input.
+///
+/// The hint adds no overlay region and senses no pointer: while the game holds
+/// the keyboard and mouse, nothing the shell draws over its window may take a
+/// press.
+pub fn draw_game_tab(ui: &mut egui::Ui, capture: Option<&ShellGameCapture>) -> ShellRect {
+    let game_rect = scene_body_rect(ui);
+    if let Some(capture) = capture {
+        draw_game_capture_hint(ui, capture);
+    }
+    game_rect
+}
+
+/// Formats the capture hint's words: the key that releases the game's input.
+pub fn format_game_capture_hint(capture: &ShellGameCapture) -> String {
+    format!("{} releases input", capture.release_key)
+}
+
+/// Draws the capture hint chip in the Game view's bottom-left corner.
+pub fn draw_game_capture_hint(ui: &mut egui::Ui, capture: &ShellGameCapture) {
+    let hint = format_game_capture_hint(capture);
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let hint_width = ui
+        .painter()
+        .layout_no_wrap(hint.clone(), font.clone(), style::text_strong())
+        .size()
+        .x;
+    let chip_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            ui.max_rect().left() + GAME_CAPTURE_HINT_MARGIN,
+            ui.max_rect().bottom() - GAME_CAPTURE_HINT_HEIGHT - GAME_CAPTURE_HINT_MARGIN,
+        ),
+        egui::vec2(
+            hint_width + GAME_CAPTURE_HINT_PADDING * 2.0,
+            GAME_CAPTURE_HINT_HEIGHT,
+        ),
+    );
+    ui.painter().rect(
+        chip_rect,
+        egui::CornerRadius::same(5),
+        style::overlay(),
+        egui::Stroke::new(1.0, style::overlay_border()),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        chip_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        hint.as_str(),
+        font,
+        style::text_strong(),
+    );
 }
 
 /// Draws one scene view's entity badges: for each point the executable
