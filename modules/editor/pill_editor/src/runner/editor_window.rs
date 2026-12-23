@@ -62,6 +62,10 @@ pub(super) struct EditorWindow {
     /// the primary surface, so the project's renderer presents the game
     /// view there. `None` leaves the primary on the main window.
     pub(super) game_surface: Option<SurfaceWindow>,
+    /// The dock's rectangle for the game viewport body, in the shell's logical
+    /// points, from the last placement. The game window is grown past it, and
+    /// a pointer in that margin belongs to the shell's chrome.
+    pub(super) game_body_rect: Option<ShellRect>,
     /// One window per popped-out tab, keyed by the tab's wire name. Each has
     /// its own swapchain and its own egui renderer, because the UI that draws
     /// into it is a separate pass.
@@ -850,6 +854,7 @@ impl EditorWindow {
             host,
             views,
             game_surface,
+            game_body_rect: None,
             popouts: std::collections::BTreeMap::new(),
             cameras,
             camera_snaps,

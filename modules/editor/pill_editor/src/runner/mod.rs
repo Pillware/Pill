@@ -843,11 +843,18 @@ impl ApplicationHandler for EditorApplication {
                     // A pointer over the shell's own drawing belongs to the
                     // shell whichever window reported it: a dialog or an
                     // overlay chip can sit over the game's window, and the
-                    // window it covers would otherwise take the press.
-                    // While the game holds the input the shell's drawing over
-                    // its window takes nothing: the game owns the mouse.
-                    let over_ui =
-                        carries_pointer(&event) && !editor.game_capture && editor.pointer_is_ui();
+                    // window it covers would otherwise take the press. For the
+                    // game window the margin the shell grows its window by is
+                    // the shell's too, so the splitters and the tab bar around
+                    // it can be grabbed. While the game holds the input the
+                    // shell's drawing over its window takes nothing: the game
+                    // owns the mouse.
+                    let over_ui = carries_pointer(&event)
+                        && if is_game {
+                            editor.game_point_is_ui()
+                        } else {
+                            !editor.game_capture && editor.pointer_is_ui()
+                        };
                     if is_game {
                         editor.consider_game_capture(&event, is_game, over_ui);
                     }
@@ -868,7 +875,17 @@ impl ApplicationHandler for EditorApplication {
                         continue;
                     }
                     match route_event(is_game, over_ui) {
-                        EventRoute::Game => editor.pending_events.push(event),
+                        EventRoute::Game => {
+                            // A pointer move the game takes is no longer over
+                            // the shell's drawing, so egui lets go of the
+                            // hover the margin gave it - the resize cursor
+                            // included - instead of keeping it inside the game
+                            // view.
+                            if is_game && matches!(&event, InputEvent::CursorMoved { .. }) {
+                                editor.shell_events.push(InputEvent::CursorLeft);
+                            }
+                            editor.pending_events.push(event);
+                        }
                         EventRoute::Shell => editor.shell_events.push(event),
                     }
                 }
@@ -1349,6 +1366,32 @@ impl EditorWindow {
             }
         }
         self.point_is_ui((logical_x, logical_y))
+    }
+
+    /// Whether the game viewport's pointer is over the shell's own UI rather
+    /// than the project view: one of the overlay's chips, or the margin the
+    /// composition overlay grows the game window by, where the shell draws the
+    /// tab bar and the splitters around the viewport.
+    ///
+    /// The pointer is the main window's client pixels, which is the space the
+    /// game window's events are offset into; the body rectangle is in the
+    /// shell's logical points.
+    fn game_point_is_ui(&self) -> bool {
+        let Some(cursor) = self.shell_cursor else {
+            return false;
+        };
+        let docked_child = self
+            .game_surface
+            .as_ref()
+            .is_some_and(|game| !game.detached);
+        let game_body = self.game_body_rect.filter(|_| docked_child);
+        is_game_pointer_ui(
+            (cursor.x, cursor.y),
+            self.scale_factor,
+            game_body,
+            self.game_capture,
+            &self.overlay_regions,
+        )
     }
 
     /// The scene view whose window holds a main-window physical point, if
@@ -5087,6 +5130,34 @@ enum EventRoute {
     Shell,
 }
 
+/// Whether a pointer event from the game window belongs to the shell rather
+/// than the project view.
+///
+/// The shell claims the pointer over its own drawing: an overlay chip or a
+/// dialog it draws over the game window, or the margin the composition overlay
+/// grows the game window by, where the shell draws the tab bar and the
+/// splitters around the viewport. While the game holds the input the shell
+/// claims nothing over its window: the game owns the mouse, margin included.
+fn is_game_pointer_ui(
+    cursor: (f32, f32),
+    scale_factor: f32,
+    game_body: Option<ShellRect>,
+    game_capture: bool,
+    overlay_regions: &[ShellRect],
+) -> bool {
+    if game_capture {
+        return false;
+    }
+    let point = (cursor.0 / scale_factor, cursor.1 / scale_factor);
+    if overlay_regions
+        .iter()
+        .any(|region| region.contains(point.0, point.1))
+    {
+        return true;
+    }
+    game_body.is_some_and(|body| !body.contains(point.0, point.1))
+}
+
 /// The focus rule in one place: the game's window feeds the game, every
 /// editor window feeds the shell.
 ///
@@ -6235,6 +6306,64 @@ mod tests {
                 "a press in the tab bar at scale {scale} is the UI's"
             );
         }
+    }
+
+    /// A pointer event in the margin the composition overlay grows the game
+    /// window by belongs to the shell's chrome - the tab bar or a splitter - so
+    /// it must not reach the game. A pointer inside the body does, at every
+    /// display scale, and while the game holds the input the margin is the
+    /// game's like the rest of its window.
+    #[test]
+    fn a_game_pointer_in_the_grown_margin_is_ui() {
+        let body = ShellRect {
+            x: 116.0,
+            y: 66.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            // 8 points into the margin, beside and above the body's corner.
+            let in_margin = (108.0 * scale, 58.0 * scale);
+            assert!(
+                is_game_pointer_ui(in_margin, scale, Some(body), false, &[]),
+                "a pointer in the margin at scale {scale} is the shell's"
+            );
+            // 8 points inside the body's corner.
+            let in_body = (124.0 * scale, 74.0 * scale);
+            assert!(
+                !is_game_pointer_ui(in_body, scale, Some(body), false, &[]),
+                "a pointer in the body at scale {scale} is the game's"
+            );
+            // Above the body but horizontally inside it: the tab bar.
+            let in_tab_bar = (160.0 * scale, 58.0 * scale);
+            assert!(
+                is_game_pointer_ui(in_tab_bar, scale, Some(body), false, &[]),
+                "a pointer in the tab bar at scale {scale} is the shell's"
+            );
+            assert!(
+                !is_game_pointer_ui(in_margin, scale, Some(body), true, &[]),
+                "while captured the margin at scale {scale} is the game's"
+            );
+            let chip = ShellRect {
+                x: 150.0,
+                y: 100.0,
+                width: 40.0,
+                height: 20.0,
+            };
+            let on_chip = (160.0 * scale, 110.0 * scale);
+            assert!(
+                is_game_pointer_ui(on_chip, scale, Some(body), false, &[chip]),
+                "a chip over the body at scale {scale} is the shell's"
+            );
+            assert!(
+                !is_game_pointer_ui(on_chip, scale, Some(body), true, &[chip]),
+                "while captured even a chip at scale {scale} is the game's"
+            );
+        }
+        assert!(
+            !is_game_pointer_ui((108.0, 58.0), 1.0, None, false, &[]),
+            "a detached game window has no grown margin"
+        );
     }
 
     /// The change detector compares the two captures field by field, so an

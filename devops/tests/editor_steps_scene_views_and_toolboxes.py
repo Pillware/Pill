@@ -14,6 +14,7 @@ from core.editor_log_tokens import (
     APPEND_PASSES_PATTERN,
     CAMERA_GESTURE_TOKEN,
     CAMERA_ZOOM_TOKEN,
+    CURSOR_ICON_TOKEN,
     EDITOR_FONTS_INSTALLED_TOKEN,
     EDITOR_FONT_REFUSED_TOKEN,
     ENGINE_COMMANDS_APPLIED_TOKEN,
@@ -25,6 +26,8 @@ from core.editor_log_tokens import (
     SCENE_VIEW_ADDED_TOKEN,
     SCENE_VIEW_OPENED_TOKEN,
     SCENE_VIEW_RECT_TOKEN,
+    SPLITTER_PROBE_OFFSETS,
+    SPLITTER_PROBE_TIMEOUT,
     PANEL_ACTIVATED_TOKEN,
     TOOLBOX_ITEM_TOKEN,
     TOOLBOX_MOVED_TOKEN,
@@ -47,6 +50,7 @@ from editor_step_support import (
     toolbox_panel,
     toolbox_row,
     wait_applied,
+    wait_for_frame_advance,
     write_editor_theme,
     write_theme_file,
 )
@@ -170,6 +174,59 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
     game = wait_game_rect(True, "the game viewport placed and visible")
     assert int(game.group(3)) > 0 and int(game.group(4)) > 0, game.group(0)
     print_ok(f"the game viewport sits at {game.group(3)}x{game.group(4)}")
+
+    # The splitter around the game viewport: the composition overlay grows the
+    # game's child window past its tab body, so the pointer on the band below
+    # the game view is over the game's window; the shell still takes it, asks
+    # for the resize cursor and moves the split, with the game window
+    # following.
+    resize_cursor_pattern = log_layout.message_then_fields_pattern(
+        re.escape(CURSOR_ICON_TOKEN), r'\s+icon="ResizeVertical"'
+    )
+    game_x = int(game.group(1))
+    game_y = int(game.group(2))
+    game_width = int(game.group(3))
+    game_height = int(game.group(4))
+    game_splitter_x = game_x + game_width * 0.5
+    game_splitter_y = None
+    for offset_above_edge in SPLITTER_PROBE_OFFSETS:
+        candidate_y = game_y + game_height - offset_above_edge
+        hover_begin = session.length()
+        session.send(f"hover ui {game_splitter_x:.0f} {candidate_y:.0f}")
+        try:
+            session.wait_either([resize_cursor_pattern], SPLITTER_PROBE_TIMEOUT, hover_begin)
+        except TimeoutError:
+            continue
+        game_splitter_y = candidate_y
+        break
+    assert game_splitter_y is not None, (
+        "no hover from {} to {} points above the game view's edge got the "
+        "resize cursor".format(
+            SPLITTER_PROBE_OFFSETS[0], SPLITTER_PROBE_OFFSETS[-1]
+        )
+    )
+    print_ok("hovering the splitter beside the game view asked for the resize cursor")
+    game_rect_before = (game_x, game_y, game_width, game_height)
+    session.send(
+        f"drag {game_splitter_x:.0f} {game_splitter_y:.0f} {game_splitter_x:.0f} {game_splitter_y + 24:.0f}"
+    )
+    wait_for_frame_advance(session, "the frame after the game splitter drag")
+    scenes_after_drag = session.request(
+        "dump scenes", SCENE_RECT_PATTERN, 30, "the game rect after the splitter drag"
+    )
+    game_moved = [
+        match
+        for match in re.finditer(GAME_RECT_PATTERN, scenes_after_drag)
+        if match.group(5) == "true"
+    ]
+    assert game_moved, "the game view rect vanished after the splitter drag"
+    game_after = tuple(int(coordinate) for coordinate in game_moved[-1].groups()[:4])
+    assert game_after != game_rect_before, (
+        "a drag on the game view's splitter left it where it was: {} -> {}".format(
+            game_rect_before, game_after
+        )
+    )
+    print_ok("a splitter drag beside the game view moved it to {}".format(game_after))
     scenes = session.request(
         "dump scenes", SCENE_RECT_PATTERN, 30, "the scene rects behind the game tab"
     )

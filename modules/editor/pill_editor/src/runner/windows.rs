@@ -469,6 +469,7 @@ impl EditorWindow {
     pub(super) fn place_game_rect(&mut self, rect: ShellRect) {
         let (x, y, width, height) = self.view_rect_pixels(rect);
         let screen_offset = self.child_screen_offset();
+        self.game_body_rect = Some(rect);
         let Some(game) = &mut self.game_surface else {
             return;
         };
@@ -1291,6 +1292,16 @@ impl EditorWindow {
             _ => return,
         };
         self.window.set_cursor(shape);
+        // The OS draws the cursor of the window the pointer is over, and the
+        // composition overlay grows each viewport's child window over the
+        // shell's splitters and tab bar: the shape goes to those windows too,
+        // so the grab band beside a viewport shows it.
+        for view in self.views.iter().flatten() {
+            view.window.window.set_cursor(shape);
+        }
+        if let Some(game) = &self.game_surface {
+            game.window.set_cursor(shape);
+        }
     }
 
     /// Applies the shell's IME state to the main window.
