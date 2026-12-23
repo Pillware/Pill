@@ -869,6 +869,157 @@ fn an_entity_row_draws_one_icon_per_component() {
     assert!(entity_row_icons(&snapshot, &entry_with_component_types(&[])).is_empty());
 }
 
+/// An Entities row is one selectable element: its selection fill spans the
+/// row, and the component icons sit inside it at the row's right edge, at the
+/// same x whatever the label's length.
+#[test]
+fn an_entity_rows_icons_sit_inside_its_selectable_row_at_the_right_edge() {
+    const TAB_WIDTH: f32 = 260.0;
+    /// Every rectangle a pass filled with `fill`, at every nesting depth.
+    fn collect_painted_fills(
+        shapes: &[egui::epaint::ClippedShape],
+        fill: egui::Color32,
+    ) -> Vec<egui::Rect> {
+        fn collect_nested(
+            nested: &[egui::Shape],
+            fill: egui::Color32,
+            found: &mut Vec<egui::Rect>,
+        ) {
+            for shape in nested {
+                match shape {
+                    egui::Shape::Rect(rect) if rect.fill == fill => found.push(rect.rect),
+                    egui::Shape::Vec(children) => collect_nested(children, fill, found),
+                    _ => {}
+                }
+            }
+        }
+        let mut fills = Vec::new();
+        for clipped in shapes {
+            collect_nested(std::slice::from_ref(&clipped.shape), fill, &mut fills);
+        }
+        fills
+    }
+    let component_types = vec![
+        "demo::Mystery".to_string(),
+        "pill_rendering::CameraComponent".to_string(),
+    ];
+    let mut snapshot = EditorSnapshot::default();
+    snapshot.icons.declare("demo::Mystery", icons::Icon::Sun);
+    snapshot
+        .icons
+        .declare("pill_rendering::CameraComponent", icons::Icon::MonitorPlay);
+    let short_entity = Entity::from_raw(1, 0);
+    let long_entity = Entity::from_raw(2, 0);
+    snapshot.entities = vec![
+        EntityListEntry {
+            entity: short_entity,
+            display: "1v0".to_string(),
+            component_count: component_types.len(),
+            archetype_label: component_types.join(", "),
+            component_types: component_types.clone(),
+        },
+        EntityListEntry {
+            entity: long_entity,
+            display: "2v0_long_name".to_string(),
+            component_count: component_types.len(),
+            archetype_label: component_types.join(", "),
+            component_types,
+        },
+    ];
+    let mut selection = EditorSelection::default();
+    selection.set_entities(vec![short_entity, long_entity]);
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let palette = style::palette();
+    let mut pending = PendingEditorCommands::default();
+    let mut regions = Vec::new();
+    let mut session = InspectorSession::default();
+    let mut tab_rect = egui::Rect::NOTHING;
+    let mut painted_texts = Vec::new();
+    let mut row_fills = Vec::new();
+    for _ in 0..2 {
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.allocate_ui(egui::vec2(TAB_WIDTH, 200.0), |ui| {
+                    tab_rect = ui.max_rect();
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    entities_tab(
+                        ui,
+                        &snapshot,
+                        &mut selection,
+                        &mut pending,
+                        &mut regions,
+                        &mut session,
+                        &mut PlacementHost {
+                            commands: &[],
+                            states: &pill_editor_core::placements::CommandStates::default(),
+                            draws: &pill_editor_core::placements::CommandDraws::default(),
+                            invocations: &mut Vec::new(),
+                        },
+                    );
+                });
+            });
+        });
+        frame_output.textures_delta.clear();
+        painted_texts = collect_painted_texts(&frame_output.shapes);
+        row_fills = collect_painted_fills(&frame_output.shapes, palette.selection);
+    }
+    row_fills.sort_by(|left, right| left.min.y.total_cmp(&right.min.y));
+    assert_eq!(
+        row_fills.len(),
+        2,
+        "each selected row paints one selection fill: {row_fills:?}"
+    );
+    assert!(
+        pending.batches.is_empty(),
+        "drawing the rows queues nothing"
+    );
+    let mut icon_right_edges = Vec::new();
+    for (index, fill) in row_fills.iter().enumerate() {
+        assert!(
+            fill.width() >= tab_rect.width() - 16.0,
+            "row {index}'s selection fill spans the tab: fill {fill:?} of tab {tab_rect:?}"
+        );
+        let row_texts: Vec<(String, egui::Rect)> = painted_texts
+            .iter()
+            .filter(|(_, rect)| rect.center().y >= fill.min.y && rect.center().y <= fill.max.y)
+            .cloned()
+            .collect();
+        let icon_rects: Vec<egui::Rect> = [icons::Icon::Sun, icons::Icon::MonitorPlay]
+            .iter()
+            .map(|icon| {
+                let (_, line_glyph) = icon.duotone();
+                row_texts
+                    .iter()
+                    .find(|(text, _)| *text == line_glyph.to_string())
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_else(|| panic!("row {index} paints {icon:?}: {row_texts:?}"))
+            })
+            .collect();
+        for icon_rect in &icon_rects {
+            assert!(
+                fill.contains_rect(*icon_rect),
+                "row {index}'s icon {icon_rect:?} sits inside its selectable row {fill:?}"
+            );
+        }
+        let right_edge = icon_rects
+            .iter()
+            .map(|rect| rect.max.x)
+            .fold(f32::MIN, f32::max);
+        icon_right_edges.push(right_edge);
+    }
+    assert!(
+        (icon_right_edges[0] - icon_right_edges[1]).abs() <= 0.5,
+        "the icon strip ends at one x whatever the label says: {icon_right_edges:?}"
+    );
+    let row_right_edge = row_fills[0].max.x;
+    assert!(
+        row_right_edge - icon_right_edges[0] <= 16.0,
+        "the icon strip ends at the row's right edge: icons end at {}, row ends at {row_right_edge}",
+        icon_right_edges[0]
+    );
+}
+
 /// Dragging an asset tile from the grid onto its Inspector asset row queues
 /// the reference edit, through egui's drag-and-drop payload.
 #[test]

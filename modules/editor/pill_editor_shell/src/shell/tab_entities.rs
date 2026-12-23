@@ -9,6 +9,8 @@
 //! - `entity_row_icons`: the icons a row draws, one per component the entity
 //!   carries.
 //! - `entity_row_height`: the one height every row has.
+//! - `draw_entity_row`: one selectable row as wide as the tab, with its label
+//!   at the left and its component icons at the right.
 //! - `entities_tab`: the rows on screen with their selection and context
 //!   menus, and the empty strip below the last one.
 //! - `entity_menu_items`: the row menu's create and delete actions.
@@ -79,9 +81,9 @@ pub fn entity_row_label(entry: &EntityListEntry) -> String {
 
 /// The height of one Entities row, without the spacing between rows.
 ///
-/// A row is a selectable button, which egui sizes to its text plus the button
-/// padding, and never below the interact height. Every row has the same
-/// height, which is what lets the tab lay out only the rows on screen.
+/// A row is as tall as its text plus the button padding, and never below the
+/// interact height. Every row has the same height, which is what lets the tab
+/// lay out only the rows on screen.
 pub fn entity_row_height(ui: &egui::Ui) -> f32 {
     let text_height = ui.text_style_height(&egui::TextStyle::Button);
     let padded_height = text_height + 2.0 * ui.spacing().button_padding.y;
@@ -103,9 +105,9 @@ pub fn entity_row_icons(snapshot: &EditorSnapshot, entry: &EntityListEntry) -> V
 
 /// Draws one icon of a row's strip at the height of the row's text.
 ///
-/// The strip is painted rather than added as a widget: a click on it belongs to
-/// the row, which senses the whole row's rectangle. It follows the row's label,
-/// so a person reads the entity first and its components second.
+/// The strip sits at the right end of the row's selectable rectangle, which
+/// senses the whole row, so a click on an icon is the row's click. A person
+/// reads the entity first and its components second.
 pub fn draw_entity_row_icon(ui: &mut egui::Ui, icon: icons::Icon, selected: bool) {
     let side = ui.text_style_height(&egui::TextStyle::Button);
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
@@ -201,6 +203,88 @@ pub fn entity_menu_items(
     }
 }
 
+/// Draws one Entities row: one selectable rectangle as wide as the tab, with
+/// the row's label at its left and its component icons at its right.
+///
+/// The whole rectangle is the selectable element, so its selection fill and
+/// hover wash span the row and a press anywhere on it, icon included, is the
+/// row's press. The label is cut off where the icon strip starts rather than
+/// pushing the strip out of the row.
+pub fn draw_entity_row(
+    ui: &mut egui::Ui,
+    row_label: &str,
+    row_icons: &[icons::Icon],
+    selected: bool,
+    row_height: f32,
+) -> egui::Response {
+    // Step 1: claim the whole row and paint its selection fill or hover wash.
+    let row_width = ui.available_width();
+    let (row_rect, row_response) = ui.allocate_exact_size(
+        egui::vec2(row_width, row_height),
+        egui::Sense::click_and_drag(),
+    );
+    let visuals = ui.visuals().clone();
+    if selected || row_response.hovered() {
+        let fill = if selected {
+            visuals.selection.bg_fill
+        } else {
+            visuals.widgets.hovered.weak_bg_fill
+        };
+        ui.painter()
+            .rect_filled(row_rect, egui::CornerRadius::ZERO, fill);
+    }
+    if selected {
+        style::selected_row_bar(ui, row_rect);
+    }
+    // Step 2: the label fills the room left of the icon strip. The strip is
+    // laid out from the row's right edge, so its x does not follow the label's
+    // length.
+    let content_rect = row_rect.shrink2(egui::vec2(ui.spacing().button_padding.x, 0.0));
+    let icon_side = ui.text_style_height(&egui::TextStyle::Button);
+    let icon_gap = ui.spacing().item_spacing.x;
+    let icon_strip_width = if row_icons.is_empty() {
+        0.0
+    } else {
+        row_icons.len() as f32 * icon_side + (row_icons.len() - 1) as f32 * icon_gap
+    };
+    let icon_strip_left = content_rect.max.x - icon_strip_width;
+    let label_max_x = if row_icons.is_empty() {
+        content_rect.max.x
+    } else {
+        (icon_strip_left - icon_gap).max(content_rect.min.x)
+    };
+    let label_color = if selected {
+        visuals.selection.stroke.color
+    } else {
+        visuals.text_color()
+    };
+    let mut label_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_min_max(
+                content_rect.min,
+                egui::pos2(label_max_x, content_rect.max.y),
+            ))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    label_ui.add(egui::Label::new(egui::RichText::new(row_label).color(label_color)).truncate());
+    // Step 3: the icon strip, one icon per component, ending at the row's
+    // right padding.
+    if !row_icons.is_empty() {
+        let mut icons_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(icon_strip_left, content_rect.min.y),
+                    content_rect.max,
+                ))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        for icon in row_icons {
+            draw_entity_row_icon(&mut icons_ui, *icon, selected);
+        }
+    }
+    row_response
+}
+
 /// Draws the Entities tab: one row per live entity, then an empty strip that
 /// offers the same create action.
 ///
@@ -230,38 +314,19 @@ pub fn entities_tab(
         for entry in &snapshot.entities[visible_rows] {
             let entity = entry.entity;
             let selected = selection.contains(entity);
-            // Step 1: the row itself - its label, then one icon per component
-            // the entity carries. The strip is painted, so a press anywhere on
-            // it is the row's press.
+            // Step 1: the row itself - one selectable rectangle with its label
+            // and its icon strip, so a press anywhere on the row is its press.
             let row_label = entity_row_label(entry);
             let row_icons = entity_row_icons(snapshot, entry);
-            let row = ui.horizontal(|ui| {
-                let label = ui.selectable_label(selected, row_label.as_str());
-                for icon in &row_icons {
-                    draw_entity_row_icon(ui, *icon, selected);
-                }
-                label
-            });
-            let label_response = row.inner;
-            let row_rect = row.response.rect;
-            remember_entity_row_icons(session, entity, &row_icons);
-            // The selected row: egui fills it with the theme's `selection`
-            // colour, and the accent bar marks its left edge.
-            if selected {
-                style::selected_row_bar(ui, label_response.rect);
-            }
-            // One interaction layer senses both a click and a drag: a press
-            // that moves carries the entity to a reference field, and a press
-            // that does not is the row's click.
             let row_interaction = widgets::record_response(
                 ElementRole::ListRow,
                 Some(row_label.as_str()),
-                ui.interact(
-                    row_rect,
-                    label_response.id.with("dragged-entity"),
-                    egui::Sense::click_and_drag(),
-                ),
+                draw_entity_row(ui, &row_label, &row_icons, selected, row_height),
             );
+            remember_entity_row_icons(session, entity, &row_icons);
+            // One interaction layer senses both a click and a drag: a press
+            // that moves carries the entity to a reference field, and a press
+            // that does not is the row's click.
             row_interaction.dnd_set_drag_payload(DraggedEntity(entity));
             remember_hierarchy_row_rect(session, entity, row_interaction.rect);
             if row_interaction.clicked() {

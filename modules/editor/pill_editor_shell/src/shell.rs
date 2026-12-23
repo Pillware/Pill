@@ -269,6 +269,7 @@ pub use settle::FrameRequests;
 /// The [`tab_entities`] module: the entities tab: the entity rows and their menu.
 pub mod tab_entities;
 
+pub use tab_entities::draw_entity_row;
 pub use tab_entities::draw_entity_row_icon;
 pub use tab_entities::entities_tab;
 pub use tab_entities::entity_menu_items;
