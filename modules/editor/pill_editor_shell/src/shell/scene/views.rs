@@ -332,7 +332,7 @@ pub fn scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view:
         );
         let response = ui.interact(
             rect,
-            egui::Id::new(("pill_editor_shell.scene_badge", badge.entity)),
+            egui::Id::new(("pill_editor_shell.scene_badge", view, badge.entity)),
             egui::Sense::click(),
         );
         if response.hovered() {
@@ -379,6 +379,125 @@ pub fn scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view:
 mod tests {
     use super::*;
     use crate::shell::test_support::*;
+    use pill_engine::Engine;
+
+    /// Two scene views that show the same entity each draw their badge under
+    /// their own widget id, so egui paints no id-clash warning over either
+    /// scene.
+    #[test]
+    fn two_scene_views_show_one_entitys_badge_without_a_widget_id_clash() {
+        let mut engine = Engine::new();
+        let entity = engine
+            .world_mut()
+            .create_entity()
+            .build()
+            .expect("entity builds");
+        let badges = [
+            ShellBadge {
+                view: 0,
+                x: 200.0,
+                y: 200.0,
+                entity,
+            },
+            ShellBadge {
+                view: 1,
+                x: 800.0,
+                y: 450.0,
+                entity,
+            },
+        ];
+        let egui_context = egui::Context::default();
+        style::apply(&egui_context);
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let mut selection = EditorSelection::default();
+        let mut ui_debugger = EditorUiDebugger::default();
+        let mut asset_dialog = None;
+        let mut pending = PendingEditorCommands::default();
+        let mut toolbox = ToolboxSession::default();
+        let mut navigation = NavigationSession::default();
+        let mut sections = section::SectionSession::default();
+        let mut browser = ProjectBrowser::default();
+        let mut inspector = InspectorSession::default();
+        let mut deferred = FrameRequests::default();
+        let mut console_filters = ConsoleFilterSettings::default();
+        let mut requests = ShellRequests::default();
+        let mut stats = StatisticsSession::default();
+        let mut panel_budget = PanelBudget::default();
+        let mut panel_commands = Vec::new();
+        let mut panel_window_requests = Vec::new();
+        let mut clipboard = pill_editor_core::clipboard::EditorClipboard::default();
+        let mut previews = pill_editor_core::session::PreviewStates::default();
+        let command_states = pill_editor_core::placements::CommandStates::default();
+        let command_draws = pill_editor_core::placements::CommandDraws::default();
+        let mut viewer = EditorPanelViewer {
+            snapshot: &snapshot,
+            selection: &mut selection,
+            ui_debugger: &mut ui_debugger,
+            asset_dialog: &mut asset_dialog,
+            hot_badge: None,
+            pressed_badge: None,
+            pending: &mut pending,
+            toolbox: &mut toolbox,
+            navigation: &mut navigation,
+            sections: &mut sections,
+            browser: &mut browser,
+            inspector: &mut inspector,
+            scene_rects: vec![None; 2],
+            game_rect: None,
+            overlay_regions: Vec::new(),
+            frames_per_second: 60.0,
+            active_panels: &[],
+            deferred: &mut deferred,
+            console_filters: &mut console_filters,
+            requests: &mut requests,
+            stats: &mut stats,
+            panels: &PanelRegistry::default(),
+            panel_budget: &mut panel_budget,
+            panel_commands: &mut panel_commands,
+            command_states: &command_states,
+            command_draws: &command_draws,
+            panel_entities: &[],
+            panel_detail: None,
+            panel_answer: None,
+            panel_window_requests: &mut panel_window_requests,
+            pending_panel_window: None,
+            pending_panel_window_used: false,
+            clipboard: &mut clipboard,
+            previews: &mut previews,
+            badges: &badges,
+            marquee: None,
+            gizmo_label: None,
+            game_capture: None,
+            unsaved_asset_paths: &[],
+        };
+        let mut frame_output = egui_context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    for view in 0..2 {
+                        ui.push_id(view, |ui| scene_badges(&mut viewer, ui, view));
+                    }
+                });
+            },
+        );
+        frame_output.textures_delta.clear();
+        let painted_texts = collect_painted_texts(&frame_output.shapes);
+        let clash_texts: Vec<&String> = painted_texts
+            .iter()
+            .map(|(text, _)| text)
+            .filter(|text| text.contains("use of widget ID"))
+            .collect();
+        assert!(
+            clash_texts.is_empty(),
+            "egui painted widget id clashes: {clash_texts:?}"
+        );
+    }
 
     /// The Game view's body is the hole the child window fills, and a captured
     /// game shows a hint naming its release key. The hint takes no space from the

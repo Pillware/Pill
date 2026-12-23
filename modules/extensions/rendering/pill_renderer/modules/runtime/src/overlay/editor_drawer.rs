@@ -23,6 +23,7 @@
 //! by texel, so its targets are made per surface and follow a resize.
 
 // Standard library
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 // External crates
@@ -42,7 +43,6 @@ use crate::assets::MeshVertex;
 use crate::components::RenderViewport;
 use crate::drawers::mesh_drawer::draw_mesh_runs;
 use crate::frame::RenderFrame;
-use crate::gpu::change_log::ChangeLog;
 use crate::gpu::layout_entries::{float_texture_entry, sampler_entry, uniform_buffer_entry};
 use crate::gpu::sampler::clamp_sampler;
 use crate::gpu::stream_buffer::StreamBuffer;
@@ -174,9 +174,9 @@ pub(crate) struct EditorDrawer {
     /// sheet uploads it on its first frame; one that already holds the revision
     /// uploads nothing.
     icon_sheet: Option<(u64, wgpu::BindGroup)>,
-    /// The icon counts this renderer last reported, so the log carries a change
-    /// rather than every frame of every surface.
-    last_logged_icon_counts: ChangeLog<(u32, u32, i32)>,
+    /// The icon counts each surface last reported, so a surface's log carries a
+    /// change of its own counts rather than every frame of every surface.
+    last_logged_icon_counts: BTreeMap<i32, (u32, u32)>,
     icon_tested_buffer: StreamBuffer,
     icon_dimmed_buffer: StreamBuffer,
 }
@@ -369,7 +369,7 @@ impl EditorDrawer {
             icon_bind_group_layout,
             icon_sampler,
             icon_sheet: None,
-            last_logged_icon_counts: ChangeLog::new(),
+            last_logged_icon_counts: BTreeMap::new(),
             icon_tested_buffer: StreamBuffer::new(
                 "overlay_icons_tested",
                 wgpu::BufferUsages::VERTEX,
@@ -571,11 +571,7 @@ impl EditorDrawer {
             icon_dimmed_vertex_count / 6,
             overlay_frame.surface as i32,
         );
-        if icon_quad_counts.0 > 0
-            && self
-                .last_logged_icon_counts
-                .record_if_changed(icon_quad_counts)
-        {
+        if record_icon_counts(&mut self.last_logged_icon_counts, icon_quad_counts) {
             let has_icon_sheet = self.icon_sheet.is_some();
             pill_core::info!(
                 target: telemetry_target::RENDERING,
@@ -783,6 +779,24 @@ fn icon_vertices(
     (tested_vertices, dimmed_vertices)
 }
 
+/// Records the icon counts one surface drew and says whether the log line
+/// should carry them.
+fn record_icon_counts(
+    last_logged: &mut BTreeMap<i32, (u32, u32)>,
+    icon_counts: (u32, u32, i32),
+) -> bool {
+    let (drawn, covered, surface) = icon_counts;
+    if drawn == 0 {
+        return false;
+    }
+    let counts = (drawn, covered);
+    if last_logged.get(&surface) == Some(&counts) {
+        return false;
+    }
+    last_logged.insert(surface, counts);
+    true
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -798,6 +812,37 @@ mod tests {
         assert_eq!(slots_within(&slots, &(0..6)), [2, 5]);
         assert_eq!(slots_within(&slots, &(6..40)), [6]);
         assert!(slots_within(&slots, &(10..40)).is_empty());
+    }
+
+    /// Two surfaces that draw the same icon counts each log them once: neither
+    /// surface's line makes the other log again every frame.
+    #[test]
+    fn two_surfaces_logging_the_same_icon_counts_each_log_once() {
+        let mut last_logged = BTreeMap::new();
+        assert!(
+            record_icon_counts(&mut last_logged, (3, 0, 1)),
+            "the first surface's counts are logged"
+        );
+        assert!(
+            record_icon_counts(&mut last_logged, (3, 0, 2)),
+            "the second surface's counts are logged"
+        );
+        assert!(
+            !record_icon_counts(&mut last_logged, (3, 0, 1)),
+            "the first surface's unchanged counts are not logged again"
+        );
+        assert!(
+            !record_icon_counts(&mut last_logged, (3, 0, 2)),
+            "the second surface's unchanged counts are not logged again"
+        );
+        assert!(
+            record_icon_counts(&mut last_logged, (4, 0, 1)),
+            "a changed count on one surface is logged"
+        );
+        assert!(
+            !record_icon_counts(&mut last_logged, (3, 0, 2)),
+            "the other surface keeps its own remembered counts"
+        );
     }
 
     /// The editor's icons become two vertex sets: the depth-tested one the
