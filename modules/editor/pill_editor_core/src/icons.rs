@@ -163,11 +163,13 @@ pub enum Icon {
     /// A trapezoid grid: the perspective projection of the navigation gizmo's
     /// projection row.
     Perspective,
+    /// A square: stop the running session.
+    Stop,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 41] = [
+    pub const ALL: [Icon; 42] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -209,6 +211,7 @@ impl Icon {
         Icon::Circle,
         Icon::MagnifyingGlass,
         Icon::Perspective,
+        Icon::Stop,
     ];
 
     /// The icon's codepoint in the vendored fonts: the regular font draws
@@ -256,6 +259,7 @@ impl Icon {
             Icon::Circle => 0xe18a,
             Icon::MagnifyingGlass => 0xe30c,
             Icon::Perspective => 0xebe6,
+            Icon::Stop => 0xe46c,
         }
     }
 
@@ -303,6 +307,7 @@ impl Icon {
             Icon::Circle => "circle",
             Icon::MagnifyingGlass => "magnifying-glass",
             Icon::Perspective => "perspective",
+            Icon::Stop => "stop",
         }
     }
 
@@ -666,6 +671,16 @@ mod tests {
         assert_eq!(Icon::Perspective.name(), "perspective");
         assert_eq!(Icon::Perspective.codepoint(), 0xebe6);
         assert_eq!(Icon::Perspective.duotone(), ('\u{ebe6}', '\u{ebe7}'));
+    }
+
+    /// The stop icon the play control shows while a session runs, pinned to
+    /// the number and name the Phosphor stylesheet gives it;
+    /// `every_icon_is_in_the_vendored_fonts` proves both faces carry the pair.
+    #[test]
+    fn the_stop_icon_is_the_packages_stop() {
+        assert_eq!(Icon::Stop.name(), "stop");
+        assert_eq!(Icon::Stop.codepoint(), 0xe46c);
+        assert_eq!(Icon::Stop.duotone(), ('\u{e46c}', '\u{e46d}'));
     }
 
     /// Checks that the inline form starts with the icon's line art and ends

@@ -204,6 +204,15 @@ pub fn play_toolbar(
 ) {
     let run_mode = viewer.snapshot.run_mode;
     let paused = viewer.snapshot.paused;
+    let play_icon = match run_mode {
+        pill_engine::RunMode::Editing => icons::Icon::Play,
+        pill_engine::RunMode::Playing => icons::Icon::Stop,
+    };
+    let pause_icon = if paused {
+        icons::Icon::Play
+    } else {
+        icons::Icon::Pause
+    };
     let mut group_rect = None;
     egui::Area::new(egui::Id::new("pill_editor_shell.play_toolbar"))
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, PLAY_TOOLBAR_TOP))
@@ -211,15 +220,20 @@ pub fn play_toolbar(
         .show(ui.ctx(), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = PLAY_BUTTON_GAP;
-                if play_button(ui, menubar::play_title(run_mode), "Ctrl+P") {
+                if play_button(ui, play_icon, menubar::play_title(run_mode), "Ctrl+P") {
                     let command = menubar::play_toggle_command(run_mode);
                     run_play_control("play", command, viewer);
                 }
-                if play_button(ui, systems::pause_button_label(paused), "Ctrl+Alt+P") {
+                if play_button(
+                    ui,
+                    pause_icon,
+                    systems::pause_button_label(paused),
+                    "Ctrl+Alt+P",
+                ) {
                     let command = systems::pause_toggle_command(paused);
                     run_play_control("pause", command, viewer);
                 }
-                if play_button(ui, "Step", "F10") {
+                if play_button(ui, icons::Icon::SkipForward, "Step", "F10") {
                     run_play_control("step", EditorCommand::StepOnce, viewer);
                 }
                 // After the play controls, the commands modules placed here,
@@ -284,13 +298,18 @@ pub fn play_toolbar(
 
 /// Draws one toolbar button and reports whether it was pressed.
 ///
-/// The label is the action's word (`Play`, `Stop`, `Pause`, `Resume`, `Step`)
-/// and the tooltip carries the chord, because the bar has no room for one.
-pub fn play_button(ui: &mut egui::Ui, label: &str, shortcut: &str) -> bool {
+/// The button shows only `icon`, centred, at one square size every play
+/// control shares, so the group stays put when a state swaps the icon. `label`
+/// is the action's word (`Play`, `Stop`, `Pause`, `Resume`, `Step`): the
+/// tooltip carries it with `shortcut`, and the editor UI debugger records it.
+pub fn play_button(ui: &mut egui::Ui, icon: icons::Icon, label: &str, shortcut: &str) -> bool {
+    let text_height = ui.text_style_height(&egui::TextStyle::Button);
+    let padding = ui.spacing().button_padding;
+    let side = (text_height + 2.0 * padding.y).max(ui.spacing().interact_size.y);
     let response = widgets::record_response(
         ElementRole::Button,
         Some(label),
-        ui.add(egui::Button::new(label)),
+        ui.add(icons::IconButton::new(icon, "").fixed_size(egui::Vec2::splat(side))),
     );
     kit::tooltip::on_hover_text(response, format!("{label} ({shortcut})")).clicked()
 }

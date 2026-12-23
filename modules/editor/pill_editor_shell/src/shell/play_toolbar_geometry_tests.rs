@@ -45,6 +45,43 @@ fn toolbar_pass(
     pending: &mut PendingEditorCommands,
     session: &mut MenubarSession,
 ) -> Option<ShellRect> {
+    let mut debugger = EditorUiDebugger::default();
+    let (group, _painted_texts) =
+        run_toolbar_pass_with_debugger(context, snapshot, pending, session, &mut debugger);
+    group
+}
+
+/// The text shapes a pass painted, each with its bounding rectangle.
+#[cfg(test)]
+fn collect_toolbar_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+    fn collect_nested(nested: &[egui::Shape], found: &mut Vec<(String, egui::Rect)>) {
+        for shape in nested {
+            match shape {
+                egui::Shape::Text(text) => {
+                    found.push((text.galley.text().to_string(), text.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(children) => collect_nested(children, found),
+                _ => {}
+            }
+        }
+    }
+    let mut collected = Vec::new();
+    for clipped in shapes {
+        collect_nested(std::slice::from_ref(&clipped.shape), &mut collected);
+    }
+    collected
+}
+
+/// Runs one toolbar pass with the editor UI debugger's recording live, so a
+/// test reads the rectangle each play control drew and the text it painted.
+#[cfg(test)]
+fn run_toolbar_pass_with_debugger(
+    egui_context: &egui::Context,
+    snapshot: &EditorSnapshot,
+    pending: &mut PendingEditorCommands,
+    session: &mut MenubarSession,
+    debugger: &mut EditorUiDebugger,
+) -> (Option<ShellRect>, Vec<(String, egui::Rect)>) {
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -54,7 +91,7 @@ fn toolbar_pass(
         ..Default::default()
     };
     let mut group = None;
-    let mut frame_output = context.run_ui(input, |ui| {
+    let mut frame_output = egui_context.run_ui(input, |ui| {
         egui::CentralPanel::default().show(ui, |ui| {
             let mut toolbox = ToolboxSession::default();
             let mut inspector = InspectorSession::default();
@@ -76,7 +113,7 @@ fn toolbar_pass(
             let mut viewer = EditorTabViewer {
                 snapshot,
                 selection: &mut selection,
-                ui_debugger: &mut EditorUiDebugger::default(),
+                ui_debugger: debugger,
                 asset_dialog: &mut dialog,
                 pending,
                 preferences_draft: &mut draft,
@@ -117,7 +154,8 @@ fn toolbar_pass(
         });
     });
     frame_output.textures_delta.clear();
-    group
+    let painted_texts = collect_toolbar_texts(&frame_output.shapes);
+    (group, painted_texts)
 }
 
 // =============================================================================
@@ -277,4 +315,154 @@ fn the_play_controls_queue_their_commands_unrecorded() {
         vec![EditorCommand::StepOnce],
         "the third control steps one frame"
     );
+}
+
+/// The three play controls share one width whatever their labels and state,
+/// and a label change (Play to Stop, Pause to Resume) keeps each button where
+/// it was.
+#[test]
+fn the_play_controls_share_one_width_in_every_state() {
+    let engine = Engine::new();
+    let base = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let mut rects_by_state = Vec::new();
+    for (state, run_mode, paused) in [
+        ("editing", pill_engine::RunMode::Editing, false),
+        ("playing", pill_engine::RunMode::Playing, false),
+        ("paused", pill_engine::RunMode::Playing, true),
+    ] {
+        let mut snapshot = base.clone();
+        snapshot.run_mode = run_mode;
+        snapshot.paused = paused;
+        let mut pending = PendingEditorCommands::default();
+        let mut session = MenubarSession::default();
+        let mut rects = Vec::new();
+        // The anchored area settles on its second pass, the way it does in a
+        // live editor; the first pass only measures its content.
+        for _ in 0..2 {
+            let mut debugger = EditorUiDebugger::default();
+            debugger.set_enabled(true);
+            begin_pass(&debugger);
+            let _ = run_toolbar_pass_with_debugger(
+                &egui_context,
+                &snapshot,
+                &mut pending,
+                &mut session,
+                &mut debugger,
+            );
+            end_pass(&mut debugger);
+            rects = debugger
+                .elements
+                .iter()
+                .filter(|recorded| recorded.role == ElementRole::Button)
+                .map(|recorded| recorded.rect)
+                .collect();
+        }
+        assert_eq!(rects.len(), 3, "{state}: the three play controls draw");
+        let widths: Vec<f32> = rects.iter().map(|rect| rect.width()).collect();
+        assert!(
+            widths
+                .windows(2)
+                .all(|pair| (pair[0] - pair[1]).abs() < 0.01),
+            "{state}: the three play controls do not share one width: {widths:?}"
+        );
+        rects_by_state.push(rects);
+    }
+    for (index, state_rects) in rects_by_state.iter().enumerate().skip(1) {
+        for (slot, (first, later)) in rects_by_state[0].iter().zip(state_rects).enumerate() {
+            assert!(
+                (first.min.x - later.min.x).abs() < 0.01
+                    && (first.width() - later.width()).abs() < 0.01,
+                "control {slot} moved between editing and state {index}: {first:?} then {later:?}"
+            );
+        }
+    }
+}
+
+/// Each play control paints its state's icon and no action word: play, pause
+/// and step while editing; stop, pause and step while running; stop, resume
+/// (the play triangle) and step while paused.
+#[test]
+fn the_play_controls_draw_the_states_icon() {
+    let engine = Engine::new();
+    let base = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    for (state, run_mode, paused, expected_icons) in [
+        (
+            "editing",
+            pill_engine::RunMode::Editing,
+            false,
+            [
+                icons::Icon::Play,
+                icons::Icon::Pause,
+                icons::Icon::SkipForward,
+            ],
+        ),
+        (
+            "playing",
+            pill_engine::RunMode::Playing,
+            false,
+            [
+                icons::Icon::Stop,
+                icons::Icon::Pause,
+                icons::Icon::SkipForward,
+            ],
+        ),
+        (
+            "paused",
+            pill_engine::RunMode::Playing,
+            true,
+            [
+                icons::Icon::Stop,
+                icons::Icon::Play,
+                icons::Icon::SkipForward,
+            ],
+        ),
+    ] {
+        let mut snapshot = base.clone();
+        snapshot.run_mode = run_mode;
+        snapshot.paused = paused;
+        let mut pending = PendingEditorCommands::default();
+        let mut session = MenubarSession::default();
+        let mut group_and_texts = (None, Vec::new());
+        // The anchored area settles on its second pass, the way it does in a
+        // live editor; the first pass only measures its content.
+        for _ in 0..2 {
+            let mut debugger = EditorUiDebugger::default();
+            group_and_texts = run_toolbar_pass_with_debugger(
+                &egui_context,
+                &snapshot,
+                &mut pending,
+                &mut session,
+                &mut debugger,
+            );
+        }
+        let (claimed_group, painted_texts) = group_and_texts;
+        let group = claimed_group.expect("the toolbar drew");
+        let toolbar = egui::Rect::from_min_size(
+            egui::pos2(group.x, group.y),
+            egui::vec2(group.width, group.height),
+        );
+        let inside: Vec<(String, egui::Rect)> = painted_texts
+            .into_iter()
+            .filter(|(_, rect)| toolbar.intersects(*rect))
+            .collect();
+        for icon in expected_icons {
+            let (_, line_glyph) = icon.duotone();
+            assert!(
+                inside
+                    .iter()
+                    .any(|(text, _)| *text == line_glyph.to_string()),
+                "{state}: the toolbar paints {icon:?}: {inside:?}"
+            );
+        }
+        for word in ["Play", "Stop", "Pause", "Resume", "Step"] {
+            assert!(
+                !inside.iter().any(|(text, _)| text == word),
+                "{state}: the toolbar paints the text {word}: {inside:?}"
+            );
+        }
+    }
 }

@@ -29,7 +29,7 @@
 //! so its revision is a constant: a newly declared icon changes which cell a
 //! badge reads, never the image, and no cache has to watch the icon registry.
 //!
-//! Rasterizing is a one-off of some tens of milliseconds (41 icons, two glyphs
+//! Rasterizing is a one-off of some tens of milliseconds (42 icons, two glyphs
 //! each, `4 × 4` samples per texel), so it runs once per process, on the first
 //! frame a badge exists.
 
