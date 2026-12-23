@@ -1,0 +1,50 @@
+//! What every dock panel shares: the dock decorations, the pointer claims
+//! and the selection moves.
+//!
+//! # Responsibilities
+//!
+//! - [`dock_chrome`]: a panel's icon, the active panel's underline and the
+//!   redock a panel menu asks for.
+//! - [`overlay_regions`]: the rectangles the frame reports as the UI's.
+//! - [`selection`]: the selection moves the panels and the scene views make.
+//!
+//! # Design
+//!
+
+// Current crate
+// Unused in this build, but kept on purpose: a generated patch replays this
+// file's opening, and any shell sibling its body names resolves through this
+// glob.
+#[allow(unused_imports)]
+use pill_editor_shell::shell::prelude::*;
+#[allow(unused_imports)]
+use pill_editor_shell::shell::*;
+
+/// The [`dock_chrome`] module: the dock's own chrome - the tab icons, the
+/// active tab's accent line and the redock a tab menu asks for.
+pub mod dock_chrome;
+
+pub use dock_chrome::apply_tab_redock;
+pub use dock_chrome::paint_active_tab_underline;
+pub use dock_chrome::tab_icon;
+
+/// The [`overlay_regions`] module: the rectangles the frame reports as the
+/// UI's, so a press on them is never a scene pick.
+pub mod overlay_regions;
+
+pub use overlay_regions::claim_pointer;
+pub use overlay_regions::empty_area;
+pub use overlay_regions::floating_popup;
+pub use overlay_regions::mark_menu_region;
+pub use overlay_regions::FloatingPopup;
+
+/// The [`selection`] module: the selection moves the tabs and the scene
+/// viewports make.
+pub mod selection;
+
+pub use selection::click_from_modifiers;
+pub use selection::report_selection_change;
+pub use selection::select_asset;
+pub use selection::select_entity;
+pub use selection::select_entity_click;
+pub use selection::SelectionClick;

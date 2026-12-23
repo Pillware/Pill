@@ -5,9 +5,9 @@
 //! - [`run_frame`]: one egui pass, from the boundary input to the boundary
 //!   frame the executable draws, including the scene and game rectangles the
 //!   frontend places their child windows at.
-//! - The tab bodies ([`entities_tab`], [`systems_tab`], [`inspector_tab`],
-//!   [`assets_tab`], [`preferences_tab`], all `#[pill_hot_fn]` so a body edit
-//!   patches live). The scene and game tabs draw nothing: their bodies stay
+//! - The panel bodies ([`entities_panel`], [`systems_panel`], [`inspector_panel`],
+//!   [`assets_panel`], [`preferences_panel`], all `#[pill_hot_fn]` so a body edit
+//!   patches live). The scene and game panels draw nothing: their bodies stay
 //!   holes so the child windows under the overlay show through.
 //! - The module's declarations: one `pub mod` per file under `shell/`, and the
 //!   re-exports a patch crate reaches those items through.
@@ -28,6 +28,10 @@
 //! names a private item fails to compile as a patch, and the host reloads
 //! instead.
 //!
+//! Every panel's tests sit beside the code they test, in an inline
+//! `#[cfg(test)] mod tests` at the bottom of its file; the egui pass helpers
+//! they share live in the `test_support` module.
+//!
 //! That rule has a shape too: the scanner refuses an `impl` header containing
 //! `<` or `where`, so a method in `impl TabViewer for EditorTabViewer<'_>` is
 //! never addressable and no body inside it can be patched. Such a method
@@ -43,430 +47,73 @@ use pill_editor_shell::shell::prelude::*;
 /// The shared names every shell module globs.
 pub mod prelude;
 
-/// The [`claim`] module: the generation's claim on the shared egui context.
-pub mod claim;
+/// The [`pass`] module: the frame pass's before and after.
+pub mod pass;
 
-pub use claim::claim_context_once;
-pub use claim::claim_shell_context;
+pub use pass::*;
 
-/// The [`tab_systems`] module: the Systems tab's pause and step controls and
-/// its recorded system toggles.
-pub mod tab_systems;
+/// The [`common`] module: the building blocks every surface draws with.
+pub mod common;
 
-pub use tab_systems::systems_tab;
+pub use common::*;
 
-/// The [`toasts`] module: the host's notices drawn as a short-lived stack.
-pub mod toasts;
+/// The [`chrome`] module: what every dock panel shares.
+pub mod chrome;
 
-pub use toasts::{draw_toasts, push_notices};
+pub use chrome::*;
 
-/// The [`bar`] module: the menu bar's rows and the actions they run.
-pub mod bar;
+/// The [`window`] module: the editor window's own frame.
+pub mod window;
 
-pub use bar::about_window;
-pub use bar::menu_bar;
-pub use bar::menu_body;
-pub use bar::play_band;
-pub use bar::play_band_corners;
-pub use bar::play_band_rect;
-pub use bar::play_button;
-pub use bar::play_toolbar;
-pub use bar::run_menu_action;
-pub use bar::run_play_control;
-pub use bar::MENU_TITLE_GAP;
-pub use bar::PLAY_BAND_PADDING;
-pub use bar::PLAY_BUTTON_GAP;
-pub use bar::PLAY_TOOLBAR_TOP;
+pub use window::*;
 
-/// The [`caption`] module: the title strip's window buttons, drag zones and
-/// resize bands.
-pub mod caption;
+/// The [`dialogs`] module: the editor's modal dialogs.
+pub mod dialogs;
 
-pub use caption::button_cells;
-pub use caption::caption_accent_line;
-pub use caption::caption_accent_rect;
-pub use caption::caption_bar;
-pub use caption::caption_close_hover;
-pub use caption::caption_edges;
-pub use caption::caption_strip;
-pub use caption::caption_title;
-pub use caption::caption_title_rect;
-pub use caption::drag_zones;
-pub use caption::edge_cursor;
-pub use caption::edge_strip;
-pub use caption::paint_glyph;
-pub use caption::window_button;
-pub use caption::CaptionButton;
-pub use caption::CAPTION_ACCENT_HEIGHT;
-pub use caption::CAPTION_BUTTON_WIDTH;
-pub use caption::CAPTION_DRAG_ZONE_MIN;
-pub use caption::CAPTION_GLYPH_SIDE;
-pub use caption::CAPTION_RESIZE_BORDER;
-pub use caption::CAPTION_RESTORE_OFFSET;
-pub use caption::CAPTION_TITLE_GAP;
+pub use dialogs::*;
 
-/// The [`palette`] module: the searchable command popup.
-pub mod palette;
+/// The [`scene`] module: what the shell draws over the scene and game viewports.
+pub mod scene;
 
-pub use palette::palette_window;
+pub use scene::*;
 
-/// The [`tab_console`] module: the Console tab's filters and rows.
-pub mod tab_console;
+/// The [`panels`] module: the dock panels.
+pub mod panels;
 
-pub use tab_console::console_tab;
+pub use panels::assets::*;
+pub use panels::console_panel::console_panel;
+pub use panels::entities_panel::draw_entity_row;
+pub use panels::entities_panel::draw_entity_row_icon;
+pub use panels::entities_panel::entities_panel;
+pub use panels::entities_panel::entity_menu_items;
+pub use panels::entities_panel::entity_row_icons;
+pub use panels::entities_panel::entity_rows;
+pub use panels::entities_panel::remember_entity_row_icons;
+pub use panels::entities_panel::remember_hierarchy_row_rect;
+pub use panels::entities_panel::DraggedEntity;
+pub use panels::inspector::*;
+pub use panels::preferences_panel::gizmo_mode_label;
+pub use panels::preferences_panel::gizmo_space_label;
+pub use panels::preferences_panel::preferences_panel;
+pub use panels::problems_panel::problems_panel;
+pub use panels::project_settings_panel::project_settings_panel;
+pub use panels::statistics_panel::statistics_panel;
+pub use panels::systems_panel::systems_panel;
 
-/// The [`tab_problems`] module: build errors and warnings, grouped by module.
-pub mod tab_problems;
-
-pub use tab_problems::problems_tab;
-
-/// The [`tab_statistics`] module: frame, pass and per-tab timings.
-pub mod tab_statistics;
-
-pub use tab_statistics::statistics_tab;
-
-/// The [`tab_demo`] module: the shell module's own editor panel, the reference
-/// a module's panel is written against.
-pub mod tab_demo;
-
-pub use tab_demo::demo_panel;
-
-/// The [`panel_windows`] module: the windows and modals module panels ask the
-/// shell for.
-pub mod panel_windows;
-
-pub use panel_windows::{
-    panel_windows, PanelFeed, PANEL_MODAL_APPLY_BUTTON, PANEL_MODAL_BUTTONS,
-    PANEL_MODAL_CANCEL_BUTTON,
-};
-
-/// The [`prompt`] module: the modal prompt every editor prompt is built from -
-/// a title, a body the caller draws, and a row of answers.
-pub mod prompt;
-
-pub use prompt::{prompt_buttons, prompt_window, Prompt, PromptButton};
-
-/// The [`quit_prompt`] module: the prompt shown while unsaved module work
-/// holds a quit back.
-pub mod quit_prompt;
-
-pub use quit_prompt::{
-    quit_prompt_window, unsaved_items_body, QUIT_PROMPT_ANSWERS, QUIT_PROMPT_BUTTONS,
-    QUIT_PROMPT_ENTER_BUTTON, QUIT_PROMPT_ESCAPE_BUTTON, QUIT_PROMPT_ITEMS_SHOWN,
-    QUIT_PROMPT_WIDTH,
-};
-
-/// The [`spline_tool`] module: the Spline Tool panel and its re-seed modal.
-pub mod spline_tool;
-
-pub use spline_tool::{
-    reseed_command, reseed_window, spline_tool_panel, Reseed, RESEED_POINTS, RESEED_WINDOW,
-    SPLINE_COMPONENT, SPLINE_PANEL_ID,
-};
-
-/// The [`resource_section`] module: the Inspector's rows for one editable
-/// world resource.
-pub mod resource_section;
-
-pub use resource_section::{queue_edit as queue_resource_edit, resource_section};
-
-/// The [`views`] module: the scene and game viewports, their geometry and
-/// their overlay chips.
-pub mod views;
-
-pub use views::draw_game_capture_hint;
-pub use views::draw_game_tab;
-pub use views::format_game_capture_hint;
-pub use views::frame_counter_rect;
-pub use views::scene_badges;
-pub use views::scene_body_rect;
-pub use views::scene_drag_label;
-pub use views::scene_marquee;
-pub use views::scene_overlay;
-pub use views::shell_rect;
-pub use views::SCENE_COUNTER_HEIGHT;
-pub use views::SCENE_COUNTER_MARGIN;
-pub use views::SCENE_COUNTER_WIDTH;
-pub use views::SLOW_UPDATE_MICROS;
-
-/// The [`dock_chrome`] module: the dock's own chrome - the tab icons, the
-/// active tab's accent line and the redock a tab menu asks for.
-pub mod dock_chrome;
-
-pub use dock_chrome::apply_tab_redock;
-pub use dock_chrome::paint_active_tab_underline;
-pub use dock_chrome::tab_icon;
-
-/// The [`overlay_regions`] module: the rectangles the frame reports as the
-/// UI's, so a press on them is never a scene pick.
-pub mod overlay_regions;
-
-pub use overlay_regions::claim_pointer;
-pub use overlay_regions::empty_area;
-pub use overlay_regions::floating_popup;
-pub use overlay_regions::mark_menu_region;
-pub use overlay_regions::FloatingPopup;
-
-/// The [`selection`] module: the selection moves the tabs and the scene
-/// viewports make.
-pub mod selection;
-
-pub use selection::click_from_modifiers;
-pub use selection::report_selection_change;
-pub use selection::select_asset;
-pub use selection::select_entity;
-pub use selection::select_entity_click;
-pub use selection::SelectionClick;
-
-/// The [`menus`] module: the context menus the tabs open.
-pub mod menus;
-pub use menus::component_menu_items;
-pub use menus::context_menu;
-pub use menus::log_context_menu;
-pub use menus::scene_context_menu;
-
-/// The button every place draws a placed command with.
-pub mod placed_commands;
-pub use placed_commands::hover_with;
-pub use placed_commands::paint_state_dots;
-pub use placed_commands::remember_command_rect;
-pub use placed_commands::PLACED_COMMAND_SIZE;
-pub use placed_commands::{
-    asset_menu_rows, component_menu_rows, draw_placed_command, draw_placed_menu_row,
-    entity_menu_rows, rows_for_slot, toolbox_rows, PlacementHost,
-};
-
-/// The [`toolbox_panel`] module: the floating toolbox over a scene viewport.
-pub mod toolbox_panel;
-
-pub use toolbox_panel::toolbox_overlay;
-
-/// The [`navigation_panel`] module: the navigation gizmo over a scene viewport.
-pub mod navigation_panel;
-
-pub use navigation_panel::navigation_overlay;
-
-/// The [`rows`] module: the one label/control row every tab draws its fields
-/// with.
-pub mod rows;
-
-pub use rows::control_column;
-pub use rows::control_layout;
-pub use rows::draw_control_column;
-pub use rows::draw_label_cell;
-pub use rows::label_cell;
-pub use rows::label_cell_in;
-pub use rows::label_column_width;
-pub use rows::label_gap;
-pub use rows::row;
-pub use rows::row_in;
-pub use rows::value_row;
-pub use rows::value_row_in;
-pub use rows::CONTROL_MIN_WIDTH;
-pub use rows::LABEL_COLUMN_FRACTION;
-pub use rows::LABEL_COLUMN_MAX_WIDTH;
-pub use rows::LABEL_COLUMN_MIN_WIDTH;
-pub use rows::ROW_HEIGHT;
-pub use rows::ROW_LABEL_GAP;
-pub use rows::ROW_LABEL_WIDTH;
-pub use rows::WIDE_ROW_LABEL_WIDTH;
-
-/// The [`settle`] module: the stage after a shell pass - the requests the
-/// pass deferred and the frame it produced.
-pub mod settle;
-
-pub use settle::settle_pass;
-pub use settle::FrameRequests;
-
-/// The [`tab_entities`] module: the entities tab: the entity rows and their menu.
-pub mod tab_entities;
-
-pub use tab_entities::draw_entity_row;
-pub use tab_entities::draw_entity_row_icon;
-pub use tab_entities::entities_tab;
-pub use tab_entities::entity_menu_items;
-pub use tab_entities::entity_row_icons;
-pub use tab_entities::entity_rows;
-pub use tab_entities::remember_entity_row_icons;
-pub use tab_entities::remember_hierarchy_row_rect;
-pub use tab_entities::DraggedEntity;
-
-/// The [`tab_preferences`] module: the preferences tab: the editor-wide rows and the project's gizmo state.
-pub mod tab_preferences;
-
-pub use tab_preferences::gizmo_mode_label;
-pub use tab_preferences::gizmo_space_label;
-pub use tab_preferences::preferences_tab;
-
-/// The [`tab_project_settings`] module: the project settings tab: every declared setting with its source.
-pub mod tab_project_settings;
-
-pub use tab_project_settings::project_settings_tab;
-
-/// The [`tab_editor_ui_debugger`] module: the editor UI debugger's tab: its
-/// on/off state, its picker and the pinned element.
-pub mod tab_editor_ui_debugger;
-
-pub use tab_editor_ui_debugger::build_debugger_entries;
-pub use tab_editor_ui_debugger::draw_editor_ui_debugger_tab;
-pub use tab_editor_ui_debugger::draw_source_row;
-pub use tab_editor_ui_debugger::format_entry_text;
-pub use tab_editor_ui_debugger::log_ui_debugger_state;
-pub use tab_editor_ui_debugger::queue_open_location;
-pub use tab_editor_ui_debugger::queue_open_source;
-pub use tab_editor_ui_debugger::DebuggerEntry;
-
-/// Logs the `ui debugger pinned` line for a click that pinned `recorded`.
-///
-/// The line names the element's role and label, the shell file and line that
-/// drew it, the helper that drew it and how many containers stand around it,
-/// so a suite can wait for the pin and read it back without a dump.
-pub fn log_ui_debugger_pin(recorded: &RecordedElement) {
-    pill_core::info!(
-        target: telemetry_target::EDITOR,
-        role = recorded.role.name(),
-        label = recorded.label.as_deref().unwrap_or(""),
-        file = recorded.source.file.as_str(),
-        line = recorded.source.line,
-        parents = recorded.parents.len(),
-        drawn_by = recorded.drawn_by.map_or("", |origin| origin.name),
-        "ui debugger pinned"
-    );
-}
-
-/// The [`ui_debugger`] module: the editor UI debugger's picker blocker, its
-/// layout overlay and the geometry behind the overlay.
+/// The [`ui_debugger`] module: the editor UI debugger's overlay, panel and pin log.
 pub mod ui_debugger;
 
-pub use ui_debugger::build_overlay_rects;
-pub use ui_debugger::build_spacing_band;
-pub use ui_debugger::collect_surround_strips;
-pub use ui_debugger::draw_ui_debugger_blocker;
-pub use ui_debugger::find_element_at;
-pub use ui_debugger::find_pick_at;
-pub use ui_debugger::grow_rect;
-pub use ui_debugger::paint_band;
-pub use ui_debugger::paint_ui_debugger_overlay;
-pub use ui_debugger::shrink_rect;
-pub use ui_debugger::sync_ui_debugger_hover_callstack;
-pub use ui_debugger::OverlayBand;
-pub use ui_debugger::OverlayRect;
+pub use ui_debugger::*;
 
-/// The [`widgets`] module: the recorded wrappers for the egui widgets the
-/// shell draws directly.
-pub mod widgets;
+/// The [`module_panels`] module: the panels modules register and their windows.
+pub mod module_panels;
 
-pub use widgets::record_response;
+pub use module_panels::*;
 
-/// The [`tab_inspector`] module: the inspector tab: the selection's components and their rows.
-pub mod tab_inspector;
-
-pub use tab_inspector::addable_components;
-pub use tab_inspector::asset_inspector;
-pub use tab_inspector::entity_inspector;
-pub use tab_inspector::inspector_add_popup;
-pub use tab_inspector::inspector_header;
-pub use tab_inspector::inspector_section_commands;
-pub use tab_inspector::inspector_section_header;
-pub use tab_inspector::inspector_tab;
-pub use tab_inspector::INSPECTOR_VECTOR_FIELD_HEIGHT;
-pub use tab_inspector::INSPECTOR_VECTOR_FIELD_WIDTH;
-pub use tab_inspector::INSPECTOR_VECTOR_LABEL_WIDTH;
-pub use tab_inspector::SECTION_LINE_GAP;
-pub use tab_inspector::VECTOR_OWN_LINE_INDENT;
-pub use tab_inspector::VECTOR_SLOT_GAP;
-pub use tab_inspector::VECTOR_SLOT_MIN_WIDTH;
-
-/// The [`inspector_fields`] module: the inspector's field rows: the decorators
-/// a component declares, the row model and the control each row draws.
-pub mod inspector_fields;
-
-pub use inspector_fields::field_widget_name;
-pub use inspector_fields::has_field_editor;
-pub use inspector_fields::inspector_entity_row;
-pub use inspector_fields::inspector_field_row;
-pub use inspector_fields::inspector_row;
-pub use inspector_fields::is_scalar_field;
-pub use inspector_fields::reference_button_width;
-pub use inspector_fields::remember_entity_row_rect;
-pub use inspector_fields::remember_entity_row_text;
-pub use inspector_fields::side_button_size;
-pub use inspector_fields::slot_width_within;
-pub use inspector_fields::vector_row;
-pub use inspector_fields::vector_slot_width;
-pub use inspector_fields::vector_slots;
-pub use inspector_fields::EntityRowInput;
-
-/// The [`inspector_widgets`] module: the inspector's field controls.
-pub mod inspector_widgets;
-
-pub use inspector_widgets::ascending;
-pub use inspector_widgets::axis_slot;
-pub use inspector_widgets::component_rows;
-pub use inspector_widgets::engine_badge;
-pub use inspector_widgets::enum_edit;
-pub use inspector_widgets::fixed_width_field;
-pub use inspector_widgets::format_field_value;
-pub use inspector_widgets::integer_edit;
-pub use inspector_widgets::read_only_row;
-pub use inspector_widgets::scalar_edit;
-pub use inspector_widgets::scalar_edit_decorated;
-pub use inspector_widgets::stretched_drag_value;
-pub use inspector_widgets::FieldEditResponse;
-pub use inspector_widgets::Number;
-
-/// The [`inspector_settings`] module: the inspector's asset import settings.
-pub mod inspector_settings;
-
-pub use inspector_settings::asset_settings_row;
-pub use inspector_settings::asset_settings_rows;
-pub use inspector_settings::settings_commit;
-pub use inspector_settings::SettingsWalk;
-
-/// The [`tab_assets`] module: the assets tab: the folder tree and the open folder's grid.
-pub mod tab_assets;
-
-pub use tab_assets::assets_grid;
-pub use tab_assets::assets_path_bar;
-pub use tab_assets::assets_tab;
-pub use tab_assets::assets_tree;
-pub use tab_assets::assets_zoom_bar;
-pub use tab_assets::folder_tree_rows;
-pub use tab_assets::ASSETS_TREE_CARET_SIZE;
-pub use tab_assets::ASSETS_TREE_CARET_WIDTH;
-pub use tab_assets::ASSETS_TREE_INDENT;
-pub use tab_assets::ASSETS_TREE_WIDTH;
-pub use tab_assets::ASSETS_TREE_WIDTH_RANGE;
-
-/// The [`assets_tiles`] module: the assets tab's tiles, their menu and the asset dialog.
-pub mod assets_tiles;
-
-pub use assets_tiles::asset_container_menu;
-pub use assets_tiles::asset_dialog_window;
-pub use assets_tiles::asset_icon;
-pub use assets_tiles::asset_menu_items;
-pub use assets_tiles::asset_tile;
-pub use assets_tiles::asset_type_icon;
-pub use assets_tiles::remember_pane_rect;
-pub use assets_tiles::remember_tree_row_rect;
-pub use assets_tiles::tile_name_job;
-pub use assets_tiles::AssetTileWrites;
-pub use assets_tiles::ASSETS_TILE_CORNER_RADIUS;
-pub use assets_tiles::ASSETS_TILE_GAP;
-pub use assets_tiles::ASSETS_TILE_ICON_INSET;
-pub use assets_tiles::ASSETS_TILE_LABEL_GAP;
-pub use assets_tiles::ASSETS_TILE_LABEL_HEIGHT;
-pub use assets_tiles::ASSETS_TILE_LABEL_ROWS;
-
-/// The [`tests`] module: the shell's unit tests; the parent compiles it into
-/// the test build only.
+/// The shell tests' shared egui pass helpers; the parent compiles the module
+/// into the test build only.
 #[cfg(test)]
-pub mod tests;
-
-/// The play toolbar's own tests: the rectangle it claims over the bar, and the
-/// commands its controls queue.
-#[cfg(test)]
-pub mod play_toolbar_geometry_tests;
+pub mod test_support;
 
 // =============================================================================
 // Types
@@ -1292,7 +939,7 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
             // it, and it takes no pointer.
             viewer.game_rect = Some(draw_game_tab(ui, viewer.game_capture));
         }
-        EditorTab::Entities => entities_tab(
+        EditorTab::Entities => entities_panel(
             ui,
             viewer.snapshot,
             viewer.selection,
@@ -1306,8 +953,8 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
                 invocations: &mut viewer.requests.invocations,
             },
         ),
-        EditorTab::Systems => systems_tab(ui, viewer.snapshot, viewer.pending),
-        EditorTab::Inspector => inspector_tab(
+        EditorTab::Systems => systems_panel(ui, viewer.snapshot, viewer.pending),
+        EditorTab::Inspector => inspector_panel(
             ui,
             viewer.snapshot,
             &*viewer.selection,
@@ -1339,22 +986,24 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
                     invocations: &mut viewer.requests.invocations,
                 },
             };
-            assets_tab(ui, viewer.snapshot, viewer.browser, &mut writes);
+            assets_panel(ui, viewer.snapshot, viewer.browser, &mut writes);
         }
-        EditorTab::Preferences => preferences_tab(
+        EditorTab::Preferences => preferences_panel(
             ui,
             viewer.snapshot,
             viewer.preferences_draft,
             viewer.pending,
         ),
-        EditorTab::ProjectSettings => project_settings_tab(ui, viewer.snapshot, viewer.pending),
+        EditorTab::ProjectSettings => project_settings_panel(ui, viewer.snapshot, viewer.pending),
         EditorTab::EditorUiDebugger => {
-            draw_editor_ui_debugger_tab(ui, viewer.ui_debugger, viewer.requests)
+            draw_editor_ui_debugger_panel(ui, viewer.ui_debugger, viewer.requests)
         }
-        EditorTab::Console => console_tab(ui, viewer.snapshot, viewer.console_filters),
-        EditorTab::Problems => problems_tab(ui, viewer.snapshot, &mut viewer.requests.problem_open),
+        EditorTab::Console => console_panel(ui, viewer.snapshot, viewer.console_filters),
+        EditorTab::Problems => {
+            problems_panel(ui, viewer.snapshot, &mut viewer.requests.problem_open)
+        }
         EditorTab::Statistics => {
-            statistics_tab(ui, viewer.snapshot, viewer.stats, viewer.frames_per_second)
+            statistics_panel(ui, viewer.snapshot, viewer.stats, viewer.frames_per_second)
         }
         EditorTab::Module(slot) => draw_module_panel(viewer, ui, slot),
     }

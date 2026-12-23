@@ -1,0 +1,467 @@
+//! The Project Settings tab: every setting the project and its modules
+//! declare, with where each value comes from.
+//!
+//! # Responsibilities
+//!
+//! - `project_settings_panel`: draws the layer an edit lands in, then one section
+//!   per entry - the modules the project lists, then `engine`, `host` and
+//!   `editor` - and one row per setting: its provenance glyph with a tooltip,
+//!   its name, its value in effect, and the two actions an edit has.
+//! - The row actions queue the commands: write the value to the picked layer,
+//!   or reset the key out of that layer's file.
+//!
+//! # Design
+//!
+//! The values and their sources come from the executable, which resolves them
+//! against the schemas the host and the loaded modules declare; the tab only
+//! draws them and queues writes. A row's edited text lives in egui's temporary
+//! memory under the setting's own path, so switching tabs drops it and the row
+//! reads the file again - the same rule the Preferences tab's draft follows.
+//!
+//! The globs below are absolute paths. A generated patch crate copies this
+//! file's top-level `use` lines into a crate of its own, where a `super::`
+//! path would have nothing to point at.
+
+// Current crate
+#[allow(unused_imports)]
+use pill_editor_shell::shell::prelude::*;
+use pill_editor_shell::shell::*;
+
+/// The point size of the provenance glyphs, in the panel's rows and legend.
+const SETTING_ICON_SIZE: f32 = 14.0;
+
+/// Draws the Project Settings tab.
+#[pill_hot_fn]
+pub fn project_settings_panel(
+    ui: &mut egui::Ui,
+    snapshot: &EditorSnapshot,
+    pending: &mut PendingEditorCommands,
+) {
+    let view = &snapshot.project_settings;
+    let Some(directory) = view.directory.clone() else {
+        ui.vertical_centered(|ui| {
+            ui.add_space(12.0);
+            ui.strong("No project is open");
+            ui.weak("A project's settings are listed once the editor runs one.");
+        });
+        return;
+    };
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.heading("Project settings");
+        ui.label(
+            egui::RichText::new(
+                "An edit writes the layer picked below, in the project file or in the local override that never commits.",
+            )
+            .weak(),
+        );
+        if let Some(refusal) = view.refusal.as_deref() {
+            ui.colored_label(ui.visuals().error_fg_color, refusal);
+        }
+        // Step 1: the layer an edit lands in, picked once for every row.
+        let layer = layer_picker(ui, view, directory.as_str());
+        // Step 3: the targets the picked file holds, and the controls that add,
+        // rename, delete and point one at an embedded device config.
+        build_targets_section(ui, view, &layer, directory.as_str(), pending);
+        // Step 4: what each glyph means, once, above the rows that use them.
+        ui.horizontal_wrapped(|ui| {
+            for provenance in [
+                project_settings::SettingProvenance::Default,
+                project_settings::SettingProvenance::Project,
+                project_settings::SettingProvenance::Local,
+                project_settings::SettingProvenance::Environment,
+                // An embedded device config's and a target's own values carry the name that set
+                // them, so these two stand for every row of their kind.
+                project_settings::SettingProvenance::EmbeddedDevice("the embedded device".to_string()),
+                project_settings::SettingProvenance::Target("the target".to_string()),
+            ] {
+                ui.label(egui::RichText::new(provenance.icon()).weak());
+                kit::tooltip::on_hover_text(
+                    ui.label(
+                        egui::RichText::new(provenance.glyph().glyph().to_string())
+                            .family(egui::FontFamily::Name(icons::FAMILY.into()))
+                            .size(SETTING_ICON_SIZE),
+                    ),
+                    provenance.tooltip(pill_engine::ApplyTiming::Startup),
+                );
+            }
+        });
+        // Step 5: one section per entry, in the view's own order.
+        for entry in view.entries() {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong(entry);
+                if entry_is_off(view, entry) {
+                    ui.weak("(off)");
+                }
+            });
+            for row in view.rows_for(entry) {
+                project_setting_row(ui, row, directory.as_str(), &layer, pending);
+            }
+        }
+    });
+}
+
+/// Draws the layer picker and returns the layer an edit lands in.
+///
+/// The choice lives in egui's temporary memory under the project's own
+/// directory, like a row's edited text: a different project starts at its own
+/// first layer, and switching tabs drops the choice back to it.
+pub fn layer_picker(
+    ui: &mut egui::Ui,
+    view: &project_settings::ProjectSettingsView,
+    directory: &str,
+) -> project_settings::SettingsLayerChoice {
+    let project_layer =
+        project_settings::SettingsLayerChoice::base(project_settings::SettingsFile::Project);
+    let selected_id = egui::Id::new(("project_settings_layer", directory));
+    let mut selected = ui.data_mut(|data| data.get_temp_mut_or(selected_id, 0usize).to_owned());
+    let mut picked = view.layers.get(selected).cloned().unwrap_or(project_layer);
+    ui.horizontal(|ui| {
+        ui.label("Layer");
+        egui::ComboBox::from_id_salt(("project_settings_layer_combo", directory))
+            .selected_text(picked.picker_label())
+            .show_ui(ui, |ui| {
+                for (index, layer) in view.layers.iter().enumerate() {
+                    let layer_label = layer.picker_label();
+                    if widgets::record_response(
+                        ElementRole::ListRow,
+                        Some(layer_label.as_str()),
+                        ui.selectable_label(index == selected, layer_label.as_str()),
+                    )
+                    .clicked()
+                    {
+                        selected = index;
+                        picked = layer.clone();
+                    }
+                }
+            });
+        ui.weak(format!(
+            "An edit writes {} in {}.",
+            picked.block_text(),
+            picked.file.name()
+        ));
+    });
+    ui.data_mut(|data| data.insert_temp(selected_id, selected));
+    picked
+}
+
+/// Draws the build targets the picked file holds, one block per frontend: one
+/// row per target with its embedded device config picker and its rename and delete controls,
+/// then a name field that adds another.
+///
+/// Every control queues a command against the picked layer's file, so the same
+/// project file and local override can be edited from here and each edit is a
+/// step of its own.
+pub fn build_targets_section(
+    ui: &mut egui::Ui,
+    view: &project_settings::ProjectSettingsView,
+    layer: &project_settings::SettingsLayerChoice,
+    directory: &str,
+    pending: &mut PendingEditorCommands,
+) {
+    ui.separator();
+    ui.strong("Build targets");
+    ui.weak(format!(
+        "Add, rename, delete and point a target at an embedded device config, in {}.",
+        layer.file.name()
+    ));
+    for frontend in pill_engine::settings::Frontend::ALL {
+        let name = frontend.as_str();
+        let targets: Vec<String> = view
+            .targets(layer.file, name)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        ui.horizontal(|ui| {
+            ui.label(name);
+            if targets.is_empty() {
+                ui.weak("no named target");
+            }
+        });
+        for target in targets {
+            build_target_row(ui, view, layer, directory, name, target.as_str(), pending);
+        }
+        add_target_row(ui, layer, directory, name, pending);
+    }
+}
+
+/// Draws one target: its name, its embedded device config when it is an embedded device target, and the
+/// controls that rename and delete it.
+pub fn build_target_row(
+    ui: &mut egui::Ui,
+    view: &project_settings::ProjectSettingsView,
+    layer: &project_settings::SettingsLayerChoice,
+    directory: &str,
+    frontend: &str,
+    target: &str,
+    pending: &mut PendingEditorCommands,
+) {
+    let local = layer.file == project_settings::SettingsFile::Local;
+    ui.horizontal(|ui| {
+        ui.label(format!("  {target}"));
+        if frontend == pill_engine::settings::Frontend::EmbeddedDevice.as_str() {
+            let current = view
+                .target_layer(layer.file, frontend, target)
+                .and_then(|layer| layer.embedded_device.clone());
+            let mut chosen = current.clone();
+            egui::ComboBox::from_id_salt((
+                "target_embedded_device_config",
+                directory,
+                layer.file.name(),
+                frontend,
+                target,
+            ))
+            .selected_text(
+                current
+                    .clone()
+                    .unwrap_or_else(|| "no embedded device config".to_string()),
+            )
+            .show_ui(ui, |ui| {
+                if widgets::record_response(
+                    ElementRole::ListRow,
+                    Some("no embedded device config"),
+                    ui.selectable_label(current.is_none(), "no embedded device config"),
+                )
+                .clicked()
+                {
+                    chosen = None;
+                }
+                for embedded_device in &view.embedded_device_configs {
+                    if widgets::record_response(
+                        ElementRole::ListRow,
+                        Some(embedded_device.as_str()),
+                        ui.selectable_label(
+                            current.as_deref() == Some(embedded_device.as_str()),
+                            embedded_device,
+                        ),
+                    )
+                    .clicked()
+                    {
+                        chosen = Some(embedded_device.clone());
+                    }
+                }
+            });
+            if chosen != current {
+                pending.push(vec![EditorCommand::SetBuildTargetEmbeddedDeviceConfig {
+                    directory: directory.to_string(),
+                    local,
+                    frontend: frontend.to_string(),
+                    name: target.to_string(),
+                    embedded_device: chosen.clone(),
+                }]);
+            }
+            if view.embedded_device_configs.is_empty() {
+                ui.weak("no embedded device config folder");
+            }
+        }
+        // The rename buffer starts at the target's own name, so an untouched
+        // field asks for nothing.
+        let buffer_id = egui::Id::new((
+            "target_rename",
+            directory,
+            layer.file.name(),
+            frontend,
+            target,
+        ));
+        let mut buffer =
+            ui.data_mut(|data| data.get_temp_mut_or(buffer_id, target.to_string()).clone());
+        let rename_field = ui.add(egui::TextEdit::singleline(&mut buffer).desired_width(90.0));
+        widgets::record_response(ElementRole::TextField, Some("target name"), rename_field);
+        if kit::tooltip::on_hover_text(
+            widgets::record_response(
+                ElementRole::Button,
+                Some("rename"),
+                ui.add_enabled(buffer != target, egui::Button::new("rename").small()),
+            ),
+            "Rename this target, keeping everything inside it.",
+        )
+        .clicked()
+        {
+            pending.push(vec![EditorCommand::RenameBuildTarget {
+                directory: directory.to_string(),
+                local,
+                frontend: frontend.to_string(),
+                from: target.to_string(),
+                to: buffer.clone(),
+            }]);
+            ui.data_mut(|data| data.remove::<String>(buffer_id));
+            return;
+        }
+        ui.data_mut(|data| data.insert_temp(buffer_id, buffer));
+        if kit::tooltip::on_hover_text(
+            widgets::record_response(
+                ElementRole::Button,
+                Some("delete"),
+                ui.small_button("delete"),
+            ),
+            "Delete this target, with the comment above it.",
+        )
+        .clicked()
+        {
+            pending.push(vec![EditorCommand::DeleteBuildTarget {
+                directory: directory.to_string(),
+                local,
+                frontend: frontend.to_string(),
+                name: target.to_string(),
+            }]);
+        }
+    });
+}
+
+/// Draws the name field that adds a target to `frontend`.
+pub fn add_target_row(
+    ui: &mut egui::Ui,
+    layer: &project_settings::SettingsLayerChoice,
+    directory: &str,
+    frontend: &str,
+    pending: &mut PendingEditorCommands,
+) {
+    let buffer_id = egui::Id::new(("target_add", directory, layer.file.name(), frontend));
+    ui.horizontal(|ui| {
+        ui.label("  new");
+        let mut buffer = ui.data_mut(|data| data.get_temp_mut_or_default::<String>(buffer_id).clone());
+        let add_field = ui.add(egui::TextEdit::singleline(&mut buffer).desired_width(90.0));
+        widgets::record_response(ElementRole::TextField, Some("new target"), add_field);
+        if kit::tooltip::on_hover_text(
+            widgets::record_response(
+                ElementRole::Button,
+                Some("add"),
+                ui.add_enabled(!buffer.trim().is_empty(), egui::Button::new("add").small()),
+            ),
+            "Add a target with nothing in it: it uses the frontend's shared settings until a row writes into it.",
+        )
+        .clicked()
+        {
+            pending.push(vec![EditorCommand::AddBuildTarget {
+                directory: directory.to_string(),
+                local: layer.file == project_settings::SettingsFile::Local,
+                frontend: frontend.to_string(),
+                name: buffer.trim().to_string(),
+            }]);
+            buffer.clear();
+        }
+        ui.data_mut(|data| data.insert_temp(buffer_id, buffer));
+    });
+}
+
+/// Draws one setting's row: the provenance glyph, the setting's name and what
+/// a change does, the value in a text field, and the two actions.
+pub fn project_setting_row(
+    ui: &mut egui::Ui,
+    row: &project_settings::ProjectSettingRow,
+    directory: &str,
+    layer: &project_settings::SettingsLayerChoice,
+    pending: &mut PendingEditorCommands,
+) {
+    row_in(ui, WIDE_ROW_LABEL_WIDTH, row.label(), None, &mut |ui| {
+        kit::tooltip::on_hover_text(
+            ui.label(
+                egui::RichText::new(row.provenance.glyph().glyph().to_string())
+                    .family(egui::FontFamily::Name(icons::FAMILY.into()))
+                    .size(SETTING_ICON_SIZE),
+            ),
+            row.tooltip(),
+        );
+    });
+    // The buffer survives between frames in egui's temporary memory, keyed by
+    // the setting's own path; it starts from the value in effect.
+    let buffer_id = egui::Id::new(("project_setting", row.full_path.as_str()));
+    let mut buffer = ui.data_mut(|data| {
+        data.get_temp_mut_or(buffer_id, row.effective_text.clone())
+            .clone()
+    });
+    row_in(ui, WIDE_ROW_LABEL_WIDTH, "", None, &mut |ui| {
+        // A capability of the embedded device is the embedded device config's to state: the row shows it
+        // and offers no edit, because a file that wrote it would invent
+        // hardware.
+        let editable = !row.embedded_device_only;
+        let value_field = widgets::record_response(
+            ElementRole::TextField,
+            Some(row.label()),
+            ui.add_enabled(
+                editable,
+                egui::TextEdit::singleline(&mut buffer).desired_width(120.0),
+            ),
+        );
+        kit::tooltip::on_hover_text(value_field, row.tooltip());
+        if kit::tooltip::on_hover_text(
+            widgets::record_response(
+                ElementRole::Button,
+                Some("set"),
+                ui.add_enabled(editable, egui::Button::new("set").small()),
+            ),
+            format!(
+                "Write this value to {} in {}.",
+                layer.block_text(),
+                layer.file.name()
+            ),
+        )
+        .clicked()
+        {
+            queue_write(pending, row, directory, buffer.as_str(), layer);
+        }
+        if kit::tooltip::on_hover_text(
+            widgets::record_response(
+                ElementRole::Button,
+                Some("reset"),
+                ui.add_enabled(
+                    editable && (row.project_text.is_some() || row.local_text.is_some()),
+                    egui::Button::new("reset").small(),
+                ),
+            ),
+            format!(
+                "Remove the key from {} in {}.",
+                layer.block_text(),
+                layer.file.name()
+            ),
+        )
+        .clicked()
+        {
+            pending.push(vec![EditorCommand::ResetProjectSetting {
+                directory: directory.to_string(),
+                write_path: layer.write_path(row.full_path.as_str()),
+                local: Some(layer.file == project_settings::SettingsFile::Local),
+            }]);
+            ui.data_mut(|data| {
+                data.remove::<String>(buffer_id);
+            });
+        }
+        if row.embedded_device_only {
+            ui.weak("embedded device only");
+        }
+    });
+    ui.data_mut(|data| {
+        data.insert_temp(buffer_id, buffer);
+    });
+}
+
+/// Queues one write into the chosen layer, and reports what it will do in the
+/// log.
+pub fn queue_write(
+    pending: &mut PendingEditorCommands,
+    row: &project_settings::ProjectSettingRow,
+    directory: &str,
+    value: &str,
+    layer: &project_settings::SettingsLayerChoice,
+) {
+    pending.push(vec![EditorCommand::SetProjectSetting {
+        directory: directory.to_string(),
+        write_path: layer.write_path(row.full_path.as_str()),
+        value: value.to_string(),
+        local: layer.file == project_settings::SettingsFile::Local,
+    }]);
+    pill_core::info!(
+        target: telemetry_target::EDITOR,
+        setting = row.full_path.as_str(),
+        layer = layer.picker_label().as_str(),
+        "project setting edit queued"
+    );
+}
+
+/// Whether the entry's own `enabled` row reads off, which is what the section
+/// heading's `(off)` marks.
+pub fn entry_is_off(view: &project_settings::ProjectSettingsView, entry: &str) -> bool {
+    view.rows_for(entry)
+        .find(|row| row.path == pill_engine::ENABLED_KEY)
+        .is_some_and(|row| row.effective_text == "off" || row.effective_text == "false")
+}

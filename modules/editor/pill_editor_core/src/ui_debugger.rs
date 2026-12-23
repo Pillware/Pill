@@ -748,7 +748,7 @@ mod tests {
 
     // A synthetic source path: the tests never depend on where the checkout
     // sits.
-    const ROWS_FILE: &str = "/repo/modules/editor/pill_editor_shell/src/shell/rows.rs";
+    const ROWS_FILE: &str = "/repo/modules/editor/pill_editor_shell/src/shell/common/rows.rs";
 
     fn location() -> SourceLocation {
         SourceLocation {
@@ -846,16 +846,16 @@ mod tests {
         let source = location();
         assert_eq!(
             source.target(),
-            "/repo/modules/editor/pill_editor_shell/src/shell/rows.rs:165"
+            "/repo/modules/editor/pill_editor_shell/src/shell/common/rows.rs:165"
         );
-        assert_eq!(source.short(), "src/shell/rows.rs:165");
+        assert_eq!(source.short(), "shell/common/rows.rs:165");
     }
 
     #[test]
     fn a_helper_origin_names_the_helper_and_its_own_line() {
         let origin = row_in_origin();
         assert_eq!(origin.name, "row_in");
-        assert_eq!(origin.location().short(), "src/shell/rows.rs:194");
+        assert_eq!(origin.location().short(), "shell/common/rows.rs:194");
         assert_eq!(origin.location().line, 194);
     }
 

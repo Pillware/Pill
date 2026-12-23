@@ -136,7 +136,7 @@ def _drive_debugger(session) -> None:
     pinned = re.search(UI_DEBUGGER_PINNED_PATTERN, pinned_line)
     assert pinned is not None, pinned_line
     assert pinned.group(1) == "icon-button", pinned_line
-    assert pinned.group(3).endswith("tab_inspector.rs"), pinned_line
+    assert pinned.group(3).endswith("inspector_panel.rs"), pinned_line
     assert int(pinned.group(4)) > 0, pinned_line
     assert int(pinned.group(5)) >= 1, "the pin has no parent container: " + pinned_line
     assert pinned.group(6) == "add_icon_button", (

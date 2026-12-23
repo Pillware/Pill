@@ -1,0 +1,510 @@
+//! The Editor UI Debugger tab: whether the debugger is on, its picker and the
+//! element it has pinned.
+//!
+//! # Responsibilities
+//!
+//! - [`draw_editor_ui_debugger_panel`]: draws the debugger's state and its controls -
+//!   the On, Pick and Off buttons, the pinned element's parent containers as
+//!   selectable entries, and the details of the selected entry.
+//! - [`build_debugger_entries`]: the pinned element and its parent containers
+//!   as the tab's entries, each with the helper that drew it.
+//! - [`log_ui_debugger_state`]: the one `editor ui debugger` line every
+//!   control that flips the state logs.
+//!
+//! # Design
+//!
+//! The tab draws from [`EditorUiDebugger`], the session value the View menu,
+//! F12 and the scripted channel flip, so every control shows the state the
+//! picker and the overlay work from. The tab has no scroll area of its own:
+//! the dock wraps every tab body in one.
+//!
+//! The details below the entry list follow the selected entry, so climbing
+//! from a control to the row that holds it gives the row's own call site and
+//! the shared helper that drew it, and the Open buttons of both.
+//!
+//! The globs below are absolute paths, so a patch crate resolves them too.
+
+// Current crate
+#[allow(unused_imports)]
+use pill_editor_shell::shell::prelude::*;
+use pill_editor_shell::shell::*;
+
+// =============================================================================
+// Types
+// =============================================================================
+
+/// One entry the tab lists: the pinned element or one of its parent
+/// containers.
+#[derive(Clone, Debug)]
+pub struct DebuggerEntry {
+    /// The name the list prints in its label column: `element` for the pinned
+    /// element, the container's role for a parent.
+    pub role: String,
+    /// The element's label or the container's name.
+    pub name: String,
+    /// The entry's rectangle.
+    pub rect: egui::Rect,
+    /// The line that called the helper that drew the entry.
+    pub source: Option<SourceLocation>,
+    /// The helper that drew the entry.
+    pub drawn_by: Option<HelperOrigin>,
+    /// A frame's inner and outer margins, when the entry is a frame.
+    pub frame_margins: Option<(egui::Margin, egui::Margin)>,
+}
+
+// =============================================================================
+// Free Functions
+// =============================================================================
+
+/// Draws the Editor UI Debugger tab.
+///
+/// While the debugger is off the tab says so and offers the one control that
+/// turns it on. While it is on, the Pick button arms or cancels the picker and
+/// the tab shows the pinned element, or says nothing is pinned yet.
+#[pill_hot_fn]
+pub fn draw_editor_ui_debugger_panel(
+    ui: &mut egui::Ui,
+    debugger: &mut EditorUiDebugger,
+    requests: &mut ShellRequests,
+) {
+    ui.heading("Editor UI Debugger");
+    ui.label(
+        egui::RichText::new(
+            "Inspect the editor's own UI: pick an element and read its layout and the line of code that drew it.",
+        )
+        .weak(),
+    );
+    ui.add_space(8.0);
+    if !debugger.enabled {
+        ui.label(egui::RichText::new("The debugger is off.").weak());
+        if ui.button("Turn on").clicked() {
+            debugger.set_enabled(true);
+            log_ui_debugger_state(debugger);
+        }
+        return;
+    }
+    ui.horizontal(|ui| {
+        let pick_label = if debugger.picking {
+            "Picking... (Esc cancels)"
+        } else {
+            "Pick an element"
+        };
+        if ui
+            .add(egui::Button::selectable(debugger.picking, pick_label))
+            .clicked()
+        {
+            if debugger.picking {
+                debugger.cancel_pick();
+            } else {
+                debugger.begin_pick();
+            }
+            log_ui_debugger_state(debugger);
+        }
+        if ui.button("Turn off").clicked() {
+            debugger.set_enabled(false);
+            log_ui_debugger_state(debugger);
+        }
+    });
+    ui.add_space(8.0);
+    let Some(pinned) = debugger.pinned.clone() else {
+        let hint = if debugger.picking {
+            "Click any control in the editor to pin it. Ctrl+click opens its line."
+        } else {
+            "Nothing is pinned yet: press Pick an element, then click a control in the editor."
+        };
+        ui.label(egui::RichText::new(hint).weak());
+        return;
+    };
+    ui.label(
+        egui::RichText::new(format!(
+            "{} {}",
+            pinned.role.name(),
+            pinned.label.as_deref().unwrap_or("")
+        ))
+        .strong(),
+    );
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new("Element and containers").strong());
+    let listed_rows = build_debugger_entries(&pinned);
+    let mut clicked_entry = None;
+    for (index, listed) in listed_rows.iter().enumerate() {
+        let entry_text = format_entry_text(listed);
+        pill_core::debug!(
+            target: telemetry_target::EDITOR,
+            index,
+            role = listed.role.as_str(),
+            x = listed.rect.min.x,
+            y = listed.rect.min.y,
+            width = listed.rect.width(),
+            height = listed.rect.height(),
+            file = listed.source.as_ref().map_or("", |source| source.file.as_str()),
+            line = listed.source.as_ref().map_or(0, |source| source.line),
+            drawn_by = listed.drawn_by.map_or("", |origin| origin.name),
+            "ui debugger row"
+        );
+        rows::row_in(
+            ui,
+            WIDE_ROW_LABEL_WIDTH,
+            listed.role.as_str(),
+            None,
+            &mut |ui| {
+                if ui
+                    .selectable_label(index == debugger.selected, entry_text.as_str())
+                    .clicked()
+                {
+                    clicked_entry = Some(index);
+                }
+            },
+        );
+    }
+    if let Some(index) = clicked_entry {
+        debugger.select_entry(index);
+    }
+    let selected = listed_rows
+        .get(debugger.selected)
+        .or_else(|| listed_rows.first());
+    if let Some(selected) = selected {
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(format!("{} {}", selected.role, selected.name)).strong());
+        read_only_row(ui, "rect", format_rect(selected.rect).as_str());
+        read_only_row(ui, "size", format_size(selected.rect.size()).as_str());
+        let source = selected
+            .source
+            .as_ref()
+            .filter(|source| source.line > 0 && !source.file.is_empty());
+        match source {
+            Some(source) => draw_source_row(ui, "source", None, source, requests),
+            None => {
+                ui.label(
+                    egui::RichText::new(
+                        "No helper line: this element resolved to no helper, so there is no line to open.",
+                    )
+                    .weak(),
+                );
+            }
+        }
+        if let Some(origin) = selected.drawn_by {
+            draw_source_row(
+                ui,
+                "helper",
+                Some(origin.name),
+                &origin.location(),
+                requests,
+            );
+        }
+        if let Some((inner_margin, outer_margin)) = selected.frame_margins {
+            read_only_row(ui, "  inner margin", format_margin(inner_margin).as_str());
+            read_only_row(ui, "  outer margin", format_margin(outer_margin).as_str());
+        }
+    }
+    if let Some(style_snapshot) = debugger.style.as_ref() {
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Style in effect").strong());
+        for (label, text) in style_snapshot.summary() {
+            read_only_row(ui, label, text.as_str());
+        }
+    }
+}
+
+/// Lists the pinned element and its parent containers as the tab's entries:
+/// the element first, then the containers innermost outwards.
+#[must_use]
+pub fn build_debugger_entries(pinned: &RecordedElement) -> Vec<DebuggerEntry> {
+    let mut listed_rows = Vec::with_capacity(pinned.parents.len() + 1);
+    listed_rows.push(DebuggerEntry {
+        role: String::from("element"),
+        name: pinned
+            .label
+            .clone()
+            .unwrap_or_else(|| pinned.role.name().to_string()),
+        rect: pinned.rect,
+        source: Some(pinned.source.clone()),
+        drawn_by: pinned.drawn_by,
+        frame_margins: None,
+    });
+    for parent in &pinned.parents {
+        listed_rows.push(DebuggerEntry {
+            role: parent.role.name().to_string(),
+            name: parent.name.clone(),
+            rect: parent.rect,
+            source: parent.source.clone(),
+            drawn_by: parent.drawn_by,
+            frame_margins: (parent.role == ElementRole::Frame)
+                .then_some((parent.inner_margin, parent.outer_margin)),
+        });
+    }
+    listed_rows
+}
+
+/// The text one entry's selectable row prints: the helper that drew it, its
+/// rectangle, and the line that called that helper.
+#[must_use]
+pub fn format_entry_text(debugger_entry: &DebuggerEntry) -> String {
+    let mut entry_text = String::new();
+    if let Some(origin) = debugger_entry.drawn_by {
+        entry_text.push_str(origin.name);
+        entry_text.push_str("  ");
+    }
+    entry_text.push_str(format_rect(debugger_entry.rect).as_str());
+    if let Some(source) = debugger_entry.source.as_ref() {
+        entry_text.push_str("  ");
+        entry_text.push_str(source.short().as_str());
+    }
+    entry_text
+}
+
+/// Draws one `file:line` row with the Open button the executable answers.
+///
+/// `named` is the helper the row opens, printed before the line; `None`
+/// prints the line alone.
+pub fn draw_source_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    named: Option<&str>,
+    source: &SourceLocation,
+    requests: &mut ShellRequests,
+) {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut open_requested = false;
+    rows::row_in(ui, ROW_LABEL_WIDTH, label, None, &mut |ui| {
+        if let Some(named) = named {
+            ui.strong(named);
+        }
+        ui.monospace(source.short());
+        #[cfg(not(target_arch = "wasm32"))]
+        if ui.button("Open").clicked() {
+            open_requested = true;
+        }
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    if open_requested {
+        queue_open_location(source, requests);
+    }
+}
+
+/// Queues one source line for the executable to open in its configured code
+/// editor, and logs the request.
+///
+/// Returns `false` when the line resolved to no helper, so there is nothing to
+/// open.
+pub fn queue_open_location(source: &SourceLocation, requests: &mut ShellRequests) -> bool {
+    if source.line == 0 || source.file.is_empty() {
+        return false;
+    }
+    pill_core::info!(
+        target: telemetry_target::EDITOR,
+        file = source.file.as_str(),
+        line = source.line,
+        "ui debugger source open"
+    );
+    requests.open_source = Some(source.clone());
+    true
+}
+
+/// Queues the pinned element's source line for the executable to open in its
+/// configured code editor, and logs the request.
+///
+/// Returns `false` when the element resolved to no helper line, so there is
+/// nothing to open.
+pub fn queue_open_source(recorded: &RecordedElement, requests: &mut ShellRequests) -> bool {
+    queue_open_location(&recorded.source, requests)
+}
+
+/// Logs the `editor ui debugger` line for a control that flipped the state.
+pub fn log_ui_debugger_state(debugger: &EditorUiDebugger) {
+    pill_core::info!(
+        target: telemetry_target::EDITOR,
+        state = debugger.state_name(),
+        picking = debugger.picking,
+        "editor ui debugger"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::test_support::*;
+
+    /// Runs one pass over the debugger tab.
+    fn draw(debugger: &mut EditorUiDebugger, requests: &mut ShellRequests) {
+        let egui_context = egui::Context::default();
+        style::apply(&egui_context);
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw_editor_ui_debugger_panel(ui, debugger, requests);
+            });
+        });
+        frame_output.textures_delta.clear();
+    }
+
+    fn add_icon_button_origin() -> HelperOrigin {
+        HelperOrigin::new(
+            "add_icon_button",
+            "modules/editor/pill_editor_core/src/icons.rs",
+            466,
+        )
+    }
+
+    fn row_in_origin() -> HelperOrigin {
+        HelperOrigin::new(
+            "row_in",
+            "modules/editor/pill_editor_shell/src/shell/common/rows.rs",
+            225,
+        )
+    }
+
+    fn build_pinned_element(source: SourceLocation) -> RecordedElement {
+        let mut row = RecordedContainer::new(
+            ElementRole::Row,
+            "Strength".to_string(),
+            Some(source_location()),
+            Some(row_in_origin()),
+        );
+        row.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 24.0));
+        let mut frame =
+            RecordedContainer::new(ElementRole::Frame, "section".to_string(), None, None);
+        frame.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
+        frame.inner_margin = egui::Margin::symmetric(4, 2);
+        frame.outer_margin = egui::Margin::same(3);
+        RecordedElement {
+            rect: egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(80.0, 24.0)),
+            role: ElementRole::IconButton,
+            label: Some("on".to_string()),
+            source,
+            drawn_by: Some(add_icon_button_origin()),
+            parents: vec![row, frame],
+            view: 0,
+        }
+    }
+
+    fn source_location() -> SourceLocation {
+        SourceLocation {
+            file: "modules/editor/pill_editor_shell/src/shell/panels/systems_panel.rs".to_string(),
+            line: 61,
+        }
+    }
+
+    #[test]
+    fn the_debugger_tab_draws_off_and_on() {
+        let mut debugger = EditorUiDebugger::default();
+        let mut requests = ShellRequests::default();
+        draw(&mut debugger, &mut requests);
+        debugger.set_enabled(true);
+        draw(&mut debugger, &mut requests);
+        debugger.begin_pick();
+        draw(&mut debugger, &mut requests);
+        debugger.pin(
+            build_pinned_element(source_location()),
+            UiStyleSnapshot::capture(&egui::Style::default()),
+        );
+        draw(&mut debugger, &mut requests);
+        debugger.select_entry(1);
+        draw(&mut debugger, &mut requests);
+    }
+
+    #[test]
+    fn the_entries_name_the_helper_that_drew_each_one() {
+        let recorded = build_pinned_element(source_location());
+        let listed_rows = build_debugger_entries(&recorded);
+        assert_eq!(listed_rows.len(), 3, "the element and its two containers");
+        assert_eq!(listed_rows[0].role, "element");
+        assert_eq!(
+            listed_rows[0].drawn_by.map(|origin| origin.name),
+            Some("add_icon_button")
+        );
+        assert_eq!(
+            format_entry_text(&listed_rows[0]),
+            "add_icon_button  10, 20  (80 x 24)  shell/panels/systems_panel.rs:61"
+        );
+        assert_eq!(listed_rows[1].role, "row");
+        assert_eq!(
+            listed_rows[1].drawn_by.map(|origin| origin.name),
+            Some("row_in"),
+            "the row names the shared helper that drew it"
+        );
+        assert_eq!(
+            listed_rows[1].source.as_ref().map(|source| source.short()),
+            Some("shell/panels/systems_panel.rs:61".to_string())
+        );
+        assert!(listed_rows[1].frame_margins.is_none());
+        assert_eq!(listed_rows[2].role, "frame");
+        assert!(
+            listed_rows[2].frame_margins.is_some(),
+            "a frame lists its margins"
+        );
+    }
+
+    #[test]
+    fn a_pin_without_a_helper_line_draws_and_queues_nothing() {
+        let mut debugger = EditorUiDebugger::default();
+        let mut requests = ShellRequests::default();
+        debugger.set_enabled(true);
+        debugger.pin(
+            build_pinned_element(SourceLocation {
+                file: String::new(),
+                line: 0,
+            }),
+            UiStyleSnapshot::capture(&egui::Style::default()),
+        );
+        draw(&mut debugger, &mut requests);
+        assert!(
+            !queue_open_source(
+                debugger.pinned.as_ref().expect("the pin is held"),
+                &mut requests
+            ),
+            "a pin with no line has nothing to open"
+        );
+        assert!(requests.open_source.is_none());
+    }
+
+    #[test]
+    fn opening_a_pinned_element_queues_its_line() {
+        let mut requests = ShellRequests::default();
+        let recorded = build_pinned_element(source_location());
+        assert!(queue_open_source(&recorded, &mut requests));
+        assert_eq!(requests.open_source, Some(source_location()));
+    }
+
+    #[test]
+    fn opening_a_helper_queues_the_helpers_own_line() {
+        let mut requests = ShellRequests::default();
+        let origin = row_in_origin();
+        assert!(queue_open_location(&origin.location(), &mut requests));
+        assert_eq!(
+            requests.open_source.map(|source| source.short()),
+            Some("shell/common/rows.rs:225".to_string())
+        );
+    }
+
+    /// An icon button added through the helper records the button and the line
+    /// that called it.
+    #[test]
+    fn the_icon_button_helper_records_the_button_it_adds() {
+        let mut debugger = EditorUiDebugger::default();
+        debugger.set_enabled(true);
+        let egui_context = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        icons::append_font_definitions(&mut fonts);
+        egui_context.set_fonts(fonts);
+        begin_pass(&debugger);
+        let button_line = line!() + 2;
+        run_pass(&egui_context, &mut |ui| {
+            icons::add_icon_button(
+                ui,
+                icons::IconButton::new(icons::Icon::Trash, "Delete Entity"),
+            );
+        });
+        end_pass(&mut debugger);
+
+        assert_eq!(debugger.elements.len(), 1);
+        assert_eq!(debugger.elements[0].role, ElementRole::IconButton);
+        assert_eq!(debugger.elements[0].label.as_deref(), Some("Delete Entity"));
+        assert_eq!(debugger.elements[0].source.line, button_line);
+        assert_eq!(
+            debugger.elements[0].drawn_by.map(|origin| origin.name),
+            Some("add_icon_button"),
+            "the button names the helper that added it"
+        );
+        assert!(debugger.elements[0].rect.width() > 0.0);
+    }
+}

@@ -202,7 +202,6 @@ TESTS_PLACEMENT_MINIMUM_LINES = 20
 # tuple with its rename.
 OUTLINE_TEST_LEGACY_PATHS = (
     "modules/csharp/pill_csharp_bridge/src/lib.rs",
-    "modules/editor/pill_editor_shell/src/shell.rs",
     "modules/hosting/pill_development_host/src/hot_patch/mod.rs",
 )
 
@@ -361,22 +360,30 @@ COLOUR_LITERAL_ALLOWLIST = (
         "the axis colour's fallback",
     ),
     (
-        "shell/assets_tiles.rs",
+        "shell/panels/assets/assets_tiles.rs",
         "Color32::WHITE",
         "an untinted image",
     ),
-    ("shell/bar.rs", "Color32::TRANSPARENT", "clearing a fill"),
     (
-        "shell/caption.rs",
+        "shell/window/bar.rs",
+        "Color32::TRANSPARENT",
+        "clearing a fill",
+    ),
+    (
+        "shell/window/caption.rs",
         "Color32::WHITE",
         "the glyph over the close button's destructive wash",
     ),
     (
-        "shell/caption.rs",
+        "shell/window/caption.rs",
         "Color32::TRANSPARENT",
         "no wash while the pointer is elsewhere",
     ),
-    ("shell/tests.rs", "Color32::WHITE", "a test's untinted image"),
+    (
+        "shell/panels/assets/assets_panel.rs",
+        "Color32::WHITE",
+        "a test's untinted image",
+    ),
     (
         "pill_ui_kit/src/style.rs",
         "Color32::TRANSPARENT",
@@ -1517,7 +1524,7 @@ def self_test() -> int:
     colour_cases = (
         (
             "a colour literal in the editor shell fails",
-            "modules/editor/pill_editor_shell/src/shell/views.rs",
+            "modules/editor/pill_editor_shell/src/shell/scene/views.rs",
             "let fill = egui::Color32::from_rgb(1, 2, 3);\n",
             1,
         ),

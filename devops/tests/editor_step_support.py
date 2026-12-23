@@ -745,7 +745,7 @@ class StepState:
         self.original_tab_source = None
         self.shell_source = None
         self.survived = None
-        self.tab_entities_source = None
-        self.tab_systems_source = None
+        self.entities_panel_source = None
+        self.systems_panel_source = None
         self.project_source = None
 

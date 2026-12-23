@@ -1,0 +1,92 @@
+//! The Inspector panel and the helpers its rows are drawn with.
+//!
+//! # Responsibilities
+//!
+//! - [`inspector_panel`]: the panel body, its header and its sections.
+//! - [`inspector_fields`]: the field rows and the control each row draws.
+//! - [`inspector_widgets`]: the field controls.
+//! - [`inspector_settings`]: the asset import settings rows.
+//! - [`resource_section`]: the rows for one editable world resource.
+//!
+//! # Design
+//!
+
+// Current crate
+// Unused in this build, but kept on purpose: a generated patch replays this
+// file's opening, and any shell sibling its body names resolves through this
+// glob.
+#[allow(unused_imports)]
+use pill_editor_shell::shell::prelude::*;
+#[allow(unused_imports)]
+use pill_editor_shell::shell::*;
+
+/// The [`inspector_panel`] module: the inspector tab: the selection's components and their rows.
+pub mod inspector_panel;
+
+pub use inspector_panel::addable_components;
+pub use inspector_panel::asset_inspector;
+pub use inspector_panel::entity_inspector;
+pub use inspector_panel::inspector_add_popup;
+pub use inspector_panel::inspector_header;
+pub use inspector_panel::inspector_panel;
+pub use inspector_panel::inspector_section_commands;
+pub use inspector_panel::inspector_section_header;
+pub use inspector_panel::INSPECTOR_VECTOR_FIELD_HEIGHT;
+pub use inspector_panel::INSPECTOR_VECTOR_FIELD_WIDTH;
+pub use inspector_panel::INSPECTOR_VECTOR_LABEL_WIDTH;
+pub use inspector_panel::SECTION_LINE_GAP;
+pub use inspector_panel::VECTOR_OWN_LINE_INDENT;
+pub use inspector_panel::VECTOR_SLOT_GAP;
+pub use inspector_panel::VECTOR_SLOT_MIN_WIDTH;
+
+/// The [`inspector_fields`] module: the inspector's field rows: the decorators
+/// a component declares, the row model and the control each row draws.
+pub mod inspector_fields;
+
+pub use inspector_fields::field_widget_name;
+pub use inspector_fields::has_field_editor;
+pub use inspector_fields::inspector_entity_row;
+pub use inspector_fields::inspector_field_row;
+pub use inspector_fields::inspector_row;
+pub use inspector_fields::is_scalar_field;
+pub use inspector_fields::reference_button_width;
+pub use inspector_fields::remember_entity_row_rect;
+pub use inspector_fields::remember_entity_row_text;
+pub use inspector_fields::side_button_size;
+pub use inspector_fields::slot_width_within;
+pub use inspector_fields::vector_row;
+pub use inspector_fields::vector_slot_width;
+pub use inspector_fields::vector_slots;
+pub use inspector_fields::EntityRowInput;
+
+/// The [`inspector_widgets`] module: the inspector's field controls.
+pub mod inspector_widgets;
+
+pub use inspector_widgets::ascending;
+pub use inspector_widgets::axis_slot;
+pub use inspector_widgets::component_rows;
+pub use inspector_widgets::engine_badge;
+pub use inspector_widgets::enum_edit;
+pub use inspector_widgets::fixed_width_field;
+pub use inspector_widgets::format_field_value;
+pub use inspector_widgets::integer_edit;
+pub use inspector_widgets::read_only_row;
+pub use inspector_widgets::scalar_edit;
+pub use inspector_widgets::scalar_edit_decorated;
+pub use inspector_widgets::stretched_drag_value;
+pub use inspector_widgets::FieldEditResponse;
+pub use inspector_widgets::Number;
+
+/// The [`inspector_settings`] module: the inspector's asset import settings.
+pub mod inspector_settings;
+
+pub use inspector_settings::asset_settings_row;
+pub use inspector_settings::asset_settings_rows;
+pub use inspector_settings::settings_commit;
+pub use inspector_settings::SettingsWalk;
+
+/// The [`resource_section`] module: the Inspector's rows for one editable
+/// world resource.
+pub mod resource_section;
+
+pub use resource_section::{queue_edit as queue_resource_edit, resource_section};

@@ -239,9 +239,9 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         1,
     )
     begin = session.length()
-    session.edit_source(state.tab_entities_source, patched_tab)
+    session.edit_source(state.entities_panel_source, patched_tab)
     session.wait(
-        HOT_PATCH_LIVE_PATTERN.format("entities_tab"),
+        HOT_PATCH_LIVE_PATTERN.format("entities_panel"),
         180,
         "the tab body patched live",
         begin,
@@ -271,9 +271,9 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         1,
     )
     begin = session.length()
-    session.edit_source(state.tab_systems_source, patched_systems)
+    session.edit_source(state.systems_panel_source, patched_systems)
     session.wait(
-        HOT_PATCH_LIVE_PATTERN.format("systems_tab"),
+        HOT_PATCH_LIVE_PATTERN.format("systems_panel"),
         180,
         "the Systems tab body patched live",
         begin,

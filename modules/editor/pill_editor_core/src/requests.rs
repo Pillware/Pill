@@ -187,7 +187,7 @@ mod tests {
             invocations: vec![CommandInvocation::plain("test.run")],
             window: vec![WindowControl::Close],
             open_source: Some(SourceLocation {
-                file: "shell/rows.rs".to_string(),
+                file: "shell/common/rows.rs".to_string(),
                 line: 165,
             }),
         };
@@ -206,7 +206,7 @@ mod tests {
         assert_eq!(
             drained.open_source,
             Some(SourceLocation {
-                file: "shell/rows.rs".to_string(),
+                file: "shell/common/rows.rs".to_string(),
                 line: 165,
             })
         );
@@ -218,7 +218,7 @@ mod tests {
     fn an_open_source_line_alone_keeps_the_requests_from_reading_empty() {
         let requests = ShellRequests {
             open_source: Some(SourceLocation {
-                file: "shell/rows.rs".to_string(),
+                file: "shell/common/rows.rs".to_string(),
                 line: 165,
             }),
             ..ShellRequests::default()

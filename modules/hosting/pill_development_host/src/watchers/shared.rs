@@ -685,7 +685,7 @@ mod tests {
     /// A save inside a subdirectory of the watched tree has to start a reload,
     /// not only a save beside the watch root: the editor shell keeps its tab
     /// sources one directory down, in
-    /// `modules/editor/pill_editor_shell/src/shell/tab_entities.rs`, and the
+    /// `modules/editor/pill_editor_shell/src/shell/panels/entities_panel.rs`, and the
     /// editor's own suite waits for a live patch of them.
     #[test]
     fn a_save_in_a_subdirectory_reaches_the_trigger() {
@@ -700,7 +700,7 @@ mod tests {
             std::env::temp_dir().join(format!("pill-watcher-recursive-{}", std::process::id()));
         let nested_directory = root.join("shell");
         std::fs::create_dir_all(&nested_directory).expect("the temporary tree is creatable");
-        let source_path = nested_directory.join("tab_entities.rs");
+        let source_path = nested_directory.join("entities_panel.rs");
         std::fs::write(&source_path, "fn tab() {}\n").expect("the source file is writable");
 
         let generation = Arc::new(AtomicU64::new(0));

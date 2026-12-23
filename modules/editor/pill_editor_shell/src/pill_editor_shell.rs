@@ -283,3 +283,26 @@ pub fn editor_shell_update(
         &mut unsaved_work,
     );
 }
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use pill_engine::Engine;
+
+    /// The artifact declares exactly one system, the shell pass. A second
+    /// declaration would run two egui passes per frame.
+    #[test]
+    fn the_shell_declares_one_system() {
+        let mut engine = Engine::new();
+        pill_engine::declarations::register_all_systems(&mut engine);
+        let system_names: Vec<String> = engine
+            .system_snapshots()
+            .into_iter()
+            .map(|snapshot| snapshot.name)
+            .collect();
+        assert_eq!(system_names, ["editor_shell"], "{system_names:?}");
+    }
+}

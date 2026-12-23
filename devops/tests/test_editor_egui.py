@@ -210,13 +210,13 @@ def main() -> int:
     with shell_source.open("r", encoding="utf-8", newline="") as file:
         original_source = file.read()
     # The Entities tab body lives in its own file, beside the root.
-    tab_entities_source = shell_source.parent / "shell" / "tab_entities.rs"
-    with tab_entities_source.open("r", encoding="utf-8", newline="") as file:
+    entities_panel_source = shell_source.parent / "shell" / "panels" / "entities_panel.rs"
+    with entities_panel_source.open("r", encoding="utf-8", newline="") as file:
         original_tab_source = file.read()
     # The Systems tab's body has a file of its own too; its patch case proves
     # the module whose opening once reached only the sibling glob.
-    tab_systems_source = shell_source.parent / "shell" / "tab_systems.rs"
-    with tab_systems_source.open("r", encoding="utf-8", newline="") as file:
+    systems_panel_source = shell_source.parent / "shell" / "panels" / "systems_panel.rs"
+    with systems_panel_source.open("r", encoding="utf-8", newline="") as file:
         original_systems_source = file.read()
     project_source = SCENE_PROJECT_SCENE_RS
     # The Assets step's meta probe: a sourced file with no `.meta` sidecar
@@ -349,8 +349,8 @@ def main() -> int:
     state.original_systems_source = original_systems_source
     state.original_tab_source = original_tab_source
     state.shell_source = shell_source
-    state.tab_entities_source = tab_entities_source
-    state.tab_systems_source = tab_systems_source
+    state.entities_panel_source = entities_panel_source
+    state.systems_panel_source = systems_panel_source
     state.project_source = project_source
     context = StepContext(
         state=state, session=session, binary=binary, project=arguments.project

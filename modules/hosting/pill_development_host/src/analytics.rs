@@ -2132,7 +2132,7 @@ const CONCURRENCY_DATA = [
             event_kind: EventKind::Patch,
             outcome: EventOutcome::Success,
             route: Some((vec![PatchRoute::Prologue], 7)),
-            subject_name: "pill_editor_shell::shell::rows::row_in".to_string(),
+            subject_name: "pill_editor_shell::shell::common::rows::row_in".to_string(),
             build_ms: 450,
             build_started_at: None,
             stage_ms: 4.7,
@@ -2154,7 +2154,7 @@ const CONCURRENCY_DATA = [
             [
                 "duration=4.63s (build=450ms, stage=4.7ms, load=1.0ms, init=0.3ms, migrate=0.0ms)",
                 "size=2.0MB",
-                "module=pill_editor_shell::shell::rows::row_in",
+                "module=pill_editor_shell::shell::common::rows::row_in",
                 "kind=function hot reload",
                 "number=10",
                 "route=prologue",

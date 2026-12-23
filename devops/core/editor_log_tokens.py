@@ -490,7 +490,7 @@ TRANSFORM_COMPONENT = "TransformComponent"
 # through `log_layout`.
 HOT_PATCH_LIVE_PATTERN = (
     # The shell is split file-per-tab, so a body's path
-    # carries its module: `...::shell::tab_entities::entities_tab`.
+    # carries its module: `...::shell::panels::entities_panel::entities_panel`.
     re.escape(HOT_PATCH_TOKEN) + r" \S*::shell::(?:\w+::)?{} LIVE \d+ ms"
 )
 
