@@ -172,6 +172,12 @@ const SHELL_MODULE_NAME: &str = "pill_editor_shell";
 /// gives up and keeps the editor open (about five seconds at 60 frames).
 const QUIT_SAVE_WAIT_FRAMES: u32 = 300;
 
+/// The code-editor command the Problems rows and the Editor UI Debugger run
+/// when the `code_editor_command` preference is empty: VS Code's command line,
+/// reusing a window that is already open, with `--goto` reading the
+/// `file:line` the runner appends.
+const DEFAULT_CODE_EDITOR_COMMAND: &str = "code --reuse-window --goto";
+
 /// The window's initial size in logical pixels.
 const INITIAL_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 800.0);
 
@@ -2009,7 +2015,8 @@ impl EditorWindow {
 
     /// Opens the source line the editor UI debugger asked to open.
     fn open_source(&mut self, source: &pill_editor_core::ui_debugger::SourceLocation) {
-        match self.open_in_code_editor(&source.file, Some(source.line)) {
+        let absolute_file = resolve_source_file_path(&source.file);
+        match self.open_in_code_editor(&absolute_file.to_string_lossy(), Some(source.line)) {
             Ok((command, target)) => info!(
                 target: telemetry_target::EDITOR,
                 command = command.as_str(),
@@ -3852,9 +3859,9 @@ impl EditorWindow {
     /// the command and the spawn error on failure.
     ///
     /// The `code_editor_command` preference names the program and its flags.
-    /// The `file:line` is appended as one argument, which is the form VS Code,
-    /// CLion and every other editor's command line accepts. A missing or empty
-    /// preference falls back to `code`.
+    /// The `file:line` is appended as one argument, which is the form VS Code's
+    /// `--goto` and the other editors' command lines take. A missing or empty
+    /// preference falls back to [`DEFAULT_CODE_EDITOR_COMMAND`].
     fn open_in_code_editor(
         &self,
         file: &str,
@@ -3870,12 +3877,13 @@ impl EditorWindow {
             .and_then(|text| editor_files::parse_yaml::<EditorPreferences>(text.as_bytes()).ok())
             .and_then(|preferences| preferences.code_editor_command)
             .filter(|command| !command.trim().is_empty())
-            .unwrap_or_else(|| "code".to_string());
+            .unwrap_or_else(|| DEFAULT_CODE_EDITOR_COMMAND.to_string());
         let mut command_parts = split_command(&command).into_iter();
         let Some(program) = command_parts.next() else {
             return Err((command, String::from("the command is empty")));
         };
-        match std::process::Command::new(&program)
+        let resolved_program = resolve_editor_program(&program);
+        match std::process::Command::new(&resolved_program)
             .args(command_parts)
             .arg(&file_location)
             .spawn()
@@ -5468,6 +5476,85 @@ fn split_command(text: &str) -> Vec<String> {
     parts
 }
 
+/// The absolute source file a recorded `file!()` path names.
+///
+/// A shell module's `file!()` path is relative to the Cargo workspace root it
+/// was built from (`modules/`) and the editor may be started with any working
+/// directory, so a relative path is joined to that root - this crate's own
+/// build location two directories up, the same way
+/// `pill_development_host` finds it. A path that is already absolute stays as
+/// it is.
+fn resolve_source_file_path(file: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(file);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    workspace_root.join(path)
+}
+
+/// The program a code-editor command starts, resolved the way a shell resolves
+/// a bare name.
+///
+/// Windows' `CreateProcess` appends only `.exe` to a bare name, so `code`
+/// starts VS Code's application (`Code.exe`), which opens a window of its own
+/// and takes `file:line` for a file named that way, instead of the `code.cmd`
+/// command-line shim beside it that hands the request to the VS Code window
+/// that is already running. Searching `PATH` directory by directory with the
+/// `PATHEXT` extensions finds the shim `cmd` would run. A program that names a
+/// path or carries an extension is the person's own and stays as it is.
+fn resolve_editor_program(program: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if program.contains(['/', '\\']) || std::path::Path::new(program).extension().is_some() {
+            return program.to_string();
+        }
+        let Some(path_variable) = std::env::var_os("PATH") else {
+            return program.to_string();
+        };
+        let pathext =
+            std::env::var("PATHEXT").unwrap_or_else(|_| String::from(".COM;.EXE;.BAT;.CMD"));
+        find_program_on_path(program, &path_variable, &pathext)
+            .map(|found| found.to_string_lossy().into_owned())
+            .unwrap_or_else(|| program.to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        program.to_string()
+    }
+}
+
+/// The file `cmd` would run for a bare `program`: each `PATH` directory in
+/// order, each `PATHEXT` extension in order.
+#[cfg(any(target_os = "windows", test))]
+fn find_program_on_path(
+    program: &str,
+    path_variable: &std::ffi::OsStr,
+    pathext: &str,
+) -> Option<std::path::PathBuf> {
+    let extensions: Vec<&str> = pathext
+        .split(';')
+        .map(|extension| extension.trim().trim_start_matches('.'))
+        .filter(|extension| !extension.is_empty())
+        .collect();
+    for directory in std::env::split_paths(path_variable) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        for extension in &extensions {
+            let program_path = directory.join(format!("{program}.{extension}"));
+            if program_path.is_file() {
+                return Some(program_path);
+            }
+        }
+    }
+    None
+}
+
 /// The action a command id runs, if this executable implements it.
 fn command_action(command_id: &str) -> Option<CommandAction> {
     match command_id {
@@ -5909,6 +5996,59 @@ mod tests {
         assert!(
             !native.to_string_lossy().contains('/'),
             "a `/` makes Explorer fall back to Documents: {native:?}"
+        );
+    }
+
+    /// A bare program name takes the `PATHEXT` match in the first `PATH`
+    /// directory that holds one: `code.cmd`, the command-line shim, wins over
+    /// `code.exe` in a later directory - the layout VS Code installs.
+    #[test]
+    fn a_bare_program_resolves_to_the_shim_before_the_application() {
+        let root = std::env::temp_dir().join(format!("pill_editor_program_{}", std::process::id()));
+        let shim_directory = root.join("bin");
+        let application_directory = root.join("app");
+        std::fs::create_dir_all(&shim_directory).expect("the shim directory creates");
+        std::fs::create_dir_all(&application_directory).expect("the application directory creates");
+        std::fs::write(shim_directory.join("code.cmd"), "shim").expect("the shim writes");
+        std::fs::write(application_directory.join("code.exe"), "app").expect("the app writes");
+        let path_variable = std::env::join_paths([&shim_directory, &application_directory])
+            .expect("the test directories join into a PATH");
+        let resolved_program_path = find_program_on_path("code", &path_variable, ".exe;.cmd");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            resolved_program_path,
+            Some(shim_directory.join("code.cmd")),
+            "the shim in the first PATH directory is what cmd would run"
+        );
+    }
+
+    /// A program that names a path or carries an extension is the person's own
+    /// and stays untouched.
+    #[test]
+    fn a_program_with_a_path_or_extension_is_left_as_it_is() {
+        assert_eq!(resolve_editor_program("code.cmd"), "code.cmd");
+        assert_eq!(resolve_editor_program("/usr/bin/code"), "/usr/bin/code");
+        assert_eq!(
+            resolve_editor_program("C:\\Tools\\code.exe"),
+            "C:\\Tools\\code.exe"
+        );
+    }
+
+    /// A recorded `file!()` path is joined to the workspace root the shell was
+    /// built from; a path that is already absolute stays as it is.
+    #[test]
+    fn a_source_file_path_is_absolute_against_the_workspace_root() {
+        let relative_file = resolve_source_file_path("editor/pill_editor_shell/src/shell.rs");
+        assert!(relative_file.is_absolute(), "{relative_file:?}");
+        assert!(
+            relative_file.ends_with("editor/pill_editor_shell/src/shell.rs"),
+            "{relative_file:?}"
+        );
+        let absolute_file = std::env::temp_dir().join("shell.rs");
+        assert_eq!(
+            resolve_source_file_path(&absolute_file.to_string_lossy()),
+            absolute_file,
+            "an absolute path is handed on unchanged"
         );
     }
 
