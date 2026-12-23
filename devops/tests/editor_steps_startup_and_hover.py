@@ -25,7 +25,9 @@ from core.editor_log_tokens import (
     SCENE_SURFACE_TOKEN,
     SELECTION_CHANGED_TOKEN,
     SPLASH_HIDDEN_TOKEN,
+    SPLASH_MESSAGE_TOKEN,
     SPLASH_SHOWN_TOKEN,
+    STARTUP_BATCH_CRATES_TOKEN,
     SPLITTER_PROBE_OFFSETS,
     SPLITTER_PROBE_TIMEOUT,
 )
@@ -64,6 +66,31 @@ def run_startup_and_hover_steps(state: StepState) -> None:
         "created at {}".format(splash_shown, splash_hidden, window_created)
     )
     print_ok("the startup splash was shown and hidden")
+
+    # While the startup batch runs, the host precalculates the crates it will
+    # compile and the splash names both the settled count and the total in
+    # place of the module sections bar.
+    crates_line = session.wait_for_match(
+        log_layout.message_then_fields_pattern(
+            re.escape(STARTUP_BATCH_CRATES_TOKEN), r"\s+total=(\d+)\s+settled=\d+"
+        ),
+        120,
+        "the startup batch's crate total",
+    )
+    crate_total = int(re.search(r"total=(\d+)", crates_line).group(1))
+    assert crate_total > 0, f"the batch planned no crates: {crates_line}"
+    splash_message = session.wait_for_match(
+        log_layout.message_then_fields_pattern(
+            re.escape(SPLASH_MESSAGE_TOKEN),
+            r"\s+text=building \d+ modules - \d+ / {} crates".format(crate_total),
+        ),
+        120,
+        "the splash names the batch's crate counts",
+    )
+    print_ok(
+        f"the splash showed the batch's crate progress: {crate_total} crates "
+        f"({splash_message.split('text=')[-1]})"
+    )
     session.wait_for_match(log_layout.message_then_fields_pattern(re.escape(SCENE_SURFACE_TOKEN), r"\s+surface=1\s+detached=false"),
         120,
         "scene surface",

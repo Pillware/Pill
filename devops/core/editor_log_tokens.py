@@ -29,6 +29,13 @@ EDITOR_WINDOW_CREATED_TOKEN = "window created"
 # line carries the posture (`loading` or `closing`) and the bar's section count.
 SPLASH_SHOWN_TOKEN = "splash shown"
 SPLASH_HIDDEN_TOKEN = "splash hidden"
+# The splash message line, once per text change: the words under the bar,
+# including the startup batch's crate counts once the host has precalculated
+# them.
+SPLASH_MESSAGE_TOKEN = "splash message"
+# The startup batch's crate plan: the total the host precalculated, and on the
+# finish line how many crates cargo had reported.
+STARTUP_BATCH_CRATES_TOKEN = "startup batch crates"
 # The command registry's report after a keybindings file lands: the preset it
 # activated, how many overrides it resolved, and one line per chord two
 # commands answer to.

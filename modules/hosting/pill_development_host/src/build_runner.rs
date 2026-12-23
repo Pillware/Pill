@@ -24,6 +24,7 @@
 //! [`take_batch_validation`].
 
 // Standard library
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -589,6 +590,24 @@ pub(crate) fn apply_cargo_host_overrides(command: &mut Command, workspace_root: 
         "CARGO_TARGET_DIR",
         workspace_root.join(crate::config::MODULE_BUILD_TARGET_DIRECTORY),
     );
+    append_cargo_selection_arguments(command, workspace_root);
+    let profile_name = crate::config::host_profile_name();
+    if !matches!(profile_name, "dev" | "release" | "test" | "bench") {
+        command
+            .arg("--config")
+            .arg(format!("profile.{profile_name}.inherits=\"dev\""));
+    }
+}
+
+/// Appends the package, feature and target selection every host-spawned cargo
+/// command must share, so its dependency graph matches the running host's.
+///
+/// An editor host, a host started by the dioxus CLI and the windowed
+/// standalone are anchored to their own package with the host's features; any
+/// other host receives its engine features explicitly. A launcher's `--target`
+/// is mirrored as well. A `cargo tree` query that counts the batch's crates
+/// takes the same arguments, so it sees the graph the build will compile.
+fn append_cargo_selection_arguments(command: &mut Command, workspace_root: &Path) {
     let anchor_package = host_anchor_package();
     let is_editor_host = anchor_package.as_deref().is_some_and(is_editor_anchor);
     // The windowed standalone links winit and wgpu, whose feature unions also
@@ -654,12 +673,6 @@ pub(crate) fn apply_cargo_host_overrides(command: &mut Command, workspace_root: 
     // [`crate::config::module_build_artifact_directory`] already accounts for.
     if let Some(triple) = crate::config::host_target_triple() {
         command.arg("--target").arg(triple);
-    }
-    let profile_name = crate::config::host_profile_name();
-    if !matches!(profile_name, "dev" | "release" | "test" | "bench") {
-        command
-            .arg("--config")
-            .arg(format!("profile.{profile_name}.inherits=\"dev\""));
     }
 }
 
@@ -950,6 +963,7 @@ impl VerboseCapture {
             .spawn(move || {
                 use std::io::{BufRead, BufReader, Write};
                 let mut found: Vec<(String, crate::hot_patch::CargoRustcLine)> = Vec::new();
+                let mut reported_crates: HashSet<(String, String)> = HashSet::new();
                 let mut reader = BufReader::new(stderr);
                 let mut line_bytes = Vec::new();
                 // Read bytes instead of using `lines()`: compiler output is not
@@ -957,6 +971,13 @@ impl VerboseCapture {
                 // log short.
                 while reader.read_until(b'\n', &mut line_bytes).unwrap_or(0) > 0 {
                     let line_text = String::from_utf8_lossy(&line_bytes);
+                    if let Some(crate_key) = parse_cargo_crate_status(&line_text) {
+                        if reported_crates.insert(crate_key) {
+                            crate::startup_progress::report_batch_crate_settled(
+                                reported_crates.len(),
+                            );
+                        }
+                    }
                     if found.len() < crate_names.len() {
                         for name in &crate_names {
                             if found.iter().any(|(found_name, _)| found_name == name) {
@@ -1059,26 +1080,154 @@ fn is_verbose_only_line(line: &str) -> bool {
 /// immediately after the word being matched. Dropping only the leading ones
 /// still leaves `Running<ESC>[0m `, which matches nothing.
 fn without_ansi(line: &str) -> String {
-    let mut line_without_escapes = String::with_capacity(line.len());
+    let mut line_without_ansi = String::with_capacity(line.len());
     let mut remaining_line = line;
     while let Some(escape_index) = remaining_line.find('\u{1b}') {
-        line_without_escapes.push_str(&remaining_line[..escape_index]);
+        line_without_ansi.push_str(&remaining_line[..escape_index]);
         let line_from_escape = &remaining_line[escape_index..];
         // A CSI sequence: ESC '[' <parameters> <final byte in @..~>. A lone ESC
         // that does not start one is kept verbatim, so unusual compiler output
         // survives; a sequence cut off before its final byte ends the scan.
         let Some(escape_parameters) = line_from_escape.strip_prefix("\u{1b}[") else {
-            line_without_escapes.push('\u{1b}');
+            line_without_ansi.push('\u{1b}');
             remaining_line = &line_from_escape[1..];
             continue;
         };
         match escape_parameters.find(|character: char| ('@'..='~').contains(&character)) {
             Some(end) => remaining_line = &escape_parameters[end + 1..],
-            None => return line_without_escapes,
+            None => return line_without_ansi,
         }
     }
-    line_without_escapes.push_str(remaining_line);
-    line_without_escapes
+    line_without_ansi.push_str(remaining_line);
+    line_without_ansi
+}
+
+// =============================================================================
+// Startup batch crate progress
+// =============================================================================
+
+/// Reads the crate name and version cargo names in a verbose status line.
+///
+/// `-v` prints one `Compiling <name> v<version>` line for every package it
+/// compiles and one `Fresh <name> v<version>` line for every package it finds
+/// up to date, so the distinct pairs those lines name are the crates of the
+/// build. Any other line answers `None`.
+fn parse_cargo_crate_status(line: &str) -> Option<(String, String)> {
+    let line_without_ansi = without_ansi(line);
+    let mut tokens = line_without_ansi.split_whitespace();
+    let cargo_verb = tokens.next()?;
+    if cargo_verb != "Compiling" && cargo_verb != "Fresh" {
+        return None;
+    }
+    let name = tokens.next()?;
+    let version = tokens.next()?;
+    let version_number = version.strip_prefix('v')?;
+    if version_number.is_empty() {
+        return None;
+    }
+    Some((name.to_owned(), version_number.to_owned()))
+}
+
+/// Counts the crates a `cargo tree --prefix none --edges normal,build` output
+/// names, each package once.
+///
+/// One `-p` per batch member prints one tree per package, and a package
+/// already shown carries a ` (*)` repeat marker; the package is the line's
+/// first two words, its name and version.
+fn count_tree_packages(tree_output: &str) -> usize {
+    let mut packages: HashSet<(String, String)> = HashSet::new();
+    for line in tree_output.lines() {
+        let mut tokens = line.split_whitespace();
+        let (Some(name), Some(version)) = (tokens.next(), tokens.next()) else {
+            continue;
+        };
+        if !version.starts_with('v') {
+            continue;
+        }
+        packages.insert((name.to_owned(), version.to_owned()));
+    }
+    packages.len()
+}
+
+/// Turns a batch's `cargo build` arguments into the arguments of a `cargo
+/// tree` query over the same packages and features.
+///
+/// `cargo tree` accepts neither `--profile` nor `--timings`, and on its own it
+/// would also list every platform's dependencies and the dev-dependencies; the
+/// query drops the build-only flags, keeps the package, feature and offline
+/// selection, and asks for the ordinary and build dependencies only.
+fn build_cargo_tree_arguments(build_command: &[String]) -> Vec<String> {
+    let mut arguments = vec!["tree".to_string()];
+    let mut build_arguments = build_command.iter().skip(1);
+    while let Some(argument) = build_arguments.next() {
+        match argument.as_str() {
+            "build" => {}
+            "--profile" => {
+                build_arguments.next();
+            }
+            "--timings" => {}
+            "--package" | "--features" => {
+                arguments.push(argument.clone());
+                if let Some(value) = build_arguments.next() {
+                    arguments.push(value.clone());
+                }
+            }
+            other => arguments.push(other.to_owned()),
+        }
+    }
+    arguments.push("--prefix".to_string());
+    arguments.push("none".to_string());
+    arguments.push("--edges".to_string());
+    arguments.push("normal,build".to_string());
+    arguments
+}
+
+/// Counts how many crates the startup batch will compile, so a splash can fill
+/// a bar by them.
+///
+/// Runs `cargo tree` over the same packages, features and target the batch
+/// builds with and counts the distinct packages it names; `cargo build
+/// --unit-graph` would answer exactly but is unstable. The query runs under
+/// [`crate::startup_progress::run_while_ticking`] so the splash keeps drawing
+/// while cargo resolves, and any failure answers `None`, which leaves the
+/// splash with its module bar.
+fn count_startup_batch_crates(workspace_root: &Path, build_command: &[String]) -> Option<usize> {
+    let (program, _) = build_command.split_first()?;
+    let mut command = Command::new(program);
+    command
+        .args(build_cargo_tree_arguments(build_command))
+        .current_dir(workspace_root)
+        .envs(crate::config::spawned_build_environment());
+    append_cargo_selection_arguments(&mut command, workspace_root);
+    let query_outcome = crate::startup_progress::run_while_ticking(move || command.output());
+    let finished_query = match query_outcome {
+        Ok(finished_query) => finished_query,
+        Err(error) => {
+            debug!(
+                target: telemetry_target::HOT_RELOAD,
+                error = %error,
+                "could not run the startup batch crate query"
+            );
+            return None;
+        }
+    };
+    if !finished_query.status.success() {
+        debug!(
+            target: telemetry_target::HOT_RELOAD,
+            status = %finished_query.status,
+            "the startup batch crate query failed"
+        );
+        return None;
+    }
+    let crate_total = count_tree_packages(&String::from_utf8_lossy(&finished_query.stdout));
+    if crate_total == 0 {
+        debug!(
+            target: telemetry_target::HOT_RELOAD,
+            "the startup batch crate query named no crates"
+        );
+        return None;
+    }
+    Some(crate_total)
 }
 
 // =============================================================================
@@ -2667,6 +2816,9 @@ pub(crate) fn build_extension_batch(
     // The batch names no single module, so the splash is told how many are
     // compiling rather than which one is active.
     crate::startup_progress::mark_batch_building(package_count);
+    if let Some(crate_total) = count_startup_batch_crates(workspace_root, &command) {
+        crate::startup_progress::report_batch_crate_total(crate_total);
+    }
     let batch_outcome = run_build_command(
         workspace_root,
         "startup batch",
@@ -3419,6 +3571,97 @@ dependency = { path = "../dependency" }
                 "must reach the console: {line:?}"
             );
         }
+    }
+
+    /// A verbose cargo status line names the crate it reports, with and without
+    /// colour, and every other line names none.
+    #[test]
+    fn a_cargo_status_line_names_its_crate() {
+        assert_eq!(
+            parse_cargo_crate_status("   Compiling pill_core v0.1.0\n"),
+            Some(("pill_core".to_owned(), "0.1.0".to_owned()))
+        );
+        assert_eq!(
+            parse_cargo_crate_status("\u{1b}[1m\u{1b}[32m   Compiling\u{1b}[0m pill_core v0.1.0\n"),
+            Some(("pill_core".to_owned(), "0.1.0".to_owned()))
+        );
+        assert_eq!(
+            parse_cargo_crate_status("       Fresh pill_spline v0.1.0 (D:\\Pill\\modules\\x)\n"),
+            Some(("pill_spline".to_owned(), "0.1.0".to_owned()))
+        );
+        for line in [
+            "error[E0433]: failed to resolve\n",
+            "     Running `rustc --crate-name project`\n",
+            "   Compiling without-a-version\n",
+            "   Compiling project v\n",
+            "\n",
+        ] {
+            assert_eq!(
+                parse_cargo_crate_status(line),
+                None,
+                "must name no crate: {line:?}"
+            );
+        }
+    }
+
+    /// The batch's crate plan is counted once per package across every tree
+    /// `cargo tree` prints for the selected members.
+    #[test]
+    fn the_tree_count_names_each_package_once() {
+        let tree_output = "\
+pill_core v0.1.0 (D:\\Pill\\modules\\engine\\pill_core)
+glam v0.33.7
+proc-macro2 v1.0.107
+quote v1.0.47
+proc-macro2 v1.0.107 (*)
+
+pill_engine v0.1.0 (D:\\Pill\\modules\\engine\\pill_engine)
+pill_core v0.1.0 (D:\\Pill\\modules\\engine\\pill_core) (*)
+glam v0.33.7 (*)
+serde v1.0.229
+";
+        assert_eq!(count_tree_packages(tree_output), 6);
+        assert_eq!(count_tree_packages(""), 0);
+    }
+
+    /// The crate query keeps the package, feature and offline selection and
+    /// drops the flags `cargo tree` does not take.
+    #[test]
+    fn the_tree_arguments_keep_the_selection_and_drop_build_only_flags() {
+        let build_command: Vec<String> = [
+            "cargo",
+            "build",
+            "--package",
+            "host_module_a",
+            "--package",
+            "host_module_b",
+            "--offline",
+            "--profile",
+            "desktop-dev",
+            "--timings",
+            "--features",
+            "pill_engine/development",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            build_cargo_tree_arguments(&build_command),
+            vec![
+                "tree",
+                "--package",
+                "host_module_a",
+                "--package",
+                "host_module_b",
+                "--offline",
+                "--features",
+                "pill_engine/development",
+                "--prefix",
+                "none",
+                "--edges",
+                "normal,build",
+            ]
+        );
     }
 
     /// The module crate's invocation is picked out of cargo's verbose stream.

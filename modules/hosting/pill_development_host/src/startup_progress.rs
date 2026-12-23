@@ -10,6 +10,9 @@
 //! - [`mark_batch_building`] and [`finish_batch_building`]: say that every
 //!   module is being compiled in one cargo invocation, which names no single
 //!   module as active.
+//! - [`report_batch_crate_total`] and [`report_batch_crate_settled`]: the
+//!   crates the startup batch is compiling, counted against a total the host
+//!   precalculated.
 //! - [`finish_unloading`]: end the release, so the last section empties too.
 //! - [`snapshot`]: hand a frontend a plain copy it can draw from.
 //! - [`with_tick`], [`tick`] and [`run_while_ticking`]: let a frontend draw
@@ -96,6 +99,16 @@ pub struct StartupModule {
     pub state: StartupModuleState,
 }
 
+/// How many crates the startup batch compiles, and how many of them cargo has
+/// reported so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StartupBatchCrates {
+    /// The crate count the host precalculated for the batch.
+    pub total: usize,
+    /// How many distinct crates cargo has reported as `Compiling` or `Fresh`.
+    pub settled: usize,
+}
+
 /// A copy of the progress, for a frontend to draw.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StartupProgress {
@@ -112,6 +125,9 @@ pub struct StartupProgress {
     /// that batch runs. The batch has no active module, so a frontend names
     /// the batch from this count.
     pub batch: Option<usize>,
+    /// The crates the startup batch is compiling, once the host has
+    /// precalculated the total. Set only while [`Self::batch`] is.
+    pub batch_crates: Option<StartupBatchCrates>,
 }
 
 impl StartupProgress {
@@ -129,6 +145,7 @@ struct LiveProgress {
     step: Option<StartupStep>,
     closing: bool,
     batch: Option<usize>,
+    batch_crates: Option<StartupBatchCrates>,
     /// How many builds of this start have begun. A new build adds one to it
     /// and uses the result as its step number.
     started_build_count: usize,
@@ -142,6 +159,7 @@ impl LiveProgress {
             step: None,
             closing: false,
             batch: None,
+            batch_crates: None,
             started_build_count: 0,
         }
     }
@@ -176,6 +194,7 @@ pub(crate) fn publish_plan(project_name: &str, planned_builds: Vec<PlannedBuild>
     progress.step = None;
     progress.closing = false;
     progress.batch = None;
+    progress.batch_crates = None;
     progress.started_build_count = 0;
 }
 
@@ -271,19 +290,73 @@ pub(crate) fn mark_batch_building(module_count: usize) {
     {
         let mut progress = lock();
         progress.batch = Some(module_count);
+        progress.batch_crates = None;
         progress.active = None;
         progress.step = None;
     }
     tick();
 }
 
+/// Reports that the startup batch plans `total` crates, so a frontend can fill
+/// a bar by them, and draws one frame so the count shows before cargo spawns.
+///
+/// Ignored unless a batch is running, and a total of zero is no plan at all.
+/// The settled count starts again from zero.
+pub(crate) fn report_batch_crate_total(total: usize) {
+    if total == 0 {
+        return;
+    }
+    {
+        let mut progress = lock();
+        if progress.batch.is_none() {
+            return;
+        }
+        progress.batch_crates = Some(StartupBatchCrates { total, settled: 0 });
+    }
+    info!(
+        target: telemetry_target::HOT_RELOAD,
+        total,
+        settled = 0,
+        "startup batch crates"
+    );
+    tick();
+}
+
+/// Reports that cargo has reached `settled` crates of the startup batch.
+///
+/// Ignored unless a batch with a precalculated total is running, and the count
+/// clamps at that total. Nothing is drawn here: the build loop ticks on every
+/// poll while it waits for cargo.
+pub(crate) fn report_batch_crate_settled(settled: usize) {
+    let mut progress = lock();
+    if progress.batch.is_none() {
+        return;
+    }
+    let Some(batch_crates) = progress.batch_crates.as_mut() else {
+        return;
+    };
+    batch_crates.settled = settled.min(batch_crates.total);
+}
+
 /// Reports that the startup batch is over, whether it built the modules or
 /// failed; each module's own step reports against the plan again.
 pub(crate) fn finish_batch_building() {
-    if lock().batch.is_none() {
-        return;
+    let finished_crates = {
+        let mut progress = lock();
+        if progress.batch.is_none() {
+            return;
+        }
+        progress.batch = None;
+        progress.batch_crates.take()
+    };
+    if let Some(batch_crates) = finished_crates {
+        info!(
+            target: telemetry_target::HOT_RELOAD,
+            total = batch_crates.total,
+            settled = batch_crates.settled,
+            "startup batch crates"
+        );
     }
-    lock().batch = None;
     tick();
 }
 
@@ -340,6 +413,7 @@ pub fn snapshot() -> StartupProgress {
         step: progress.step,
         closing: progress.closing,
         batch: progress.batch,
+        batch_crates: progress.batch_crates,
     }
 }
 
@@ -579,6 +653,82 @@ mod tests {
         mark_batch_building(3);
         publish_plan("Test", vec![planned_build("other", "extension")]);
         assert_eq!(snapshot().batch, None);
+    }
+
+    /// The batch's crate plan is published as the total and the settled count
+    /// as cargo reports crates; the settled count never passes the total.
+    #[test]
+    fn a_batch_reports_its_crate_total_and_settled_count() {
+        let _turn = take_test_turn();
+        publish_plan("Test", plan());
+        mark_batch_building(2);
+        report_batch_crate_total(53);
+        assert_eq!(snapshot().batch, Some(2));
+        assert_eq!(
+            snapshot().batch_crates,
+            Some(StartupBatchCrates {
+                total: 53,
+                settled: 0,
+            })
+        );
+
+        report_batch_crate_settled(12);
+        assert_eq!(
+            snapshot().batch_crates.map(|crates| crates.settled),
+            Some(12)
+        );
+        report_batch_crate_settled(70);
+        assert_eq!(
+            snapshot().batch_crates.map(|crates| crates.settled),
+            Some(53),
+            "the settled count clamps at the total"
+        );
+    }
+
+    #[test]
+    fn crate_reports_need_a_running_batch_with_a_total() {
+        let _turn = take_test_turn();
+        publish_plan("Test", plan());
+        report_batch_crate_total(53);
+        assert_eq!(
+            snapshot().batch_crates,
+            None,
+            "no batch is running to take a crate plan"
+        );
+        mark_batch_building(2);
+        report_batch_crate_settled(12);
+        assert_eq!(
+            snapshot().batch_crates,
+            None,
+            "no crate counts are kept before a total is known"
+        );
+        report_batch_crate_total(0);
+        assert_eq!(snapshot().batch_crates, None, "a zero plan is no plan");
+    }
+
+    #[test]
+    fn finishing_or_replanning_clears_the_batch_crates() {
+        let _turn = take_test_turn();
+        publish_plan("Test", plan());
+        mark_batch_building(2);
+        report_batch_crate_total(53);
+        report_batch_crate_settled(12);
+        finish_batch_building();
+        assert_eq!(snapshot().batch_crates, None);
+
+        mark_batch_building(2);
+        report_batch_crate_total(53);
+        publish_plan("Test", plan());
+        assert_eq!(snapshot().batch_crates, None);
+
+        mark_batch_building(2);
+        report_batch_crate_total(53);
+        mark_batch_building(2);
+        assert_eq!(
+            snapshot().batch_crates,
+            None,
+            "a second batch starts without the first batch's total"
+        );
     }
 
     #[test]

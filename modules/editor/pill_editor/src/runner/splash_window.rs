@@ -247,7 +247,9 @@ fn splash_progress(
     elapsed_seconds: f32,
     made_for_quit: bool,
 ) -> pill_editor_core::splash::SplashProgress {
-    use pill_editor_core::splash::{SplashModule, SplashPosture, SplashProgress, SplashStep};
+    use pill_editor_core::splash::{
+        SplashCompileProgress, SplashModule, SplashPosture, SplashProgress, SplashStep,
+    };
 
     // Step 1: the host's snapshot, with this splash's own posture folded in. A
     // quit that has not released its first module yet is still a quit.
@@ -280,6 +282,10 @@ fn splash_progress(
             }
         },
         batch_modules: snapshot.batch,
+        compile_progress: snapshot.batch_crates.map(|crates| SplashCompileProgress {
+            settled_crates: crates.settled,
+            total_crates: crates.total,
+        }),
         elapsed_seconds,
     }
 }

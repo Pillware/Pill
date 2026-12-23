@@ -4,8 +4,9 @@
 //! # Responsibilities
 //!
 //! - [`SplashProgress`] and its parts: the posture (`Loading` or `Closing`),
-//!   one [`SplashModule`] per module the host plans to build or release, and
-//!   which of them is being worked on right now.
+//!   one [`SplashModule`] per module the host plans to build or release, which
+//!   of them is being worked on right now, and the startup batch's crate
+//!   progress while one is compiling.
 //! - [`show`]: paint the background, the spinner, the bar and the message into a
 //!   `Ui`, and hand back the geometry it used.
 //! - [`message`]: the words under the bar, as a plain function so a test reads
@@ -102,6 +103,16 @@ pub struct SplashModule {
     pub state: SplashModuleState,
 }
 
+/// How far the startup batch's compilation has got: the crates the host
+/// precalculated and the crates cargo has reported so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplashCompileProgress {
+    /// How many crates cargo has reported as compiling or fresh.
+    pub settled_crates: usize,
+    /// How many crates the host precalculated for the batch.
+    pub total_crates: usize,
+}
+
 /// Everything the splash draws.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SplashProgress {
@@ -116,6 +127,9 @@ pub struct SplashProgress {
     /// How many modules the host is compiling in one startup batch, while
     /// that batch runs: the line names the batch instead of one module.
     pub batch_modules: Option<usize>,
+    /// The startup batch's crate progress, once the host has precalculated a
+    /// total: the bar shows it in place of the module sections.
+    pub compile_progress: Option<SplashCompileProgress>,
     /// How long the splash has been showing, in seconds: what turns the
     /// spinner.
     pub elapsed_seconds: f32,
@@ -130,7 +144,8 @@ pub struct SplashLayout {
     pub spinner: Rect,
     /// The bar, as drawn.
     pub bar: Rect,
-    /// One rectangle per module, in the bar's order.
+    /// The bar's pieces in draw order: one rectangle per module while the
+    /// module bar shows, the filled part while the compilation bar shows.
     pub sections: Vec<Rect>,
     /// The line of text under the bar.
     pub message: String,
@@ -151,6 +166,7 @@ impl SplashProgress {
             active: None,
             step: SplashStep::Loading,
             batch_modules: None,
+            compile_progress: None,
             elapsed_seconds: 0.0,
         }
     }
@@ -173,9 +189,13 @@ pub fn message(progress: &SplashProgress) -> String {
     let posture = progress.posture;
     let Some(module) = progress.active_module() else {
         return match (posture, progress.batch_modules) {
-            (SplashPosture::Loading, Some(module_count)) => {
-                format!("building {module_count} modules")
-            }
+            (SplashPosture::Loading, Some(module_count)) => match progress.compile_progress {
+                Some(compile_progress) if compile_progress.total_crates > 0 => format!(
+                    "building {module_count} modules - {} / {} crates",
+                    compile_progress.settled_crates, compile_progress.total_crates
+                ),
+                _ => format!("building {module_count} modules"),
+            },
             (SplashPosture::Loading, None) => "starting the editor".to_owned(),
             (SplashPosture::Closing, _) => "closing the editor".to_owned(),
         };
@@ -249,20 +269,37 @@ pub fn show(ui: &mut Ui, progress: &SplashProgress) -> SplashLayout {
     }
 }
 
-/// Draws the bar and answers with one rectangle per module.
+/// Draws the bar and answers with the rectangles it filled.
+///
+/// While the startup batch has a precalculated crate total, the bar is one
+/// piece filled by the settled fraction; otherwise the bar is one section per
+/// module.
 fn draw_bar(painter: &egui::Painter, bar: Rect, progress: &SplashProgress) -> Vec<Rect> {
+    let corner = CornerRadius::same((BAR_HEIGHT / 2.0) as u8);
+    if let Some(compile_progress) = progress
+        .compile_progress
+        .filter(|compile_progress| compile_progress.total_crates > 0)
+    {
+        painter.rect_filled(bar, corner, style::well());
+        let settled_fraction = (compile_progress.settled_crates as f32
+            / compile_progress.total_crates as f32)
+            .clamp(0.0, 1.0);
+        let filled = Rect::from_min_size(
+            bar.min,
+            Vec2::new(bar.width() * settled_fraction, bar.height()),
+        );
+        if filled.width() > 0.0 {
+            painter.rect_filled(filled, corner, section_color(SplashModuleState::Done));
+        }
+        return vec![filled];
+    }
     let count = progress.modules.len();
     if count == 0 {
-        painter.rect_filled(
-            bar,
-            CornerRadius::same((BAR_HEIGHT / 2.0) as u8),
-            style::well(),
-        );
+        painter.rect_filled(bar, corner, style::well());
         return Vec::new();
     }
     let total_gap = SECTION_GAP * (count.saturating_sub(1)) as f32;
     let section_width = (bar.width() - total_gap) / count as f32;
-    let corner = CornerRadius::same((BAR_HEIGHT / 2.0) as u8);
     let mut sections = Vec::with_capacity(count);
     for (index, module) in progress.modules.iter().enumerate() {
         let left = bar.min.x + index as f32 * (section_width + SECTION_GAP);
@@ -314,6 +351,7 @@ mod tests {
             active,
             step: SplashStep::Building,
             batch_modules: None,
+            compile_progress: None,
             elapsed_seconds: 0.0,
         }
     }
@@ -386,6 +424,82 @@ mod tests {
         assert_eq!(message(&progress), "building 5 modules");
         progress.batch_modules = None;
         assert_eq!(message(&progress), "starting the editor");
+    }
+
+    /// Once the host has precalculated the batch's crates, the line names both
+    /// the crates cargo has reported and the total.
+    #[test]
+    fn a_batch_with_crate_progress_names_both_counts() {
+        let mut progress = loading(vec![module("scene", SplashModuleState::Pending)], None);
+        progress.batch_modules = Some(5);
+        progress.compile_progress = Some(SplashCompileProgress {
+            settled_crates: 12,
+            total_crates: 53,
+        });
+        assert_eq!(message(&progress), "building 5 modules - 12 / 53 crates");
+    }
+
+    /// The compilation bar is one piece filled by the settled fraction of the
+    /// total.
+    #[test]
+    fn the_compile_bar_fills_by_the_settled_fraction() {
+        let mut progress = loading(
+            vec![
+                module("pill_rendering", SplashModuleState::Pending),
+                module("scene", SplashModuleState::Pending),
+            ],
+            None,
+        );
+        progress.batch_modules = Some(2);
+        progress.compile_progress = Some(SplashCompileProgress {
+            settled_crates: 20,
+            total_crates: 80,
+        });
+        let layout = painted(&progress);
+        assert_eq!(
+            layout.sections.len(),
+            1,
+            "the compile bar replaces the module sections"
+        );
+        let filled = layout.sections[0];
+        assert!((filled.width() - layout.bar.width() * 0.25).abs() < 0.01);
+        assert!((filled.min.x - layout.bar.min.x).abs() < 0.01);
+        assert!((filled.height() - layout.bar.height()).abs() < 0.01);
+    }
+
+    /// A settled count past the precalculated total never fills past the bar.
+    #[test]
+    fn the_compile_bar_never_fills_past_the_bar() {
+        let mut progress = loading(vec![module("scene", SplashModuleState::Pending)], None);
+        progress.batch_modules = Some(2);
+        progress.compile_progress = Some(SplashCompileProgress {
+            settled_crates: 90,
+            total_crates: 80,
+        });
+        let layout = painted(&progress);
+        assert!((layout.sections[0].width() - layout.bar.width()).abs() < 0.01);
+    }
+
+    /// When the batch ends the host clears the crate counts, and the module
+    /// sections bar is what the splash draws again.
+    #[test]
+    fn the_module_bar_returns_when_the_batch_ends() {
+        let mut progress = loading(
+            vec![
+                module("pill_rendering", SplashModuleState::Pending),
+                module("scene", SplashModuleState::Pending),
+            ],
+            None,
+        );
+        progress.batch_modules = Some(2);
+        progress.compile_progress = Some(SplashCompileProgress {
+            settled_crates: 12,
+            total_crates: 53,
+        });
+        assert_eq!(painted(&progress).sections.len(), 1);
+        progress.batch_modules = None;
+        progress.compile_progress = None;
+        assert_eq!(painted(&progress).sections.len(), 2);
     }
 
     #[test]
