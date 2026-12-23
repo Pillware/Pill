@@ -7,6 +7,8 @@
 //!   its remembered and active gizmo settings, and the buttons that change the
 //!   gizmo. The rows' text is kept in the session's draft: Save sends it as one
 //!   batch, and a cancel drops it.
+//! - `gizmo_mode_label` and `gizmo_space_label`: the lowercase names the gizmo
+//!   rows show for a mode and for a space.
 //!
 //! # Design
 //!
@@ -243,4 +245,23 @@ pub fn preferences_tab(
             );
         }
     });
+}
+
+/// Returns the lowercase name of one gizmo mode, as the Preferences tab's rows
+/// show it.
+pub fn gizmo_mode_label(mode: GizmoMode) -> &'static str {
+    match mode {
+        GizmoMode::Translate => "translate",
+        GizmoMode::Rotate => "rotate",
+        GizmoMode::Scale => "scale",
+    }
+}
+
+/// Returns the lowercase name of one gizmo space, as the Preferences tab's
+/// rows show it.
+pub fn gizmo_space_label(space: GizmoSpace) -> &'static str {
+    match space {
+        GizmoSpace::World => "world",
+        GizmoSpace::Local => "local",
+    }
 }

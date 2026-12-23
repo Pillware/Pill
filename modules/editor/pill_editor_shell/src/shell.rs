@@ -189,32 +189,40 @@ pub use views::SCENE_COUNTER_MARGIN;
 pub use views::SCENE_COUNTER_WIDTH;
 pub use views::SLOW_UPDATE_MICROS;
 
-/// The [`chrome`] module: the chrome the tabs share: icons, selection moves,
-/// context menus and the rectangles the frame reports as the UI's.
-pub mod chrome;
+/// The [`dock_chrome`] module: the dock's own chrome - the tab icons, the
+/// active tab's accent line and the redock a tab menu asks for.
+pub mod dock_chrome;
 
-pub use chrome::apply_tab_redock;
-pub use chrome::claim_pointer;
-pub use chrome::click_from_modifiers;
-pub use chrome::context_menu;
-pub use chrome::empty_area;
-pub use chrome::engine_badge;
-pub use chrome::floating_popup;
-pub use chrome::gizmo_mode_label;
-pub use chrome::gizmo_space_label;
-pub use chrome::log_context_menu;
-pub use chrome::mark_menu_region;
-pub use chrome::paint_active_tab_underline;
-pub use chrome::remember_moved_rect;
-pub use chrome::select_asset;
-pub use chrome::select_entity;
-pub use chrome::select_entity_click;
-pub use chrome::tab_icon;
-pub use chrome::SelectionClick;
+pub use dock_chrome::apply_tab_redock;
+pub use dock_chrome::paint_active_tab_underline;
+pub use dock_chrome::tab_icon;
+
+/// The [`overlay_regions`] module: the rectangles the frame reports as the
+/// UI's, so a press on them is never a scene pick.
+pub mod overlay_regions;
+
+pub use overlay_regions::claim_pointer;
+pub use overlay_regions::empty_area;
+pub use overlay_regions::floating_popup;
+pub use overlay_regions::mark_menu_region;
+pub use overlay_regions::FloatingPopup;
+
+/// The [`selection`] module: the selection moves the tabs and the scene
+/// viewports make.
+pub mod selection;
+
+pub use selection::click_from_modifiers;
+pub use selection::report_selection_change;
+pub use selection::select_asset;
+pub use selection::select_entity;
+pub use selection::select_entity_click;
+pub use selection::SelectionClick;
 
 /// The [`menus`] module: the context menus the tabs open.
 pub mod menus;
 pub use menus::component_menu_items;
+pub use menus::context_menu;
+pub use menus::log_context_menu;
 pub use menus::scene_context_menu;
 
 /// The button every place draws a placed command with.
@@ -286,6 +294,8 @@ pub use tab_entities::DraggedEntity;
 /// The [`tab_preferences`] module: the preferences tab: the editor-wide rows and the project's gizmo state.
 pub mod tab_preferences;
 
+pub use tab_preferences::gizmo_mode_label;
+pub use tab_preferences::gizmo_space_label;
 pub use tab_preferences::preferences_tab;
 
 /// The [`tab_project_settings`] module: the project settings tab: every declared setting with its source.
@@ -393,6 +403,7 @@ pub mod inspector_widgets;
 pub use inspector_widgets::ascending;
 pub use inspector_widgets::axis_slot;
 pub use inspector_widgets::component_rows;
+pub use inspector_widgets::engine_badge;
 pub use inspector_widgets::enum_edit;
 pub use inspector_widgets::fixed_width_field;
 pub use inspector_widgets::format_field_value;

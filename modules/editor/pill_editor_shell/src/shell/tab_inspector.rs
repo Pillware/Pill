@@ -381,11 +381,10 @@ pub fn inspector_add_popup(
                                         inspector::component_label(type_name),
                                     ),
                                 );
-                                if remember_moved_rect(
-                                    &mut session.add_entries,
-                                    type_name,
-                                    response.rect,
-                                ) {
+                                if session
+                                    .add_entries
+                                    .remember_exact(type_name.to_string(), response.rect)
+                                {
                                     pill_core::debug!(
                                         target: telemetry_target::EDITOR,
                                         component = type_name,
@@ -624,7 +623,10 @@ pub fn inspector_section_header(
         },
     );
     let rect = frame.response.rect;
-    if remember_moved_rect(&mut session.section_rects, &component.type_name, rect) {
+    if session
+        .section_rects
+        .remember_exact(component.type_name.clone(), rect)
+    {
         pill_core::debug!(
             target: telemetry_target::EDITOR,
             component = component.type_name.as_str(),

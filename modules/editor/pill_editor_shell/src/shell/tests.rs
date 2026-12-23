@@ -465,8 +465,8 @@ fn the_browser_opens_a_folder_and_the_tree_follows() {
 }
 
 /// The rule all three pickers (asset, entity and reference) get from
-/// `chrome::floating_popup`: a press outside the popup and its anchor closes
-/// it, and a press on either one keeps it open.
+/// `overlay_regions::floating_popup`: a press outside the popup and its anchor
+/// closes it, and a press on either one keeps it open.
 #[test]
 fn a_press_outside_a_floating_popup_is_reported_outside() {
     let context = egui::Context::default();

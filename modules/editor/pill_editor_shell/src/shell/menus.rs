@@ -2,6 +2,8 @@
 //!
 //! # Responsibilities
 //!
+//! - [`context_menu`] and [`log_context_menu`]: open a panel's context menu and
+//!   claim its rectangle, so a click on it never reaches the scene behind it.
 //! - The scene viewport's menu: the gizmo tools, snapping, the two spaces
 //!   and the scene grid.
 //! - The Inspector's component menu: remove one component, or add any addable
@@ -14,6 +16,51 @@
 #[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
+
+// =============================================================================
+// Free Functions
+// =============================================================================
+
+/// Logs a context menu opening as `[editor] context menu`, with `area` set to
+/// the name given, so a suite can tell which menu a right-click opened.
+///
+/// Public because the dock's tab bar logs through it directly: the dock
+/// reports a tab right-click from a hook that carries no [`context_menu`]
+/// response.
+pub fn log_context_menu(area: &str) {
+    pill_core::info!(
+        target: telemetry_target::EDITOR,
+        area,
+        "context menu"
+    );
+}
+
+/// Opens a panel's context menu on a secondary click.
+///
+/// The area is logged once per click, so a suite can see whose menu opened,
+/// and `contents` builds the items. While the menu is open, its rectangle joins
+/// the frame's overlay regions.
+///
+/// Every panel that has a menu goes through here - the scene viewport, the
+/// Entities rows and strip, the Inspector's headings and strip, the Assets
+/// rows, tiles and strip - so no panel can forget to mark its menu. The dock's
+/// tab bar is the exception: it logs through [`log_context_menu`] and marks the
+/// menu it draws itself.
+pub fn context_menu(
+    area: &str,
+    response: &egui::Response,
+    regions: &mut Vec<ShellRect>,
+    contents: &mut dyn FnMut(&mut egui::Ui),
+) {
+    // Step 1: log the click that opened the menu, then let the surface build
+    // the items.
+    if response.secondary_clicked() {
+        log_context_menu(area);
+    }
+    let opened = response.context_menu(|ui| contents(ui));
+    // Step 2: claim the open menu's rectangle for the UI.
+    mark_menu_region(opened, regions);
+}
 
 /// Draws the component menu. When `current` names the heading's component, a
 /// Remove row detaches it. The Add Component submenu lists every registered
