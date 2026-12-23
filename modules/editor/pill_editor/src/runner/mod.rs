@@ -1122,20 +1122,7 @@ impl EditorWindow {
             .to_radians();
         let camera = &mut self.cameras[view];
         match navigation {
-            CameraNavigation::Orbit => {
-                // Auto Perspective: an axis view is a reading view, so the first
-                // orbit out of it goes back to perspective while keeping the
-                // height it covered for the switch back.
-                if navigation::orbit_returns_to_perspective(&scene_view_of(camera)) {
-                    camera.orthographic = false;
-                    info!(
-                        target: telemetry_target::EDITOR,
-                        view,
-                        "navigation auto perspective"
-                    );
-                }
-                camera.orbit(delta_x, delta_y)
-            }
+            CameraNavigation::Orbit => camera.orbit(delta_x, delta_y),
             CameraNavigation::Pan => {
                 let world_per_pixel = if camera.orthographic {
                     // An orthographic view has no perspective divide: a pixel is

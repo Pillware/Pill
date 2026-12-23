@@ -10,8 +10,6 @@
 //!   model says and the suite clicks rectangles the model produced.
 //! - The vocabulary a click queues ([`SceneCameraRequest`]), which the executable
 //!   applies to the camera it owns.
-//! - The Auto Perspective rule ([`orbit_returns_to_perspective`]): a snapped,
-//!   orthographic view goes back to perspective when it orbits.
 //!
 //! # Design
 //!
@@ -33,6 +31,7 @@ use egui::{Pos2, Rect, Vec2};
 
 // Current crate
 use crate::camera::OrbitCamera;
+use crate::icons::Icon;
 
 // =============================================================================
 // Constants
@@ -56,15 +55,16 @@ pub const NAVIGATION_MIN_SEPARATION: f32 = 6.0;
 /// The side of one row under the figure, in points.
 pub const NAVIGATION_ROW_SIZE: f32 = 18.0;
 
-/// The gap between two rows, in points.
+/// The gap between the circle and the rows, and between two rows, in points.
 pub const NAVIGATION_ROW_GAP: f32 = 3.0;
 
-/// The lines one click on a zoom row feeds the camera, the unit the wheel uses.
-pub const NAVIGATION_ZOOM_LINES: f32 = 2.0;
+/// The zoom lines one point of a vertical drag on the zoom row feeds the
+/// camera, the unit the wheel uses.
+pub const NAVIGATION_ZOOM_LINES_PER_POINT: f32 = 0.05;
 
-/// How many rows the figure carries: the projection toggle, zoom in, zoom out
+/// How many rows the figure carries: the projection toggle, the zoom handle
 /// and the pan handle.
-pub const NAVIGATION_ROW_COUNT: usize = 4;
+pub const NAVIGATION_ROW_COUNT: usize = 3;
 
 // =============================================================================
 // The camera the figure is drawn for
@@ -187,7 +187,7 @@ impl NavigationAxis {
             .find(|axis| axis.name() == name.trim().to_lowercase())
     }
 
-    /// The letter the ball shows: the axis's own, whichever way it points.
+    /// The letter the positive ball shows: the axis's own.
     pub fn letter(self) -> &'static str {
         match self {
             NavigationAxis::PositiveX | NavigationAxis::NegativeX => "X",
@@ -204,6 +204,21 @@ impl NavigationAxis {
             NavigationAxis::NegativeX | NavigationAxis::NegativeY | NavigationAxis::NegativeZ
         )
     }
+
+    /// Whether the ball shows its letter: the positive axes do, and a negative
+    /// axis draws as a plain circle.
+    pub fn shows_letter(self) -> bool {
+        !self.is_negative()
+    }
+
+    /// The slot of the axis colour in the editor palette: X, Y then Z.
+    pub fn color_index(self) -> usize {
+        match self {
+            NavigationAxis::PositiveX | NavigationAxis::NegativeX => 0,
+            NavigationAxis::PositiveY | NavigationAxis::NegativeY => 1,
+            NavigationAxis::PositiveZ | NavigationAxis::NegativeZ => 2,
+        }
+    }
 }
 
 // =============================================================================
@@ -215,10 +230,8 @@ impl NavigationAxis {
 pub enum NavigationRow {
     /// Switches the view between perspective and orthographic.
     ToggleProjection,
-    /// Moves the eye closer.
-    ZoomIn,
-    /// Moves the eye farther.
-    ZoomOut,
+    /// Zooms the view while it is dragged.
+    Zoom,
     /// Pans the view while it is dragged.
     Pan,
 }
@@ -227,8 +240,7 @@ impl NavigationRow {
     /// The rows, in the order the figure stacks them.
     pub const ALL: [NavigationRow; NAVIGATION_ROW_COUNT] = [
         NavigationRow::ToggleProjection,
-        NavigationRow::ZoomIn,
-        NavigationRow::ZoomOut,
+        NavigationRow::Zoom,
         NavigationRow::Pan,
     ];
 
@@ -236,8 +248,7 @@ impl NavigationRow {
     pub fn label(self) -> &'static str {
         match self {
             NavigationRow::ToggleProjection => "Persp/Ortho",
-            NavigationRow::ZoomIn => "Zoom in",
-            NavigationRow::ZoomOut => "Zoom out",
+            NavigationRow::Zoom => "Zoom",
             NavigationRow::Pan => "Pan",
         }
     }
@@ -246,29 +257,28 @@ impl NavigationRow {
     pub fn name(self) -> &'static str {
         match self {
             NavigationRow::ToggleProjection => "projection",
-            NavigationRow::ZoomIn => "zoom_in",
-            NavigationRow::ZoomOut => "zoom_out",
+            NavigationRow::Zoom => "zoom",
             NavigationRow::Pan => "pan",
         }
     }
 
-    /// The glyph the row's small button shows.
+    /// The icon the row's button shows.
     ///
-    /// The projection row shows the mode the view is in - `P` or `O` - and the
-    /// others show the mark their control means; the full label is the button's
-    /// hover text.
-    pub fn glyph(self, orthographic: bool) -> &'static str {
+    /// The projection row shows the projection the view is in - the straight
+    /// grid for orthographic, the perspective grid for perspective - and the
+    /// others show the mark their control means; the full label is the
+    /// button's hover text.
+    pub fn select_icon(self, orthographic: bool) -> Icon {
         match self {
             NavigationRow::ToggleProjection => {
                 if orthographic {
-                    "O"
+                    Icon::GridFour
                 } else {
-                    "P"
+                    Icon::Perspective
                 }
             }
-            NavigationRow::ZoomIn => "+",
-            NavigationRow::ZoomOut => "-",
-            NavigationRow::Pan => "o",
+            NavigationRow::Zoom => Icon::MagnifyingGlass,
+            NavigationRow::Pan => Icon::ArrowsOutCardinal,
         }
     }
 }
@@ -334,20 +344,17 @@ impl SceneCameraRequest {
 pub fn row_request(row: NavigationRow) -> Option<SceneCameraRequest> {
     match row {
         NavigationRow::ToggleProjection => Some(SceneCameraRequest::ToggleProjection),
-        NavigationRow::ZoomIn => Some(SceneCameraRequest::Zoom {
-            lines: NAVIGATION_ZOOM_LINES,
-        }),
-        NavigationRow::ZoomOut => Some(SceneCameraRequest::Zoom {
-            lines: -NAVIGATION_ZOOM_LINES,
-        }),
-        NavigationRow::Pan => None,
+        NavigationRow::Zoom | NavigationRow::Pan => None,
     }
 }
 
-/// Whether an orbit leaves an orthographic view in perspective, which is
-/// Blender's Auto Perspective.
-pub fn orbit_returns_to_perspective(view: &SceneCameraView) -> bool {
-    view.orthographic
+/// The zoom lines a drag of the zoom row by `delta_y` screen points feeds the
+/// view's camera.
+///
+/// Dragging up (a negative screen delta) zooms in, the way a wheel up does; a
+/// 40-point drag is the `zoom lines=2` step a click used to send.
+pub fn compute_zoom_drag_lines(delta_y: f32) -> f32 {
+    -delta_y * NAVIGATION_ZOOM_LINES_PER_POINT
 }
 
 /// The yaw and pitch that look at the scene from `axis`, which is what a click
@@ -439,7 +446,7 @@ impl NavigationLayout {
         let mut rows = Vec::with_capacity(NAVIGATION_ROW_COUNT);
         for (index, row) in NavigationRow::ALL.into_iter().enumerate() {
             let top = circle.bottom()
-                + NAVIGATION_MARGIN
+                + NAVIGATION_ROW_GAP
                 + index as f32 * (NAVIGATION_ROW_SIZE + NAVIGATION_ROW_GAP);
             let rect = Rect::from_min_size(
                 Pos2::new(centre.x - NAVIGATION_ROW_SIZE * 0.5, top),

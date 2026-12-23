@@ -3,8 +3,8 @@
 //! # Responsibilities
 //!
 //! - `navigation_overlay`: draws one scene view's figure - the six axis balls on
-//!   their circle, the projection toggle and the zoom and pan rows - and turns a
-//!   press on one into the camera request it means.
+//!   their circle, each with its axis line, the projection toggle and the zoom
+//!   and pan rows - and turns a press on one into the camera request it means.
 //! - Reports every rectangle it drew through the frame's overlay regions, so a
 //!   click on the figure never becomes a scene pick, and logs them once per
 //!   placement so a suite can click them.
@@ -27,6 +27,9 @@ const NEGATIVE_BALL_ALPHA: f32 = 0.45;
 
 /// How wide the circle's outline draws, in points.
 const CIRCLE_STROKE: f32 = 1.2;
+
+/// How wide an axis line draws, in points.
+const AXIS_LINE_WIDTH: f32 = 2.0;
 
 /// Draws one scene view's navigation gizmo and queues what a press on it asked
 /// for.
@@ -55,35 +58,50 @@ pub fn navigation_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, v
         egui::Stroke::new(CIRCLE_STROKE, style::overlay_border()),
     );
     let _ = output;
-    // Step 2: The balls, in the model's order - farthest first, so the nearest
-    // one covers the one behind it - each in its axis's colour and lettered.
-    let mut ball_rects = Vec::with_capacity(layout.balls.len());
+    // Step 2: An axis line from the centre to each ball that draws, then the
+    // balls themselves in the model's order - farthest first, so the nearest
+    // one covers the one behind it. A positive ball is lettered; a negative
+    // one is a plain dimmed circle.
+    let axis_ink = |axis: navigation::NavigationAxis| {
+        let ink = inspector::axis_color(axis.color_index());
+        if axis.is_negative() {
+            icons::with_alpha(ink, NEGATIVE_BALL_ALPHA)
+        } else {
+            ink
+        }
+    };
     for ball in &layout.balls {
         if !ball.visible {
             continue;
         }
-        let centre = layout.centre + ball.offset;
-        let axis_index = match ball.axis.letter() {
-            "X" => 0,
-            "Y" => 1,
-            _ => 2,
-        };
-        let mut ink = inspector::axis_color(axis_index);
-        if ball.axis.is_negative() {
-            ink = icons::with_alpha(ink, NEGATIVE_BALL_ALPHA);
+        // The axis facing the viewer sits on the centre and has no line.
+        if ball.offset.length() <= navigation::NAVIGATION_BALL_RADIUS {
+            continue;
         }
-        painter.circle_filled(centre, navigation::NAVIGATION_BALL_RADIUS, ink);
-        painter.text(
-            centre,
-            egui::Align2::CENTER_CENTER,
-            ball.axis.letter(),
-            egui::TextStyle::Small.resolve(ui.style()),
-            style::overlay(),
+        painter.line_segment(
+            [layout.centre, layout.centre + ball.offset],
+            egui::Stroke::new(AXIS_LINE_WIDTH, axis_ink(ball.axis)),
         );
-        ball_rects.push(egui::Rect::from_center_size(
+    }
+    for drawn_ball in &layout.balls {
+        if !drawn_ball.visible {
+            continue;
+        }
+        let centre = layout.centre + drawn_ball.offset;
+        painter.circle_filled(
             centre,
-            egui::Vec2::splat(navigation::NAVIGATION_BALL_RADIUS * 2.0),
-        ));
+            navigation::NAVIGATION_BALL_RADIUS,
+            axis_ink(drawn_ball.axis),
+        );
+        if drawn_ball.axis.shows_letter() {
+            painter.text(
+                centre,
+                egui::Align2::CENTER_CENTER,
+                drawn_ball.axis.letter(),
+                egui::TextStyle::Small.resolve(ui.style()),
+                style::overlay(),
+            );
+        }
     }
     // Step 3: One press either on the circle or on a row. The circle answers
     // clicks and drags; the pan row answers a drag of its own. The press
@@ -108,52 +126,54 @@ pub fn navigation_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, v
             }
         }
     }
-    // Step 4: The rows under the figure, each a small button. The pan row is a
-    // drag handle, so it takes a drag and no click.
+    // Step 4: The three rows under the figure, each one icon button in the
+    // theme's button style. The projection row takes a click; the zoom and pan
+    // rows are drag handles, so they take a drag and no click.
+    let icon_side = ui.text_style_height(&egui::TextStyle::Button);
     for (row, rect) in &layout.rows {
-        if *row == navigation::NavigationRow::Pan {
-            let pan = ui.interact(
+        let sense = match row {
+            navigation::NavigationRow::ToggleProjection => egui::Sense::click(),
+            navigation::NavigationRow::Zoom | navigation::NavigationRow::Pan => egui::Sense::drag(),
+        };
+        let button = widgets::record_response(
+            ElementRole::Button,
+            Some(row.label()),
+            ui.interact(
                 *rect,
-                ui.id().with(("scene-navigation-pan", view)),
-                egui::Sense::drag(),
-            );
-            if pan.dragged() {
-                let delta = pan.drag_delta();
-                request = Some(navigation::SceneCameraRequest::Pan {
-                    delta_x: delta.x,
-                    delta_y: delta.y,
-                });
-            }
-            ui.painter().rect_stroke(
-                *rect,
-                egui::CornerRadius::same(3),
-                egui::Stroke::new(1.0, style::overlay_border()),
-                egui::StrokeKind::Inside,
-            );
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                row.glyph(camera.orthographic),
-                egui::TextStyle::Small.resolve(ui.style()),
-                style::text_muted(),
-            );
-            continue;
-        }
-        let button = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(*rect), |ui| {
-                widgets::record_response(
-                    ElementRole::Button,
-                    Some(row.label()),
-                    ui.add_sized(
-                        rect.size(),
-                        egui::Button::new(row.glyph(camera.orthographic)),
-                    ),
-                )
-            })
-            .inner
-            .on_hover_text(row.label());
-        if button.clicked() {
+                ui.id().with(("scene-navigation-row", view, row.name())),
+                sense,
+            ),
+        );
+        let visuals = ui.style().interact(&button);
+        ui.painter().rect(
+            *rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        icons::paint_duotone(
+            ui.painter(),
+            egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(icon_side)),
+            row.select_icon(camera.orthographic),
+            visuals.fg_stroke.color,
+        );
+        let hovered_button = button.on_hover_text(row.label());
+        if hovered_button.clicked() {
             request = navigation::row_request(*row);
+        }
+        if hovered_button.dragged() {
+            let drag_delta = hovered_button.drag_delta();
+            request = match row {
+                navigation::NavigationRow::Zoom => Some(navigation::SceneCameraRequest::Zoom {
+                    lines: navigation::compute_zoom_drag_lines(drag_delta.y),
+                }),
+                navigation::NavigationRow::Pan => Some(navigation::SceneCameraRequest::Pan {
+                    delta_x: drag_delta.x,
+                    delta_y: drag_delta.y,
+                }),
+                navigation::NavigationRow::ToggleProjection => None,
+            };
         }
     }
     // Step 5: Hand the request to the executable, which owns the cameras, and
@@ -172,7 +192,6 @@ pub fn navigation_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, v
     for rect in layout.overlay_rects() {
         viewer.overlay_regions.push(shell_rect(rect));
     }
-    let _ = ball_rects;
     if viewer.navigation.remember_logged(view, layout.circle) {
         pill_core::debug!(
             target: telemetry_target::EDITOR,

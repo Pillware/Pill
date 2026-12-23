@@ -158,11 +158,16 @@ pub enum Icon {
     Code,
     /// A plain ring: the entity the Inspector describes.
     Circle,
+    /// A magnifier: the navigation gizmo's zoom row.
+    MagnifyingGlass,
+    /// A trapezoid grid: the perspective projection of the navigation gizmo's
+    /// projection row.
+    Perspective,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 39] = [
+    pub const ALL: [Icon; 41] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -202,6 +207,8 @@ impl Icon {
         Icon::Sphere,
         Icon::Code,
         Icon::Circle,
+        Icon::MagnifyingGlass,
+        Icon::Perspective,
     ];
 
     /// The icon's codepoint in the vendored fonts: the regular font draws
@@ -247,6 +254,8 @@ impl Icon {
             Icon::Sphere => 0xee66,
             Icon::Code => 0xe1bc,
             Icon::Circle => 0xe18a,
+            Icon::MagnifyingGlass => 0xe30c,
+            Icon::Perspective => 0xebe6,
         }
     }
 
@@ -292,6 +301,8 @@ impl Icon {
             Icon::Sphere => "sphere",
             Icon::Code => "code",
             Icon::Circle => "circle",
+            Icon::MagnifyingGlass => "magnifying-glass",
+            Icon::Perspective => "perspective",
         }
     }
 
@@ -642,6 +653,19 @@ mod tests {
         assert_eq!(Icon::Sun.name(), "sun");
         assert_eq!(Icon::Sun.codepoint(), 0xe472);
         assert_eq!(Icon::Sun.duotone(), ('\u{e472}', '\u{e473}'));
+    }
+
+    /// The navigation gizmo's two icons, pinned to the numbers and names the
+    /// Phosphor stylesheet gives them; `every_icon_is_in_the_vendored_fonts`
+    /// proves both faces carry the pairs.
+    #[test]
+    fn the_navigation_icons_are_the_packages_icons() {
+        assert_eq!(Icon::MagnifyingGlass.name(), "magnifying-glass");
+        assert_eq!(Icon::MagnifyingGlass.codepoint(), 0xe30c);
+        assert_eq!(Icon::MagnifyingGlass.duotone(), ('\u{e30c}', '\u{e30d}'));
+        assert_eq!(Icon::Perspective.name(), "perspective");
+        assert_eq!(Icon::Perspective.codepoint(), 0xebe6);
+        assert_eq!(Icon::Perspective.duotone(), ('\u{ebe6}', '\u{ebe7}'));
     }
 
     /// Checks that the inline form starts with the icon's line art and ends

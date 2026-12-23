@@ -37,7 +37,7 @@ pub const SCENE_COUNTER_WIDTH: f32 = 76.0;
 pub const SCENE_COUNTER_HEIGHT: f32 = 20.0;
 
 /// The gap, in logical points, between the frame counter box and the tab
-/// body's top-right corner.
+/// body's bottom-right corner.
 pub const SCENE_COUNTER_MARGIN: f32 = 8.0;
 
 /// The space, in logical points, that a badge's mark leaves inside its
@@ -105,7 +105,7 @@ pub fn scene_body_rect(ui: &egui::Ui) -> ShellRect {
 }
 
 /// Draws a scene tab's overlay chip: the frame counter in the viewport's
-/// top-right corner, painted from the theme.
+/// bottom-right corner, painted from the theme.
 ///
 /// The editor's composition overlay paints above the scene's child window, so
 /// the counter shows over the viewport. Its rectangle joins the frame's
@@ -141,13 +141,13 @@ pub fn scene_overlay(
     );
 }
 
-/// Returns the frame counter's rectangle: a box whose top-right corner sits
-/// one margin inside the tab body's top-right corner.
+/// Returns the frame counter's rectangle: a box whose bottom-right corner sits
+/// one margin inside the tab body's bottom-right corner.
 pub fn frame_counter_rect(ui: &egui::Ui) -> egui::Rect {
     egui::Rect::from_min_size(
         egui::pos2(
             ui.max_rect().right() - SCENE_COUNTER_WIDTH - SCENE_COUNTER_MARGIN,
-            ui.max_rect().top() + SCENE_COUNTER_MARGIN,
+            ui.max_rect().bottom() - SCENE_COUNTER_HEIGHT - SCENE_COUNTER_MARGIN,
         ),
         egui::vec2(SCENE_COUNTER_WIDTH, SCENE_COUNTER_HEIGHT),
     )

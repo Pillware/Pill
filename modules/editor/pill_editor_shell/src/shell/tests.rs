@@ -3509,3 +3509,202 @@ fn nothing_is_recorded_while_the_debugger_is_off() {
 
     assert!(debugger.elements.is_empty());
 }
+
+/// The navigation gizmo draws a coloured axis line from its centre to every
+/// visible ball that is off the centre, and only a positive ball carries its
+/// letter; a negative ball is a plain dimmed circle.
+#[test]
+fn the_navigation_gizmo_draws_axis_lines_and_plain_negative_balls() {
+    fn collect_lines(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<([egui::Pos2; 2], egui::Stroke)> {
+        fn walk(shapes: &[egui::Shape], found_segments: &mut Vec<([egui::Pos2; 2], egui::Stroke)>) {
+            for shape in shapes {
+                match shape {
+                    egui::Shape::LineSegment { points, stroke } => {
+                        found_segments.push((*points, *stroke))
+                    }
+                    egui::Shape::Vec(children) => walk(children, found_segments),
+                    _ => {}
+                }
+            }
+        }
+        let mut collected = Vec::new();
+        for clipped in shapes {
+            walk(std::slice::from_ref(&clipped.shape), &mut collected);
+        }
+        collected
+    }
+
+    let camera = navigation::SceneCameraView {
+        yaw: 0.0,
+        pitch: 0.0,
+        ..navigation::SceneCameraView::default()
+    };
+    let snapshot = EditorSnapshot {
+        scene_view_cameras: vec![camera],
+        ..EditorSnapshot::default()
+    };
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let mut drawn_layout = None;
+    let mut painted_frame = None;
+    for _ in 0..2 {
+        let mut pending = PendingEditorCommands::default();
+        let mut navigation_session = NavigationSession::default();
+        let mut rendered = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let mut viewer = EditorTabViewer {
+                    snapshot: &snapshot,
+                    selection: &mut EditorSelection::default(),
+                    ui_debugger: &mut EditorUiDebugger::default(),
+                    asset_dialog: &mut None,
+                    hot_badge: None,
+                    pressed_badge: None,
+                    pending: &mut pending,
+                    preferences_draft: &mut None,
+                    toolbox: &mut ToolboxSession::default(),
+                    navigation: &mut navigation_session,
+                    browser: &mut ProjectBrowser::default(),
+                    inspector: &mut InspectorSession::default(),
+                    scene_rects: Vec::new(),
+                    game_rect: None,
+                    overlay_regions: Vec::new(),
+                    frames_per_second: 60.0,
+                    active_tabs: &[],
+                    deferred: &mut FrameRequests::default(),
+                    console_filters: &mut ConsoleFilterSettings::default(),
+                    requests: &mut ShellRequests::default(),
+                    stats: &mut StatisticsSession::default(),
+                    panels: &PanelRegistry::default(),
+                    panel_budget: &mut PanelBudget::default(),
+                    panel_commands: &mut Vec::new(),
+                    command_states: &pill_editor_core::placements::CommandStates::default(),
+                    command_draws: &pill_editor_core::placements::CommandDraws::default(),
+                    panel_entities: &[],
+                    panel_detail: None,
+                    panel_answer: None,
+                    panel_window_requests: &mut Vec::new(),
+                    pending_panel_window: None,
+                    pending_panel_window_used: false,
+                    clipboard: &mut pill_editor_core::clipboard::EditorClipboard::default(),
+                    previews: &mut pill_editor_core::session::PreviewStates::default(),
+                    badges: &[],
+                    marquee: None,
+                    unsaved_asset_paths: &[],
+                };
+                let viewport = ui.max_rect();
+                navigation_overlay(&mut viewer, ui, 0);
+                drawn_layout = Some(navigation::NavigationLayout::at(viewport, &camera));
+            });
+        });
+        rendered.textures_delta.clear();
+        painted_frame = Some(rendered);
+    }
+    let layout = drawn_layout.expect("the pass recorded the layout");
+    let frame_output = painted_frame.expect("the pass ran");
+    let painted_segments = collect_lines(&frame_output.shapes);
+    let painted_texts = collect_painted_texts(&frame_output.shapes);
+    let mut side_balls = 0;
+    for ball in layout.balls.iter().filter(|ball| ball.visible) {
+        let ball_centre = layout.centre + ball.offset;
+        if ball.offset.length() > navigation::NAVIGATION_BALL_RADIUS {
+            side_balls += 1;
+            let axis_color = inspector::axis_color(ball.axis.color_index());
+            let found = painted_segments.iter().any(|(points, stroke)| {
+                if (points[0] - layout.centre).length() >= 0.01
+                    || (points[1] - ball_centre).length() >= 0.01
+                {
+                    return false;
+                }
+                let alpha = stroke.color.a() as u32;
+                if alpha == 0 {
+                    return false;
+                }
+                // `Color32` stores premultiplied channels, so the hue is read
+                // back by dividing the alpha out.
+                let unpremultiply = |channel: u8| (channel as u32 * 255 + alpha / 2) / alpha;
+                unpremultiply(stroke.color.r()).abs_diff(axis_color.r() as u32) <= 2
+                    && unpremultiply(stroke.color.g()).abs_diff(axis_color.g() as u32) <= 2
+                    && unpremultiply(stroke.color.b()).abs_diff(axis_color.b() as u32) <= 2
+                    && (ball.axis.is_negative() == (alpha < 255))
+            });
+            assert!(
+                found,
+                "{} has no coloured line from the centre to its ball",
+                ball.axis.name()
+            );
+        }
+        let letter_at_ball = painted_texts.iter().any(|(text, rect)| {
+            *text == ball.axis.letter() && (rect.center() - ball_centre).length() < 4.0
+        });
+        assert_eq!(
+            letter_at_ball,
+            ball.axis.shows_letter(),
+            "{} letter at its ball",
+            ball.axis.name()
+        );
+    }
+    assert!(
+        side_balls >= 4,
+        "the view down -Z shows four side balls: {side_balls}"
+    );
+
+    // Each row is one icon button: its icon is painted inside its rectangle and
+    // no plain text glyph stands in for it.
+    for (row, rect) in &layout.rows {
+        let (_, line_glyph) = row.select_icon(camera.orthographic).duotone();
+        let icon_painted = painted_texts.iter().any(|(text, painted_rect)| {
+            *text == line_glyph.to_string() && rect.expand(1.0).contains_rect(*painted_rect)
+        });
+        assert!(
+            icon_painted,
+            "{} paints its icon inside its row {rect:?}: {painted_texts:?}",
+            row.name()
+        );
+        let plain_glyph = painted_texts.iter().any(|(text, painted_rect)| {
+            matches!(text.as_str(), "P" | "O" | "+" | "-" | "o") && rect.intersects(*painted_rect)
+        });
+        assert!(
+            !plain_glyph,
+            "{} paints a plain text glyph: {painted_texts:?}",
+            row.name()
+        );
+    }
+}
+
+/// The frame counter sits in the viewport's bottom-right corner, clear of the
+/// navigation gizmo in the top-right corner.
+#[test]
+fn the_frame_counter_sits_in_the_viewports_bottom_right_corner() {
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let mut body_rect = egui::Rect::NOTHING;
+    let mut counter_rect = egui::Rect::NOTHING;
+    run_pass_with(&egui_context, Vec::new(), &mut |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            body_rect = ui.max_rect();
+            counter_rect = frame_counter_rect(ui);
+        });
+    });
+    assert!(
+        (counter_rect.max.x - (body_rect.right() - SCENE_COUNTER_MARGIN)).abs() < 0.01,
+        "the counter's right edge is one margin in: {counter_rect:?} of {body_rect:?}"
+    );
+    assert!(
+        (counter_rect.max.y - (body_rect.bottom() - SCENE_COUNTER_MARGIN)).abs() < 0.01,
+        "the counter's bottom edge is one margin in: {counter_rect:?} of {body_rect:?}"
+    );
+    assert!(
+        (counter_rect.width() - SCENE_COUNTER_WIDTH).abs() < 0.01
+            && (counter_rect.height() - SCENE_COUNTER_HEIGHT).abs() < 0.01,
+        "the counter keeps its size: {counter_rect:?}"
+    );
+    let figure =
+        navigation::NavigationLayout::at(body_rect, &navigation::SceneCameraView::default());
+    assert!(
+        !counter_rect.intersects(figure.circle),
+        "the counter {counter_rect:?} overlaps the navigation circle {:?}",
+        figure.circle
+    );
+}

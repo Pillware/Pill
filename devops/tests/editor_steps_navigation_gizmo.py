@@ -6,9 +6,9 @@ drive what the person asked the item for:
 
 - clicking an axis ball animates the view into that axis's orthographic view,
   which the snap's start and finish report and `dump cameras` confirms;
-- orbiting afterwards returns the view to perspective (Auto Perspective);
+- orbiting afterwards keeps the view orthographic;
 - the projection toggle switches the view directly;
-- the zoom rows change what the view covers, and the pan row moves the pivot.
+- the zoom row zooms while it is dragged, and the pan row moves the pivot.
 
 The log vocabulary comes from `editor_log_tokens`; the tokens' field order is
 the contract these patterns pin.
@@ -23,7 +23,6 @@ from core import log_layout
 from core.editor_log_tokens import (
     CAMERA_PATTERN,
     CAMERAS_TOKEN,
-    NAVIGATION_AUTO_PERSPECTIVE_TOKEN,
     NAVIGATION_CLICK_TOKEN,
     NAVIGATION_GIZMO_TOKEN,
     NAVIGATION_ITEM_PATTERN,
@@ -165,9 +164,9 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
 
     # Step 2: the figure reported its parts, which is what the clicks aim at.
     camera(session, 0)
-    for item in ("x", "-x", "y", "-y", "z", "-z", "projection", "zoom_in", "zoom_out", "pan"):
-        item_rect(session, 0, item)
-    print_ok("the navigation figure reported its six axes and its four controls")
+    for part in ("x", "-x", "y", "-y", "z", "-z", "projection", "zoom", "pan"):
+        item_rect(session, 0, part)
+    print_ok("the navigation figure reported its six axes and its three controls")
 
     # Step 3: the +X ball carries the view into the orthographic X view, over the
     # smooth view rather than at once.
@@ -195,62 +194,67 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
     )
     print_ok("an axis click animated the view into the orthographic X view")
 
-    # Step 4: Auto Perspective. A drag on the circle orbits, and an orbit out of
-    # an axis view returns it to perspective.
+    # Step 4: an orbit keeps the orthographic projection. A drag on the circle
+    # orbits, and the view stays orthographic while its yaw or pitch moves.
     drag_from(
         session,
         figure_centre(session),
         DRAG_POINTS,
         DRAG_POINTS,
-        re.escape(NAVIGATION_AUTO_PERSPECTIVE_TOKEN),
-        "the orbit left the axis view",
+        message_pattern(NAVIGATION_CLICK_TOKEN, r'\s+view=0\s+request="orbit'),
+        "the orbit reached the camera",
     )
     orbited = camera(session, 0)
-    assert not orbited["orthographic"], (
-        "the orbit kept the orthographic projection: {}".format(orbited)
+    assert orbited["orthographic"], (
+        "the orbit left the orthographic projection: {}".format(orbited)
     )
     assert (
         abs(orbited["yaw"] - snapped["yaw"]) > ANGLE_TOLERANCE
         or abs(orbited["pitch"] - snapped["pitch"]) > ANGLE_TOLERANCE
     ), "the orbit moved nothing: {}".format(orbited)
-    print_ok("orbiting an axis view returned it to perspective")
+    print_ok("orbiting kept the orthographic projection")
 
     # Step 5: the projection toggle switches the view directly, both ways.
     begin = session.length()
     click_part(session, 0, "projection", "toggle projection", "the projection row's request")
     session.wait(
-        message_pattern(NAVIGATION_PROJECTION_TOKEN, r"\s+view=0\s+orthographic=true"),
+        message_pattern(NAVIGATION_PROJECTION_TOKEN, r"\s+view=0\s+orthographic=false"),
         30,
-        "the toggle switched to orthographic",
+        "the toggle switched to perspective",
         begin,
     )
-    assert camera(session, 0)["orthographic"], "the toggle did not reach the camera"
+    assert not camera(session, 0)["orthographic"], "the toggle did not reach the camera"
     begin = session.length()
     click_part(session, 0, "projection", "toggle projection", "the projection row's request again")
     session.wait(
-        message_pattern(NAVIGATION_PROJECTION_TOKEN, r"\s+view=0\s+orthographic=false"),
+        message_pattern(NAVIGATION_PROJECTION_TOKEN, r"\s+view=0\s+orthographic=true"),
         30,
         "the toggle switched back",
         begin,
     )
     print_ok("the projection row switches the view both ways")
 
-    # Step 6: the zoom rows change what a perspective view covers by moving the
-    # eye, so the distance is what moves.
+    # Step 6: the zoom row zooms while it is dragged: dragging the mouse up
+    # scales down what the orthographic view covers.
     before = camera(session, 0)
-    begin = session.length()
-    click_part(session, 0, "zoom_in", "zoom lines=", "the zoom-in row's request")
-    session.wait(
-        message_pattern(NAVIGATION_ZOOM_TOKEN, r"\s+view=0\s+orthographic=false"),
-        30,
-        "the zoom reached the camera",
-        begin,
+    assert before["orthographic"], (
+        "the projection toggles left the view in perspective: {}".format(before)
+    )
+    drag_from(
+        session,
+        item_centre(session, 0, "zoom"),
+        0.0,
+        -DRAG_POINTS,
+        message_pattern(NAVIGATION_ZOOM_TOKEN, r"\s+view=0\s+orthographic=true"),
+        "the zoom row's request",
     )
     after = camera(session, 0)
-    assert after["distance"] < before["distance"], (
-        "zoom in did not move the eye closer: {} then {}".format(before, after)
+    assert after["height"] < before["height"], (
+        "dragging the zoom row up did not shrink the covered height: {} then {}".format(
+            before, after
+        )
     )
-    print_ok("the zoom-in row moved the eye closer")
+    print_ok("the zoom row scaled down the orthographic view when dragged up")
 
     # Step 7: the pan row pans while it is dragged, which moves the pivot.
     before = camera(session, 0)

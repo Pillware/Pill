@@ -6,7 +6,7 @@
 //!   that carries X to the centre.
 //! - Prove the covered ball hides, so a straight-on view stays readable.
 //! - Prove a point names the part it is over and nothing outside the figure.
-//! - Prove the requests a row queues and the Auto Perspective rule.
+//! - Prove the requests a row queues and the zoom drag's lines.
 
 // External crates
 use egui::{Pos2, Rect, Vec2};
@@ -197,30 +197,61 @@ fn a_row_queues_the_request_it_means() {
         row_request(NavigationRow::ToggleProjection),
         Some(SceneCameraRequest::ToggleProjection)
     );
-    assert_eq!(
-        row_request(NavigationRow::ZoomIn),
-        Some(SceneCameraRequest::Zoom {
-            lines: NAVIGATION_ZOOM_LINES
-        })
-    );
-    assert_eq!(
-        row_request(NavigationRow::ZoomOut),
-        Some(SceneCameraRequest::Zoom {
-            lines: -NAVIGATION_ZOOM_LINES
-        })
-    );
-    // The pan handle answers a drag, so a click on it asks nothing.
+    // The zoom and pan rows answer a drag, so a click on them asks nothing.
+    assert_eq!(row_request(NavigationRow::Zoom), None);
     assert_eq!(row_request(NavigationRow::Pan), None);
 }
 
 #[test]
-fn an_orbit_leaves_an_orthographic_view_in_perspective() {
-    let orthographic = SceneCameraView {
-        orthographic: true,
-        ..SceneCameraView::default()
-    };
-    assert!(orbit_returns_to_perspective(&orthographic));
-    assert!(!orbit_returns_to_perspective(&SceneCameraView::default()));
+fn a_zoom_drag_feeds_the_camera_zoom_lines_in_the_screen_direction() {
+    // Dragging up (negative screen y) zooms in; dragging down zooms out.
+    assert!(compute_zoom_drag_lines(-40.0) > 0.0);
+    assert!(compute_zoom_drag_lines(40.0) < 0.0);
+    assert!(compute_zoom_drag_lines(0.0).abs() < 0.0001);
+    // A 40-point drag is the two-line step a zoom click used to send.
+    assert!((compute_zoom_drag_lines(-40.0) - 2.0).abs() < 0.0001);
+}
+
+#[test]
+fn each_row_draws_its_icon() {
+    assert_eq!(
+        NavigationRow::ToggleProjection.select_icon(true),
+        Icon::GridFour,
+        "an orthographic view shows the straight grid"
+    );
+    assert_eq!(
+        NavigationRow::ToggleProjection.select_icon(false),
+        Icon::Perspective,
+        "a perspective view shows the perspective grid"
+    );
+    assert_eq!(
+        NavigationRow::Zoom.select_icon(false),
+        Icon::MagnifyingGlass
+    );
+    assert_eq!(
+        NavigationRow::Pan.select_icon(false),
+        Icon::ArrowsOutCardinal
+    );
+}
+
+#[test]
+fn the_rows_form_one_centred_column_below_the_circle() {
+    let layout = NavigationLayout::at(viewport(), &looking_forward());
+    assert_eq!(layout.rows.len(), NAVIGATION_ROW_COUNT);
+    let mut above = layout.circle.bottom();
+    for (row, rect) in &layout.rows {
+        assert!(
+            (rect.center().x - layout.centre.x).abs() < 0.001,
+            "{} is not centred under the circle: {rect:?}",
+            row.name()
+        );
+        assert!(
+            (rect.min.y - above - NAVIGATION_ROW_GAP).abs() < 0.001,
+            "{} is not one row gap below what it sits under: {rect:?}",
+            row.name()
+        );
+        above = rect.max.y;
+    }
 }
 
 #[test]
@@ -233,4 +264,23 @@ fn an_axis_round_trips_through_its_name() {
         Some(NavigationAxis::NegativeX)
     );
     assert_eq!(NavigationAxis::from_name("sideways"), None);
+}
+
+#[test]
+fn only_the_positive_axes_show_their_letter() {
+    for axis in NavigationAxis::ALL {
+        assert_eq!(axis.shows_letter(), !axis.is_negative(), "{}", axis.name());
+    }
+    assert!(NavigationAxis::PositiveX.shows_letter());
+    assert!(!NavigationAxis::NegativeX.shows_letter());
+}
+
+#[test]
+fn both_balls_of_one_axis_share_its_colour_slot() {
+    assert_eq!(NavigationAxis::PositiveX.color_index(), 0);
+    assert_eq!(NavigationAxis::NegativeX.color_index(), 0);
+    assert_eq!(NavigationAxis::PositiveY.color_index(), 1);
+    assert_eq!(NavigationAxis::NegativeY.color_index(), 1);
+    assert_eq!(NavigationAxis::PositiveZ.color_index(), 2);
+    assert_eq!(NavigationAxis::NegativeZ.color_index(), 2);
 }
