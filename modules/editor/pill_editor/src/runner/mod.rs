@@ -241,6 +241,11 @@ const GIZMO_GUIDE_SPAN: f32 = 200.0;
 /// pixel padding on top of it.
 const GIZMO_HIT_RADIUS_DEFAULT: f32 = preferences::GIZMO_HIT_RADIUS_DEFAULT;
 
+/// The gizmo scale a preferences file without `editor.gizmo_scale` draws at:
+/// the handles as they have always been drawn. The preferences override it
+/// and `gizmo_length` multiplies the handle length by it.
+const GIZMO_SCALE_DEFAULT: f32 = preferences::GIZMO_SCALE_DEFAULT;
+
 /// One dash (and one gap) of the translation displacement line, as a
 /// fraction of the handle length.
 const GIZMO_DASH: f32 = 0.05;
@@ -3057,8 +3062,8 @@ impl EditorWindow {
     /// Read the preferences file and apply its settings whenever its text
     /// changes.
     ///
-    /// The applied settings are the camera keymap, the gizmo's hit radius,
-    /// snapping steps and hidden component types, the asset previews and the
+    /// The applied settings are the camera keymap, the gizmo's scale and hit
+    /// radius, snapping steps and hidden component types, the asset previews and the
     /// history limits. The parsed document that the snapshot's preferences view
     /// and the dump read is refreshed here too.
     ///
@@ -3117,6 +3122,18 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 hit_radius,
                 "gizmo hit radius"
+            );
+        }
+        // The gizmo's scale is a preference too: the next frame builds the
+        // handles, projects the press's grab point and sizes the hover test
+        // from this cached value.
+        let gizmo_scale = preferences::gizmo_scale(&self.preferences_document);
+        if (gizmo_scale - self.gizmo_scale).abs() > f32::EPSILON {
+            self.gizmo_scale = gizmo_scale;
+            info!(
+                target: telemetry_target::EDITOR,
+                scale = gizmo_scale,
+                "gizmo scale"
             );
         }
         // Asset previews are the preference's to switch:

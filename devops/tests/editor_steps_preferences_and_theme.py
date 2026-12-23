@@ -19,8 +19,11 @@ from core.editor_log_tokens import (
     ENGINE_COMMANDS_APPLIED_TOKEN,
     GIZMO_ANCHOR_TOKEN,
     GIZMO_DRAG_ENDED_TOKEN,
+    GIZMO_DRAG_PRESS_TOKEN,
+    GIZMO_DRAG_RELEASED_TOKEN,
     GIZMO_DRAG_STARTED_TOKEN,
     GIZMO_PREFERENCES_WRITTEN_TOKEN,
+    GIZMO_SCALE_TOKEN,
     HISTORY_TRIMMED_TOKEN,
     PREFERENCES_APPLIED_TOKEN,
     PREFERENCES_DUMP_TOKEN,
@@ -187,6 +190,80 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         60,
         "snapping switched off",
         begin,
+    )
+
+    # The gizmo's scale: the preference resizes the handles on the next
+    # frame, the anchor log reports the world length they were built at, and
+    # a press still grabs the X handle at the new size.
+    length_field = r"[^\n]*\blength=([-\d.eE+]+)"
+    anchors_before = re.findall(
+        log_layout.message_then_fields_pattern(re.escape(GIZMO_ANCHOR_TOKEN), length_field),
+        session.text(),
+    )
+    assert anchors_before, "no gizmo anchor reported the handles' length"
+    base_length = float(anchors_before[-1])
+    begin = session.length()
+    session.send("edit preference editor.gizmo_scale 2")
+    session.wait(re.escape(PREFERENCES_SAVED_TOKEN), 30, "the gizmo scale saved", begin)
+    wait_preference_value("editor.gizmo_scale", "2", "the file carries the gizmo scale")
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(GIZMO_SCALE_TOKEN), r"\s+scale=2\.0\s"),
+        30,
+        "the gizmo scale applied",
+        begin,
+    )
+    anchor_begin = session.length()
+    session.send("dump preferences")
+    session.wait(re.escape(PREFERENCES_DUMP_TOKEN), 30, "preferences dumped for the scale", begin)
+    assert re.search(r'gizmo_scale="2"', session.read_since(begin)), (
+        "the tab's view does not carry the gizmo scale: " + session.read_since(begin)[-600:]
+    )
+    scaled_anchor = log_layout.message_then_fields_pattern(
+        re.escape(GIZMO_ANCHOR_TOKEN), length_field
+    )
+    session.wait(scaled_anchor, 60, "the handles rebuilt at the scaled length", anchor_begin)
+    scaled_length = float(re.search(scaled_anchor, session.read_since(anchor_begin)).group(1))
+    assert abs(scaled_length - base_length * 2.0) <= base_length * 0.01, (
+        f"the gizmo handle length went {base_length} -> {scaled_length}, not doubled"
+    )
+    print_ok(
+        f"the gizmo scale doubled the handle length {base_length:.3f} -> {scaled_length:.3f}"
+    )
+    press_begin = session.length()
+    session.send("gizmo press x")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(GIZMO_DRAG_PRESS_TOKEN), r'\s+axis="x"\s+x=([-\d.]+)\s+y=([-\d.]+)'
+        ),
+        30,
+        "the scaled X handle was pressed",
+        press_begin,
+    )
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(GIZMO_DRAG_STARTED_TOKEN), r'\s+mode="translate"\s+axis="x"'
+        ),
+        60,
+        "the drag started on the scaled handle",
+        press_begin,
+    )
+    session.send("gizmo release")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(GIZMO_DRAG_RELEASED_TOKEN), r'\s+mode="translate"\s+axis="x"'
+        ),
+        60,
+        "the scaled press released",
+        press_begin,
+    )
+    print_ok("a press still grabs the X handle at the scaled size")
+    restore_begin = session.length()
+    session.send("edit preference editor.gizmo_scale 1")
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(GIZMO_SCALE_TOKEN), r"\s+scale=1\.0\s"),
+        30,
+        "the gizmo scale restored",
+        restore_begin,
     )
 
     # The history limits are the file's other live half: a tiny cap

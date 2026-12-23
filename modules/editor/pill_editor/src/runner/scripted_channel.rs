@@ -694,6 +694,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             keymap_preset = preferences_view.text("keymap_preset"),
+            gizmo_scale = preferences_view.text(preferences::GIZMO_SCALE_KEY),
             code_editor_command = preferences_view.text("code_editor_command"),
             autosave_interval_seconds = preferences_view.text("autosave_interval_seconds"),
             snapping_translation = preferences_view.text("snapping_steps.translation"),

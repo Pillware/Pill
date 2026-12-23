@@ -15,8 +15,8 @@
 //!   command applies.
 //! - [`keymap_preset`]: the navigation preset the file selects, or Blender
 //!   when the file says nothing usable.
-//! - [`gizmo_hit_radius`], [`gizmo_icon_size`]: one clamped number each, with
-//!   the default a missing key falls back to.
+//! - [`gizmo_scale`], [`gizmo_hit_radius`], [`gizmo_icon_size`]: one clamped
+//!   number each, with the default a missing key falls back to.
 //! - [`StartupPreferences`], [`read_startup_preferences`]: the three switches
 //!   the editor reads once, before its first window: continuous redraw, the
 //!   UI overlay and detached view windows.
@@ -62,6 +62,18 @@ pub const KEYMAP_PRESET_KEY: &str = "keymap_preset";
 /// The preference key the gizmo's hit radius lives under.
 pub const GIZMO_HIT_RADIUS_KEY: &str = "editor.gizmo_hit_radius";
 
+/// The preference key the transform gizmo's scale lives under.
+pub const GIZMO_SCALE_KEY: &str = "editor.gizmo_scale";
+
+/// The gizmo scale used when the file says nothing: the handles as they have
+/// always been drawn.
+pub const GIZMO_SCALE_DEFAULT: f32 = 1.0;
+
+/// The range a file's gizmo scale is clamped into: a multiplier on the handle
+/// length, small enough to stay grabbable with the shared hit padding and
+/// large enough that the handles never cover the view.
+pub const GIZMO_SCALE_RANGE: (f32, f32) = (0.5, 2.5);
+
 /// The preference key the hidden component gizmo types live under.
 ///
 /// The value is an array of registered component type names. A type named here
@@ -105,7 +117,7 @@ pub const GIZMO_ICON_SIZE_DEFAULT: f32 = 20.0;
 pub const GIZMO_ICON_SIZE_RANGE: (f32, f32) = (8.0, 64.0);
 
 /// The editable rows, in the order the tab draws them.
-pub const PREFERENCE_FIELDS: [PreferenceField; 15] = [
+pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
     PreferenceField {
         key: KEYMAP_PRESET_KEY,
         label: "keymap preset",
@@ -120,6 +132,11 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 15] = [
         key: GIZMO_HIT_RADIUS_KEY,
         label: "gizmo hit radius",
         fallback: "0.07",
+    },
+    PreferenceField {
+        key: GIZMO_SCALE_KEY,
+        label: "gizmo scale",
+        fallback: "1",
     },
     PreferenceField {
         key: GIZMO_ICON_SIZE_KEY,
@@ -305,6 +322,26 @@ pub fn keymap_preset(document: &Map<String, Value>) -> KeymapPreset {
         "unreal" => KeymapPreset::Unreal,
         _ => KeymapPreset::default(),
     }
+}
+
+/// Returns the transform gizmo's scale the file asks for, as a multiplier on
+/// the handle length.
+///
+/// The handles the renderer draws, the grab point a press projects and the
+/// hover test's radius all follow this one number. A missing, blank or
+/// unparsable value keeps the default, and a value outside
+/// [`GIZMO_SCALE_RANGE`] is clamped: a zero or negative scale would draw
+/// nothing to grab.
+pub fn gizmo_scale(document: &Map<String, Value>) -> f32 {
+    let parsed_scale = match lookup(document, GIZMO_SCALE_KEY) {
+        Some(Value::Number(number)) => number.as_f64().map(|number| number as f32),
+        Some(Value::String(text)) => text.trim().parse::<f32>().ok(),
+        _ => None,
+    };
+    parsed_scale
+        .filter(|scale| scale.is_finite())
+        .unwrap_or(GIZMO_SCALE_DEFAULT)
+        .clamp(GIZMO_SCALE_RANGE.0, GIZMO_SCALE_RANGE.1)
 }
 
 /// Returns the gizmo handle's hit radius the file asks for, as a multiplier on
@@ -650,6 +687,34 @@ mod tests {
         assert_eq!(parse_value("true"), serde_json::json!(true));
         assert_eq!(parse_value("code ."), serde_json::json!("code ."));
         assert_eq!(parse_value(""), serde_json::json!(""));
+    }
+
+    #[test]
+    fn the_gizmo_scale_defaults_and_clamps() {
+        let mut document = Map::new();
+        // With no key, the default keeps the handles at their current size.
+        assert_eq!(gizmo_scale(&document), GIZMO_SCALE_DEFAULT);
+        // Both a number and a numeric string are read.
+        set_key(&mut document, GIZMO_SCALE_KEY, serde_json::json!(2)).unwrap();
+        assert_eq!(gizmo_scale(&document), 2.0);
+        set_key(&mut document, GIZMO_SCALE_KEY, serde_json::json!("1.5")).unwrap();
+        assert_eq!(gizmo_scale(&document), 1.5);
+        // A value outside the range is clamped, and text that is not a number
+        // keeps the default.
+        set_key(&mut document, GIZMO_SCALE_KEY, serde_json::json!(0)).unwrap();
+        assert_eq!(gizmo_scale(&document), GIZMO_SCALE_RANGE.0);
+        set_key(&mut document, GIZMO_SCALE_KEY, serde_json::json!(9)).unwrap();
+        assert_eq!(gizmo_scale(&document), GIZMO_SCALE_RANGE.1);
+        set_key(&mut document, GIZMO_SCALE_KEY, serde_json::json!("huge")).unwrap();
+        assert_eq!(gizmo_scale(&document), GIZMO_SCALE_DEFAULT);
+        // The Preferences tab offers the row, and its fallback text shows the
+        // size the default draws.
+        let row = PREFERENCE_FIELDS
+            .iter()
+            .find(|field| field.key == GIZMO_SCALE_KEY)
+            .expect("the tab carries a gizmo scale row");
+        assert_eq!(row.label, "gizmo scale");
+        assert_eq!(row.fallback, "1");
     }
 
     #[test]

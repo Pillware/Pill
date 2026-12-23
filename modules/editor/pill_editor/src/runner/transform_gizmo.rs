@@ -206,6 +206,7 @@ impl EditorWindow {
                 frame_name.clone(),
                 x as i32,
                 y as i32,
+                self.gizmo_scale.to_bits(),
             );
             if self.gizmo_logged.as_ref() != Some(&anchor_key)
                 || self.frame_index.is_multiple_of(GIZMO_HEARTBEAT_FRAMES)
@@ -222,6 +223,7 @@ impl EditorWindow {
                     y,
                     handles = geometry.lines.len() + geometry.triangles.len(),
                     snapped = gizmo_settings.snap,
+                    length = handle_length,
                     "gizmo anchor"
                 );
             }
@@ -283,10 +285,13 @@ impl EditorWindow {
     }
 
     /// Returns the handle length, in world units, at `gizmo_origin` in
-    /// `view`: a constant fraction of that view's camera distance, clamped so
-    /// the handles neither become too small to grab nor cover the scene.
+    /// `view`: a constant fraction of that view's camera distance scaled by
+    /// the `editor.gizmo_scale` preference, clamped so the handles neither
+    /// become too small to grab nor cover the scene.
     pub(super) fn gizmo_length(&self, view: usize, gizmo_origin: [f32; 3]) -> f32 {
-        (gizmo::distance(self.cameras[view].eye(), gizmo_origin) * GIZMO_SCREEN_FRACTION)
+        (gizmo::distance(self.cameras[view].eye(), gizmo_origin)
+            * GIZMO_SCREEN_FRACTION
+            * self.gizmo_scale)
             .clamp(0.05, 50.0)
     }
 

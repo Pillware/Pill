@@ -173,6 +173,10 @@ pub(super) struct EditorWindow {
     /// The handle hit radius as a fraction of the handle length, from the
     /// preferences file: the hover test and the press share it.
     pub(super) gizmo_hit_radius: f32,
+    /// The transform gizmo's scale, from the preferences file: a multiplier
+    /// on the handle length the geometry, the press's grab point and the
+    /// hover test all measure from.
+    pub(super) gizmo_scale: f32,
     /// How many world units one physical pixel spans at the gizmo's origin in
     /// the view the handles were built for: the hover test's pixel padding
     /// converts with it.
@@ -185,9 +189,10 @@ pub(super) struct EditorWindow {
     /// Whether the drag guides were drawn last frame. The log line appears
     /// when this changes, not every frame.
     pub(super) gizmo_guides: Option<bool>,
-    /// The last logged gizmo anchor header (mode, space, frame name, x and y).
-    /// The log line appears when it changes, and on the heartbeat.
-    pub(super) gizmo_logged: Option<(GizmoMode, GizmoSpace, Option<String>, i32, i32)>,
+    /// The last logged gizmo anchor header (mode, space, frame name, x, y and
+    /// the scale the handles were built at). The log line appears when it
+    /// changes, and on the heartbeat.
+    pub(super) gizmo_logged: Option<(GizmoMode, GizmoSpace, Option<String>, i32, i32, u32)>,
     /// The asset browser's rows. They refresh on a cadence and at once after
     /// any file command, and the Assets tab draws them.
     pub(super) asset_entries: Vec<AssetListing>,
@@ -873,6 +878,7 @@ impl EditorWindow {
             hovered_handle: None,
             gizmo_reference: 0.0,
             gizmo_hit_radius: GIZMO_HIT_RADIUS_DEFAULT,
+            gizmo_scale: GIZMO_SCALE_DEFAULT,
             gizmo_world_per_pixel: 0.0,
             render_previews: false,
             preview_in_flight: std::collections::HashMap::new(),
