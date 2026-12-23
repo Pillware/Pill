@@ -62,9 +62,11 @@ pub use inspector_fields::EntityRowInput;
 /// The [`inspector_widgets`] module: the inspector's field controls.
 pub mod inspector_widgets;
 
-pub use inspector_widgets::ascending;
 pub use inspector_widgets::axis_slot;
+pub use inspector_widgets::build_field_edit;
 pub use inspector_widgets::component_rows;
+pub use inspector_widgets::draw_float_field;
+pub use inspector_widgets::draw_inspector_color_field;
 pub use inspector_widgets::engine_badge;
 pub use inspector_widgets::enum_edit;
 pub use inspector_widgets::fixed_width_field;
@@ -73,9 +75,10 @@ pub use inspector_widgets::integer_edit;
 pub use inspector_widgets::read_only_row;
 pub use inspector_widgets::scalar_edit;
 pub use inspector_widgets::scalar_edit_decorated;
-pub use inspector_widgets::stretched_drag_value;
 pub use inspector_widgets::FieldEditResponse;
 pub use inspector_widgets::Number;
+pub use inspector_widgets::SINGLE_PRECISION;
+pub use pill_editor_core::value_field::add_stretched_drag_value;
 
 /// The [`inspector_settings`] module: the inspector's asset import settings.
 pub mod inspector_settings;

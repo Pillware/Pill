@@ -48,17 +48,18 @@ pub(super) fn apply(
         EditorCommand::SetPreferences { values } => {
             // Read the whole file, change only the given keys and write it
             // back, so keys another writer owns (the per-project gizmo entry)
-            // survive. A blank field writes nothing, so a key that was never
-            // set stays absent and its reader keeps the default.
+            // survive. Blank text removes the key, so its reader goes back to
+            // its own default.
             let directory = crate::layout::layout_directory();
             let mut document = crate::preferences::read_document(&directory)
                 .map_err(|message| format!("{command:?}: {message}"))?;
             let mut written_key_count = 0usize;
             for (key, text) in values {
+                written_key_count += 1;
                 if text.trim().is_empty() {
+                    crate::preferences::remove_key(&mut document, key);
                     continue;
                 }
-                written_key_count += 1;
                 crate::preferences::set_key(
                     &mut document,
                     key,

@@ -43,7 +43,6 @@ pub use rows::LABEL_COLUMN_MIN_WIDTH;
 pub use rows::ROW_HEIGHT;
 pub use rows::ROW_LABEL_GAP;
 pub use rows::ROW_LABEL_WIDTH;
-pub use rows::WIDE_ROW_LABEL_WIDTH;
 
 /// The [`widgets`] module: the recorded wrappers for the egui widgets the
 /// shell draws directly.

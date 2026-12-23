@@ -454,7 +454,7 @@ pub enum EditorCommand {
     /// Write values to the preferences file: one `(key, text)` pair per edited
     /// row. The apply reads the document, changes only those keys and writes it
     /// back, so keys other writers own survive. A pair whose text is blank
-    /// writes nothing. The file's live reader picks the new values up (history
+    /// removes its key, so the key's default applies again. The file's live reader picks the new values up (history
     /// limits, snapping steps) the next time it looks.
     SetPreferences {
         /// `(key, text)` pairs. The keys are the file's own, and dots nest.

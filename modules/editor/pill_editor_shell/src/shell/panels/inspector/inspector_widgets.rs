@@ -1,4 +1,5 @@
-//! The Inspector's field controls.
+//! The Inspector's field controls: the component and resource values drawn
+//! with the editor's shared value fields (`pill_editor_core::value_field`).
 //!
 //! # Responsibilities
 //!
@@ -7,18 +8,20 @@
 //! - `scalar_edit_decorated`: one field's editor, drawn in the form the row
 //!   model asked for. It returns the edit and leaves committing it to the
 //!   caller.
-//! - `Number` and `integer_edit`: the editor every whole-number kind shares,
-//!   in its slider and drag-value forms.
+//! - `Number`, `integer_edit` and `draw_float_field`: a field's number seen through
+//!   `f64`, drawn as a shared number field and turned back into its own kind.
 //! - `axis_slot` and `fixed_width_field`: a vector component's axis letter and
 //!   its editor. Both use a fixed width, so a long value is cropped inside its
 //!   field instead of widening the row.
 //! - `enum_edit`: a declared enum's variant dropdown.
-//! - `scalar_edit`, `ascending` and `component_rows`: the plain editor, bounds
-//!   put in ascending order, and a component's fields as plain display rows.
+//! - `scalar_edit` and `component_rows`: the plain editor, and a component's
+//!   fields as plain display rows.
 //! - The read-only row and the value formatters, which the inspector's rows
 //!   and the asset settings rows draw.
 //! - `engine_badge`: the mark a picker row wears when its asset comes from the
 //!   engine rather than the project.
+//! - `draw_inspector_color_field`: the shared colour field, with its picker claimed as an
+//!   overlay region so a press inside it is never a scene pick.
 //!
 //! The two glob imports below use the package's absolute path, so a patch
 //! crate resolves them too.
@@ -35,6 +38,12 @@ use pill_editor_shell::shell::*;
 // =============================================================================
 // Types
 // =============================================================================
+
+/// The shape a single-precision float is dragged with: six digits after the
+/// decimal point, so clicking into a field shows `0.1` rather than the
+/// `0.100000001` its `f64` form spells.
+pub const SINGLE_PRECISION: value_field::NumberShape =
+    value_field::NumberShape::FRACTIONAL.with_max_decimals(6);
 
 /// What one field control reports for a frame.
 ///
@@ -60,31 +69,16 @@ impl FieldEditResponse {
     }
 }
 
-/// Turns a continuous control's response into the edit it reports.
-///
-/// A drag reports `Interactive` while the pointer moves and one `Committed` on
-/// release. A value typed into the control commits at once. A release frame
-/// with no new value still reports the commit, carrying the value the control
-/// shows, so a callback hears exactly one end of the interaction.
-pub fn continuous_edit(response: &egui::Response, value: FieldValue) -> Option<FieldEditResponse> {
-    if response.changed() {
-        let phase = if response.dragged() {
-            FieldEditPhase::Interactive
-        } else {
-            FieldEditPhase::Committed
-        };
-        return Some(FieldEditResponse { value, phase });
-    }
-    response
-        .drag_stopped()
-        .then_some(FieldEditResponse::committed(value))
-}
-
-/// Turns a one-shot control's response into the edit it reports.
-pub fn one_shot_edit(response: &egui::Response, value: FieldValue) -> Option<FieldEditResponse> {
-    response
-        .changed()
-        .then(|| FieldEditResponse::committed(value))
+/// Pairs the phase a shared value field reported with the field value it
+/// wrote, or `None` when the control was not edited this frame.
+pub fn build_field_edit(
+    phase: Option<FieldEditPhase>,
+    edited_value: FieldValue,
+) -> Option<FieldEditResponse> {
+    phase.map(|phase| FieldEditResponse {
+        value: edited_value,
+        phase,
+    })
 }
 
 /// One whole number seen through `f64`, with the way back into its own
@@ -202,48 +196,34 @@ pub fn scalar_edit_decorated(
     widget: &inspector::FieldWidget,
 ) -> Option<FieldEditResponse> {
     use inspector::FieldWidget as Row;
+    use value_field::NumberShape;
     match (value, widget) {
-        (FieldValue::F32(current), Row::FloatSlider { min, max }) => {
-            let mut edited = f64::from(*current);
-            let (low, high) = ascending(*min, *max);
-            let slider_response = slider::add_value_slider(
-                ui,
-                slider::ValueSlider::new(&mut edited, f64::from(low)..=f64::from(high))
-                    .with_max_decimals(4),
-            );
-            continuous_edit(&slider_response, FieldValue::F32(edited as f32))
-        }
-        (FieldValue::F32(current), Row::FloatDrag { min }) => {
-            let mut edited = current.max(*min);
-            let response = stretched_drag_value(
-                ui,
-                egui::DragValue::new(&mut edited)
-                    .range(*min..=f32::MAX)
-                    .speed(0.05),
-            );
-            continuous_edit(&response, FieldValue::F32(edited))
-        }
-        (FieldValue::F64(current), Row::FloatSlider { min, max }) => {
-            let mut edited = *current;
-            let (low, high) = ascending(*min, *max);
-            let double_slider_response = slider::add_value_slider(
-                ui,
-                slider::ValueSlider::new(&mut edited, low as f64..=high as f64)
-                    .with_max_decimals(9),
-            );
-            continuous_edit(&double_slider_response, FieldValue::F64(edited))
-        }
-        (FieldValue::F64(current), Row::FloatDrag { min }) => {
-            let mut edited = current.max(*min as f64);
-            let response = stretched_drag_value(
-                ui,
-                egui::DragValue::new(&mut edited)
-                    .range(*min as f64..=f64::MAX)
-                    .speed(0.05)
-                    .max_decimals(9),
-            );
-            continuous_edit(&response, FieldValue::F64(edited))
-        }
+        (FieldValue::F32(current), Row::FloatSlider { min, max }) => draw_float_field(
+            ui,
+            f64::from(*current),
+            &NumberShape::FRACTIONAL
+                .with_slider(f64::from(*min), f64::from(*max))
+                .with_max_decimals(4),
+            |edited| FieldValue::F32(edited as f32),
+        ),
+        (FieldValue::F32(current), Row::FloatDrag { min }) => draw_float_field(
+            ui,
+            f64::from(*current),
+            &SINGLE_PRECISION.with_bounds(Some(f64::from(*min)), None),
+            |edited| FieldValue::F32(edited as f32),
+        ),
+        (FieldValue::F64(current), Row::FloatSlider { min, max }) => draw_float_field(
+            ui,
+            *current,
+            &NumberShape::FRACTIONAL.with_slider(f64::from(*min), f64::from(*max)),
+            FieldValue::F64,
+        ),
+        (FieldValue::F64(current), Row::FloatDrag { min }) => draw_float_field(
+            ui,
+            *current,
+            &NumberShape::FRACTIONAL.with_bounds(Some(f64::from(*min)), None),
+            FieldValue::F64,
+        ),
         // Every whole-number kind shares one editor. The decorator picks the
         // widget, and the kind supplies its own bounds.
         (_, Row::IntegerSlider { min, max }) => {
@@ -300,102 +280,75 @@ pub fn fixed_width_field(
     }
 }
 
-/// Adds a drag value that spans the whole width left in the row, the way every
-/// value field in the Inspector runs to the panel's right edge.
-///
-/// egui centres a drag value in a larger slot rather than stretching it; its
-/// smallest width is the style's interact width, so the width is raised to the
-/// room left for this one widget.
-pub fn stretched_drag_value(ui: &mut egui::Ui, drag_value: egui::DragValue<'_>) -> egui::Response {
-    ui.scope(|ui| {
-        ui.spacing_mut().interact_size.x = ui.available_width();
-        ui.add(drag_value)
-    })
-    .inner
+/// Draws `current` as a shared number field shaped by `shape`, and turns an
+/// edit back into its field value with `rebuild`.
+pub fn draw_float_field(
+    ui: &mut egui::Ui,
+    current: f64,
+    shape: &value_field::NumberShape,
+    rebuild: fn(f64) -> FieldValue,
+) -> Option<FieldEditResponse> {
+    let mut edited = current;
+    let phase = value_field::draw_number_field(ui, &mut edited, shape);
+    build_field_edit(phase, rebuild(edited))
 }
 
-/// Returns the two bounds in ascending order. A decorator pair written the
-/// other way round still draws a usable slider.
-pub fn ascending(min: f32, max: f32) -> (f32, f32) {
-    if min <= max {
-        (min, max)
-    } else {
-        (max, min)
-    }
-}
-
-/// Draws the whole-number editor for `number`: a slider over `range`, or a
-/// drag value with `floor`. Both are clamped to the kind's own bounds.
+/// Draws the whole-number editor for `number`: a slider over `range`, a drag
+/// value with `floor`, or a plain drag value. All three are kept inside the
+/// kind's own bounds.
 pub fn integer_edit(
     ui: &mut egui::Ui,
     number: &Number,
     range: Option<(f32, f32)>,
     floor: Option<f32>,
 ) -> Option<FieldEditResponse> {
-    if let Some((low, high)) = range {
-        let low = (low as f64).clamp(number.kind_min, number.kind_max);
-        let high = (high as f64).clamp(number.kind_min, number.kind_max);
-        let (low, high) = if low <= high {
-            (low, high)
-        } else {
-            (high, low)
-        };
-        let mut current = number.rounded(low, high);
-        let slider_response = slider::add_value_slider(
-            ui,
-            slider::ValueSlider::new(&mut current, low..=high).with_max_decimals(0),
-        );
-        return continuous_edit(&slider_response, (number.rebuild)(current.round()));
-    }
-    let low = (floor? as f64).clamp(number.kind_min, number.kind_max);
-    let mut current = number.rounded(low, number.kind_max);
-    let response = stretched_drag_value(
-        ui,
-        egui::DragValue::new(&mut current)
-            .range(low..=number.kind_max)
-            .speed(1.0)
-            .fixed_decimals(0),
-    );
-    continuous_edit(&response, (number.rebuild)(current.round()))
+    use value_field::NumberShape;
+    let within_kind = |bound: f32| f64::from(bound).clamp(number.kind_min, number.kind_max);
+    let shape = match (range, floor) {
+        (Some((low, high)), _) => {
+            NumberShape::WHOLE.with_slider(within_kind(low), within_kind(high))
+        }
+        (None, Some(floor)) => {
+            NumberShape::WHOLE.with_bounds(Some(within_kind(floor)), Some(number.kind_max))
+        }
+        (None, None) => {
+            NumberShape::WHOLE.with_bounds(Some(number.kind_min), Some(number.kind_max))
+        }
+    };
+    let mut edited = number.current;
+    let phase = value_field::draw_number_field(ui, &mut edited, &shape);
+    build_field_edit(phase, (number.rebuild)(edited.round()))
 }
 
 /// Draws the editor for one scalar field: a checkbox for a boolean, a drag
-/// value for a number (drag to scrub, click to type). Returns `None` when the
-/// kind has no editor, and the caller then draws the value as read-only text.
+/// value for a number (drag to scrub, click to type) and a dropdown for an
+/// enum. Returns `None` when the kind has no editor, and the caller then draws
+/// the value as read-only text.
 pub fn scalar_edit(ui: &mut egui::Ui, value: &FieldValue) -> Option<FieldEditResponse> {
     match value {
         FieldValue::Bool(current) => {
             let mut edited = *current;
-            let response = ui.checkbox(&mut edited, "");
-            one_shot_edit(&response, FieldValue::Bool(edited))
+            let phase = value_field::draw_bool_field(ui, &mut edited);
+            build_field_edit(phase, FieldValue::Bool(edited))
         }
         FieldValue::F32(current) => {
-            let mut edited = *current;
-            let response = stretched_drag_value(ui, egui::DragValue::new(&mut edited).speed(0.05));
-            continuous_edit(&response, FieldValue::F32(edited))
+            draw_float_field(ui, f64::from(*current), &SINGLE_PRECISION, |edited| {
+                FieldValue::F32(edited as f32)
+            })
         }
-        FieldValue::F64(current) => {
-            let mut edited = *current;
-            let response = stretched_drag_value(
-                ui,
-                egui::DragValue::new(&mut edited)
-                    .speed(0.05)
-                    .max_decimals(9),
-            );
-            continuous_edit(&response, FieldValue::F64(edited))
-        }
+        FieldValue::F64(current) => draw_float_field(
+            ui,
+            *current,
+            &value_field::NumberShape::FRACTIONAL,
+            FieldValue::F64,
+        ),
         FieldValue::Enum {
             type_tag,
             discriminant,
         } => enum_edit(ui, type_tag, *discriminant).map(FieldEditResponse::committed),
         // Every whole-number kind shares one drag value here. A kind without a
         // numeric editor answers `None`.
-        other => {
-            let number = Number::of(other)?;
-            let mut edited = number.current;
-            let response = stretched_drag_value(ui, egui::DragValue::new(&mut edited));
-            continuous_edit(&response, (number.rebuild)(edited))
-        }
+        other => integer_edit(ui, &Number::of(other)?, None, None),
     }
 }
 
@@ -414,18 +367,26 @@ pub fn enum_edit(
     let selected_text = enum_tag
         .variant_name(discriminant)
         .map_or_else(|| discriminant.to_string(), str::to_string);
-    let mut picked = discriminant;
-    egui::ComboBox::from_id_salt(ui.next_auto_id())
-        .selected_text(selected_text)
-        .width(ui.available_width())
-        .show_ui(ui, |ui| {
-            for (variant_name, variant_discriminant) in &enum_tag.variants {
-                ui.selectable_value(&mut picked, *variant_discriminant, *variant_name);
-            }
-        });
-    (picked != discriminant).then_some(FieldValue::Enum {
+    let option_labels: Vec<&str> = enum_tag
+        .variants
+        .iter()
+        .map(|(variant_name, _)| *variant_name)
+        .collect();
+    let selected_index = enum_tag
+        .variants
+        .iter()
+        .position(|(_, variant_discriminant)| *variant_discriminant == discriminant);
+    let field_id = ui.next_auto_id();
+    let picked_index = value_field::draw_choice_field(
+        ui,
+        field_id,
+        &selected_text,
+        &option_labels,
+        selected_index,
+    )?;
+    Some(FieldValue::Enum {
         type_tag,
-        discriminant: picked,
+        discriminant: enum_tag.variants[picked_index].1,
     })
 }
 
@@ -499,6 +460,25 @@ pub fn engine_badge(ui: &mut egui::Ui) {
     );
 }
 
+/// Draws the shared colour field (`value_field::draw_color_field`) and adds its open
+/// picker's rectangle to `overlay_regions`, so a press inside the picker is
+/// never a scene pick. Returns whether the picker or the hex code changed
+/// `channels` this frame.
+#[track_caller]
+pub fn draw_inspector_color_field(
+    ui: &mut egui::Ui,
+    field_id: egui::Id,
+    channels: &mut [f32; 4],
+    channel_count: usize,
+    overlay_regions: &mut Vec<ShellRect>,
+) -> bool {
+    let response = value_field::draw_color_field(ui, field_id, channels, channel_count);
+    if let Some(picker_rect) = response.picker_rect {
+        claim_pointer(picker_rect, overlay_regions);
+    }
+    response.is_changed
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -535,9 +515,10 @@ mod tests {
                     egui::vec2(SLOT_WIDTH, INSPECTOR_VECTOR_FIELD_HEIGHT),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        field_width = stretched_drag_value(ui, egui::DragValue::new(&mut value))
-                            .rect
-                            .width();
+                        field_width =
+                            add_stretched_drag_value(ui, egui::DragValue::new(&mut value))
+                                .rect
+                                .width();
                     },
                 );
             });
@@ -562,7 +543,7 @@ mod tests {
                 let response = ui.allocate_ui_with_layout(
                     egui::vec2(120.0, ROW_HEIGHT),
                     egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| stretched_drag_value(ui, egui::DragValue::new(&mut value)).rect,
+                    |ui| add_stretched_drag_value(ui, egui::DragValue::new(&mut value)).rect,
                 );
                 slot_rect = response.response.rect;
                 field_rect = response.inner;
@@ -577,6 +558,46 @@ mod tests {
         assert!(
             (room_above - room_below).abs() <= 1.0,
             "the field sits off centre: {room_above} above, {room_below} below"
+        );
+    }
+
+    /// The colour field fills the control column's width at a value field's
+    /// height, changes nothing when nobody touches it, and opens no popup on
+    /// its own.
+    #[test]
+    fn a_colour_field_fills_its_column_and_edits_nothing_by_itself() {
+        const COLUMN_WIDTH: f32 = 160.0;
+        let egui_context = egui::Context::default();
+        style::apply(&egui_context);
+        let mut channels = [1.0f32, 1.0, 1.0, 1.0];
+        let mut is_changed = true;
+        let mut field_rect = egui::Rect::NOTHING;
+        let mut regions: Vec<ShellRect> = Vec::new();
+        run_pass(&egui_context, &mut |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let response = ui.allocate_ui_with_layout(
+                    egui::vec2(COLUMN_WIDTH, ROW_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        is_changed = draw_inspector_color_field(
+                            ui,
+                            egui::Id::new("pill_editor_shell.test_color_field"),
+                            &mut channels,
+                            3,
+                            &mut regions,
+                        );
+                    },
+                );
+                field_rect = response.response.rect;
+            });
+        });
+        assert!(!is_changed, "an untouched field reports no change");
+        assert_eq!(channels, [1.0, 1.0, 1.0, 1.0]);
+        assert!(regions.is_empty(), "a closed picker claims no region");
+        assert!(
+            (field_rect.width() - COLUMN_WIDTH).abs() <= 1.0,
+            "the field is {} wide in a {COLUMN_WIDTH} column",
+            field_rect.width()
         );
     }
 }

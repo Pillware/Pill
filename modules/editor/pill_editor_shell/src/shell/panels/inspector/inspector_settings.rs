@@ -691,7 +691,15 @@ pub fn asset_settings_row(
     // it is claimed before the container shapes below take the value.
     if !walk.read_only {
         if let Some(channels) = colour_parameter(&key, value) {
-            colour_parameter_row(ui, asset_path, root, &key, channels, walk.pending);
+            colour_parameter_row(
+                ui,
+                asset_path,
+                root,
+                &key,
+                channels,
+                walk.pending,
+                walk.overlay_regions,
+            );
             return;
         }
     }
@@ -736,112 +744,56 @@ pub fn asset_settings_row(
         read_only_row(ui, &label, &value.to_string());
         return;
     }
+    // Step 1: Draw the leaf with the shared field its value asks for. A
+    // declared range turns a number into a slider.
+    let tooltip = settings_row_tooltip(walk.decorators, &key);
+    let range = settings_row_range(walk.decorators, &key);
+    let mut edited_value = None;
     match value {
-        JsonValue::Bool(current) => {
-            let mut edited = *current;
-            let mut changed = false;
-            row(
-                ui,
-                &label,
-                Some(settings_row_tooltip(walk.decorators, &key)),
-                &mut |ui| {
-                    changed = ui.checkbox(&mut edited, "").changed();
-                },
-            );
-            if changed {
-                settings_commit(
-                    walk.pending,
-                    asset_path,
-                    root,
-                    &key,
-                    JsonValue::Bool(edited),
-                );
+        JsonValue::Bool(current) => row(ui, &label, Some(tooltip), &mut |ui| {
+            let mut is_checked = *current;
+            if value_field::draw_bool_field(ui, &mut is_checked).is_some() {
+                edited_value = Some(JsonValue::Bool(is_checked));
             }
-        }
+        }),
         JsonValue::Number(current) => {
-            let mut current_integer = current
+            let current_integer = current
                 .as_i64()
-                .or_else(|| current.as_u64().map(|value| value as i64));
-            match current_integer.as_mut() {
-                Some(edited) => {
-                    let mut changed = false;
-                    row(
-                        ui,
-                        &label,
-                        Some(settings_row_tooltip(walk.decorators, &key)),
-                        &mut |ui| {
-                            changed =
-                                stretched_drag_value(ui, egui::DragValue::new(edited)).changed();
-                        },
-                    );
-                    if changed {
-                        settings_commit(
-                            walk.pending,
-                            asset_path,
-                            root,
-                            &key,
-                            JsonValue::Number((*edited).into()),
-                        );
-                    }
+                .or_else(|| current.as_u64().map(|integer| integer as i64));
+            let base_shape = match current_integer {
+                Some(_) => value_field::NumberShape::WHOLE,
+                None => value_field::NumberShape::FRACTIONAL,
+            };
+            let shape = match range {
+                Some((minimum, maximum)) => base_shape.with_slider(minimum, maximum),
+                None => base_shape,
+            };
+            row(ui, &label, Some(tooltip), &mut |ui| {
+                let mut edited_number = current.as_f64().unwrap_or_default();
+                if value_field::draw_number_field(ui, &mut edited_number, &shape).is_some() {
+                    edited_value = match current_integer {
+                        Some(_) => Some(JsonValue::Number((edited_number.round() as i64).into())),
+                        None => serde_json::Number::from_f64(edited_number).map(JsonValue::Number),
+                    };
                 }
-                None => {
-                    let mut edited = current.as_f64().unwrap_or_default();
-                    let mut changed = false;
-                    row(
-                        ui,
-                        &label,
-                        Some(settings_row_tooltip(walk.decorators, &key)),
-                        &mut |ui| {
-                            changed = stretched_drag_value(
-                                ui,
-                                egui::DragValue::new(&mut edited)
-                                    .speed(0.05)
-                                    .max_decimals(9),
-                            )
-                            .changed();
-                        },
-                    );
-                    if changed {
-                        if let Some(number) = serde_json::Number::from_f64(edited) {
-                            settings_commit(
-                                walk.pending,
-                                asset_path,
-                                root,
-                                &key,
-                                JsonValue::Number(number),
-                            );
-                        }
-                    }
-                }
-            }
+            });
         }
-        JsonValue::String(current) => {
-            let mut edited = current.clone();
-            let mut should_commit = false;
-            row(
-                ui,
-                &label,
-                Some(settings_row_tooltip(walk.decorators, &key)),
-                &mut |ui| {
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut edited).desired_width(ui.available_width()),
-                    );
-                    should_commit = response.lost_focus() && edited != *current;
-                },
-            );
-            if should_commit {
-                settings_commit(
-                    walk.pending,
-                    asset_path,
-                    root,
-                    &key,
-                    JsonValue::String(edited),
-                );
+        JsonValue::String(current) => row(ui, &label, Some(tooltip), &mut |ui| {
+            let mut edited_text = current.clone();
+            let field_id =
+                egui::Id::new(("pill_editor_shell.asset_setting", asset_path, key.as_str()));
+            if value_field::draw_text_field(ui, field_id, &mut edited_text, None).is_some() {
+                edited_value = Some(JsonValue::String(edited_text));
             }
-        }
+        }),
         other => {
             read_only_row(ui, &label, &other.to_string());
         }
+    }
+    // Step 2: Commit a value that moved. A drag's release reports the value it
+    // already wrote, which would only add an empty undo step.
+    if let Some(edited_value) = edited_value.filter(|edited_value| edited_value != value) {
+        settings_commit(walk.pending, asset_path, root, &key, edited_value);
     }
 }
 
@@ -867,9 +819,11 @@ pub fn colour_parameter(key: &str, value: &JsonValue) -> Option<Vec<f32>> {
         .collect()
 }
 
-/// Draw one colour parameter: a swatch whose popup holds the picker.
+/// Draw one colour parameter with [`draw_inspector_color_field`]: a swatch whose popup
+/// holds the picker, beside the colour's hex code.
 ///
 /// A commit writes the whole array back, as one recorded settings step.
+/// `overlay_regions` receives the picker popup's rectangle.
 pub fn colour_parameter_row(
     ui: &mut egui::Ui,
     asset_path: &str,
@@ -877,18 +831,17 @@ pub fn colour_parameter_row(
     key: &str,
     channels: Vec<f32>,
     pending: &mut PendingEditorCommands,
+    overlay_regions: &mut Vec<ShellRect>,
 ) {
     let mut edited = [1.0f32; 4];
     for (channel, value) in edited.iter_mut().zip(&channels) {
         *channel = *value;
     }
     let label = settings_row_label(key);
+    let field_id = egui::Id::new(("pill_editor_shell.colour_parameter", asset_path, key));
     let mut picked = None;
     row(ui, &label, Some(key), &mut |ui| {
-        if ui
-            .color_edit_button_rgba_unmultiplied(&mut edited)
-            .changed()
-        {
+        if draw_inspector_color_field(ui, field_id, &mut edited, channels.len(), overlay_regions) {
             picked = Some(edited);
         }
     });

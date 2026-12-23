@@ -52,28 +52,22 @@ pub fn systems_panel(
             // long. The label column cuts text that does not fit, so the full
             // label is passed as a tooltip too.
             let row_label = systems::system_row_label(system);
-            row_in(
-                ui,
-                WIDE_ROW_LABEL_WIDTH,
-                &row_label,
-                Some(row_label.as_str()),
-                &mut |ui| {
-                    let mut enabled = system.enabled;
-                    if toggle::add_toggle_button(
-                        ui,
-                        toggle::ToggleButton::new(
-                            systems::system_state_label(false),
-                            systems::system_state_label(true),
-                            &mut enabled,
-                        ),
-                    )
-                    .changed()
-                    {
-                        let (command, label) = systems::system_toggle(system.index, enabled);
-                        pending.push_recorded(vec![command], label, None);
-                    }
-                },
-            );
+            row(ui, &row_label, Some(row_label.as_str()), &mut |ui| {
+                let mut enabled = system.enabled;
+                if toggle::add_toggle_button(
+                    ui,
+                    toggle::ToggleButton::new(
+                        systems::system_state_label(false),
+                        systems::system_state_label(true),
+                        &mut enabled,
+                    ),
+                )
+                .changed()
+                {
+                    let (command, label) = systems::system_toggle(system.index, enabled);
+                    pending.push_recorded(vec![command], label, None);
+                }
+            });
         }
     });
 }

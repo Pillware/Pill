@@ -5,18 +5,19 @@
 //!
 //! - `project_settings_panel`: draws the layer an edit lands in, then one section
 //!   per entry - the modules the project lists, then `engine`, `host` and
-//!   `editor` - and one row per setting: its provenance glyph with a tooltip,
-//!   its name, its value in effect, and the two actions an edit has.
-//! - The row actions queue the commands: write the value to the picked layer,
-//!   or reset the key out of that layer's file.
+//!   `editor` - and one row per setting: its name, its provenance glyph with a
+//!   tooltip, and its value in effect in the shared value control.
+//! - `resolve_setting_value_kind`: the control a setting's kind is edited with.
+//! - A row's commands: a committed change writes the value to the picked
+//!   layer, and its reset removes the key from that layer's file.
 //!
 //! # Design
 //!
 //! The values and their sources come from the executable, which resolves them
 //! against the schemas the host and the loaded modules declare; the tab only
-//! draws them and queues writes. A row's edited text lives in egui's temporary
-//! memory under the setting's own path, so switching tabs drops it and the row
-//! reads the file again - the same rule the Preferences tab's draft follows.
+//! draws them and queues writes. A row shows the value in effect; the value
+//! being dragged, or just written, stays on screen only until the file is read
+//! again (see `pill_editor_core::value_field`).
 //!
 //! The globs below are absolute paths. A generated patch crate copies this
 //! file's top-level `use` lines into a crate of its own, where a `super::`
@@ -344,8 +345,13 @@ pub fn add_target_row(
     });
 }
 
-/// Draws one setting's row: the provenance glyph, the setting's name and what
-/// a change does, the value in a text field, and the two actions.
+/// Draws one setting's row: its name, then its provenance glyph and its value
+/// in the shared stored-value control its kind asks for, with a reset.
+///
+/// A committed change writes the value into the picked layer, and the reset
+/// removes the key from that layer's file. A value only the embedded device
+/// config may state is shown, not edited: a file that wrote it would invent
+/// hardware.
 pub fn project_setting_row(
     ui: &mut egui::Ui,
     row: &project_settings::ProjectSettingRow,
@@ -353,86 +359,70 @@ pub fn project_setting_row(
     layer: &project_settings::SettingsLayerChoice,
     pending: &mut PendingEditorCommands,
 ) {
-    row_in(ui, WIDE_ROW_LABEL_WIDTH, row.label(), None, &mut |ui| {
+    let kind = resolve_setting_value_kind(row);
+    let mut edit = None;
+    let tooltip = row.tooltip();
+    pill_editor_shell::shell::row(ui, row.label(), Some(tooltip.as_str()), &mut |ui| {
         kit::tooltip::on_hover_text(
             ui.label(
                 egui::RichText::new(row.provenance.glyph().glyph().to_string())
                     .family(egui::FontFamily::Name(icons::FAMILY.into()))
                     .size(SETTING_ICON_SIZE),
             ),
-            row.tooltip(),
+            tooltip.as_str(),
         );
-    });
-    // The buffer survives between frames in egui's temporary memory, keyed by
-    // the setting's own path; it starts from the value in effect.
-    let buffer_id = egui::Id::new(("project_setting", row.full_path.as_str()));
-    let mut buffer = ui.data_mut(|data| {
-        data.get_temp_mut_or(buffer_id, row.effective_text.clone())
-            .clone()
-    });
-    row_in(ui, WIDE_ROW_LABEL_WIDTH, "", None, &mut |ui| {
-        // A capability of the embedded device is the embedded device config's to state: the row shows it
-        // and offers no edit, because a file that wrote it would invent
-        // hardware.
-        let editable = !row.embedded_device_only;
-        let value_field = widgets::record_response(
-            ElementRole::TextField,
-            Some(row.label()),
-            ui.add_enabled(
-                editable,
-                egui::TextEdit::singleline(&mut buffer).desired_width(120.0),
-            ),
-        );
-        kit::tooltip::on_hover_text(value_field, row.tooltip());
-        if kit::tooltip::on_hover_text(
-            widgets::record_response(
-                ElementRole::Button,
-                Some("set"),
-                ui.add_enabled(editable, egui::Button::new("set").small()),
-            ),
-            format!(
-                "Write this value to {} in {}.",
-                layer.block_text(),
-                layer.file.name()
-            ),
-        )
-        .clicked()
-        {
-            queue_write(pending, row, directory, buffer.as_str(), layer);
+        if row.embedded_device_only {
+            ui.label(row.effective_text.as_str());
+            ui.weak("embedded device only");
+            return;
         }
-        if kit::tooltip::on_hover_text(
-            widgets::record_response(
-                ElementRole::Button,
-                Some("reset"),
-                ui.add_enabled(
-                    editable && (row.project_text.is_some() || row.local_text.is_some()),
-                    egui::Button::new("reset").small(),
-                ),
-            ),
-            format!(
+        edit = value_field::draw_stored_value_row(
+            ui,
+            egui::Id::new(("pill_editor_shell.project_setting", row.full_path.as_str())),
+            &kind,
+            row.effective_text.as_str(),
+            row.project_text.is_some() || row.local_text.is_some(),
+            &format!(
                 "Remove the key from {} in {}.",
                 layer.block_text(),
                 layer.file.name()
             ),
-        )
-        .clicked()
-        {
+        );
+    });
+    match edit {
+        Some(value_field::StoredValueEdit::Write(text)) => {
+            queue_write(pending, row, directory, text.as_str(), layer);
+        }
+        Some(value_field::StoredValueEdit::Reset) => {
             pending.push(vec![EditorCommand::ResetProjectSetting {
                 directory: directory.to_string(),
                 write_path: layer.write_path(row.full_path.as_str()),
                 local: Some(layer.file == project_settings::SettingsFile::Local),
             }]);
-            ui.data_mut(|data| {
-                data.remove::<String>(buffer_id);
-            });
         }
-        if row.embedded_device_only {
-            ui.weak("embedded device only");
+        None => {}
+    }
+}
+
+/// Returns the control a setting's value is edited with: a checkbox for a
+/// switch, a number kept inside the declared bounds, and a text field for
+/// text, lists and tables, which are written as their text.
+pub fn resolve_setting_value_kind(
+    row: &project_settings::ProjectSettingRow,
+) -> value_field::ValueKind {
+    use value_field::{NumberShape, ValueKind};
+    match row.kind {
+        pill_engine::SettingKind::Bool => ValueKind::Bool,
+        pill_engine::SettingKind::Integer => {
+            ValueKind::Number(NumberShape::WHOLE.with_bounds(row.minimum, row.maximum))
         }
-    });
-    ui.data_mut(|data| {
-        data.insert_temp(buffer_id, buffer);
-    });
+        pill_engine::SettingKind::Float => {
+            ValueKind::Number(NumberShape::FRACTIONAL.with_bounds(row.minimum, row.maximum))
+        }
+        pill_engine::SettingKind::Text
+        | pill_engine::SettingKind::List
+        | pill_engine::SettingKind::Table => ValueKind::Text,
+    }
 }
 
 /// Queues one write into the chosen layer, and reports what it will do in the

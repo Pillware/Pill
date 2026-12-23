@@ -76,6 +76,7 @@ pub use pill_editor_core::ui_debugger::{
     RecordedElement, SourceLocation, UiStyleSnapshot,
 };
 pub use pill_editor_core::unsaved_work::{QuitAnswer, QuitPromptState, UnsavedItem, UnsavedWork};
+pub use pill_editor_core::value_field;
 pub use pill_editor_core::CALLSTACK_AVAILABLE;
 pub use pill_engine::FieldDecorator;
 pub use pill_engine::{pill_hot_fn, Entity, FieldValue, Input};

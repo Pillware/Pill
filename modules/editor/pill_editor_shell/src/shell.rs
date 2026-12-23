@@ -138,9 +138,6 @@ pub struct EditorPanelViewer<'a> {
     pub asset_dialog: &'a mut Option<AssetDialog>,
     /// The queue the assets actions push their recorded batches into.
     pub pending: &'a mut PendingEditorCommands,
-    /// The Preferences tab's unsaved field buffers; the tab seeds them
-    /// from the snapshot and a save clears them.
-    pub preferences_draft: &'a mut Option<preferences::PreferencesDraft>,
     /// The floating viewport toolboxes' session state: where each scene
     /// view's toolbox floats and what the log already reported.
     pub toolbox: &'a mut ToolboxSession,
@@ -471,7 +468,6 @@ pub fn run_frame(
     let EditorShellState {
         dock,
         asset_dialog,
-        preferences_draft,
         toolbox,
         navigation,
         browser,
@@ -519,7 +515,6 @@ pub fn run_frame(
         ui_debugger,
         asset_dialog,
         pending,
-        preferences_draft,
         toolbox,
         navigation,
         browser,
@@ -988,12 +983,7 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
             };
             assets_panel(ui, viewer.snapshot, viewer.browser, &mut writes);
         }
-        EditorPanel::Preferences => preferences_panel(
-            ui,
-            viewer.snapshot,
-            viewer.preferences_draft,
-            viewer.pending,
-        ),
+        EditorPanel::Preferences => preferences_panel(ui, viewer.snapshot, viewer.pending),
         EditorPanel::ProjectSettings => project_settings_panel(ui, viewer.snapshot, viewer.pending),
         EditorPanel::EditorUiDebugger => {
             draw_editor_ui_debugger_panel(ui, viewer.ui_debugger, viewer.requests)

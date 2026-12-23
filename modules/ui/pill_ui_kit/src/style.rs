@@ -138,6 +138,10 @@ pub fn build_style(theme: &Theme, base_style: &egui::Style) -> egui::Style {
     visuals.window_shadow = shadow(theme.shape.window_shadow);
     visuals.popup_shadow = shadow(theme.shape.popup_shadow);
     visuals.extreme_bg_color = color(theme.palette.well);
+    // A text field takes the fill a drag value has, so an editable number or
+    // text reads as one kind of field whichever widget draws it. Left unset,
+    // egui would fill text fields with the darker well colour.
+    visuals.text_edit_bg_color = Some(color(theme.widgets.inactive.weak_bg_fill));
     visuals.faint_bg_color = color(theme.palette.panel_raised);
     visuals.code_bg_color = color(theme.palette.well);
     visuals.selection = Selection {
@@ -400,6 +404,11 @@ mod tests {
         assert_eq!(
             style.visuals.widgets.inactive.weak_bg_fill,
             color(Rgba::rgb(0x11, 0x22, 0x33))
+        );
+        assert_eq!(
+            style.visuals.text_edit_bg_color(),
+            color(Rgba::rgb(0x11, 0x22, 0x33)),
+            "a text field takes the fill a drag value has"
         );
         assert_eq!(style.visuals.widgets.hovered.bg_stroke.width, 3.0);
         assert_eq!(

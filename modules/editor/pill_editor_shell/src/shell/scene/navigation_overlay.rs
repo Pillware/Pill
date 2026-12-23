@@ -294,7 +294,6 @@ mod tests {
                         hot_badge: None,
                         pressed_badge: None,
                         pending: &mut pending,
-                        preferences_draft: &mut None,
                         toolbox: &mut ToolboxSession::default(),
                         navigation: &mut navigation_session,
                         browser: &mut ProjectBrowser::default(),

@@ -133,24 +133,34 @@ pub fn spline_tool_panel(ui: &mut egui::Ui, context: &mut PanelContext<'_>) {
         ui.label(format!("{point_count} control points"));
         for point_index in 0..point_count.min(POINTS_SHOWN) {
             row(ui, &format!("point {point_index}"), None, &mut |ui| {
+                // The three coordinates share the column in equal slots, each
+                // the shared number field the Inspector draws a float with.
+                let item_gap = ui.spacing().item_spacing.x;
+                let slot_width = ((ui.available_width() - 2.0 * item_gap) / 3.0).max(0.0);
+                let slot_height = ui.spacing().interact_size.y;
                 for axis_index in 0..3 {
                     let Some(field) = point_leaf(component, point_index, axis_index) else {
                         continue;
                     };
                     // The row holds its value as text, in the Inspector's form.
-                    // A leaf that is not a float has no drag value.
-                    let Ok(mut coordinate) = field.value.parse::<f32>() else {
+                    // A leaf that is not a float has no number field.
+                    let Ok(coordinate) = field.value.parse::<f64>() else {
                         continue;
                     };
                     let field_name = field.name.clone();
-                    if ui
-                        .add(egui::DragValue::new(&mut coordinate).speed(0.05))
-                        .changed()
-                    {
+                    let mut edited = coordinate;
+                    let phase = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(slot_width, slot_height),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| value_field::draw_number_field(ui, &mut edited, &SINGLE_PRECISION),
+                        )
+                        .inner;
+                    if phase.is_some() && edited != coordinate {
                         context.commands.push(point_write(
                             detail.entity,
                             field_name.as_str(),
-                            coordinate,
+                            edited as f32,
                         ));
                     }
                 }

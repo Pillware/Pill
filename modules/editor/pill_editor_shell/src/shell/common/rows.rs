@@ -3,12 +3,11 @@
 //!
 //! # Responsibilities
 //!
-//! - [`label_column_width`]: the Inspector's label column, a share of the
-//!   panel's width, so every field's control starts at one x however long its
-//!   label is, and a wider panel gives the labels more room.
-//! - [`ROW_LABEL_WIDTH`] and [`WIDE_ROW_LABEL_WIDTH`]: the fixed columns of the
-//!   tabs whose labels do not scale with the panel, the same in every tab that
-//!   uses them.
+//! - [`label_column_width`]: the panels' label column, a share of the panel's
+//!   width, so every field's control starts at one x however long its label
+//!   is, and a wider panel gives the labels more room.
+//! - [`ROW_LABEL_WIDTH`]: the fixed label column of a list that does not
+//!   scale with its panel, the editor UI debugger's entries.
 //! - [`row`] and [`row_in`]: one label and the control beside it, the default
 //!   way a field is drawn.
 //! - [`label_cell`] and [`label_cell_in`]: the label alone, for a row whose
@@ -39,10 +38,11 @@
 //! draws it: a control that fills the column, such as a stretched drag value,
 //! keeps its text and number at the left instead of centring them.
 //!
-//! The Inspector's rows - component fields and asset settings alike - take
-//! the proportional column, so its controls form one column. The tabs that
-//! list whole setting names (Preferences, Systems, Statistics) keep the fixed
-//! wide one ([`WIDE_ROW_LABEL_WIDTH`]).
+//! Every panel that names a value - the Inspector's component fields and asset
+//! settings, Preferences, Project Settings, Systems and Statistics - takes the
+//! proportional column through [`row`] and [`value_row`], so a label and its
+//! control sit at the same places in each of them. Only the editor UI
+//! debugger's entry list keeps the fixed [`ROW_LABEL_WIDTH`].
 //!
 //! The globs below spell absolute paths on purpose: a generated patch crate
 //! replays this file's top-level `use` lines, and a `super::`-relative glob
@@ -57,8 +57,8 @@ use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
 use pill_editor_shell::shell::*;
 
-/// The fixed label column of the tabs that name fields without scaling with
-/// the panel.
+/// The fixed label column of a list that does not scale with its panel: the
+/// editor UI debugger's entries, where the label is a widget's role.
 pub const ROW_LABEL_WIDTH: f32 = 80.0;
 
 /// The narrowest the Inspector's label column gets, in points. A narrowing
@@ -78,16 +78,10 @@ pub const LABEL_COLUMN_FRACTION: f32 = 0.3;
 /// panel gives the extra room to the controls rather than to the labels.
 pub const LABEL_COLUMN_MAX_WIDTH: f32 = 200.0;
 
-/// The width in points of a row's label column where labels are whole setting
-/// names instead of fields: the Preferences, Systems and Statistics tabs and
-/// the Inspector's asset-settings rows. The wide column fits their longest
-/// label and still leaves the narrow Preferences panel room for its controls.
-pub const WIDE_ROW_LABEL_WIDTH: f32 = 140.0;
-
 /// The height in points of every row: its label cell and the slot its control
 /// is centred in. It is a few points taller than a standard control, so every
 /// field has the same room above and below it and none is cut at its edge.
-pub const ROW_HEIGHT: f32 = 24.0;
+pub const ROW_HEIGHT: f32 = 26.0;
 
 /// The least space in points a row keeps between its label and its control:
 /// a little more than the panel's own item spacing, so the label reads as
@@ -400,7 +394,7 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.allocate_ui(egui::vec2(520.0, 120.0), |ui| {
                         let row_left = ui.cursor().left();
-                        row_in(ui, WIDE_ROW_LABEL_WIDTH, label, None, &mut |ui| {
+                        row_in(ui, ROW_LABEL_WIDTH, label, None, &mut |ui| {
                             let response = ui.add_sized(
                                 egui::vec2(80.0, ROW_HEIGHT),
                                 egui::Button::new("control"),
@@ -419,7 +413,7 @@ mod tests {
             "the control sits at one x whatever the label says"
         );
         assert!(
-            short_label_offset >= WIDE_ROW_LABEL_WIDTH + ROW_LABEL_GAP - 0.5,
+            short_label_offset >= ROW_LABEL_WIDTH + ROW_LABEL_GAP - 0.5,
             "the control starts past the label column and its gap, got {short_label_offset}"
         );
     }
@@ -512,9 +506,11 @@ mod tests {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.allocate_ui(egui::vec2(400.0, 60.0), |ui| {
                     row_in(ui, 100.0, "Distance", None, &mut |control_ui| {
-                        field_rect =
-                            stretched_drag_value(control_ui, egui::DragValue::new(&mut distance))
-                                .rect;
+                        field_rect = add_stretched_drag_value(
+                            control_ui,
+                            egui::DragValue::new(&mut distance),
+                        )
+                        .rect;
                     });
                 });
             });

@@ -142,20 +142,14 @@ pub fn draw_editor_ui_debugger_panel(
             drawn_by = listed.drawn_by.map_or("", |origin| origin.name),
             "ui debugger row"
         );
-        rows::row_in(
-            ui,
-            WIDE_ROW_LABEL_WIDTH,
-            listed.role.as_str(),
-            None,
-            &mut |ui| {
-                if ui
-                    .selectable_label(index == debugger.selected, entry_text.as_str())
-                    .clicked()
-                {
-                    clicked_entry = Some(index);
-                }
-            },
-        );
+        rows::row_in(ui, ROW_LABEL_WIDTH, listed.role.as_str(), None, &mut |ui| {
+            if ui
+                .selectable_label(index == debugger.selected, entry_text.as_str())
+                .clicked()
+            {
+                clicked_entry = Some(index);
+            }
+        });
     }
     if let Some(index) = clicked_entry {
         debugger.select_entry(index);

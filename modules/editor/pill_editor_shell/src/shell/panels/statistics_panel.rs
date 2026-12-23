@@ -37,51 +37,20 @@ pub fn statistics_panel(
     } else {
         0.0
     };
-    value_row_in(
+    value_row(ui, "frames per second", &format!("{frames_per_second:.1}"));
+    value_row(ui, "frame time", &format!("{frame_micros:.0} us"));
+    value_row(
         ui,
-        WIDE_ROW_LABEL_WIDTH,
-        "frames per second",
-        &format!("{frames_per_second:.1}"),
-    );
-    value_row_in(
-        ui,
-        WIDE_ROW_LABEL_WIDTH,
-        "frame time",
-        &format!("{frame_micros:.0} us"),
-    );
-    value_row_in(
-        ui,
-        WIDE_ROW_LABEL_WIDTH,
         "shell pass",
         &format!(
             "{:.0} us ({} passes)",
             stats.shell_micros, stats.shell_passes
         ),
     );
-    value_row_in(
-        ui,
-        WIDE_ROW_LABEL_WIDTH,
-        "entities",
-        &snapshot.entities.len().to_string(),
-    );
-    value_row_in(
-        ui,
-        WIDE_ROW_LABEL_WIDTH,
-        "systems",
-        &snapshot.systems.len().to_string(),
-    );
-    value_row_in(
-        ui,
-        WIDE_ROW_LABEL_WIDTH,
-        "console lines",
-        &snapshot.console.total.to_string(),
-    );
-    value_row_in(
-        ui,
-        WIDE_ROW_LABEL_WIDTH,
-        "problems",
-        &snapshot.problems.len().to_string(),
-    );
+    value_row(ui, "entities", &snapshot.entities.len().to_string());
+    value_row(ui, "systems", &snapshot.systems.len().to_string());
+    value_row(ui, "console lines", &snapshot.console.total.to_string());
+    value_row(ui, "problems", &snapshot.problems.len().to_string());
     ui.separator();
     if stats.panels.is_empty() {
         ui.weak("No panel measured yet");
@@ -89,15 +58,9 @@ pub fn statistics_panel(
     }
     ui.label(egui::RichText::new("per-panel body time").strong());
     for entry in &stats.panels {
-        row_in(
-            ui,
-            WIDE_ROW_LABEL_WIDTH,
-            &entry.panel.title(),
-            None,
-            &mut |ui| {
-                ui.monospace(format!("{:.0} us", entry.micros));
-                ui.weak(format!("{} passes", entry.passes));
-            },
-        );
+        row(ui, &entry.panel.title(), None, &mut |ui| {
+            ui.monospace(format!("{:.0} us", entry.micros));
+            ui.weak(format!("{} passes", entry.passes));
+        });
     }
 }

@@ -5,8 +5,8 @@
 //!
 //! - `preferences_panel`: draws the editor-wide rows, then the project's name,
 //!   its remembered and active gizmo settings, and the buttons that change the
-//!   gizmo. The rows' text is kept in the session's draft: Save sends it as one
-//!   batch, and a cancel drops it.
+//!   gizmo. Each row is the shared stored-value control its field's kind asks
+//!   for; a committed change writes its key at once, and a reset removes it.
 //! - `gizmo_mode_label` and `gizmo_space_label`: the lowercase names the gizmo
 //!   rows show for a mode and for a space.
 //!
@@ -25,123 +25,83 @@ use pill_editor_shell::shell::*;
 /// its remembered and active gizmo settings and the buttons that change the
 /// gizmo.
 ///
-/// The rows start from the text in the preferences file. Save queues one
-/// read-modify-write batch holding every row, and Cancel drops the edits, so
-/// the next frame starts from the file again. The gizmo buttons queue the same
-/// `SetGizmoTool` commands the shortcuts, the menus and the scripted channel
-/// queue.
+/// Each editor-wide row shows the file's value, or its field's fallback when
+/// the file has none, in the control its kind asks for. A change is written
+/// when it commits (a drag writes once, on release) as a `SetPreferences`
+/// batch holding that one key, and the row's reset writes blank text, which
+/// removes the key. The gizmo buttons queue the same `SetGizmoTool` commands
+/// the shortcuts, the menus and the scripted channel queue.
 #[pill_hot_fn]
 pub fn preferences_panel(
     ui: &mut egui::Ui,
     snapshot: &EditorSnapshot,
-    draft: &mut Option<preferences::PreferencesDraft>,
     pending: &mut PendingEditorCommands,
 ) {
     egui::ScrollArea::vertical().show(ui, |ui| {
-        // Step 1: The editor-wide rows, drawn from the draft.
+        // Step 1: The editor-wide rows.
         let view = &snapshot.preferences;
-        // `None` means the draft is re-read from the file. The first frame sets
-        // it; a save or a cancel drops it, so the next frame starts from the
-        // file again.
-        let buffers = draft.get_or_insert_with(|| view.seed_buffers());
         ui.heading("Editor");
         ui.label(
-            egui::RichText::new("Preferences file: blank keeps the default, Save writes the rows.")
-                .weak(),
+            egui::RichText::new(
+                "Preferences file: a change is saved at once; reset puts the default back.",
+            )
+            .weak(),
         );
         for field in preferences::PREFERENCE_FIELDS {
-            let buffer = buffers.entry(field.key.to_string()).or_default();
-            // The previews row is a checkbox, not a text box, so its state is
-            // visible. Ticking it writes "true" or "false" back as the text the
-            // preferences parser reads, and queues the change at once: the
-            // asset tiles start rendering without a Save, while every other row
-            // still waits for one.
-            if field.key == pill_editor_core::previews::RENDER_PREVIEWS_KEY {
-                let mut enabled = buffer.trim().eq_ignore_ascii_case("true");
-                let mut changed = false;
-                row_in(ui, WIDE_ROW_LABEL_WIDTH, field.label, None, &mut |ui| {
-                    changed = ui.checkbox(&mut enabled, "").changed();
-                });
-                if changed {
-                    *buffer = if enabled { "true" } else { "false" }.to_string();
-                    pending.push(vec![EditorCommand::SetPreferences {
-                        values: vec![(field.key.to_string(), buffer.clone())],
-                    }]);
-                    pill_core::info!(
-                        target: telemetry_target::EDITOR,
-                        enabled,
-                        "preference applied"
-                    );
-                }
-                continue;
-            }
-            row_in(ui, WIDE_ROW_LABEL_WIDTH, field.label, None, &mut |ui| {
-                ui.add(egui::TextEdit::singleline(buffer).desired_width(ui.available_width()));
+            let mut row_edit = None;
+            row(ui, field.label, Some(field.label), &mut |ui| {
+                row_edit = value_field::draw_stored_value_row(
+                    ui,
+                    egui::Id::new(("pill_editor_shell.preference", field.key)),
+                    &field.kind,
+                    view.text(field.key),
+                    view.is_stored(field.key),
+                    "Remove the value from the preferences file, so the default applies.",
+                );
             });
-        }
-        // Step 2: The Save and Cancel buttons.
-        let mut save = false;
-        let mut cancel = false;
-        ui.horizontal(|ui| {
-            save = ui.button("Save preferences").clicked();
-            cancel = ui.button("Cancel").clicked();
-        });
-        if save {
-            let values = preferences::PREFERENCE_FIELDS
-                .iter()
-                .map(|field| {
-                    (
-                        field.key.to_string(),
-                        buffers.get(field.key).cloned().unwrap_or_default(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            pending.push(vec![EditorCommand::SetPreferences { values }]);
-            // Drop the draft, so the next frame reads the file again and the
-            // rows show the values the save wrote rather than the edited text.
-            *draft = None;
+            // Step 2: Write the committed change, or remove the key on a
+            // reset.
+            let Some(committed_edit) = row_edit else {
+                continue;
+            };
+            let written_text = match committed_edit {
+                value_field::StoredValueEdit::Write(text) => text,
+                value_field::StoredValueEdit::Reset => String::new(),
+            };
             pill_core::info!(
                 target: telemetry_target::EDITOR,
-                "preferences save queued"
+                key = field.key,
+                value = written_text.as_str(),
+                "preference applied"
             );
-        }
-        if cancel {
-            // A cancel throws the edits away. The next frame reads the file
-            // again, just as it does after a save.
-            *draft = None;
-            pill_core::info!(
-                target: telemetry_target::EDITOR,
-                "preferences cancel"
-            );
+            pending.push(vec![EditorCommand::SetPreferences {
+                values: vec![(field.key.to_string(), written_text)],
+            }]);
         }
         // Step 3: The project's name and remembered gizmo, the active gizmo,
         // then the buttons that change it.
         ui.separator();
         ui.heading("Project");
-        value_row_in(
+        value_row(
             ui,
-            WIDE_ROW_LABEL_WIDTH,
             "project",
             view.project.as_deref().unwrap_or("(unknown)"),
         );
         if view.project_remembered {
-            value_row_in(
+            value_row(
                 ui,
-                WIDE_ROW_LABEL_WIDTH,
                 "remembered mode",
                 view.project_gizmo.mode.map_or("(unset)", gizmo_mode_label),
             );
-            value_row_in(
+            value_row(
                 ui,
-                WIDE_ROW_LABEL_WIDTH,
                 "remembered space",
                 view.project_gizmo
                     .space
                     .map_or("(unset)", gizmo_space_label),
             );
-            value_row_in(
+            value_row(
                 ui,
-                WIDE_ROW_LABEL_WIDTH,
                 "remembered snap",
                 &view
                     .project_gizmo
@@ -149,29 +109,14 @@ pub fn preferences_panel(
                     .map_or("(unset)".to_string(), |snap| snap.to_string()),
             );
         } else {
-            row_in(ui, WIDE_ROW_LABEL_WIDTH, "remembered", None, &mut |ui| {
+            row(ui, "remembered", None, &mut |ui| {
                 ui.weak("none yet - a tool choice is remembered per project.");
             });
         }
-        value_row_in(
-            ui,
-            WIDE_ROW_LABEL_WIDTH,
-            "active mode",
-            gizmo_mode_label(snapshot.gizmo.mode),
-        );
-        value_row_in(
-            ui,
-            WIDE_ROW_LABEL_WIDTH,
-            "active space",
-            gizmo_space_label(snapshot.gizmo.space),
-        );
-        value_row_in(
-            ui,
-            WIDE_ROW_LABEL_WIDTH,
-            "active snap",
-            &snapshot.gizmo.snap.to_string(),
-        );
-        row_in(ui, WIDE_ROW_LABEL_WIDTH, "gizmo", None, &mut |ui| {
+        value_row(ui, "active mode", gizmo_mode_label(snapshot.gizmo.mode));
+        value_row(ui, "active space", gizmo_space_label(snapshot.gizmo.space));
+        value_row(ui, "active snap", &snapshot.gizmo.snap.to_string());
+        row(ui, "gizmo", None, &mut |ui| {
             let state = toolbox::ToolboxState {
                 gizmo: snapshot.gizmo,
                 grid: snapshot.grid_enabled,
@@ -209,40 +154,33 @@ pub fn preferences_panel(
         // again after a reload.
         ui.separator();
         ui.heading("Gizmos");
-        value_row_in(
+        value_row(
             ui,
-            WIDE_ROW_LABEL_WIDTH,
             "gizmos",
             if snapshot.gizmos_enabled { "on" } else { "off" },
         );
         if snapshot.gizmo_types.is_empty() {
-            row_in(ui, WIDE_ROW_LABEL_WIDTH, "types", None, &mut |ui| {
+            row(ui, "types", None, &mut |ui| {
                 ui.weak("none - no loaded module declares a component gizmo.");
             });
             return;
         }
         for gizmo_type in &snapshot.gizmo_types {
-            row_in(
-                ui,
-                WIDE_ROW_LABEL_WIDTH,
-                &gizmo_type.type_name,
-                None,
-                &mut |ui| {
-                    let mut visible = gizmo_type.visible;
-                    if ui.checkbox(&mut visible, "").changed() {
-                        pending.push(vec![EditorCommand::SetGizmoTypeVisible {
-                            type_name: gizmo_type.type_name.clone(),
-                            visible,
-                        }]);
-                        pill_core::info!(
-                            target: telemetry_target::EDITOR,
-                            gizmo_type = gizmo_type.type_name.as_str(),
-                            visible,
-                            "gizmo type row"
-                        );
-                    }
-                },
-            );
+            row(ui, &gizmo_type.type_name, None, &mut |ui| {
+                let mut visible = gizmo_type.visible;
+                if value_field::draw_bool_field(ui, &mut visible).is_some() {
+                    pending.push(vec![EditorCommand::SetGizmoTypeVisible {
+                        type_name: gizmo_type.type_name.clone(),
+                        visible,
+                    }]);
+                    pill_core::info!(
+                        target: telemetry_target::EDITOR,
+                        gizmo_type = gizmo_type.type_name.as_str(),
+                        visible,
+                        "gizmo type row"
+                    );
+                }
+            });
         }
     });
 }
@@ -276,34 +214,21 @@ mod tests {
     use crate::shell::test_support::*;
     use pill_engine::Engine;
 
-    /// The Preferences tab's first draw seeds its draft buffers and queues no
-    /// command.
+    /// Drawing the Preferences tab queues no command: a row writes only when
+    /// a change commits.
     #[test]
-    fn the_preferences_tab_seeds_its_draft_and_queues_nothing() {
-        /// Draws the Preferences tab for one frame with the given events.
-        fn draw(
-            context: &egui::Context,
-            events: Vec<egui::Event>,
-            snapshot: &EditorSnapshot,
-            draft: &mut Option<preferences::PreferencesDraft>,
-            pending: &mut PendingEditorCommands,
-        ) {
-            run_pass_with(context, events, &mut |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    ui.set_max_width(420.0);
-                    preferences_panel(ui, snapshot, draft, pending);
-                });
-            });
-        }
-
+    fn drawing_the_preferences_tab_queues_nothing() {
         let engine = Engine::new();
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
-        let mut draft: Option<preferences::PreferencesDraft> = None;
         let mut pending = PendingEditorCommands::default();
         let context = egui::Context::default();
         style::apply(&context);
-        draw(&context, Vec::new(), &snapshot, &mut draft, &mut pending);
-        assert!(draft.is_some(), "the tab seeded its buffers");
+        run_pass_with(&context, Vec::new(), &mut |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_max_width(420.0);
+                preferences_panel(ui, &snapshot, &mut pending);
+            });
+        });
         assert!(pending.batches.is_empty(), "drawing queues nothing");
     }
 }

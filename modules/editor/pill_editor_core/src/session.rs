@@ -24,7 +24,7 @@
 //!   `applied_theme_generation`, `panels_remapped`: what a shell generation
 //!   must find exactly where the previous one left it. The executable never
 //!   writes these.
-//! - **pass scratch** - the dialog, the preferences draft, the toolbox, the
+//! - **pass scratch** - the dialog, the toolbox, the
 //!   browser, the Inspector, the menu bar, the toasts, the palette, the panel
 //!   windows and the previews: the shell owns them, and they survive a reload
 //!   only so a redraw continues where it was.
@@ -108,10 +108,6 @@ pub struct EditorShellState {
     /// The open asset dialog, if there is one: the create or rename window's
     /// state, kept here so a shell reload finds it.
     pub asset_dialog: Option<AssetDialog>,
-    /// The Preferences tab's unsaved field values, keyed like the file. It is
-    /// `None` until the tab seeds it from the snapshot and again after a save,
-    /// so the rows re-seed from the file on the next frame.
-    pub preferences_draft: Option<BTreeMap<String, String>>,
     /// The floating viewport toolboxes' session state.
     pub toolbox: ToolboxSession,
     /// The viewport navigation gizmo's session state: the rectangles the log
@@ -1114,7 +1110,6 @@ impl EditorShellState {
             // until the next generation arrives.
             applied_theme_generation: crate::style::generation(),
             asset_dialog: None,
-            preferences_draft: None,
             toolbox: ToolboxSession::default(),
             navigation: NavigationSession::default(),
             browser: ProjectBrowser::default(),

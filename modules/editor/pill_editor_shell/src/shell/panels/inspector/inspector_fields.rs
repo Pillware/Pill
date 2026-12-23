@@ -227,15 +227,14 @@ pub fn inspector_field_row(
                         &row_label(field, details, type_name, *index, value),
                         tooltip,
                         &mut |ui| {
-                            let text_edit = match lines {
-                                Some(lines) => egui::TextEdit::multiline(&mut edited)
-                                    .desired_rows(lines)
-                                    .desired_width(f32::INFINITY),
-                                None => egui::TextEdit::singleline(&mut edited)
-                                    .desired_width(f32::INFINITY),
-                            };
-                            let response = ui.add(text_edit);
-                            if response.lost_focus() && edited != *current {
+                            let text_field_id = egui::Id::new((
+                                "pill_editor_shell.text_field",
+                                type_name,
+                                field.as_str(),
+                            ));
+                            if value_field::draw_text_field(ui, text_field_id, &mut edited, lines)
+                                .is_some()
+                            {
                                 let committed = FieldValue::Text(edited.clone());
                                 queue_field_edit(
                                     pending,
@@ -389,10 +388,16 @@ pub fn inspector_field_row(
                     }
                     return;
                 };
-                // The picker edits linear channels, and that is what the field
-                // holds, so no colour conversion happens here.
-                let response = ui.color_edit_button_rgba_unmultiplied(&mut channels);
-                if response.changed() {
+                // The field edits linear channels, and that is what the
+                // component holds, so no colour conversion happens here.
+                let field_id = egui::Id::new(("pill_editor_shell.color_field", type_name, field));
+                if draw_inspector_color_field(
+                    ui,
+                    field_id,
+                    &mut channels,
+                    leaves.len(),
+                    overlay_regions,
+                ) {
                     let edited: Vec<FieldValue> = leaves
                         .iter()
                         .zip(channels)

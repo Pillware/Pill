@@ -647,7 +647,6 @@ mod tests {
                 let mut browser = ProjectBrowser::default();
                 let mut navigation = NavigationSession::default();
                 let mut dialog: Option<AssetDialog> = None;
-                let mut draft: Option<preferences::PreferencesDraft> = None;
                 let mut deferred = FrameRequests::default();
                 let mut console_filters = ConsoleFilterSettings::default();
                 let mut requests = ShellRequests::default();
@@ -665,7 +664,6 @@ mod tests {
                     ui_debugger: debugger,
                     asset_dialog: &mut dialog,
                     pending,
-                    preferences_draft: &mut draft,
                     toolbox: &mut toolbox,
                     navigation: &mut navigation,
                     browser: &mut browser,
@@ -747,7 +745,6 @@ mod tests {
         let mut browser = ProjectBrowser::default();
         let mut navigation = NavigationSession::default();
         let mut dialog: Option<AssetDialog> = None;
-        let mut draft: Option<preferences::PreferencesDraft> = None;
         let mut deferred = FrameRequests::default();
         let mut console_filters = ConsoleFilterSettings::default();
         let mut requests = ShellRequests::default();
@@ -765,7 +762,6 @@ mod tests {
             ui_debugger: &mut EditorUiDebugger::default(),
             asset_dialog: &mut dialog,
             pending: &mut pending,
-            preferences_draft: &mut draft,
             toolbox: &mut toolbox,
             navigation: &mut navigation,
             browser: &mut browser,

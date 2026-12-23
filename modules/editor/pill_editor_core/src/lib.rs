@@ -215,6 +215,9 @@ pub mod tools;
 pub mod ui_debugger;
 /// The work modules hold unsaved in memory, and the quit prompt about it.
 pub mod unsaved_work;
+/// The value fields every panel edits a value with: checkbox, number, text,
+/// choice and colour, and a stored value's row with its reset button.
+pub mod value_field;
 /// The viewport state a callback reads.
 pub mod viewport;
 /// The pointer-driven resize of the editor's main window.

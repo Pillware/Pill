@@ -31,13 +31,14 @@
 //! document first and changes only the keys its owner owns, so a key the other
 //! writer left behind survives the save.
 //!
-//! A row holds the text the user typed. [`parse_value`] tries that text as
+//! A row writes the text of its value. [`parse_value`] tries that text as
 //! bare JSON first, so a number or a boolean round-trips, and stores it as a
-//! string otherwise. A blank row writes nothing, so a key that was never set
-//! stays absent and its reader keeps its own default.
+//! string otherwise. Blank text removes the key ([`remove_key`]), which is
+//! what a row's reset sends, so the key's reader goes back to its own
+//! default.
 
 // Standard library
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 // External crates
@@ -45,6 +46,7 @@ use serde_json::{Map, Value};
 
 // Current crate
 use crate::commands::{GizmoProjectPreferences, KeymapPreset, PREFERENCES_FILE};
+use crate::value_field::{NumberShape, ValueKind};
 
 // =============================================================================
 // Constants
@@ -116,27 +118,52 @@ pub const GIZMO_ICON_SIZE_DEFAULT: f32 = 20.0;
 /// stay a mark over the scene, large enough to keep it clickable.
 pub const GIZMO_ICON_SIZE_RANGE: (f32, f32) = (8.0, 64.0);
 
+/// The keymap presets the keymap row offers, in the order its dropdown lists
+/// them. [`keymap_preset`] reads the same names.
+pub const KEYMAP_PRESET_NAMES: &[&str] = &["blender", "unity", "godot", "unreal"];
+
+/// A number that cannot go below zero, edited with fractional steps.
+const NON_NEGATIVE_FRACTIONAL: NumberShape = NumberShape::FRACTIONAL.with_bounds(Some(0.0), None);
+
+/// A whole number of at least one.
+const POSITIVE_WHOLE: NumberShape = NumberShape::WHOLE.with_bounds(Some(1.0), None);
+
 /// The editable rows, in the order the tab draws them.
 pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
     PreferenceField {
         key: KEYMAP_PRESET_KEY,
         label: "keymap preset",
-        fallback: "",
+        fallback: "blender",
+        kind: ValueKind::Choice(KEYMAP_PRESET_NAMES),
     },
     PreferenceField {
         key: crate::previews::RENDER_PREVIEWS_KEY,
         label: "render asset previews",
         fallback: "true",
+        kind: ValueKind::Bool,
     },
     PreferenceField {
         key: GIZMO_HIT_RADIUS_KEY,
         label: "gizmo hit radius",
         fallback: "0.07",
+        kind: ValueKind::Number(
+            NumberShape::FRACTIONAL
+                .with_slider(
+                    GIZMO_HIT_RADIUS_RANGE.0 as f64,
+                    GIZMO_HIT_RADIUS_RANGE.1 as f64,
+                )
+                .with_max_decimals(2),
+        ),
     },
     PreferenceField {
         key: GIZMO_SCALE_KEY,
         label: "gizmo scale",
         fallback: "1",
+        kind: ValueKind::Number(
+            NumberShape::FRACTIONAL
+                .with_slider(GIZMO_SCALE_RANGE.0 as f64, GIZMO_SCALE_RANGE.1 as f64)
+                .with_max_decimals(2),
+        ),
     },
     PreferenceField {
         key: GIZMO_ICON_SIZE_KEY,
@@ -144,46 +171,60 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
         // The fallback repeats `GIZMO_ICON_SIZE_DEFAULT`, so a file without the
         // key shows the size the badges are drawn with.
         fallback: "20",
+        kind: ValueKind::Number(NumberShape::WHOLE.with_slider(
+            GIZMO_ICON_SIZE_RANGE.0 as f64,
+            GIZMO_ICON_SIZE_RANGE.1 as f64,
+        )),
     },
     PreferenceField {
         key: "code_editor_command",
         label: "code editor command",
         fallback: "",
+        kind: ValueKind::Text,
     },
     PreferenceField {
         key: "autosave_interval_seconds",
         label: "autosave seconds",
         fallback: "",
+        kind: ValueKind::Number(NON_NEGATIVE_FRACTIONAL),
     },
     PreferenceField {
         key: "snapping_steps.translation",
         label: "snap translate step",
         fallback: "0.5",
+        kind: ValueKind::Number(NON_NEGATIVE_FRACTIONAL),
     },
     PreferenceField {
         key: "snapping_steps.rotation_degrees",
         label: "snap rotate degrees",
         fallback: "15",
+        kind: ValueKind::Number(NumberShape::FRACTIONAL.with_bounds(Some(0.0), Some(360.0))),
     },
     PreferenceField {
         key: "snapping_steps.scale",
         label: "snap scale step",
         fallback: "0.1",
+        kind: ValueKind::Number(NON_NEGATIVE_FRACTIONAL),
     },
     PreferenceField {
         key: "history_step_cap",
         label: "undo step cap",
-        fallback: "",
+        // The history's own defaults, so a file without the key shows the
+        // limit in force.
+        fallback: "500",
+        kind: ValueKind::Number(POSITIVE_WHOLE),
     },
     PreferenceField {
         key: "history_memory_budget_mb",
         label: "undo memory MB",
-        fallback: "",
+        fallback: "256",
+        kind: ValueKind::Number(POSITIVE_WHOLE),
     },
     PreferenceField {
         key: THEME_PREFERENCE_KEY,
         label: "theme file",
         fallback: "",
+        kind: ValueKind::Text,
     },
     // The three switches below are read once, before the first window, so a
     // change takes effect at the next start.
@@ -191,16 +232,19 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
         key: CONTINUOUS_REDRAW_KEY,
         label: "continuous redraw (restart)",
         fallback: "false",
+        kind: ValueKind::Bool,
     },
     PreferenceField {
         key: UI_OVERLAY_KEY,
         label: "UI overlay (restart)",
         fallback: "true",
+        kind: ValueKind::Bool,
     },
     PreferenceField {
         key: DETACHED_VIEWS_KEY,
         label: "detached views (restart)",
         fallback: "false",
+        kind: ValueKind::Bool,
     },
 ];
 
@@ -208,11 +252,8 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
 // Types
 // =============================================================================
 
-/// The tab's unsaved field buffers: one text per editable key.
-pub type PreferencesDraft = BTreeMap<String, String>;
-
-/// One editable preference: the document key, the row's label and the text a
-/// file without the key shows.
+/// One editable preference: the document key, the row's label, the text a
+/// file without the key shows and the kind of value it holds.
 pub struct PreferenceField {
     /// The file's key; a dot nests into an object.
     pub key: &'static str,
@@ -221,6 +262,8 @@ pub struct PreferenceField {
     /// The text the row shows when the file has no value for the key, which is
     /// the value the key's reader falls back to.
     pub fallback: &'static str,
+    /// The kind of value the key holds, which picks the row's control.
+    pub kind: ValueKind,
 }
 
 /// The file's values as the tab shows them.
@@ -231,6 +274,9 @@ pub struct PreferenceField {
 pub struct PreferencesView {
     /// One display string per editable field, keyed like the fields.
     pub values: BTreeMap<String, String>,
+    /// The editable keys the file holds a value for. A key outside it shows
+    /// its field's fallback, and its row has nothing to reset.
+    pub stored_keys: BTreeSet<String>,
     /// The scene badges' icon size, in points. The shell draws with the number
     /// rather than with the row's text, so the view parses it from the same
     /// document the rows come from.
@@ -248,6 +294,7 @@ impl Default for PreferencesView {
     fn default() -> Self {
         Self {
             values: BTreeMap::new(),
+            stored_keys: BTreeSet::new(),
             gizmo_icon_size: GIZMO_ICON_SIZE_DEFAULT,
             project: None,
             project_gizmo: GizmoProjectPreferences::default(),
@@ -274,6 +321,11 @@ impl PreferencesView {
                 (field.key.to_string(), text)
             })
             .collect();
+        let stored_keys = PREFERENCE_FIELDS
+            .iter()
+            .filter(|field| lookup(document, field.key).is_some())
+            .map(|field| field.key.to_string())
+            .collect();
         // Step 2: the project's own entry, when the file holds one.
         let project_entry = project.and_then(|name| {
             let projects = lookup(document, "gizmo.projects")?.as_object()?;
@@ -284,6 +336,7 @@ impl PreferencesView {
             .unwrap_or_default();
         Self {
             values: row_text_by_key,
+            stored_keys,
             gizmo_icon_size: gizmo_icon_size(document),
             project: project.map(str::to_string),
             project_gizmo,
@@ -291,9 +344,9 @@ impl PreferencesView {
         }
     }
 
-    /// Returns a copy of the rows the tab's draft buffers start from.
-    pub fn seed_buffers(&self) -> BTreeMap<String, String> {
-        self.values.clone()
+    /// Returns whether the file holds a value for `key`.
+    pub fn is_stored(&self, key: &str) -> bool {
+        self.stored_keys.contains(key)
     }
 
     /// Returns one row's display text, or an empty string when the table has
@@ -538,6 +591,25 @@ pub fn set_key(document: &mut Map<String, Value>, key: &str, value: Value) -> Re
     Ok(())
 }
 
+/// Removes one dotted key, and then every parent object the removal left
+/// empty. A key that is not there leaves the document as it was.
+pub fn remove_key(document: &mut Map<String, Value>, key: &str) {
+    match key.split_once('.') {
+        None => {
+            document.remove(key);
+        }
+        Some((parent, rest)) => {
+            let Some(Value::Object(child)) = document.get_mut(parent) else {
+                return;
+            };
+            remove_key(child, rest);
+            if child.is_empty() {
+                document.remove(parent);
+            }
+        }
+    }
+}
+
 /// Reads the preferences document a write will modify.
 ///
 /// A missing file is an empty document, so the first save creates it. A file
@@ -774,6 +846,36 @@ mod tests {
         );
     }
 
+    /// A removal takes the key and every parent it leaves empty, keeps a parent
+    /// that still holds another key, and ignores a key that is not there.
+    #[test]
+    fn remove_key_takes_the_key_and_the_parents_it_empties() {
+        let mut document = Map::new();
+        set_key(
+            &mut document,
+            "snapping_steps.scale",
+            serde_json::json!(0.1),
+        )
+        .unwrap();
+        set_key(&mut document, "editor.gizmo_scale", serde_json::json!(1.5)).unwrap();
+        set_key(&mut document, "editor.ui_overlay", serde_json::json!(false)).unwrap();
+
+        remove_key(&mut document, "snapping_steps.scale");
+        assert!(
+            !document.contains_key("snapping_steps"),
+            "an emptied parent goes too"
+        );
+        remove_key(&mut document, "editor.gizmo_scale");
+        assert_eq!(
+            lookup(&document, "editor.ui_overlay"),
+            Some(&serde_json::json!(false)),
+            "a parent with another key stays"
+        );
+        remove_key(&mut document, "history_step_cap");
+        remove_key(&mut document, "editor.ui_overlay.deeper");
+        assert_eq!(document.len(), 1, "a missing key changes nothing");
+    }
+
     #[test]
     fn set_key_creates_nested_objects_and_refuses_scalar_hops() {
         let mut document = Map::new();
@@ -824,8 +926,11 @@ mod tests {
         assert_eq!(view.text("snapping_steps.translation"), "0.25");
         // Keys the file does not have show the row's fallback text.
         assert_eq!(view.text("snapping_steps.rotation_degrees"), "15");
-        assert_eq!(view.text("history_step_cap"), "");
+        assert_eq!(view.text("history_step_cap"), "500");
         assert_eq!(view.text("code_editor_command"), "");
+        // Only the keys the file holds have something to reset.
+        assert!(view.is_stored("keymap_preset"));
+        assert!(!view.is_stored("history_step_cap"));
         assert!(view.project_remembered);
         assert_eq!(
             view.project_gizmo.mode,

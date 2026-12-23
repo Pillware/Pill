@@ -142,7 +142,6 @@ mod tests {
         let mut selection = EditorSelection::default();
         let mut dialog: Option<AssetDialog> = None;
         let mut pending = PendingEditorCommands::default();
-        let mut draft: Option<preferences::PreferencesDraft> = None;
         let mut browser = ProjectBrowser::default();
         let mut drag_out: Option<String> = None;
         let context = egui::Context::default();
@@ -199,7 +198,7 @@ mod tests {
                     };
                     assets_panel(ui, &snapshot, &mut browser, &mut writes);
                 }
-                preferences_panel(ui, &snapshot, &mut draft, &mut pending);
+                preferences_panel(ui, &snapshot, &mut pending);
                 scene_overlay(ui, 120.0, &mut regions);
             });
         });
@@ -227,7 +226,6 @@ mod tests {
         let mut selection = EditorSelection::default();
         let mut dialog: Option<AssetDialog> = None;
         let mut pending = PendingEditorCommands::default();
-        let mut draft: Option<preferences::PreferencesDraft> = None;
         let mut browser = ProjectBrowser::default();
         let mut drag_out: Option<String> = None;
         let mut regions = Vec::new();
@@ -286,7 +284,7 @@ mod tests {
         extents.push((
             "preferences",
             narrow_tab_extent(&context, TAB_WIDTH, &mut |ui| {
-                preferences_panel(ui, &snapshot, &mut draft, &mut pending);
+                preferences_panel(ui, &snapshot, &mut pending);
             }),
         ));
         for (tab, (content_right, tab_right)) in &extents {

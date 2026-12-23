@@ -9,7 +9,7 @@
 //!   the editor UI debugger.
 
 // External crates
-use egui::{FontId, Pos2, Rect, Response, Sense, TextStyle, Ui, Vec2, Widget};
+use egui::{FontId, Pos2, Rect, Response, Sense, StrokeKind, TextStyle, Ui, Vec2, Widget};
 
 // Current crate
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
@@ -105,7 +105,8 @@ impl Widget for ToggleButton<'_> {
             ),
         ];
         // Step 3: Paint the track, the face of the segment the value chose or
-        // the pointer rests on, and both labels.
+        // the pointer rests on, both labels, and the track's border in the
+        // widget state the toggle is in.
         let pointed_segment = response
             .hover_pos()
             .or_else(|| response.interact_pointer_pos())
@@ -133,6 +134,12 @@ impl Widget for ToggleButton<'_> {
                 label_colour,
             );
         }
+        ui.painter().rect_stroke(
+            track_rect,
+            corner_radius,
+            ui.style().interact(&response).bg_stroke,
+            StrokeKind::Inside,
+        );
         // Step 4: A click picks the value of the segment it landed on. A click
         // on the current segment leaves the value where it is.
         if response.clicked() {

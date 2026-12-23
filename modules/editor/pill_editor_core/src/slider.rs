@@ -14,7 +14,7 @@
 use std::ops::RangeInclusive;
 
 // External crates
-use egui::{Color32, FontId, Pos2, Rect, Response, Sense, TextStyle, Ui, Vec2, Widget};
+use egui::{Color32, FontId, Pos2, Rect, Response, Sense, StrokeKind, TextStyle, Ui, Vec2, Widget};
 
 // Current crate
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
@@ -150,8 +150,9 @@ impl Widget for ValueSlider<'_> {
                 response.mark_changed();
             }
         }
-        // Step 3: Paint the track, the fill up to the value, the grip at the
-        // fill's right edge and the value text at the right end.
+        // Step 3: Paint the track, the fill up to the value, the track's border
+        // in the widget state the slider is in, the grip at the fill's right
+        // edge and the value text at the right end.
         let fill_right = track_rect.left() + track_rect.width() * self.track_fraction();
         let fill_rect = Rect::from_min_max(track_rect.min, Pos2::new(fill_right, track_rect.max.y));
         let filled = response.hovered() || response.is_pointer_button_down_on();
@@ -166,6 +167,12 @@ impl Widget for ValueSlider<'_> {
             ui.painter()
                 .rect_filled(fill_rect, corner_radius, painted_fill);
         }
+        ui.painter().rect_stroke(
+            track_rect,
+            corner_radius,
+            ui.style().interact(&response).bg_stroke,
+            StrokeKind::Inside,
+        );
         paint_grip(ui, track_rect, fill_right, grip_colour);
         if self.show_value {
             let shown_text = format_decimals(*self.current, self.max_decimals);

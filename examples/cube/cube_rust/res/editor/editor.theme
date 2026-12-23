@@ -2,7 +2,170 @@ format_version: 1
 asset_type: pill_ui_theme::ThemeOverrides
 guid: 0000000000000000000000000000c001
 asset:
+  # The cube project's editor layer, merged over the editor's built-in theme.
+  # Every item a theme document accepts is listed, set to the value the editor
+  # uses today, so the file is a map of what can be changed. Only `name`,
+  # `accent` and `accent_hot` differ from the built-in theme. Saving this file
+  # re-applies it in a running editor. Colours are `#rrggbb` or `#rrggbbaa`.
   name: cube
+  dark_mode: true
+
   palette:
-    accent: '#4f8ef7'
+    frame: '#121214'           # the window behind the dock
+    panel: '#1a1a1d'           # panel and window fill
+    caption_accent: '#4f8bff'  # the caption strip's line while a session runs
+    panel_raised: '#202024'
+    control: '#242429'
+    well: '#0f0f11'            # recessed fills: slider and toggle tracks
+    line: '#2e2e34'            # separators and outlines
+    text: '#c9c9d0'
+    text_strong: '#f0f0f4'
+    text_muted: '#8a8a93'
+    accent: '#4f8ef7'          # the active tab's underline, focus, highlights
     accent_hot: '#6ba3ff'
+    success: '#6fbf73'
+    warning: '#e0b040'
+    danger: '#e5484d'
+    selection: '#3a1c20'       # a selected row's fill
+    selection_bar: '#c8353f'   # the bar at a selected row's left edge
+    overlay: '#1a1a1eec'       # floating panels over the viewports
+    overlay_border: '#34343a'
+    log_info: '#6aa8e0'
+    log_debug: '#8a8a93'
+    log_warn: '#e0b040'
+    log_error: '#e5484d'
+
+  # Sizes in points; family is proportional, monospace or display.
+  text_styles:
+    body:
+      size: 12.5
+      family: proportional
+    button:
+      size: 12.5
+      family: proportional
+    heading:
+      size: 14.0
+      family: proportional
+    monospace:
+      size: 12.0
+      family: monospace
+    small:
+      size: 11.0
+      family: proportional
+
+  # Layout metrics in points. A pair is [x, y].
+  spacing:
+    item_spacing: [6.0, 3.0]
+    button_padding: [8.0, 4.0]
+    interact_size: [24.0, 20.0]  # the smallest size of a control; its height is a field's height
+    window_margin: 8.0
+    menu_margin: 6.0
+    indent: 16.0
+    slider_width: 120.0
+    slider_rail_height: 4.0
+    icon_width: 14.0
+    icon_width_inner: 8.0
+    icon_spacing: 6.0
+    menu_width: 0.0
+    tooltip_width: 500.0
+    combo_width: 0.0
+    combo_height: 220.0
+    text_edit_width: 220.0
+    menu_spacing: 2.0
+    scroll_bar_width: 8.0
+    scroll_floating: true
+
+  shape:
+    corner_radius: 3
+    window_corner_radius: 5
+    menu_corner_radius: 5
+    window_stroke:
+      width: 1.0
+      color: '#2e2e34'
+    window_shadow:
+      offset: [0, 8]
+      blur: 24
+      spread: 0
+      color: '#000000a0'
+    popup_shadow:
+      offset: [0, 6]
+      blur: 16
+      spread: 0
+      color: '#000000a0'
+    selection_stroke:
+      width: 1.0
+      color: '#f0f0f4'
+    tab_underline_width: 2.0
+    selected_row_bar_width: 3.0
+
+  # The five widget states. weak_bg_fill is the fill of buttons, drag values
+  # and text fields; bg_fill is the fill of widgets that always have one.
+  # bg_stroke is the border (width and colour), fg_stroke the text and glyph
+  # colour. Every field, button, slider, toggle and checkbox draws the
+  # border of the state it is in; inactive's is the border at rest, unset
+  # here (width 0). A focused text field draws shape.selection_stroke.
+  widgets:
+    noninteractive:            # labels, separators and window frames
+      bg_fill: '#1a1a1d'
+      weak_bg_fill: '#1a1a1d'
+      bg_stroke:
+        width: 1.0
+        color: '#2e2e34'
+      fg_stroke:
+        width: 1.0
+        color: '#c9c9d0'
+      corner_radius: 3
+      expansion: 0.0
+    inactive:                  # an interactive widget at rest
+      bg_fill: '#26262b'
+      weak_bg_fill: '#26262b'
+      bg_stroke:
+        width: 0.0
+        color: '#00000000'
+      fg_stroke:
+        width: 1.0
+        color: '#c9c9d0'
+      corner_radius: 3
+      expansion: 0.0
+    hovered:                   # the pointer over a widget
+      bg_fill: '#2e2e34'
+      weak_bg_fill: '#2e2e34'
+      bg_stroke:
+        width: 1.0
+        color: '#46464e'
+      fg_stroke:
+        width: 1.0
+        color: '#f0f0f4'
+      corner_radius: 3
+      expansion: 0.0
+    active:                    # a pressed, dragged or focused widget
+      bg_fill: '#36363d'
+      weak_bg_fill: '#36363d'
+      bg_stroke:
+        width: 1.0
+        color: '#5a5a63'
+      fg_stroke:
+        width: 1.0
+        color: '#f0f0f4'
+      corner_radius: 3
+      expansion: 0.0
+    open:                      # a widget whose menu is open
+      bg_fill: '#2e2e34'
+      weak_bg_fill: '#2e2e34'
+      bg_stroke:
+        width: 1.0
+        color: '#46464e'
+      fg_stroke:
+        width: 1.0
+        color: '#f0f0f4'
+      corner_radius: 3
+      expansion: 0.0
+
+  # Font files under res/editor/, loaded through the asset store. Unset here,
+  # so the editor's own fonts (Inter, JetBrains Mono) are used. To use one,
+  # uncomment `fonts:` and the families to set, and point each at a .ttf or
+  # .otf; a family left out keeps the editor's font.
+  # fonts:
+  #   body: editor/fonts/Body.ttf
+  #   display: editor/fonts/Display.ttf
+  #   monospace: editor/fonts/Mono.ttf
