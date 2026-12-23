@@ -1457,13 +1457,31 @@ pub fn dotted_segments(
 // Picking
 // =============================================================================
 
+/// How far, in physical pixels, the hover and press tests reach past a
+/// handle it draws.
+///
+/// One padding shared by the transform gizmo's handles and a tool's element
+/// handles: the drawn geometry keeps its size, and only the pick test grows.
+pub const HANDLE_HIT_PADDING_PIXELS: f32 = 4.0;
+
+/// Returns the world-space radius the hover and press tests use around a
+/// gizmo handle: `radius_fraction` of `handle_length`, floored so the radius
+/// never collapses, plus [`HANDLE_HIT_PADDING_PIXELS`] converted at the
+/// handle's depth with `world_per_pixel`.
+pub fn hit_radius(handle_length: f32, radius_fraction: f32, world_per_pixel: f32) -> f32 {
+    (handle_length * radius_fraction).max(1e-4)
+        + HANDLE_HIT_PADDING_PIXELS * world_per_pixel.max(0.0)
+}
+
 /// Returns the handle under a cursor ray: the nearest one whose line passes
 /// within `pick_radius` world units of the ray, or whose triangle the ray
-/// enters. `None` when the ray touches no handle.
+/// enters or passes that close to an edge. `None` when the ray touches no
+/// handle.
 ///
 /// The test runs on the geometry the frame draws, the same numbers the
 /// renderer turns into pixels, so the highlight cannot disagree with what is
-/// on screen.
+/// on screen. `pick_radius` carries the pixel padding, so a widened handle
+/// still wins over one further along the ray.
 pub fn hit_test(
     geometry: &GizmoGeometry,
     ray_origin: [f32; 3],
@@ -1490,12 +1508,26 @@ pub fn hit_test(
             }
         }
     }
-    // Step 2: the handle triangles, which the ray has to enter.
+    // Step 2: the handle triangles: the ray enters one, or passes within the
+    // pick radius of one of its edges.
     for (corners, _, handle_id) in &geometry.triangles {
         if let Some(distance_along_ray) =
             ray_triangle_intersection(ray_origin, ray_direction, *corners)
         {
             consider(distance_along_ray, *handle_id);
+            continue;
+        }
+        for edge in 0..3 {
+            if let Some((distance_along_ray, distance_from_ray)) = ray_segment_distances(
+                ray_origin,
+                ray_direction,
+                corners[edge],
+                corners[(edge + 1) % 3],
+            ) {
+                if distance_from_ray <= pick_radius {
+                    consider(distance_along_ray, *handle_id);
+                }
+            }
         }
     }
     nearest_hit.map(|(_, handle_id)| handle_id)
@@ -2040,6 +2072,91 @@ mod tests {
         // A ray into empty space finds nothing.
         let missed_hit = hit_test(&geometry, [10.0, 10.0, 10.0], [0.0, 1.0, 0.0], 0.05);
         assert_eq!(missed_hit, None);
+    }
+
+    /// A triangle answers a ray that passes within the pick radius of one of
+    /// its edges, so a wide handle's square can be grabbed just outside its
+    /// drawn border.
+    #[test]
+    fn a_widened_hit_box_reaches_beside_a_plane_square() {
+        let square = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let geometry = GizmoGeometry {
+            lines: Vec::new(),
+            triangles: vec![(square, [1.0, 1.0, 1.0, 1.0], plane_handle(0, 1))],
+        };
+        // A ray straight down passes 0.028 world units outside the
+        // hypotenuse.
+        let ray_origin = [0.52, 0.52, 1.0];
+        let ray_direction = [0.0, 0.0, -1.0];
+        assert_eq!(
+            hit_test(&geometry, ray_origin, ray_direction, 0.05),
+            Some(plane_handle(0, 1)),
+            "the square answers inside the pick radius of its edge"
+        );
+        assert_eq!(
+            hit_test(&geometry, ray_origin, ray_direction, 0.02),
+            None,
+            "the square ignores a ray outside the pick radius"
+        );
+    }
+
+    /// The pick radius the runner passes is the preference's fraction of the
+    /// handle length plus the shared pixel padding converted at the handle's
+    /// depth.
+    #[test]
+    fn the_hit_radius_widens_a_handle_by_the_shared_pixel_padding() {
+        let geometry = build_geometry(GizmoMode::Translate, [0.0; 3], AXES, 2.0);
+        let world_per_pixel = 0.01;
+        let radius = hit_radius(2.0, 0.07, world_per_pixel);
+        let base_radius = 2.0 * 0.07;
+        let inside_padding = base_radius + HANDLE_HIT_PADDING_PIXELS * world_per_pixel - 0.005;
+        assert_eq!(
+            hit_test(
+                &geometry,
+                [1.0, 5.0, inside_padding],
+                [0.0, -1.0, 0.0],
+                radius
+            ),
+            Some(axis_handle(GizmoMode::Translate, 0)),
+            "the padded radius reaches past the base radius"
+        );
+        let outside_padding = base_radius + HANDLE_HIT_PADDING_PIXELS * world_per_pixel + 0.005;
+        assert_eq!(
+            hit_test(
+                &geometry,
+                [1.0, 5.0, outside_padding],
+                [0.0, -1.0, 0.0],
+                radius
+            ),
+            None,
+            "the padding stops at the shared pixel count"
+        );
+    }
+
+    /// Where two widened handles overlap, the nearer one along the ray wins.
+    #[test]
+    fn a_widened_hit_box_loses_to_a_nearer_handle() {
+        let geometry = GizmoGeometry {
+            lines: vec![
+                ([0.0, 0.0, 5.0], [1.0, 0.0, 5.0], [1.0; 4], 21),
+                ([0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0; 4], 22),
+            ],
+            triangles: Vec::new(),
+        };
+        // A ray straight down -Z passes 0.06 world units from both lines: the
+        // nearer line at z=5 answers ahead of the one at z=1.
+        let ray_origin = [0.5, 0.06, 10.0];
+        let ray_direction = [0.0, 0.0, -1.0];
+        assert_eq!(
+            hit_test(&geometry, ray_origin, ray_direction, 0.1),
+            Some(21),
+            "the nearer widened handle wins"
+        );
+        assert_eq!(
+            hit_test(&geometry, ray_origin, ray_direction, 0.05),
+            None,
+            "neither handle is inside a narrow radius"
+        );
     }
 
     /// A released drag records one step, and only when it moved.

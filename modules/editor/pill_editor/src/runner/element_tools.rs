@@ -203,19 +203,23 @@ impl EditorWindow {
 
     /// The element handle under one pixel of one scene view.
     ///
-    /// The list is read in reverse, so the last reported handle wins a tie,
-    /// which is also the handle drawn on top. The pixel test is the square
-    /// [`tools::ElementHandle::covers_pixel`] describes, so a handle that
-    /// lights up under the pointer is the handle a press selects.
+    /// The pixel test is the square [`tools::ElementHandle::covers_pixel`]
+    /// describes; where widened squares overlap, the handle nearest the eye
+    /// answers, the last reported handle winning a tie. A handle that lights
+    /// up under the pointer is the handle a press selects.
     pub(super) fn element_handle_at(&self, view: usize, x: f32, y: f32) -> Option<u32> {
-        self.element_handles
+        let centres: Vec<Option<(f32, f32)>> = self
+            .element_handles
             .iter()
-            .rev()
-            .find(|element| {
-                self.project_to_screen_in(view, element.transform.translation)
-                    .is_some_and(|centre| element.covers_pixel(x, y, centre))
-            })
-            .map(|element| element.handle)
+            .map(|element| self.project_to_screen_in(view, element.transform.translation))
+            .collect();
+        tools::pick_element_handle(
+            &self.element_handles,
+            &centres,
+            self.cameras[view].eye(),
+            x,
+            y,
+        )
     }
 
     /// What one pixel of one scene view hits. An element handle wins over a

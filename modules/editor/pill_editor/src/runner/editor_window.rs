@@ -173,6 +173,10 @@ pub(super) struct EditorWindow {
     /// The handle hit radius as a fraction of the handle length, from the
     /// preferences file: the hover test and the press share it.
     pub(super) gizmo_hit_radius: f32,
+    /// How many world units one physical pixel spans at the gizmo's origin in
+    /// the view the handles were built for: the hover test's pixel padding
+    /// converts with it.
+    pub(super) gizmo_world_per_pixel: f32,
     /// Whether the preferences file asks for rendered asset previews.
     pub(super) render_previews: bool,
     /// The preview images the renderer has not answered yet, keyed by the
@@ -869,6 +873,7 @@ impl EditorWindow {
             hovered_handle: None,
             gizmo_reference: 0.0,
             gizmo_hit_radius: GIZMO_HIT_RADIUS_DEFAULT,
+            gizmo_world_per_pixel: 0.0,
             render_previews: false,
             preview_in_flight: std::collections::HashMap::new(),
             badges: Vec::new(),

@@ -237,7 +237,8 @@ const GIZMO_GUIDE_SPAN: f32 = 200.0;
 /// The default radius around a handle that the hover test uses, as a fraction
 /// of the handle length. It is about as wide as the line the overlay draws.
 /// The preferences' `editor.gizmo_hit_radius` overrides it, and the hover and
-/// the press both read the one value.
+/// the press both read the one value. `gizmo::hit_radius` adds the shared
+/// pixel padding on top of it.
 const GIZMO_HIT_RADIUS_DEFAULT: f32 = preferences::GIZMO_HIT_RADIUS_DEFAULT;
 
 /// One dash (and one gap) of the translation displacement line, as a
@@ -1191,7 +1192,11 @@ impl EditorWindow {
             return None;
         }
         let (ray_origin, ray_direction) = self.scene_ray(view, x, y)?;
-        let radius = (self.gizmo_reference * self.gizmo_hit_radius).max(1e-4);
+        let radius = gizmo::hit_radius(
+            self.gizmo_reference,
+            self.gizmo_hit_radius,
+            self.gizmo_world_per_pixel,
+        );
         gizmo::hit_test(&self.gizmo_geometry, ray_origin, ray_direction, radius)
     }
 

@@ -47,6 +47,7 @@ use crate::editor_state::{
 };
 use crate::gizmo::{
     styled_color, ElementHandleMap, ElementHandleTarget, GizmoSpace, GizmoState, HandleStates,
+    HANDLE_HIT_PADDING_PIXELS,
 };
 
 // =============================================================================
@@ -600,12 +601,48 @@ impl ElementHandle {
     ///
     /// `centre` is where the handle was projected. The test covers a square
     /// around that centre: half the handle's pixel size (at least half a pixel)
-    /// plus [`ELEMENT_PICK_SLACK_PIXELS`] on each side. It is the square a drawn
-    /// mark covers, not its silhouette, so a circle's corners are pickable too.
+    /// plus [`ELEMENT_PICK_SLACK_PIXELS`] and [`HANDLE_HIT_PADDING_PIXELS`] on
+    /// each side, the same pixel padding the transform gizmo's handles get. It
+    /// is the square a drawn mark covers, not its silhouette, so a circle's
+    /// corners are pickable too.
     pub fn covers_pixel(&self, x: f32, y: f32, centre: (f32, f32)) -> bool {
-        let reach_pixels = self.size_pixels.max(1.0) * 0.5 + ELEMENT_PICK_SLACK_PIXELS;
+        let reach_pixels =
+            self.size_pixels.max(1.0) * 0.5 + ELEMENT_PICK_SLACK_PIXELS + HANDLE_HIT_PADDING_PIXELS;
         (x - centre.0).abs() <= reach_pixels && (y - centre.1).abs() <= reach_pixels
     }
+}
+
+/// Returns the element handle a press at `x`/`y` picks: among the handles
+/// whose widened pick square covers the pixel, the one nearest `eye`, the
+/// later handle of a frame winning a tie.
+///
+/// `centres` is where each handle projected, one entry per handle in the same
+/// order, `None` for a handle behind the camera or with no view.
+pub fn pick_element_handle(
+    handles: &[ElementHandle],
+    centres: &[Option<(f32, f32)>],
+    eye: [f32; 3],
+    x: f32,
+    y: f32,
+) -> Option<u32> {
+    let mut nearest: Option<(f32, u32)> = None;
+    for (handle, centre) in handles.iter().zip(centres) {
+        let Some(centre) = *centre else {
+            continue;
+        };
+        if !handle.covers_pixel(x, y, centre) {
+            continue;
+        }
+        let distance = crate::gizmo::distance(eye, handle.transform.translation);
+        let better = match nearest {
+            None => true,
+            Some((best_distance, _)) => distance <= best_distance,
+        };
+        if better {
+            nearest = Some((distance, handle.handle));
+        }
+    }
+    nearest.map(|(_, handle_id)| handle_id)
 }
 
 /// What one frame's elements look like and which handle picks each.
@@ -2208,11 +2245,75 @@ mod tests {
             HandleStates::default(),
         );
         let point_handle = &handles[0];
-        let reach_pixels = point_handle.size_pixels * 0.5 + ELEMENT_PICK_SLACK_PIXELS;
+        let reach_pixels =
+            point_handle.size_pixels * 0.5 + ELEMENT_PICK_SLACK_PIXELS + HANDLE_HIT_PADDING_PIXELS;
         assert!(point_handle.covers_pixel(100.0 + reach_pixels, 100.0, (100.0, 100.0)));
         assert!(point_handle.covers_pixel(100.0, 100.0 - reach_pixels, (100.0, 100.0)));
         assert!(!point_handle.covers_pixel(100.0 + reach_pixels + 0.5, 100.0, (100.0, 100.0)));
         assert!(!point_handle.covers_pixel(100.0, 100.0 + reach_pixels + 0.5, (100.0, 100.0)));
+    }
+
+    /// The hit box reaches past the drawn mark: a press four pixels outside
+    /// the point's nine-pixel square still picks it.
+    #[test]
+    fn a_widened_hit_box_reaches_past_an_element_mark() {
+        let mut world = World::default();
+        let entity = world.create_entity().build().expect("entity builds");
+        let (handles, _) = element_handles(
+            &frame_report(),
+            &frame_kinds(),
+            entity,
+            &ElementSelection::default(),
+            HandleStates::default(),
+        );
+        let point_handle = &handles[0];
+        let drawn_half = point_handle.size_pixels * 0.5;
+        assert!(
+            point_handle.covers_pixel(100.0 + drawn_half + 4.0, 100.0, (100.0, 100.0)),
+            "a press four pixels past the drawn mark still picks the point"
+        );
+        assert!(
+            point_handle.covers_pixel(100.0, 100.0 - drawn_half - 4.0, (100.0, 100.0)),
+            "the widening reaches on every side"
+        );
+    }
+
+    /// Where widened element pick squares overlap, the handle nearest the eye
+    /// answers, the later reported handle winning a tie.
+    #[test]
+    fn a_widened_element_pick_square_loses_to_a_nearer_handle() {
+        let mut world = World::default();
+        let entity = world.create_entity().build().expect("entity builds");
+        let (handles, _) = element_handles(
+            &frame_report(),
+            &frame_kinds(),
+            entity,
+            &ElementSelection::default(),
+            HandleStates::default(),
+        );
+        // The three point elements sit at x=0, 1 and 2 and all project onto
+        // the same pixel, so the widened squares cover it together.
+        let centres = vec![Some((100.0, 100.0)); handles.len()];
+        assert_eq!(
+            pick_element_handle(&handles, &centres, [3.0, 0.0, 0.0], 100.0, 100.0),
+            Some(handles[2].handle),
+            "from the +X side the nearer element answers"
+        );
+        assert_eq!(
+            pick_element_handle(&handles, &centres, [-3.0, 0.0, 0.0], 100.0, 100.0),
+            Some(handles[0].handle),
+            "from the -X side the other element answers"
+        );
+        assert_eq!(
+            pick_element_handle(&handles, &centres, [0.5, 0.0, 0.0], 100.0, 100.0),
+            Some(handles[1].handle),
+            "an equal distance keeps the later reported handle"
+        );
+        assert_eq!(
+            pick_element_handle(&handles, &centres, [0.5, 0.0, 0.0], 5.0, 5.0),
+            None,
+            "a press far from every square picks nothing"
+        );
     }
 
     /// A marquee takes the first kind it covers, in the tool's own order, and

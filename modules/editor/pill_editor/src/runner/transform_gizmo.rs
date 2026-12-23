@@ -96,6 +96,7 @@ impl EditorWindow {
                     self.gizmo_logged = None;
                     self.gizmo_geometry = GizmoGeometry::default();
                     self.gizmo_reference = 0.0;
+                    self.gizmo_world_per_pixel = 0.0;
                     self.hovered_handle = None;
                     return;
                 }
@@ -193,6 +194,9 @@ impl EditorWindow {
         }
         self.gizmo_geometry = geometry;
         self.gizmo_reference = handle_length;
+        self.gizmo_world_per_pixel = self
+            .measure_world_per_pixel(view, gizmo_origin)
+            .unwrap_or(0.0);
         // Step 3: log the anchor on a change or on the periodic cadence. It
         // tells a developer, and the suite, where the handles are.
         if let Some((x, y)) = screen_anchor {
@@ -284,6 +288,20 @@ impl EditorWindow {
     pub(super) fn gizmo_length(&self, view: usize, gizmo_origin: [f32; 3]) -> f32 {
         (gizmo::distance(self.cameras[view].eye(), gizmo_origin) * GIZMO_SCREEN_FRACTION)
             .clamp(0.05, 50.0)
+    }
+
+    /// Returns how many world units one physical pixel of `view` spans at
+    /// `point`: the perspective scale grows with the point's depth from the
+    /// eye, while an orthographic view has one scale everywhere. `None` when
+    /// the view has no window.
+    pub(super) fn measure_world_per_pixel(&self, view: usize, point: [f32; 3]) -> Option<f32> {
+        let (width, height) = self.scene_pixel_size(view)?;
+        let camera = &self.cameras[view];
+        if camera.orthographic {
+            return Some(camera.orthographic_height / height.max(1.0));
+        }
+        let (tangent, _) = projection_terms(width, height);
+        Some(2.0 * gizmo::distance(camera.eye(), point) * tangent / height.max(1.0))
     }
 
     /// Returns one scene view's surface size in physical pixels, or `None`
