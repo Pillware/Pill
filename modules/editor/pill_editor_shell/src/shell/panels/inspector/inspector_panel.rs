@@ -47,9 +47,6 @@ pub const VECTOR_OWN_LINE_INDENT: f32 = 12.0;
 /// The space in points the row leaves after each vector component's slot.
 pub const VECTOR_SLOT_GAP: f32 = 2.0;
 
-/// The space in points between a component's separator line and its header.
-pub const SECTION_LINE_GAP: f32 = 3.0;
-
 /// The height of one vector field, in points: the shared row height, so a
 /// vector row has the same padding as every other row. The field's editor and
 /// the group that holds it are both this tall.
@@ -552,9 +549,9 @@ pub fn inspector_targets(
     inspector::selection_targets(&snapshot.selected_details, primary, component)
 }
 
-/// Draws one component section's header: a separator line across the panel,
-/// then the foldout caret, the component's duotone icon and its label, with no
-/// fill behind them.
+/// Draws one component section's header through the shared section header
+/// (`section::draw_section_header`): the separator line, the foldout caret, the
+/// component's duotone icon and its label.
 ///
 /// Returns the header's response and, when `action_count` is above zero, the
 /// space reserved at its right end for that many Inspector header actions.
@@ -568,61 +565,27 @@ pub fn inspector_section_header(
     session: &mut InspectorSession,
     action_count: usize,
 ) -> (egui::Response, Option<egui::Rect>) {
-    let mut actions_rect = None;
-    let caret = if collapsed {
-        icons::Icon::CaretRight
+    // The actions sit side by side, each one square, with the row's spacing
+    // between them.
+    let actions_width = if action_count > 0 {
+        action_count as f32 * INSPECTOR_ACTION_SIZE
+            + (action_count - 1) as f32 * ui.spacing().item_spacing.x
     } else {
-        icons::Icon::CaretDown
+        0.0
     };
-    // The line separates this component from the one above it, across the
-    // whole panel.
-    let line_y = ui.cursor().top();
-    let panel_rect = ui.max_rect();
-    ui.painter().hline(
-        panel_rect.x_range(),
-        line_y,
-        egui::Stroke::new(1.0, style::line()),
-    );
-    ui.add_space(SECTION_LINE_GAP);
-    let frame = show_frame(
+    let header = section::draw_section_header(
         ui,
-        ElementRole::Section,
         &component.type_name,
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 2)),
-        |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (caret_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                icons::paint_duotone(ui.painter(), caret_rect, caret, style::text_muted());
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                icons::paint_duotone(
-                    ui.painter(),
-                    icon_rect,
-                    editor_icons::resolved_component_icon(icons_declared, &component.type_name),
-                    ui.visuals().text_color(),
-                );
-                ui.label(
-                    egui::RichText::new(inspector::component_label(&component.type_name)).strong(),
-                );
-                // The actions' space is only reserved here; the caller draws
-                // them once the bar's click area exists.
-                if action_count > 0 {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let width = action_count as f32 * INSPECTOR_ACTION_SIZE
-                            + (action_count - 1) as f32 * ui.spacing().item_spacing.x;
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(width, INSPECTOR_ACTION_SIZE),
-                            egui::Sense::hover(),
-                        );
-                        actions_rect = Some(rect);
-                    });
-                }
-            });
-        },
+        inspector::component_label(&component.type_name),
+        None,
+        Some(editor_icons::resolved_component_icon(
+            icons_declared,
+            &component.type_name,
+        )),
+        collapsed,
+        actions_width,
     );
-    let rect = frame.response.rect;
+    let rect = header.response.rect;
     if session
         .section_rects
         .remember_exact(component.type_name.clone(), rect)
@@ -637,15 +600,7 @@ pub fn inspector_section_header(
             "inspector section rect"
         );
     }
-    let response = ui
-        .interact(
-            rect,
-            ui.id()
-                .with(("inspector-section", component.type_name.as_str())),
-            egui::Sense::click(),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    (response, actions_rect)
+    (header.response, header.actions_rect)
 }
 
 /// Draws the commands the modules placed on one component's header into the

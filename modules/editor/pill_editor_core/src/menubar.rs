@@ -35,14 +35,25 @@ use crate::toolbox::{ToolboxItem, ToolboxState};
 /// the mark.
 pub const MENU_BAR_HEIGHT: f32 = 30.0;
 
-/// The mark's side length in points.
-pub const MENU_MARK_SIDE: f32 = 18.0;
+/// The mark's height in points: the logo font's em, so the wordmark's letters
+/// come out the same size as the titles beside them.
+pub const MENU_MARK_HEIGHT: f32 = 21.0;
+
+/// The mark's width in points, at the logo's own aspect: the capsule and the
+/// wordmark are wider than they are tall.
+pub const MENU_MARK_WIDTH: f32 = MENU_MARK_HEIGHT * crate::brand::MARK_ASPECT;
 
 /// The gap between the bar's left edge and the mark.
 pub const MENU_MARK_LEFT: f32 = 10.0;
 
 /// The gap between the mark and the first title.
-pub const MENU_MARK_GAP: f32 = 8.0;
+pub const MENU_MARK_GAP: f32 = 10.0;
+
+/// How far below the top of the bar's content band the menu titles stand on
+/// their baseline, in points. The band is centred in the bar and the titles
+/// hang below its middle by the space their descenders need, so the mark is
+/// placed on this line rather than on the band's middle.
+pub const MENU_TITLE_BASELINE: f32 = 17.0;
 
 /// How many titles the bar carries.
 pub const MENU_TITLE_COUNT: usize = Menu::ALL.len();
@@ -202,12 +213,17 @@ pub enum MenuAction {
 // Free Functions
 // =============================================================================
 
-/// Returns the mark's rectangle in a bar `bar_height` points tall. The
-/// rectangle is a square, inset by [`MENU_MARK_LEFT`] on the left and
-/// centred vertically.
-pub fn mark_rect(bar_height: f32) -> Rect {
-    let top = ((bar_height - MENU_MARK_SIDE) * 0.5).max(0.0);
-    Rect::from_min_size(pos2(MENU_MARK_LEFT, top), Vec2::splat(MENU_MARK_SIDE))
+/// Returns the mark's rectangle inside the bar's content band `band`: the
+/// logo box's own width and height, [`MENU_MARK_LEFT`] in from the band's left
+/// edge, with the wordmark's baseline on the titles' baseline
+/// ([`MENU_TITLE_BASELINE`] below the band's top).
+pub fn mark_rect(band: Rect) -> Rect {
+    let baseline = band.top() + MENU_TITLE_BASELINE;
+    let top = baseline - MENU_MARK_HEIGHT * crate::brand::MARK_BASELINE_SHARE;
+    Rect::from_min_size(
+        pos2(band.left() + MENU_MARK_LEFT, top),
+        Vec2::new(MENU_MARK_WIDTH, MENU_MARK_HEIGHT),
+    )
 }
 
 /// Returns the entries of `menu`: one row per registered command whose menu
@@ -505,19 +521,30 @@ mod tests {
     }
 
     #[test]
-    fn the_mark_sits_left_and_centres_in_the_bar() {
-        let rect = mark_rect(MENU_BAR_HEIGHT);
-        assert_eq!(rect.width(), MENU_MARK_SIDE);
-        assert_eq!(rect.height(), MENU_MARK_SIDE);
-        assert_eq!(rect.min.x, MENU_MARK_LEFT);
-        let bar_center = MENU_BAR_HEIGHT * 0.5;
-        assert!((rect.center().y - bar_center).abs() < 0.01);
+    fn the_mark_sits_left_in_the_band_and_stands_on_the_title_baseline() {
+        let band = Rect::from_min_size(pos2(0.0, 4.0), Vec2::new(1280.0, 21.0));
+        let rect = mark_rect(band);
+        assert!((rect.width() - MENU_MARK_WIDTH).abs() < 0.01);
+        assert!((rect.height() - MENU_MARK_HEIGHT).abs() < 0.01);
+        assert!((rect.min.x - (band.left() + MENU_MARK_LEFT)).abs() < 0.01);
+        let baseline = rect.top() + MENU_MARK_HEIGHT * crate::brand::MARK_BASELINE_SHARE;
+        assert!((baseline - (band.top() + MENU_TITLE_BASELINE)).abs() < 0.01);
     }
 
     #[test]
-    fn a_bar_shorter_than_the_mark_keeps_the_mark_inside() {
-        let rect = mark_rect(10.0);
-        assert_eq!(rect.min.y, 0.0);
+    fn the_mark_stays_inside_the_band_it_is_drawn_in() {
+        // The band the shell lays the titles out in: the bar minus its frame
+        // margins and the line along the strip's bottom edge.
+        let band = Rect::from_min_size(pos2(0.0, 4.0), Vec2::new(1280.0, 21.0));
+        let rect = mark_rect(band);
+        assert!(
+            rect.top() >= band.top(),
+            "the mark rises above the band: {rect:?} in {band:?}"
+        );
+        assert!(
+            rect.bottom() <= MENU_BAR_HEIGHT,
+            "the mark leaves the bar: {rect:?}"
+        );
     }
 
     /// Returns the frame's view over one snapshot, selection and command list.

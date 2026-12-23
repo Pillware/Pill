@@ -296,6 +296,7 @@ mod tests {
                         pending: &mut pending,
                         toolbox: &mut ToolboxSession::default(),
                         navigation: &mut navigation_session,
+                        sections: &mut section::SectionSession::default(),
                         browser: &mut ProjectBrowser::default(),
                         inspector: &mut InspectorSession::default(),
                         scene_rects: Vec::new(),

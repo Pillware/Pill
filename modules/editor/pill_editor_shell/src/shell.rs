@@ -144,6 +144,8 @@ pub struct EditorPanelViewer<'a> {
     /// The viewport navigation gizmos' session state: the rectangles their log
     /// already reported.
     pub navigation: &'a mut NavigationSession,
+    /// Which collapsible sections the panels have folded, by section key.
+    pub sections: &'a mut section::SectionSession,
     /// The Inspector's collapsed sections and its logged geometry.
     pub inspector: &'a mut InspectorSession,
     /// The Assets tab's project browser: the folder its grid lists, the
@@ -401,9 +403,6 @@ pub fn run_frame(
     // limited by vsync.
     let ui_started = pill_core::platform::Instant::now();
     let raw_input = pill_editor_core::input::raw_input(shell_input);
-    // The brand mark is uploaded once per session: the context owns the
-    // texture, so a shell reload finds it already there.
-    let mark = state.mark_texture();
     // The context is a cheap clone of a refcounted handle. The dock and the
     // asset dialog are separate fields, so they are borrowed apart: the dock's
     // layout borrow and the dialog's state borrow can then exist at the same
@@ -470,6 +469,7 @@ pub fn run_frame(
         asset_dialog,
         toolbox,
         navigation,
+        sections,
         browser,
         menubar,
         inspector,
@@ -517,6 +517,7 @@ pub fn run_frame(
         pending,
         toolbox,
         navigation,
+        sections,
         browser,
         inspector,
         scene_rects: vec![None; dock.scene_view_count()],
@@ -574,7 +575,7 @@ pub fn run_frame(
             viewer.inspector.begin_geometry_pass();
             // The menu strip comes first, so the dock and every viewport rectangle
             // it reports start below it.
-            menu_bar(ui, menubar, &mark, &mut viewer);
+            menu_bar(ui, menubar, &mut viewer);
             // The window has no system frame, so the strip is also its title
             // bar: the window buttons and the drag zones sit over it. A
             // frontend whose window somebody else owns draws neither.
@@ -602,7 +603,6 @@ pub fn run_frame(
             );
             pill_editor_shell::shell::about_window(
                 ui.ctx(),
-                &mark,
                 &mut menubar.about_open,
                 &mut viewer.overlay_regions,
             );
@@ -983,8 +983,12 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
             };
             assets_panel(ui, viewer.snapshot, viewer.browser, &mut writes);
         }
-        EditorPanel::Preferences => preferences_panel(ui, viewer.snapshot, viewer.pending),
-        EditorPanel::ProjectSettings => project_settings_panel(ui, viewer.snapshot, viewer.pending),
+        EditorPanel::Preferences => {
+            preferences_panel(ui, viewer.snapshot, viewer.pending, viewer.sections)
+        }
+        EditorPanel::ProjectSettings => {
+            project_settings_panel(ui, viewer.snapshot, viewer.pending, viewer.sections)
+        }
         EditorPanel::EditorUiDebugger => {
             draw_editor_ui_debugger_panel(ui, viewer.ui_debugger, viewer.requests)
         }
@@ -992,9 +996,13 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
         EditorPanel::Problems => {
             problems_panel(ui, viewer.snapshot, &mut viewer.requests.problem_open)
         }
-        EditorPanel::Statistics => {
-            statistics_panel(ui, viewer.snapshot, viewer.stats, viewer.frames_per_second)
-        }
+        EditorPanel::Statistics => statistics_panel(
+            ui,
+            viewer.snapshot,
+            viewer.stats,
+            viewer.frames_per_second,
+            viewer.sections,
+        ),
         EditorPanel::Module(slot) => draw_module_panel(viewer, ui, slot),
     }
     viewer

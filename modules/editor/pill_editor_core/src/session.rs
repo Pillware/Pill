@@ -20,7 +20,7 @@
 //! [`EditorShellState`]'s fields fall into four groups, and a new field belongs
 //! to the group whose owner and boundary it shares:
 //!
-//! - **the reload handle** - `context`, `dock`, `mark`, `popout_contexts`,
+//! - **the reload handle** - `context`, `dock`, `popout_contexts`,
 //!   `applied_theme_generation`, `panels_remapped`: what a shell generation
 //!   must find exactly where the previous one left it. The executable never
 //!   writes these.
@@ -47,7 +47,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 // External crates
-use egui::{Context, Pos2, Rect, TextureHandle, TextureOptions};
+use egui::{Context, Pos2, Rect, TextureHandle};
 use pill_engine::Resource;
 
 // Current crate
@@ -110,15 +110,14 @@ pub struct EditorShellState {
     pub asset_dialog: Option<AssetDialog>,
     /// The floating viewport toolboxes' session state.
     pub toolbox: ToolboxSession,
+    /// Which collapsible sections the panels have folded, by section key.
+    pub sections: crate::section::SectionSession,
     /// The viewport navigation gizmo's session state: the rectangles the log
     /// already reported.
     pub navigation: NavigationSession,
     /// The Assets tab's project browser: the folder its grid lists, the
     /// tree's open folders and the tile size.
     pub browser: ProjectBrowser,
-    /// The brand mark's texture, uploaded on the first frame and kept for the
-    /// session: the context owns it, so a shell reload reuses it.
-    pub mark: Option<TextureHandle>,
     /// The asset tiles' previews. One value holds the textures the executable
     /// sent back, the tiles it answered with no pixels, and the tiles this
     /// pass drew, because the three together answer one question: may this
@@ -1111,9 +1110,9 @@ impl EditorShellState {
             applied_theme_generation: crate::style::generation(),
             asset_dialog: None,
             toolbox: ToolboxSession::default(),
+            sections: crate::section::SectionSession::default(),
             navigation: NavigationSession::default(),
             browser: ProjectBrowser::default(),
-            mark: None,
             previews: PreviewStates::default(),
             menubar: MenubarSession::default(),
             inspector: InspectorSession::default(),
@@ -1131,20 +1130,6 @@ impl EditorShellState {
             ui_debugger: crate::ui_debugger::EditorUiDebugger::default(),
             popout_contexts: std::collections::BTreeMap::new(),
         }
-    }
-
-    /// The brand mark's texture, uploaded on first use and cloned from then on.
-    pub fn mark_texture(&mut self) -> TextureHandle {
-        if let Some(mark) = &self.mark {
-            return mark.clone();
-        }
-        let texture = self.context.load_texture(
-            "pill_editor.mark",
-            crate::brand::mark_color_image(),
-            TextureOptions::LINEAR,
-        );
-        self.mark = Some(texture.clone());
-        texture
     }
 }
 

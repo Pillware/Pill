@@ -1,24 +1,40 @@
-//! The editor's brand mark: the pill logotype, computed from its SVG source
-//! and stored here as data.
+//! The editor's brand mark: the Pill logo - the capsule followed by the
+//! lowercase wordmark - carried as a one-glyph font.
 //!
 //! # Responsibilities
 //!
-//! - Carries the mark's coverage mask as data and turns it into the
-//!   [`egui::ColorImage`] the shell uploads once per session.
-//! - Holds no drawing code: the shell decides where the mark sits and what
-//!   colour it takes.
+//! - [`LOGO_FONT`], the vendored `PillLogo.ttf`, with the family name, font
+//!   key and codepoint the shell draws its glyph by.
+//! - [`append_font_definitions`]: the logo's font and its own family, added to
+//!   the definitions [`crate::style::append_fonts`] installs.
+//! - The mark's proportions the bar lays the logo out by: [`MARK_ASPECT`] and
+//!   [`MARK_BASELINE_SHARE`].
 //!
-//! The source is `modules/editor/pill_editor_core/assets/pill_mark.svg`
-//! (500x500, one white path made of three subpaths). egui has no SVG
-//! renderer in this crate graph, so the path was rendered ahead of time into
-//! a square bitmap: filled with the even-odd rule, 8x8 samples per texel,
-//! with the path's bounding box centred in the square and a 6% margin
-//! around it. The result is the coverage stored in [`MARK_ALPHA`]. Render it
-//! again with the same settings when the SVG changes; this module's tests
-//! pin the constant's shape.
+//! # Design
+//!
+//! egui reads no SVG, so the logo is carried the way the Phosphor icons are
+//! ([`crate::icons`]): as a font. egui rasterizes a font's outlines at the
+//! pixel size the frame asks for, so the logo stays sharp at every display
+//! scale, takes the theme's text colour and needs no texture of its own - and
+//! because the wordmark's baseline is the font's baseline, a frame that draws
+//! the glyph on the menu titles' baseline sets the two on one line.
+//!
+//! `devops/tools/generate_logo_font.py` builds the font from
+//! `assets/pill_logo.svg` (the website's `pill_logo_white.svg`: a 403x210
+//! viewBox, one white path of nine subpaths - the capsule's cap, its window
+//! and its body, the p with its descender and counter, the i's stem and dot,
+//! and the two l stems). The glyph's em is the logo's box: the ascender holds
+//! the ink's top and the descender its bottom, each with a sixteenth of an em
+//! of padding, and the advance holds the ink's width with the same padding at
+//! both ends. That tool's output is deterministic, and the devops suite
+//! compares the committed font against a fresh build, so the SVG stays the
+//! source of the shape.
+
+// Standard library
+use std::sync::Arc;
 
 // External crates
-use egui;
+use egui::{FontData, FontDefinitions, FontFamily};
 
 // =============================================================================
 // Constants
@@ -29,123 +45,45 @@ use egui;
 /// person reads the same name in both.
 pub const PILL_EDITOR_WINDOW_TITLE: &str = "Pill";
 
-/// The mark's width and height in texels. The image is square, and every
-/// texel takes one byte of coverage.
-pub const MARK_SIDE: usize = 48;
+/// The logo font's key in egui's font data.
+pub const FONT_KEY: &str = "pill.logo";
 
-/// The mark's coverage per texel, stored row by row. The array holds
-/// `MARK_SIDE * MARK_SIDE` bytes: a texel the path covers fully reads 255,
-/// one it misses reads 0, and a texel on an edge reads the covered share of
-/// its area, scaled to the same range.
-pub const MARK_ALPHA: [u8; MARK_SIDE * MARK_SIDE] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    20, 32, 32, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 48, 151, 223, 255, 255, 255, 255, 215, 135, 32, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 12, 159, 255, 255, 255, 255, 255, 255, 255, 255, 255, 251, 135, 4, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 195, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255, 255, 255, 255,
-    227, 147, 108, 112, 151, 231, 255, 255, 255, 255, 195, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255, 255, 255, 243, 100, 4, 0, 0,
-    0, 0, 4, 116, 251, 255, 255, 255, 135, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255, 255, 255, 231, 48, 0, 0, 0, 0, 0, 0, 0, 0, 60, 251,
-    255, 255, 251, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 24, 215, 255, 255, 255, 231, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 116, 255, 255, 255, 135, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255, 255, 255,
-    231, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 231, 255, 255, 215, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255, 255, 255, 231, 40, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 151, 255, 255, 255, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 24, 215, 255, 255, 255, 231, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 112,
-    255, 255, 255, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255,
-    255, 255, 231, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 108, 255, 255, 255, 32, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255, 255, 255, 231, 40, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 143, 255, 255, 255, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 72, 255, 255, 255, 231, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 4, 223, 255, 255, 223, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24,
-    52, 44, 255, 255, 255, 135, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 255, 255,
-    255, 151, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 124, 4, 247, 255, 255,
-    183, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 44, 243, 255, 255, 255, 48, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255, 183, 0, 187, 255, 255, 247, 16, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40, 231, 255, 255, 255, 155, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 24, 215, 255, 255, 247, 12, 100, 255, 255, 255, 112, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 40, 231, 255, 255, 255, 215, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    24, 215, 255, 255, 255, 255, 100, 8, 239, 255, 255, 235, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    40, 231, 255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255,
-    255, 255, 255, 255, 207, 0, 124, 255, 255, 255, 179, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40, 231,
-    255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255, 255, 255,
-    255, 255, 255, 255, 92, 8, 215, 255, 255, 255, 143, 0, 0, 0, 0, 0, 0, 0, 0, 40, 231, 255, 255,
-    255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255, 255, 255, 255, 255,
-    255, 255, 255, 235, 20, 48, 243, 255, 255, 255, 179, 20, 0, 0, 0, 0, 0, 40, 231, 255, 255, 255,
-    215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 183, 4, 84, 251, 255, 255, 255, 235, 112, 16, 0, 0, 40, 231, 255, 255, 255,
-    215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 143, 0, 84, 243, 255, 255, 255, 255, 247, 183, 135, 231, 255,
-    255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 215, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 143, 4, 48, 215, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 215, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 183, 20, 8, 124, 239,
-    255, 255, 255, 255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 155,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 235,
-    96, 0, 8, 100, 187, 247, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    48, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 207, 104, 12, 0, 4, 44, 72, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 151, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 247, 183, 124, 52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 223, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 20, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 215, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 135, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 251, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 135, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 195, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 215, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 12, 195, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 215,
-    24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 4, 135, 251, 255, 255, 255, 255, 255, 255, 255, 255, 255, 155, 12, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32,
-    135, 215, 255, 255, 255, 255, 223, 151, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 32, 32, 20, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
+/// The family the logo's glyph is drawn from. It holds the logo's font alone,
+/// so no character the UI writes can draw the mark by accident.
+pub const FAMILY: &str = "pill.logo";
+
+/// The codepoint the logo's glyph sits at: a private-use character no keyboard
+/// writes, clear of the Phosphor range the icons occupy.
+pub const GLYPH: char = '\u{f000}';
+
+/// The logo's font, as `devops/tools/generate_logo_font.py` wrote it.
+pub const LOGO_FONT: &[u8] = include_bytes!("../assets/PillLogo.ttf");
+
+/// The logo box's width over its height: the font's advance over its em. The
+/// bar derives the mark's width from its height with it.
+pub const MARK_ASPECT: f32 = 1856.0 / 1024.0;
+
+/// The wordmark's baseline as a share of the logo box's height: the font's
+/// ascender over its em. The bar places the box so this row meets the menu
+/// titles' baseline.
+pub const MARK_BASELINE_SHARE: f32 = 750.0 / 1024.0;
 
 // =============================================================================
 // Free Functions
 // =============================================================================
 
-/// Returns the mark as a white image whose alpha channel is the stored
-/// coverage. The shell uploads it once per session and tints it with the
-/// theme's text colour.
-pub fn mark_color_image() -> egui::ColorImage {
-    let pixels = MARK_ALPHA
-        .iter()
-        .map(|coverage| egui::Color32::from_white_alpha(*coverage))
-        .collect();
-    egui::ColorImage {
-        size: [MARK_SIDE, MARK_SIDE],
-        pixels,
-        source_size: egui::vec2(MARK_SIDE as f32, MARK_SIDE as f32),
-    }
+/// Adds the logo's font and its family to `fonts`.
+///
+/// The family carries the logo's font alone: the logo has no fallback, so a
+/// character the frame draws in it either is the mark or leaves nothing.
+pub fn append_font_definitions(fonts: &mut FontDefinitions) {
+    fonts.font_data.insert(
+        FONT_KEY.to_owned(),
+        Arc::new(FontData::from_static(LOGO_FONT)),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Name(FAMILY.into()), vec![FONT_KEY.to_owned()]);
 }
 
 // =============================================================================
@@ -155,66 +93,151 @@ pub fn mark_color_image() -> egui::ColorImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::FontFamily;
+    use kurbo::{BezPath, PathEl, Point, Shape};
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::outline::{DrawSettings, OutlinePen};
+    use skrifa::{FontRef, MetadataProvider};
+
+    /// Collects a glyph's outline as a path, so its extent and area can be
+    /// read back from the font's own coordinates.
+    #[derive(Default)]
+    struct OutlinePath(BezPath);
+
+    impl OutlinePen for OutlinePath {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.0.move_to(Point::new(x.into(), y.into()));
+        }
+
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.0.line_to(Point::new(x.into(), y.into()));
+        }
+
+        fn quad_to(&mut self, control_x: f32, control_y: f32, x: f32, y: f32) {
+            self.0.quad_to(
+                Point::new(control_x.into(), control_y.into()),
+                Point::new(x.into(), y.into()),
+            );
+        }
+
+        fn curve_to(
+            &mut self,
+            first_x: f32,
+            first_y: f32,
+            second_x: f32,
+            second_y: f32,
+            x: f32,
+            y: f32,
+        ) {
+            self.0.curve_to(
+                Point::new(first_x.into(), first_y.into()),
+                Point::new(second_x.into(), second_y.into()),
+                Point::new(x.into(), y.into()),
+            );
+        }
+
+        fn close(&mut self) {
+            self.0.close_path();
+        }
+    }
+
+    /// The logo's glyph, outlined at one unit per font unit.
+    fn logo_outline() -> BezPath {
+        let font = FontRef::new(LOGO_FONT).expect("the logo font parses");
+        let glyph_id = font.charmap().map(GLYPH).expect("the font carries GLYPH");
+        let glyph = font
+            .outline_glyphs()
+            .get(glyph_id)
+            .expect("the glyph has an outline");
+        let mut path = OutlinePath::default();
+        glyph
+            .draw(
+                // One pixel per font unit: the outline comes back in the
+                // font's own coordinates.
+                DrawSettings::unhinted(Size::new(1024.0), LocationRef::default()),
+                &mut path,
+            )
+            .expect("the glyph draws");
+        path.0
+    }
 
     #[test]
-    fn the_mark_covers_a_sensible_share_of_its_box() {
-        let ink = MARK_ALPHA
-            .iter()
-            .map(|coverage| *coverage as u64)
-            .sum::<u64>();
-        let share = ink as f32 / (MARK_ALPHA.len() * 255) as f32;
+    fn the_font_carries_the_box_the_bar_lays_out() {
+        let font = FontRef::new(LOGO_FONT).expect("the logo font parses");
+        let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+        assert_eq!(metrics.units_per_em, 1024);
+        assert_eq!(metrics.ascent, 750.0);
+        assert_eq!(metrics.descent, -274.0);
+        let glyph_id = font.charmap().map(GLYPH).expect("the font carries GLYPH");
+        let advance = font
+            .glyph_metrics(Size::unscaled(), LocationRef::default())
+            .advance_width(glyph_id);
+        assert_eq!(advance, Some(1856.0));
+        assert!((MARK_ASPECT - advance.unwrap() / f32::from(metrics.units_per_em)).abs() < 0.0001);
+        let baseline_share = metrics.ascent / (metrics.ascent - metrics.descent);
+        assert!((MARK_BASELINE_SHARE - baseline_share).abs() < 0.0001);
+    }
+
+    #[test]
+    fn the_glyph_holds_the_logo_box_with_a_margin_on_every_side() {
+        let path = logo_outline();
+        let bounds = path.bounding_box();
         assert!(
-            (0.15..0.85).contains(&share),
-            "the mark's ink covers {share:.3} of the box"
+            (bounds.x0 - 66.0).abs() < 1.0,
+            "ink starts at {}",
+            bounds.x0
+        );
+        assert!(
+            (bounds.x1 - 1790.0).abs() < 1.0,
+            "ink ends at {}",
+            bounds.x1
+        );
+        assert!(
+            (bounds.y0 + 210.0).abs() < 1.0,
+            "descender ends at {}",
+            bounds.y0
+        );
+        assert!(
+            (bounds.y1 - 686.0).abs() < 1.0,
+            "ascender ends at {}",
+            bounds.y1
         );
     }
 
     #[test]
-    fn the_mark_leaves_its_border_empty() {
-        for index in 0..MARK_SIDE {
-            assert_eq!(MARK_ALPHA[index], 0, "top border texel {index}");
-            assert_eq!(MARK_ALPHA[(MARK_SIDE - 1) * MARK_SIDE + index], 0);
-            assert_eq!(MARK_ALPHA[index * MARK_SIDE], 0);
-            assert_eq!(MARK_ALPHA[index * MARK_SIDE + MARK_SIDE - 1], 0);
-        }
+    fn the_counters_are_holes_in_the_ink() {
+        // The path's area with its counters cut out is a little under three
+        // tenths of the box; a logo whose counters were wound the same way as
+        // its outside edges would cover over a third of it.
+        let path = logo_outline();
+        let box_area = 1856.0 * 1024.0;
+        let share = path.area().abs() / box_area;
+        assert!(
+            (0.26..0.30).contains(&share),
+            "the glyph's ink covers {share:.3} of its box"
+        );
     }
 
     #[test]
-    fn the_mark_carries_ink_in_both_halves() {
-        // One pill half is an outline and the other is solid, so the two
-        // quadrants on opposite corners of the box must both carry ink. If one
-        // of them is empty, the path was clipped when it was rendered.
-        let half = MARK_SIDE / 2;
-        let mut top_right = 0u64;
-        let mut bottom_left = 0u64;
-        for row in 0..MARK_SIDE {
-            for column in 0..MARK_SIDE {
-                let ink = MARK_ALPHA[row * MARK_SIDE + column] as u64;
-                if row < half && column >= half {
-                    top_right += ink;
-                }
-                if row >= half && column < half {
-                    bottom_left += ink;
-                }
+    fn the_outline_keeps_every_subpath_of_the_svg() {
+        let path = logo_outline();
+        let mut starts = 0;
+        for path_element in path.elements() {
+            if matches!(path_element, PathEl::MoveTo(_)) {
+                starts += 1;
             }
         }
-        let quadrant = (half * half * 255) as u64;
-        assert!(top_right > quadrant / 10, "the outline half lost its ink");
-        assert!(bottom_left > quadrant / 10, "the solid half lost its ink");
+        assert_eq!(starts, 9, "the logo has nine subpaths");
     }
 
     #[test]
-    fn the_image_carries_the_mask_as_alpha() {
-        let image = mark_color_image();
-        assert_eq!(image.size, [MARK_SIDE, MARK_SIDE]);
-        assert_eq!(image.pixels.len(), MARK_SIDE * MARK_SIDE);
-        for (pixel, coverage) in image.pixels.iter().zip(MARK_ALPHA.iter()) {
-            assert_eq!(pixel.a(), *coverage);
-            // `from_white_alpha` multiplies the white channels by the alpha,
-            // so red, green and blue all equal the alpha here.
-            assert_eq!(pixel.r(), *coverage);
-            assert_eq!(pixel.g(), *coverage);
-            assert_eq!(pixel.b(), *coverage);
-        }
+    fn the_definitions_register_the_logo_family_alone() {
+        let mut fonts = FontDefinitions::default();
+        append_font_definitions(&mut fonts);
+        assert!(fonts.font_data.contains_key(FONT_KEY));
+        assert_eq!(
+            fonts.families.get(&FontFamily::Name(FAMILY.into())),
+            Some(&vec![FONT_KEY.to_owned()])
+        );
     }
 }

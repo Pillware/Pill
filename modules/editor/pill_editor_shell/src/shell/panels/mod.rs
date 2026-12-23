@@ -198,7 +198,12 @@ mod tests {
                     };
                     assets_panel(ui, &snapshot, &mut browser, &mut writes);
                 }
-                preferences_panel(ui, &snapshot, &mut pending);
+                preferences_panel(
+                    ui,
+                    &snapshot,
+                    &mut pending,
+                    &mut section::SectionSession::default(),
+                );
                 scene_overlay(ui, 120.0, &mut regions);
             });
         });
@@ -284,7 +289,12 @@ mod tests {
         extents.push((
             "preferences",
             narrow_tab_extent(&context, TAB_WIDTH, &mut |ui| {
-                preferences_panel(ui, &snapshot, &mut pending);
+                preferences_panel(
+                    ui,
+                    &snapshot,
+                    &mut pending,
+                    &mut section::SectionSession::default(),
+                );
             }),
         ));
         for (tab, (content_right, tab_right)) in &extents {

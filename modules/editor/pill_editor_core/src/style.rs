@@ -830,9 +830,9 @@ pub fn apply_theme(
 }
 
 /// Appends the editor's own families to `fonts`: Inter for the UI, JetBrains
-/// Mono for code and numbers, then the icon families. Phosphor joins no UI
-/// family, because its regular font also maps the lowercase Latin letters,
-/// with empty glyphs.
+/// Mono for code and numbers, then the icon families and the logo's own family.
+/// Phosphor joins no UI family, because its regular font also maps the
+/// lowercase Latin letters, with empty glyphs.
 pub(crate) fn append_fonts(fonts: &mut egui::FontDefinitions) {
     fonts.font_data.insert(
         BODY_FONT_KEY.to_owned(),
@@ -857,6 +857,7 @@ pub(crate) fn append_fonts(fonts: &mut egui::FontDefinitions) {
         names.insert(index, key.to_owned());
     }
     crate::icons::append_font_definitions(fonts);
+    crate::brand::append_font_definitions(fonts);
 }
 
 /// Installs the theme the editor last resolved on `context`.

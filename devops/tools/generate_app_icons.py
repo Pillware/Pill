@@ -5,7 +5,10 @@
 # DESCRIPTION: Renders the editor's application icon files from the Pill mark.
 #
 #   The mark is `modules/editor/pill_editor_core/assets/pill_mark.svg` - the
-#   white pill the editor's menu bar draws. This tool flattens the path's
+#   capsule the brand identity calls the Icon. (The menu bar draws the logo
+#   instead: the capsule with the wordmark, `assets/pill_logo.svg`, which
+#   `generate_logo_font.py` builds into the editor's logo font.) This tool
+#   flattens the path's
 #   subpaths through the transforms the file carries, fits the path's own
 #   bounding box into the icon (the SVG's viewBox clips that path, so the box is
 #   measured from the points rather than trusted from the file), and fills it

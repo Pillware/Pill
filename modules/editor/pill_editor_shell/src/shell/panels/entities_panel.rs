@@ -63,8 +63,7 @@ pub fn remember_hierarchy_row_rect(
 
 /// Returns one row per live entity, for the Entities tab.
 ///
-/// Each row pairs the entity handle with its label: the display name and the
-/// number of components attached.
+/// Each row pairs the entity handle with its label, the entity's display name.
 pub fn entity_rows(snapshot: &EditorSnapshot) -> Vec<(Entity, String)> {
     snapshot
         .entities
@@ -73,10 +72,10 @@ pub fn entity_rows(snapshot: &EditorSnapshot) -> Vec<(Entity, String)> {
         .collect()
 }
 
-/// The label one Entities row shows: the display name and the number of
-/// components attached.
+/// The label one Entities row shows: the entity's display name. The row's
+/// component icons already show what the entity carries.
 pub fn entity_row_label(entry: &EntityListEntry) -> String {
-    format!("{}  ({} components)", entry.display, entry.component_count)
+    entry.display.clone()
 }
 
 /// The height of one Entities row, without the spacing between rows.

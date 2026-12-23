@@ -37,7 +37,7 @@ pub const PLAY_BAND_PADDING: f32 = 8.0;
 // Free Functions
 // =============================================================================
 
-/// Draws the menu bar above the dock: the pill mark, then Unity's six titles.
+/// Draws the menu bar above the dock: the Pill logo, then Unity's six titles.
 ///
 /// The bar is a top panel drawn before the dock, so the dock and every viewport
 /// rectangle the frame reports start below it. Each title's rectangle is
@@ -50,7 +50,6 @@ pub const PLAY_BAND_PADDING: f32 = 8.0;
 pub fn menu_bar(
     ui: &mut egui::Ui,
     session: &mut MenubarSession,
-    mark: &egui::TextureHandle,
     viewer: &mut EditorPanelViewer<'_>,
 ) {
     let style = ui.ctx().global_style();
@@ -82,8 +81,24 @@ pub fn menu_bar(
                 // pointer or the open menu - not resting buttons.
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
                 ui.add_space(menubar::MENU_MARK_LEFT);
-                let mark_size = egui::vec2(menubar::MENU_MARK_SIDE, menubar::MENU_MARK_SIDE);
-                ui.add(egui::Image::new((mark.id(), mark_size)).tint(mark_tint));
+                // The row reserves the logo's room, and the glyph itself is
+                // drawn on the titles' baseline: a widget centred in the row
+                // sits a couple of points above that line.
+                let mark_size = egui::vec2(menubar::MENU_MARK_WIDTH, menubar::MENU_MARK_HEIGHT);
+                ui.allocate_exact_size(mark_size, egui::Sense::hover());
+                let mark_rect = menubar::mark_rect(bar_rect);
+                let logo = ui.painter().layout_no_wrap(
+                    pill_editor_core::brand::GLYPH.to_string(),
+                    make_logo_font(menubar::MENU_MARK_HEIGHT),
+                    mark_tint,
+                );
+                let baseline = mark_rect.top()
+                    + menubar::MENU_MARK_HEIGHT * pill_editor_core::brand::MARK_BASELINE_SHARE;
+                ui.painter().galley(
+                    egui::pos2(mark_rect.left(), baseline - measure_galley_baseline(&logo)),
+                    logo,
+                    mark_tint,
+                );
                 ui.add_space(menubar::MENU_MARK_GAP);
                 for (index, menu) in menubar::Menu::ALL.iter().enumerate() {
                     if index > 0 {
@@ -131,6 +146,38 @@ pub fn menu_bar(
                 session.open = None;
             }
         });
+}
+
+/// The font the logo's glyph is drawn from at `height_points` points.
+///
+/// The logo font's em is the mark's box, so the point size is the box's
+/// height: the glyph fills the box's ascent and descent the way its design
+/// placed the ink.
+pub fn make_logo_font(height_points: f32) -> egui::FontId {
+    egui::FontId::new(
+        height_points,
+        egui::FontFamily::Name(pill_editor_core::brand::FAMILY.into()),
+    )
+}
+
+/// How far below the top of `galley` its first row's baseline sits.
+///
+/// egui rounds a row's ascent to the pixel grid when it lays the row out, so
+/// the baseline is read back from the layout rather than derived from the
+/// font's metrics: a frame that draws the logo by this offset puts the
+/// wordmark's baseline exactly where it draws its text on.
+pub fn measure_galley_baseline(galley: &egui::Galley) -> f32 {
+    galley
+        .rows
+        .first()
+        .and_then(|placed| {
+            placed
+                .row
+                .glyphs
+                .first()
+                .map(|glyph| placed.pos.y + glyph.pos.y)
+        })
+        .unwrap_or(0.0)
 }
 
 /// Returns the band a running session lights behind the play controls: the
@@ -512,13 +559,12 @@ pub fn run_menu_action(
     );
 }
 
-/// Draws the About window: the mark, the editor's name and the shell's version.
+/// Draws the About window: the logo, the editor's name and the shell's version.
 ///
 /// While the window is open its rectangle joins the frame's overlay regions,
 /// so a click on it is the UI's and never a scene pick.
 pub fn about_window(
     context: &egui::Context,
-    mark: &egui::TextureHandle,
     open: &mut bool,
     overlay_regions: &mut Vec<ShellRect>,
 ) {
@@ -534,8 +580,19 @@ pub fn about_window(
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(context, |ui| {
             ui.horizontal(|ui| {
-                let mark_size = egui::vec2(40.0, 40.0);
-                ui.add(egui::Image::new((mark.id(), mark_size)));
+                let mark_height = 40.0;
+                let mark_size = egui::vec2(
+                    mark_height * menubar::MENU_MARK_WIDTH / menubar::MENU_MARK_HEIGHT,
+                    mark_height,
+                );
+                let (slot, _response) = ui.allocate_exact_size(mark_size, egui::Sense::hover());
+                let logo_tint = ui.visuals().text_color();
+                let logo = ui.painter().layout_no_wrap(
+                    pill_editor_core::brand::GLYPH.to_string(),
+                    make_logo_font(mark_height),
+                    logo_tint,
+                );
+                ui.painter().galley(slot.min, logo, logo_tint);
                 ui.vertical(|ui| {
                     ui.heading("Pill Editor");
                     ui.label(format!("shell {}", env!("CARGO_PKG_VERSION")));
@@ -623,14 +680,17 @@ mod tests {
         collected
     }
 
+    /// Runs one pass of the bar with a viewer over the default sessions,
+    /// hands it to `paint`, and returns the shapes the pass painted.
     #[cfg(test)]
-    fn run_toolbar_pass_with_debugger(
+    fn run_bar_pass(
         egui_context: &egui::Context,
         snapshot: &EditorSnapshot,
         pending: &mut PendingEditorCommands,
         session: &mut MenubarSession,
         debugger: &mut EditorUiDebugger,
-    ) -> (Option<ShellRect>, Vec<(String, egui::Rect)>) {
+        mut paint: impl FnMut(&mut egui::Ui, &mut MenubarSession, &mut EditorPanelViewer<'_>),
+    ) -> Vec<egui::epaint::ClippedShape> {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -639,7 +699,6 @@ mod tests {
             events: Vec::new(),
             ..Default::default()
         };
-        let mut group = None;
         let mut frame_output = egui_context.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 let mut toolbox = ToolboxSession::default();
@@ -666,6 +725,7 @@ mod tests {
                     pending,
                     toolbox: &mut toolbox,
                     navigation: &mut navigation,
+                    sections: &mut section::SectionSession::default(),
                     browser: &mut browser,
                     inspector: &mut inspector,
                     scene_rects: Vec::new(),
@@ -698,13 +758,35 @@ mod tests {
                     game_capture: None,
                     unsaved_asset_paths: &[],
                 };
-                play_toolbar(ui, session, &mut viewer);
-                group = viewer.overlay_regions.last().copied();
+                paint(ui, session, &mut viewer);
             });
         });
         frame_output.textures_delta.clear();
-        let painted_texts = collect_toolbar_texts(&frame_output.shapes);
-        (group, painted_texts)
+        frame_output.shapes
+    }
+
+    #[cfg(test)]
+    fn run_toolbar_pass_with_debugger(
+        egui_context: &egui::Context,
+        snapshot: &EditorSnapshot,
+        pending: &mut PendingEditorCommands,
+        session: &mut MenubarSession,
+        debugger: &mut EditorUiDebugger,
+    ) -> (Option<ShellRect>, Vec<(String, egui::Rect)>) {
+        let mut group = None;
+        let shapes = run_bar_pass(
+            egui_context,
+            snapshot,
+            pending,
+            session,
+            debugger,
+            |ui, session, viewer| {
+                play_toolbar(ui, session, viewer);
+                group = viewer.overlay_regions.last().copied();
+            },
+        );
+        let collected_texts = collect_toolbar_texts(&shapes);
+        (group, collected_texts)
     }
 
     #[test]
@@ -764,6 +846,7 @@ mod tests {
             pending: &mut pending,
             toolbox: &mut toolbox,
             navigation: &mut navigation,
+            sections: &mut section::SectionSession::default(),
             browser: &mut browser,
             inspector: &mut inspector,
             scene_rects: Vec::new(),
@@ -998,5 +1081,124 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Returns the rectangle and the baseline a pass painted `text` at, if it
+    /// painted it at all.
+    #[cfg(test)]
+    fn find_painted_text(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+    ) -> Option<(egui::Rect, f32)> {
+        fn search(shape: &egui::Shape, text: &str, found_text: &mut Option<(egui::Rect, f32)>) {
+            match shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                    let rect = egui::Rect::from_min_size(shape.pos, shape.galley.size());
+                    *found_text =
+                        Some((rect, shape.pos.y + measure_galley_baseline(&shape.galley)));
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        search(child, text, found_text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut painted_text = None;
+        for clipped in shapes {
+            search(&clipped.shape, text, &mut painted_text);
+        }
+        painted_text
+    }
+
+    /// The About window draws the same logo glyph the menu bar does.
+    #[test]
+    fn the_about_window_paints_the_logo_glyph() {
+        let egui_context = egui::Context::default();
+        style::apply(&egui_context);
+        let mut open = true;
+        let mut overlay_regions = Vec::new();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        // The anchored window settles on its second pass, the way it does in a
+        // live editor; the first pass only measures its content.
+        let mut passes = None;
+        for _ in 0..2 {
+            let mut pass = egui_context.run_ui(raw_input.clone(), |_ui| {
+                about_window(&egui_context, &mut open, &mut overlay_regions);
+            });
+            pass.textures_delta.clear();
+            passes = Some(pass);
+        }
+        let settled = passes.expect("the passes ran");
+
+        let logo_text = pill_editor_core::brand::GLYPH.to_string();
+        assert!(
+            find_painted_text(&settled.shapes, &logo_text).is_some(),
+            "the About window paints the logo glyph"
+        );
+        assert!(
+            !overlay_regions.is_empty(),
+            "the About window claims its rectangle"
+        );
+    }
+
+    /// The logo is a glyph, so it stands on the same baseline as the titles
+    /// beside it: a box centred in the band would float above them, and the
+    /// wordmark is what makes the bar read as one line of text.
+    #[test]
+    fn the_menu_bar_sets_the_logo_on_the_title_baseline() {
+        let engine = Engine::new();
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let mut pending = PendingEditorCommands::default();
+        let mut session = MenubarSession::default();
+        let mut debugger = EditorUiDebugger::default();
+        let egui_context = egui::Context::default();
+        style::apply(&egui_context);
+        let shapes = run_bar_pass(
+            &egui_context,
+            &snapshot,
+            &mut pending,
+            &mut session,
+            &mut debugger,
+            menu_bar,
+        );
+
+        let logo_text = pill_editor_core::brand::GLYPH.to_string();
+        let (logo_rect, logo_baseline) =
+            find_painted_text(&shapes, &logo_text).expect("the logo is painted");
+        let band = session
+            .geometry
+            .get(&MenubarSlot::Bar)
+            .expect("the bar records the band it laid out");
+        assert!(
+            (logo_rect.left() - (band.left() + menubar::MENU_MARK_LEFT)).abs() < 0.01,
+            "the logo starts at {} instead of {}",
+            logo_rect.left(),
+            band.left() + menubar::MENU_MARK_LEFT
+        );
+        assert!(
+            (logo_rect.width() - menubar::MENU_MARK_WIDTH).abs() < 0.01,
+            "the logo is {} wide, not {}",
+            logo_rect.width(),
+            menubar::MENU_MARK_WIDTH
+        );
+
+        let collected_texts = collect_toolbar_texts(&shapes);
+        let (_, title) = collected_texts
+            .iter()
+            .find(|(text, _)| text == menubar::Menu::ALL[0].title())
+            .expect("the first title is painted");
+        assert!(
+            (logo_baseline - title.bottom()).abs() <= 0.75,
+            "the wordmark's baseline sits at {logo_baseline}, the titles stand on {}",
+            title.bottom()
+        );
     }
 }

@@ -187,6 +187,9 @@ pub mod resources;
 pub mod scene_workflow;
 /// The scripted test channel's grammar: one typed parse of a command line.
 pub mod scripted;
+/// The collapsible sections every panel groups its rows in: a header with a
+/// caret, an icon and a title, and the fold state they keep.
+pub mod section;
 /// The egui shell's long-lived session state.
 pub mod session;
 /// The value slider: a rounded track filled up to the value, with a grip at

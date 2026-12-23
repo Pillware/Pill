@@ -34,7 +34,6 @@ pub use inspector_panel::inspector_section_header;
 pub use inspector_panel::INSPECTOR_VECTOR_FIELD_HEIGHT;
 pub use inspector_panel::INSPECTOR_VECTOR_FIELD_WIDTH;
 pub use inspector_panel::INSPECTOR_VECTOR_LABEL_WIDTH;
-pub use inspector_panel::SECTION_LINE_GAP;
 pub use inspector_panel::VECTOR_OWN_LINE_INDENT;
 pub use inspector_panel::VECTOR_SLOT_GAP;
 pub use inspector_panel::VECTOR_SLOT_MIN_WIDTH;

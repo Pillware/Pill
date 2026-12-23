@@ -3,10 +3,11 @@
 //!
 //! # Responsibilities
 //!
-//! - `project_settings_panel`: draws the layer an edit lands in, then one section
-//!   per entry - the modules the project lists, then `engine`, `host` and
-//!   `editor` - and one row per setting: its name, its provenance glyph with a
-//!   tooltip, and its value in effect in the shared value control.
+//! - `project_settings_panel`: draws the picker of the layer an edit writes
+//!   to, the Build targets section, then one collapsible section per entry -
+//!   the modules the project lists, then `engine`, `host` and `editor` - with
+//!   one row per setting: its name, its provenance glyph with a tooltip, and
+//!   its value in effect in the shared value control.
 //! - `resolve_setting_value_kind`: the control a setting's kind is edited with.
 //! - A row's commands: a committed change writes the value to the picked
 //!   layer, and its reset removes the key from that layer's file.
@@ -31,12 +32,18 @@ use pill_editor_shell::shell::*;
 /// The point size of the provenance glyphs, in the panel's rows and legend.
 const SETTING_ICON_SIZE: f32 = 14.0;
 
-/// Draws the Project Settings tab.
+/// The section key of the Project Settings tab's build targets.
+pub const PROJECT_SETTINGS_TARGETS_SECTION: &str = "project_settings.build_targets";
+
+/// Draws the Project Settings tab: the layer picker, the Build targets section,
+/// the glyph legend, then one collapsible section per entry. `sections` keeps
+/// which of them are folded.
 #[pill_hot_fn]
 pub fn project_settings_panel(
     ui: &mut egui::Ui,
     snapshot: &EditorSnapshot,
     pending: &mut PendingEditorCommands,
+    sections: &mut section::SectionSession,
 ) {
     let view = &snapshot.project_settings;
     let Some(directory) = view.directory.clone() else {
@@ -62,7 +69,7 @@ pub fn project_settings_panel(
         let layer = layer_picker(ui, view, directory.as_str());
         // Step 3: the targets the picked file holds, and the controls that add,
         // rename, delete and point one at an embedded device config.
-        build_targets_section(ui, view, &layer, directory.as_str(), pending);
+        build_targets_section(ui, view, &layer, directory.as_str(), pending, sections);
         // Step 4: what each glyph means, once, above the rows that use them.
         ui.horizontal_wrapped(|ui| {
             for provenance in [
@@ -88,16 +95,20 @@ pub fn project_settings_panel(
         });
         // Step 5: one section per entry, in the view's own order.
         for entry in view.entries() {
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong(entry);
-                if entry_is_off(view, entry) {
-                    ui.weak("(off)");
-                }
-            });
-            for row in view.rows_for(entry) {
-                project_setting_row(ui, row, directory.as_str(), &layer, pending);
-            }
+            let off_note = entry_is_off(view, entry).then_some("(off)");
+            section::draw_section_with_note(
+                ui,
+                sections,
+                &format!("project_settings.{entry}"),
+                entry,
+                off_note,
+                None,
+                &mut |ui| {
+                    for row in view.rows_for(entry) {
+                        project_setting_row(ui, row, directory.as_str(), &layer, pending);
+                    }
+                },
+            );
         }
     });
 }
@@ -146,7 +157,9 @@ pub fn layer_picker(
     picked
 }
 
-/// Draws the build targets the picked file holds, one block per frontend: one
+/// Draws the Build targets section, folded or open as `sections` keeps it,
+/// whose body lists the build targets the picked file holds, one block per
+/// frontend: one
 /// row per target with its embedded device config picker and its rename and delete controls,
 /// then a name field that adds another.
 ///
@@ -159,9 +172,27 @@ pub fn build_targets_section(
     layer: &project_settings::SettingsLayerChoice,
     directory: &str,
     pending: &mut PendingEditorCommands,
+    sections: &mut section::SectionSession,
 ) {
-    ui.separator();
-    ui.strong("Build targets");
+    section::draw_section(
+        ui,
+        sections,
+        PROJECT_SETTINGS_TARGETS_SECTION,
+        "Build targets",
+        None,
+        &mut |ui| draw_build_targets(ui, view, layer, directory, pending),
+    );
+}
+
+/// Draws the Build targets section's body: per frontend, one row per target
+/// and the name field that adds another.
+pub fn draw_build_targets(
+    ui: &mut egui::Ui,
+    view: &project_settings::ProjectSettingsView,
+    layer: &project_settings::SettingsLayerChoice,
+    directory: &str,
+    pending: &mut PendingEditorCommands,
+) {
     ui.weak(format!(
         "Add, rename, delete and point a target at an embedded device config, in {}.",
         layer.file.name()
@@ -449,7 +480,7 @@ pub fn queue_write(
 }
 
 /// Whether the entry's own `enabled` row reads off, which is what the section
-/// heading's `(off)` marks.
+/// header's `(off)` note marks.
 pub fn entry_is_off(view: &project_settings::ProjectSettingsView, entry: &str) -> bool {
     view.rows_for(entry)
         .find(|row| row.path == pill_engine::ENABLED_KEY)
