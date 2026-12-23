@@ -273,4 +273,91 @@ mod tests {
         });
         assert!(pending.batches.is_empty(), "drawing queues nothing");
     }
+
+    /// A Preferences tab draws every row of the tab in one label column, fitted
+    /// to the widest label the tab drew, so the controls keep the rest of a
+    /// wide panel.
+    #[test]
+    fn a_wide_preferences_panel_fits_its_labels() {
+        const PANEL_WIDTH: f32 = 900.0;
+        let engine = Engine::new();
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let mut pending = PendingEditorCommands::default();
+        let egui_context = egui::Context::default();
+        style::apply(&egui_context);
+        let mut draw_tab = |egui_context: &egui::Context| {
+            run_pass_with(egui_context, Vec::new(), &mut |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.set_max_width(PANEL_WIDTH);
+                    begin_panel_rows(ui, "preferences_test");
+                    preferences_panel(
+                        ui,
+                        &snapshot,
+                        &mut pending,
+                        &mut section::SectionSession::default(),
+                    );
+                    end_panel_rows(ui);
+                });
+            });
+        };
+        draw_tab(&egui_context);
+        let mut debugger = EditorUiDebugger::default();
+        debugger.set_enabled(true);
+        begin_pass(&debugger);
+        draw_tab(&egui_context);
+        end_pass(&mut debugger);
+
+        let labels: Vec<(&str, egui::Rect)> = debugger
+            .elements
+            .iter()
+            .filter(|recorded| recorded.role == ElementRole::LabelCell)
+            .filter_map(|recorded| {
+                recorded
+                    .label
+                    .as_deref()
+                    .map(|label| (label, recorded.rect))
+            })
+            .collect();
+        assert!(!labels.is_empty(), "the tab drew no label cell");
+        let label_column_width = labels[0].1.width();
+        for (label, rect) in &labels {
+            assert!(
+                (rect.width() - label_column_width).abs() < 0.01,
+                "the row {label:?} drew a {}-point label column, the tab's first row {label_column_width}",
+                rect.width()
+            );
+        }
+        let widest_label_width = labels
+            .iter()
+            .map(|(label, _)| measure_label_text_width(&egui_context, label))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            label_column_width >= widest_label_width + ROW_LABEL_PADDING_LEFT,
+            "the widest label does not fit the column: {widest_label_width} in {label_column_width}"
+        );
+        assert!(
+            label_column_width <= PANEL_WIDTH * LABEL_COLUMN_MAX_FRACTION + 0.5,
+            "the label column takes {label_column_width} of a {PANEL_WIDTH}-point panel"
+        );
+        assert!(
+            label_column_width < LABEL_COLUMN_MAX_WIDTH,
+            "the column takes the {LABEL_COLUMN_MAX_WIDTH}-point cap instead of fitting the tab's labels: {label_column_width}"
+        );
+    }
+
+    /// The width the editor theme lays `label` out at, in points.
+    fn measure_label_text_width(egui_context: &egui::Context, label: &str) -> f32 {
+        let mut text_width = 0.0;
+        run_pass_with(egui_context, Vec::new(), &mut |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let font = ui.style().text_styles[&egui::TextStyle::Body].clone();
+                text_width = ui
+                    .painter()
+                    .layout_no_wrap(label.to_owned(), font, style::text_muted())
+                    .size()
+                    .x;
+            });
+        });
+        text_width
+    }
 }

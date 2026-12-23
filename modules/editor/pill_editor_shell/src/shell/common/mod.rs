@@ -24,24 +24,30 @@ use pill_editor_shell::shell::*;
 /// with.
 pub mod rows;
 
+pub use rows::begin_panel_rows;
+pub use rows::compute_label_column_width;
 pub use rows::control_column;
 pub use rows::control_layout;
 pub use rows::draw_control_column;
 pub use rows::draw_label_cell;
+pub use rows::end_panel_rows;
 pub use rows::label_cell;
 pub use rows::label_cell_in;
 pub use rows::label_column_width;
 pub use rows::label_gap;
+pub use rows::report_label_width;
 pub use rows::row;
 pub use rows::row_in;
 pub use rows::value_row;
 pub use rows::value_row_in;
 pub use rows::CONTROL_MIN_WIDTH;
 pub use rows::LABEL_COLUMN_FRACTION;
+pub use rows::LABEL_COLUMN_MAX_FRACTION;
 pub use rows::LABEL_COLUMN_MAX_WIDTH;
 pub use rows::LABEL_COLUMN_MIN_WIDTH;
 pub use rows::ROW_HEIGHT;
 pub use rows::ROW_LABEL_GAP;
+pub use rows::ROW_LABEL_PADDING_LEFT;
 pub use rows::ROW_LABEL_WIDTH;
 
 /// The [`widgets`] module: the recorded wrappers for the egui widgets the

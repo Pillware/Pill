@@ -891,7 +891,9 @@ pub fn panel_title(viewer: &mut EditorPanelViewer<'_>, tab: EditorPanel) -> egui
 /// Draws one active tab's body and records how long it took.
 ///
 /// Every tab is timed here because the Statistics tab exists to show
-/// measurements, not estimates.
+/// measurements, not estimates. The tab draws inside its own row scope
+/// ([`begin_panel_rows`]), so its rows share one label column fitted to the
+/// tab's widest label.
 #[pill_hot_fn]
 pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: EditorPanel) {
     // One Tracy zone per tab, named for it: the same closure the Statistics tab
@@ -902,6 +904,14 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
     // A tab has no horizontal scrolling, so text too long for the room left
     // ends in an ellipsis instead of running past the tab's edge.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    // The tab's rows share one label column fitted to the tab's widest label,
+    // across its sections and its popups. A module panel's wire name does not
+    // carry its slot, so the scope key adds it.
+    let panel_key = match tab.module_slot() {
+        Some(slot) => format!("module:{slot}"),
+        None => tab.name(),
+    };
+    begin_panel_rows(ui, &panel_key);
     // Everything the tab draws is recorded inside this container, so a picked
     // element climbs to its tab before its panel.
     let tab_container = begin_container(|| {
@@ -1005,6 +1015,7 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
         ),
         EditorPanel::Module(slot) => draw_module_panel(viewer, ui, slot),
     }
+    end_panel_rows(ui);
     viewer
         .stats
         .record(tab, started.elapsed().as_micros() as f64);
