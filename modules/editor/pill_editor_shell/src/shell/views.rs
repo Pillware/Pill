@@ -8,6 +8,7 @@
 //! - The per-viewport overlay chip (the frame counter) and the region it marks.
 //! - The entity badges: the mark each entity gets, the shadow under it, and
 //!   the pick region it marks.
+//! - The value a gizmo drag shows beside its handles, and the chip it draws in.
 //! - The marquee the executable holds open while a drag selects elements.
 //!
 //! The globs below are absolute paths: a generated patch crate replays this
@@ -53,6 +54,17 @@ pub const SCENE_MARQUEE_FILL_OPACITY: f32 = 0.14;
 /// The width of the marquee's border, in logical points.
 pub const SCENE_MARQUEE_STROKE_WIDTH: f32 = 1.0;
 
+/// The gap, in logical points, between a drag label's point and the bottom of
+/// its chip.
+pub const SCENE_DRAG_LABEL_GAP: f32 = 6.0;
+
+/// The space, in logical points, a drag label's text leaves inside its chip on
+/// each side.
+pub const SCENE_DRAG_LABEL_PADDING: egui::Vec2 = egui::vec2(6.0, 3.0);
+
+/// The corner radius of a drag label's chip, in logical points.
+pub const SCENE_DRAG_LABEL_CORNER: u8 = 4;
+
 // =============================================================================
 // Free Functions
 // =============================================================================
@@ -89,6 +101,67 @@ pub fn scene_marquee(ui: &egui::Ui, marquee: Option<&ShellMarquee>, view: usize)
         icons::with_alpha(style::danger(), SCENE_MARQUEE_FILL_OPACITY),
         egui::Stroke::new(SCENE_MARQUEE_STROKE_WIDTH, style::danger()),
         egui::StrokeKind::Inside,
+    );
+}
+
+/// Draws the value a gizmo drag is showing beside its handles: a chip of
+/// monospace text whose bottom centre sits [`SCENE_DRAG_LABEL_GAP`] points
+/// above the drag's point.
+///
+/// The chip is painted, not laid out, so it takes no space in the tab body and
+/// never senses a click: the drag it describes already owns the pointer. Its
+/// rectangle joins the frame's overlay regions, so a press on the chip belongs
+/// to the UI and never becomes a scene pick, and it is clamped inside the tab
+/// body so a point near an edge keeps the value on screen. Only a scene view
+/// draws it; the Game tab draws no overlay.
+pub fn scene_drag_label(
+    ui: &egui::Ui,
+    label: Option<&ShellGizmoLabel>,
+    view: usize,
+    overlay_regions: &mut Vec<ShellRect>,
+) {
+    let Some(showing) = label.filter(|candidate| candidate.view == view) else {
+        return;
+    };
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let text_size = ui
+        .painter()
+        .layout_no_wrap(showing.text.clone(), font.clone(), style::text_strong())
+        .size();
+    let size = text_size + SCENE_DRAG_LABEL_PADDING * 2.0;
+    let anchor = egui::pos2(showing.x, showing.y - SCENE_DRAG_LABEL_GAP);
+    let mut rect =
+        egui::Rect::from_min_size(egui::pos2(anchor.x - size.x * 0.5, anchor.y - size.y), size);
+    let bounds = ui.max_rect();
+    let shift_x = if rect.left() < bounds.left() {
+        bounds.left() - rect.left()
+    } else if rect.right() > bounds.right() {
+        bounds.right() - rect.right()
+    } else {
+        0.0
+    };
+    let shift_y = if rect.top() < bounds.top() {
+        bounds.top() - rect.top()
+    } else if rect.bottom() > bounds.bottom() {
+        bounds.bottom() - rect.bottom()
+    } else {
+        0.0
+    };
+    rect = rect.translate(egui::vec2(shift_x, shift_y));
+    overlay_regions.push(shell_rect(rect));
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(SCENE_DRAG_LABEL_CORNER),
+        style::overlay(),
+        egui::Stroke::new(1.0, style::overlay_border()),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        showing.text.as_str(),
+        font,
+        style::text_strong(),
     );
 }
 

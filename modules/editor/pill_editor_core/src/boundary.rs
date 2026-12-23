@@ -123,6 +123,12 @@ pub struct EditorShellInput {
     /// draws the rectangle over the viewport, which is the only surface the
     /// composition overlay paints above a scene's child window.
     pub marquee: Option<ShellMarquee>,
+    /// The value a gizmo drag is showing beside its handles, when a drag runs.
+    ///
+    /// The executable owns the drag and the projection, so only it can say
+    /// which value was measured and where it belongs on screen; the shell
+    /// draws the chip over the viewport, on the scene tab alone.
+    pub gizmo_label: Option<ShellGizmoLabel>,
     /// Whether a scripted channel drives this run.
     ///
     /// The Inspector logs a rectangle for every row so a suite can drop an
@@ -159,6 +165,23 @@ pub struct ShellMarquee {
     pub rect: ShellRect,
 }
 
+/// The value one gizmo drag shows beside its handles.
+///
+/// The point is in the main window's logical points, like a badge's, and is
+/// the place the chip sits above: the midpoint of the move's line for a
+/// translation, the top of the gizmo for a turn or a scale.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellGizmoLabel {
+    /// The scene view the drag belongs to, as a view index.
+    pub view: usize,
+    /// Where the label points, along x, in the main window's logical points.
+    pub x: f32,
+    /// Where the label points, along y, in the main window's logical points.
+    pub y: f32,
+    /// The value as the chip spells it, such as `X 1.25` or `45.0°`.
+    pub text: String,
+}
+
 impl Resource for EditorShellInput {
     /// Infrastructure, not game state: Play leaves this value alone and
     /// Stop does not restore it.
@@ -183,6 +206,7 @@ impl Default for EditorShellInput {
             paste_text: None,
             badges: Vec::new(),
             marquee: None,
+            gizmo_label: None,
             scripted: false,
         }
     }

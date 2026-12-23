@@ -447,6 +447,9 @@ impl WebEditorApplication {
                     // reason: the browser editor does not run a scene
                     // viewport's own pointer gestures yet.
                     marquee: None,
+                    // The drag value label belongs to the same desktop scene
+                    // gestures, so the browser leaves it empty too.
+                    gizmo_label: None,
                     // The page drives the editor through
                     // `window.pillEditor.command`, so the shell's row
                     // rectangles are logged for a suite to read.

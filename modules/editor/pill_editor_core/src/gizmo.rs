@@ -11,6 +11,8 @@
 //!   guides a drag draws ([`axis_guide`], [`dotted_segments`]).
 //! - Do the drag math: project a cursor ray onto the dragged axis or rotation
 //!   plane, and snap the result to the configured step.
+//! - Name what a drag shows beside the gizmo ([`DragReadout`],
+//!   [`format_drag_readout`]).
 //! - Carry the editable-field table ([`RESOURCE_FIELDS`]) that the Inspector's
 //!   rows and `SetResourceField` both use.
 //!
@@ -1159,6 +1161,87 @@ pub enum DragValue {
     Plane(f32, f32),
 }
 
+/// What one drag move shows beside the gizmo while it runs.
+///
+/// The values are the ones the drag wrote - the snapped distance, angle or
+/// scale factor, in the drag's own basis - so the label follows the active
+/// space and snapping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DragReadout {
+    /// One axis translated by `distance` world units.
+    Translate {
+        /// The dragged axis: 0 for x, 1 for y, 2 for z.
+        axis: usize,
+        /// The distance moved along it, in world units.
+        distance: f32,
+    },
+    /// One translation plane moved by `first` along `first_axis` and
+    /// `second` along `second_axis`.
+    Plane {
+        /// The plane's first axis.
+        first_axis: usize,
+        /// The plane's second axis.
+        second_axis: usize,
+        /// The distance along `first_axis`, in world units.
+        first: f32,
+        /// The distance along `second_axis`, in world units.
+        second: f32,
+    },
+    /// One axis rotated by `degrees`.
+    Rotate {
+        /// The snapped turn around the dragged axis, in degrees.
+        degrees: f32,
+    },
+    /// One axis scaled by `factor`.
+    Scale {
+        /// The snapped scale factor against the press: 1 leaves it unchanged.
+        factor: f32,
+    },
+}
+
+/// The axis letters the label spells, indexed by axis.
+const AXIS_LETTERS: [&str; 3] = ["X", "Y", "Z"];
+
+/// Returns the text a drag shows beside the gizmo: `X 1.25`,
+/// `X 1.25  Y -0.50`, `45.0°` or `1.25×`.
+pub fn format_drag_readout(readout: DragReadout) -> String {
+    let letter = |axis: usize| AXIS_LETTERS[axis.min(AXIS_LETTERS.len() - 1)];
+    // A value that rounds to zero folds onto positive zero, so the label
+    // never prints a minus before zero.
+    let rounded = |number: f32, places: i32| {
+        let scale = 10.0_f32.powi(places);
+        let folded = (number * scale).round() / scale;
+        if folded == 0.0 {
+            0.0
+        } else {
+            folded
+        }
+    };
+    match readout {
+        DragReadout::Translate { axis, distance } => {
+            format!("{} {:.2}", letter(axis), rounded(distance, 2))
+        }
+        DragReadout::Plane {
+            first_axis,
+            second_axis,
+            first,
+            second,
+        } => format!(
+            "{} {:.2}  {} {:.2}",
+            letter(first_axis),
+            rounded(first, 2),
+            letter(second_axis),
+            rounded(second, 2),
+        ),
+        DragReadout::Rotate { degrees } => {
+            format!("{:.1}°", rounded(degrees, 1))
+        }
+        DragReadout::Scale { factor } => {
+            format!("{:.2}×", rounded(factor, 2))
+        }
+    }
+}
+
 /// The world transform each element in `element_transforms` takes when one
 /// drag move is applied.
 ///
@@ -2156,6 +2239,81 @@ mod tests {
             hit_test(&geometry, ray_origin, ray_direction, 0.05),
             None,
             "neither handle is inside a narrow radius"
+        );
+    }
+
+    /// The drag readout spells each measured value the way its label shows
+    /// it: axis and two decimals for a move, two components for a plane, one
+    /// decimal and a degree mark for a turn, two decimals and a times mark
+    /// for a scale.
+    #[test]
+    fn the_drag_readout_text_names_the_value_and_its_axis() {
+        assert_eq!(
+            format_drag_readout(DragReadout::Translate {
+                axis: 0,
+                distance: 1.25,
+            }),
+            "X 1.25"
+        );
+        assert_eq!(
+            format_drag_readout(DragReadout::Translate {
+                axis: 1,
+                distance: -0.5,
+            }),
+            "Y -0.50"
+        );
+        assert_eq!(
+            format_drag_readout(DragReadout::Plane {
+                first_axis: 0,
+                second_axis: 2,
+                first: 1.25,
+                second: -0.5,
+            }),
+            "X 1.25  Z -0.50"
+        );
+        assert_eq!(
+            format_drag_readout(DragReadout::Rotate { degrees: 45.0 }),
+            "45.0°"
+        );
+        assert_eq!(
+            format_drag_readout(DragReadout::Rotate { degrees: -30.04 }),
+            "-30.0°"
+        );
+        assert_eq!(
+            format_drag_readout(DragReadout::Scale { factor: 1.25 }),
+            "1.25×"
+        );
+        assert_eq!(
+            format_drag_readout(DragReadout::Scale { factor: 0.5 }),
+            "0.50×"
+        );
+    }
+
+    /// Near-zero values read as zero without a minus, and a value that rounds
+    /// up prints the carried digit.
+    #[test]
+    fn the_drag_readout_text_rounds_and_folds_negative_zero() {
+        assert_eq!(
+            format_drag_readout(DragReadout::Translate {
+                axis: 2,
+                distance: -0.001,
+            }),
+            "Z 0.00"
+        );
+        assert_eq!(
+            format_drag_readout(DragReadout::Rotate { degrees: -0.01 }),
+            "0.0°"
+        );
+        assert_eq!(
+            format_drag_readout(DragReadout::Translate {
+                axis: 0,
+                distance: 1.256,
+            }),
+            "X 1.26"
+        );
+        assert_eq!(
+            format_drag_readout(DragReadout::Scale { factor: 1.006 }),
+            "1.01×"
         );
     }
 

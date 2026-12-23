@@ -309,6 +309,71 @@ impl EditorWindow {
         Some(2.0 * gizmo::distance(camera.eye(), point) * tangent / height.max(1.0))
     }
 
+    /// Returns the value label the gizmo drag in flight shows beside its
+    /// handles, or `None` when no drag runs or none has moved yet.
+    ///
+    /// A translation points at the midpoint of the displacement line the
+    /// guides draw; a turn or a scale points at the top of the gizmo, one
+    /// handle length above its pivot on screen. The point is in the main
+    /// window's logical points, like a badge's, and a changed label is logged
+    /// once for the suites.
+    pub(super) fn shell_gizmo_label(&mut self) -> Option<ShellGizmoLabel> {
+        let Some(label) = self.drag_label() else {
+            self.gizmo_label_logged = None;
+            return None;
+        };
+        let key = (
+            label.text.clone(),
+            label.x.round() as i32,
+            label.y.round() as i32,
+        );
+        if self.gizmo_label_logged.as_ref() != Some(&key) {
+            self.gizmo_label_logged = Some(key);
+            debug!(
+                target: telemetry_target::EDITOR,
+                view = label.view,
+                x = label.x,
+                y = label.y,
+                text = label.text.as_str(),
+                "gizmo drag label"
+            );
+        }
+        Some(label)
+    }
+
+    /// The value label the drag in flight shows, without logging it.
+    fn drag_label(&self) -> Option<ShellGizmoLabel> {
+        let drag = self.gizmo_drag.as_ref()?;
+        let readout = drag.readout?;
+        let (x, y) = match readout {
+            gizmo::DragReadout::Translate { .. } | gizmo::DragReadout::Plane { .. } => {
+                let midpoint = [
+                    (drag.start_pivot[0] + drag.current_pivot[0]) * 0.5,
+                    (drag.start_pivot[1] + drag.current_pivot[1]) * 0.5,
+                    (drag.start_pivot[2] + drag.current_pivot[2]) * 0.5,
+                ];
+                self.project_to_screen_in(drag.view, midpoint)?
+            }
+            gizmo::DragReadout::Rotate { .. } | gizmo::DragReadout::Scale { .. } => {
+                let (pivot_x, pivot_y) =
+                    self.project_to_screen_in(drag.view, drag.current_pivot)?;
+                let world_per_pixel =
+                    self.measure_world_per_pixel(drag.view, drag.current_pivot)?;
+                (
+                    pivot_x,
+                    pivot_y - drag.reference / world_per_pixel.max(1e-6),
+                )
+            }
+        };
+        let (origin_x, origin_y) = self.view_origin(drag.view);
+        Some(ShellGizmoLabel {
+            view: drag.view,
+            x: (origin_x + x) / self.scale_factor,
+            y: (origin_y + y) / self.scale_factor,
+            text: gizmo::format_drag_readout(readout),
+        })
+    }
+
     /// Returns one scene view's surface size in physical pixels, or `None`
     /// when that view has no window.
     pub(super) fn scene_pixel_size(&self, view: usize) -> Option<(f32, f32)> {
@@ -495,6 +560,7 @@ impl EditorWindow {
             current_pivot: gizmo_origin,
             reference,
             last_value: None,
+            readout: None,
             written: None,
             subject,
         });
@@ -548,7 +614,7 @@ impl EditorWindow {
             self.update_element_drag(&drag, ray_origin, ray_direction);
             return;
         }
-        let (written, pivot) = match kind {
+        let (written, pivot, readout) = match kind {
             HandleKind::Axis {
                 mode: GizmoMode::Rotate,
                 axis,
@@ -572,7 +638,11 @@ impl EditorWindow {
                 let turn_rotation = gizmo::axis_angle_quaternion(basis[axis], degrees.to_radians());
                 let combined_rotation = rotate_by_turn(turn_rotation, original.rotation);
                 let written = self.write_rotation(entity, combined_rotation);
-                (written.then_some(combined_rotation), gizmo_origin)
+                (
+                    written.then_some(combined_rotation),
+                    gizmo_origin,
+                    gizmo::DragReadout::Rotate { degrees },
+                )
             }
             HandleKind::Axis {
                 mode: GizmoMode::Translate,
@@ -596,6 +666,10 @@ impl EditorWindow {
                 (
                     written.then_some([translation[0], translation[1], translation[2], 1.0]),
                     translation,
+                    gizmo::DragReadout::Translate {
+                        axis,
+                        distance: delta,
+                    },
                 )
             }
             HandleKind::Axis {
@@ -615,10 +689,23 @@ impl EditorWindow {
                 // A zero or negative scale would make the mesh degenerate, so
                 // the drag stops at the smallest positive value instead.
                 let axis_scale = axis_scale.max(0.01);
+                // The label shows the factor the snapped, clamped scale came
+                // to, so snapping moves the number it prints.
+                let effective_factor = if original.scale[axis].abs() > 1e-6 {
+                    axis_scale / original.scale[axis]
+                } else {
+                    scale_factor
+                };
                 let mut updated_scale = original.scale;
                 updated_scale[axis] = axis_scale;
                 let written = self.write_scale(entity, updated_scale);
-                (written.then_some([axis_scale, 0.0, 0.0, 0.0]), gizmo_origin)
+                (
+                    written.then_some([axis_scale, 0.0, 0.0, 0.0]),
+                    gizmo_origin,
+                    gizmo::DragReadout::Scale {
+                        factor: effective_factor,
+                    },
+                )
             }
             HandleKind::Plane { first, second } => {
                 let Some((start_first, start_second)) = start_plane else {
@@ -649,12 +736,19 @@ impl EditorWindow {
                 (
                     written.then_some([delta_first, delta_second, 0.0, 0.0]),
                     translation,
+                    gizmo::DragReadout::Plane {
+                        first_axis: first,
+                        second_axis: second,
+                        first: delta_first,
+                        second: delta_second,
+                    },
                 )
             }
         };
         if let Some(drag) = self.gizmo_drag.as_mut() {
             if let Some(written) = written {
                 drag.last_value = Some(written);
+                drag.readout = Some(readout);
             }
             drag.current_pivot = pivot;
         }
@@ -679,7 +773,7 @@ impl EditorWindow {
         };
         let gizmo_settings = self.gizmo_settings();
         let (origin, basis, reference) = (drag.start_pivot, drag.basis, drag.reference);
-        let value = match drag.kind {
+        let (drag_value, readout) = match drag.kind {
             HandleKind::Axis {
                 mode: GizmoMode::Rotate,
                 axis,
@@ -697,39 +791,56 @@ impl EditorWindow {
                 } else {
                     delta.to_degrees()
                 };
-                gizmo::DragValue::Angle(degrees.to_radians())
+                (
+                    gizmo::DragValue::Angle(degrees.to_radians()),
+                    gizmo::DragReadout::Rotate { degrees },
+                )
             }
             HandleKind::Axis {
                 mode: GizmoMode::Translate,
                 axis,
             } => {
-                let Some(value) =
+                let Some(translate_along) =
                     gizmo::closest_axis_point(origin, basis[axis], ray_origin, ray_direction)
                 else {
                     return;
                 };
-                let mut delta = value - drag.start_value;
+                let mut axis_delta = translate_along - drag.start_value;
                 if gizmo_settings.snap {
-                    delta = gizmo::snap_value(delta, gizmo_settings.translate_step);
+                    axis_delta = gizmo::snap_value(axis_delta, gizmo_settings.translate_step);
                 }
-                gizmo::DragValue::Distance(delta)
+                (
+                    gizmo::DragValue::Distance(axis_delta),
+                    gizmo::DragReadout::Translate {
+                        axis,
+                        distance: axis_delta,
+                    },
+                )
             }
             HandleKind::Axis {
                 mode: GizmoMode::Scale,
                 axis,
             } => {
-                let Some(value) =
+                let Some(scale_along) =
                     gizmo::closest_axis_point(origin, basis[axis], ray_origin, ray_direction)
                 else {
                     return;
                 };
-                let mut factor = 1.0 + (value - drag.start_value) / reference.max(1e-4);
+                let measured_factor = 1.0 + (scale_along - drag.start_value) / reference.max(1e-4);
                 // Snapping rounds the factor, not each element's own scale, so
                 // every element grows by the same amount.
-                if gizmo_settings.snap {
-                    factor = gizmo::snap_value(factor, gizmo_settings.scale_step);
-                }
-                gizmo::DragValue::Distance((factor.max(0.01) - 1.0) * reference)
+                let snapped_factor = if gizmo_settings.snap {
+                    gizmo::snap_value(measured_factor, gizmo_settings.scale_step)
+                } else {
+                    measured_factor
+                };
+                let scale_factor = snapped_factor.max(0.01);
+                (
+                    gizmo::DragValue::Distance((scale_factor - 1.0) * reference),
+                    gizmo::DragReadout::Scale {
+                        factor: scale_factor,
+                    },
+                )
             }
             HandleKind::Plane { first, second } => {
                 let Some((start_first, start_second)) = drag.start_plane else {
@@ -748,10 +859,18 @@ impl EditorWindow {
                     delta_first = gizmo::snap_value(delta_first, gizmo_settings.translate_step);
                     delta_second = gizmo::snap_value(delta_second, gizmo_settings.translate_step);
                 }
-                gizmo::DragValue::Plane(delta_first, delta_second)
+                (
+                    gizmo::DragValue::Plane(delta_first, delta_second),
+                    gizmo::DragReadout::Plane {
+                        first_axis: first,
+                        second_axis: second,
+                        first: delta_first,
+                        second: delta_second,
+                    },
+                )
             }
         };
-        let moves = gizmo::moved_elements(drag.kind, origin, basis, reference, press, value);
+        let moves = gizmo::moved_elements(drag.kind, origin, basis, reference, press, drag_value);
         if moves.is_empty() {
             return;
         }
@@ -775,7 +894,8 @@ impl EditorWindow {
                     press: press.clone(),
                     moves: Some(moves),
                 };
-                active_drag.last_value = Some(drag_value_components(value));
+                active_drag.last_value = Some(drag_value_components(drag_value));
+                active_drag.readout = Some(readout);
             }
             active_drag.current_pivot = pivot;
         }

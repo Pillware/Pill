@@ -134,9 +134,11 @@ impl EditorWindow {
         // names the scene the session holds. The window's own title names the
         // project instead.
         self.report_scene_title();
-        // Step 2f: the marquee the shell draws over a viewport, read before the
+        // Step 2f: the marquee the shell draws over a viewport and the value
+        // the gizmo drag in flight shows beside its handles, read before the
         // shell input record below borrows the world from `self`.
         let marquee = self.shell_marquee();
+        let gizmo_label = self.shell_gizmo_label();
         // Step 2g: fill the shell boundary's input record for this frame.
         if let Some(shell_input) = self
             .host
@@ -187,6 +189,7 @@ impl EditorWindow {
                 paste_text: paste_text.flatten(),
                 badges: self.badges.clone(),
                 marquee,
+                gizmo_label,
                 // Only the scripted channel needs the shell's row geometry
                 // logged, so a person's editor logs none of it.
                 scripted: self.test_channel.is_some(),

@@ -177,6 +177,7 @@ pub mod views;
 pub use views::frame_counter_rect;
 pub use views::scene_badges;
 pub use views::scene_body_rect;
+pub use views::scene_drag_label;
 pub use views::scene_marquee;
 pub use views::scene_overlay;
 pub use views::shell_rect;
@@ -567,6 +568,8 @@ pub struct EditorTabViewer<'a> {
     /// The marquee the executable is holding open over a scene viewport, when
     /// it is.
     pub marquee: Option<ShellMarquee>,
+    /// The value a gizmo drag is showing beside its handles, when a drag runs.
+    pub gizmo_label: Option<&'a ShellGizmoLabel>,
     /// The states the modules published for their commands.
     pub command_states: &'a CommandStates,
     /// The draw functions the modules registered for a free-form place.
@@ -884,6 +887,7 @@ pub fn run_frame(
         previews,
         badges: &shell_input.badges,
         marquee: shell_input.marquee,
+        gizmo_label: shell_input.gizmo_label.as_ref(),
         command_states,
         command_draws,
         unsaved_asset_paths: &unsaved_asset_paths,
@@ -1261,6 +1265,8 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
             toolbox_overlay(viewer, ui, view);
             scene_badges(viewer, ui, view);
             scene_marquee(ui, viewer.marquee.as_ref(), view);
+            let gizmo_label = viewer.gizmo_label;
+            scene_drag_label(ui, gizmo_label, view, &mut viewer.overlay_regions);
         }
         EditorTab::Game => {
             // The game viewport is the primary surface's child window: a hole,

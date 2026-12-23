@@ -94,6 +94,7 @@ OUTLINE_CLEARED_TOKEN = "outline cleared"
 # knows the grab reached the geometry a click would reach.
 SCENE_PICK_HANDLE_TOKEN = "scene pick handle"
 GIZMO_ANCHOR_TOKEN = "gizmo anchor"
+GIZMO_DRAG_LABEL_TOKEN = "gizmo drag label"
 GIZMO_SCALE_TOKEN = "gizmo scale"
 GIZMO_TOOL_TOKEN = "gizmo tool"
 GIZMO_DRAG_PRESS_TOKEN = "gizmo drag press"

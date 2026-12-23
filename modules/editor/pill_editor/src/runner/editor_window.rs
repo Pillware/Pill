@@ -193,6 +193,9 @@ pub(super) struct EditorWindow {
     /// the scale the handles were built at). The log line appears when it
     /// changes, and on the heartbeat.
     pub(super) gizmo_logged: Option<(GizmoMode, GizmoSpace, Option<String>, i32, i32, u32)>,
+    /// The last logged gizmo drag label: its text and the rounded point it
+    /// hangs above. A changed label logs once.
+    pub(super) gizmo_label_logged: Option<(String, i32, i32)>,
     /// The asset browser's rows. They refresh on a cadence and at once after
     /// any file command, and the Assets tab draws them.
     pub(super) asset_entries: Vec<AssetListing>,
@@ -891,6 +894,7 @@ impl EditorWindow {
             published_badge_state: None,
             gizmo_guides: None,
             gizmo_logged: None,
+            gizmo_label_logged: None,
             asset_entries: Vec::new(),
             asset_walk: Vec::new(),
             standalone_types: Vec::new(),

@@ -38,7 +38,7 @@ use pill_development_host::{take_notices, HostConfig, HostNotice, RenderingHost}
 use pill_editor_core::assets::{self, AssetDialog};
 use pill_editor_core::boundary::{
     frame_from_output, EditorShellFrame, EditorShellInput, EguiPopoutInputs, ShellBadge,
-    ShellMarquee, ShellRect, DEFAULT_SCENE_VIEWS,
+    ShellGizmoLabel, ShellMarquee, ShellRect, DEFAULT_SCENE_VIEWS,
 };
 use pill_editor_core::cadence::{Cadence, FrameDemand, FrameWake};
 use pill_editor_core::camera::{self, CameraButton, CameraNavigation, Modifiers, OrbitCamera};
@@ -5510,6 +5510,8 @@ struct GizmoDrag {
     reference: f32,
     /// The value written on the previous move, for the end log.
     last_value: Option<[f32; 4]>,
+    /// What the last move did, as the label beside the gizmo shows it.
+    readout: Option<gizmo::DragReadout>,
     /// The transform field the last move wrote and the values it wrote there:
     /// the release turns these into one recorded step.
     written: Option<(&'static str, Vec<f32>)>,

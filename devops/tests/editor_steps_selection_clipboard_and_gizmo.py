@@ -31,6 +31,7 @@ from core.editor_log_tokens import (
     FIELD_TOKEN,
     FILES_DROPPED_TOKEN,
     GIZMO_DRAG_ENDED_TOKEN,
+    GIZMO_DRAG_LABEL_TOKEN,
     GIZMO_DRAG_PRESS_TOKEN,
     GIZMO_DRAG_RELEASED_TOKEN,
     GIZMO_DRAG_STARTED_TOKEN,
@@ -41,6 +42,7 @@ from core.editor_log_tokens import (
     HISTORY_PUSH_TOKEN,
     HISTORY_UNDO_TOKEN,
     MIXED_ROW_TOKEN,
+    SCENE_RECT_PATTERN,
     SELECTED_ENTITY_TOKEN,
     SELECTION_CHANGED_TOKEN,
     SELECTION_DUMP_TOKEN,
@@ -52,6 +54,7 @@ from core.editor_log_tokens import (
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
+    logged_scene_rect,
     print_ok,
     StepState,
     dump_field_values,
@@ -492,6 +495,53 @@ def run_selection_clipboard_and_gizmo_steps(state: StepState) -> None:
         begin,
     )
     print_ok("the pointer highlights the handle under it")
+
+    # A drag in flight shows its measured value beside the handles. The GUI
+    # drag advances one stage per frame, so the frame between its move and its
+    # release holds the drag open and publishes the label, whose log line
+    # names the value; the release records and clears it.
+    begin = session.length()
+    session.send("dump scenes")
+    session.wait(SCENE_RECT_PATTERN, 30, "the scene rects dumped for the drag label", begin)
+    scene_x, scene_y, _, _, visible = logged_scene_rect(session, 0)
+    assert visible, "scene view 0 is not visible"
+    begin = session.length()
+    drag_from_x = int(scene_x) + press_x
+    drag_from_y = int(scene_y) + press_y
+    session.send(
+        "drag {:.0f} {:.0f} {:.0f} {:.0f}".format(
+            drag_from_x, drag_from_y, drag_from_x + 40, drag_from_y
+        )
+    )
+    label_pattern = log_layout.message_then_fields_pattern(
+        re.escape(GIZMO_DRAG_LABEL_TOKEN),
+        r'\s+view=0\s+x=([-\d.]+)\s+y=([-\d.]+)\s+text="([^"]+)"',
+    )
+    session.wait(label_pattern, 60, "a drag shows its value beside the gizmo", begin)
+    label_text = session.find(label_pattern, begin).group(3)
+    assert label_text.startswith("X "), f"the move label does not name the X axis: {label_text!r}"
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(GIZMO_DRAG_ENDED_TOKEN), r'\s+mode="translate"\s+axis="x"'
+        ),
+        60,
+        "the dragged handle released",
+        begin,
+    )
+    print_ok(f"a drag shows its value beside the gizmo: {label_text}")
+
+    # The drag moved the entity, so undo it: the later areas pick this same
+    # entity and expect the transform this area had left it at.
+    begin = session.length()
+    session.send("command editor.undo")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(HISTORY_UNDO_TOKEN), r'\s+label="gizmo translate"'
+        ),
+        60,
+        "the label drag undone",
+        begin,
+    )
 
     # A plane handle drags in its own plane: X and Y follow the drag, Z
     # keeps its value.

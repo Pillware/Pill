@@ -1985,6 +1985,7 @@ fn the_toolbox_rows_fill_their_width() {
                     previews: &mut pill_editor_core::session::PreviewStates::default(),
                     badges: &[],
                     marquee: None,
+                    gizmo_label: None,
                     unsaved_asset_paths: &[],
                 };
                 toolbox_overlay(&mut viewer, ui, 0);
@@ -2101,6 +2102,7 @@ fn the_toolbox_rows_fill_their_width() {
                     previews: &mut pill_editor_core::session::PreviewStates::default(),
                     badges: &[],
                     marquee: None,
+                    gizmo_label: None,
                     unsaved_asset_paths: &[],
                 };
                 toolbox_overlay(&mut viewer, ui, 0);
@@ -3591,6 +3593,7 @@ fn the_navigation_gizmo_draws_axis_lines_and_plain_negative_balls() {
                     previews: &mut pill_editor_core::session::PreviewStates::default(),
                     badges: &[],
                     marquee: None,
+                    gizmo_label: None,
                     unsaved_asset_paths: &[],
                 };
                 let viewport = ui.max_rect();
@@ -3706,5 +3709,134 @@ fn the_frame_counter_sits_in_the_viewports_bottom_right_corner() {
         !counter_rect.intersects(figure.circle),
         "the counter {counter_rect:?} overlaps the navigation circle {:?}",
         figure.circle
+    );
+}
+
+/// A gizmo drag's label paints its value in a chip above the drag's point,
+/// inside the tab body, and marks the chip as the UI's region so a press on it
+/// never becomes a scene pick.
+#[test]
+fn a_gizmo_drag_label_paints_above_its_point() {
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let label = ShellGizmoLabel {
+        view: 0,
+        x: 300.0,
+        y: 200.0,
+        text: "X 1.25".to_string(),
+    };
+    let mut regions = Vec::new();
+    let mut body_rect = egui::Rect::NOTHING;
+    let mut frame_output = egui_context.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                body_rect = ui.max_rect();
+                scene_drag_label(ui, Some(&label), 0, &mut regions);
+            });
+        },
+    );
+    frame_output.textures_delta.clear();
+    let painted_texts = collect_painted_texts(&frame_output.shapes);
+    let (_, text_rect) = painted_texts
+        .iter()
+        .find(|(painted_text, _)| painted_text == "X 1.25")
+        .expect("the label's text was painted");
+    assert!(
+        text_rect.max.y < label.y,
+        "the text sits above the drag's point: {text_rect:?} of {}",
+        label.y
+    );
+    assert!(
+        body_rect.contains_rect(*text_rect),
+        "the label's text stays inside the tab body"
+    );
+    assert_eq!(regions.len(), 1, "the label's chip is the UI's region");
+    assert!(
+        regions[0].contains(label.x, label.y - views::SCENE_DRAG_LABEL_GAP),
+        "the chip covers the point it hangs above: {:?}",
+        regions[0]
+    );
+}
+
+/// A label for another view paints nothing, and a drag point near the tab
+/// body's top-left edge clamps its chip inside the body.
+#[test]
+fn a_gizmo_drag_label_stays_inside_the_tab_body_near_an_edge() {
+    let egui_context = egui::Context::default();
+    style::apply(&egui_context);
+    let other_view = ShellGizmoLabel {
+        view: 1,
+        x: 300.0,
+        y: 200.0,
+        text: "Y 2.00".to_string(),
+    };
+    let edge_label = ShellGizmoLabel {
+        view: 0,
+        x: 4.0,
+        y: 1.0,
+        text: "Z 0.50".to_string(),
+    };
+    let mut regions = Vec::new();
+    let mut body_rect = egui::Rect::NOTHING;
+    let mut other_output = egui_context.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                scene_drag_label(ui, Some(&other_view), 0, &mut regions);
+            });
+        },
+    );
+    other_output.textures_delta.clear();
+    assert!(
+        collect_painted_texts(&other_output.shapes).is_empty(),
+        "a label of another view paints nothing"
+    );
+    assert!(
+        regions.is_empty(),
+        "a label of another view marks no region"
+    );
+    let mut edge_output = egui_context.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                body_rect = ui.max_rect();
+                scene_drag_label(ui, Some(&edge_label), 0, &mut regions);
+            });
+        },
+    );
+    edge_output.textures_delta.clear();
+    let painted_texts = collect_painted_texts(&edge_output.shapes);
+    let (_, text_rect) = painted_texts
+        .iter()
+        .find(|(painted_text, _)| painted_text == "Z 0.50")
+        .expect("the edge label's text was painted");
+    assert!(
+        body_rect.contains_rect(*text_rect),
+        "the clamped chip stays inside the tab body"
+    );
+    assert_eq!(regions.len(), 1, "the edge chip is the UI's region");
+    assert!(
+        regions[0].x >= body_rect.left() - 0.01 && regions[0].y >= body_rect.top() - 0.01,
+        "the clamped chip starts inside the body: {:?} of {body_rect:?}",
+        regions[0]
     );
 }
