@@ -139,21 +139,66 @@ def check_parsers() -> None:
         200001,
     )
     assert host_logs.parse_heartbeat("Heartbeat | fps=60 entity_count=3") == (60.0, 3)
-    reload = host_logs.parse_hot_reload_finished(
-        "Hot reload finished | duration=(build=1040ms, stage=1.0ms, load=1.3ms, init=0.2ms, migrate=0.1ms)"
-        " | size=4.0MB | module=pill_spline | kind=extension | number=1"
+    reload_lines = [
+        "[11:46:27:964] INFO  engine::hot_reload  Hot reload finished - Success",
+        "│ duration=1.04s (build=1040ms, stage=1.0ms, load=1.3ms, init=0.2ms, migrate=0.1ms)",
+        "│ size=4.0MB",
+        "│ module=pill_spline",
+        "│ kind=module hot reload",
+        "│ number=1",
+        "│ duration=0.39s (build=380ms, stage=1.0ms, load=1.0ms, init=0.0ms, migrate=0.0ms)",
+        "│ size=2.4MB",
+        "│ module=host_project_native",
+        "│ kind=module hot reload",
+        "│ number=2",
+        "│ total duration=3.52s",
+    ]
+    events = host_logs.parse_hot_reload_blocks(reload_lines)
+    assert [event["module"] for event in events] == ["pill_spline", "host_project_native"], events
+    assert events[0]["outcome"] == "success"
+    assert events[0]["kind"] == "module hot reload"
+    assert events[0]["number"] == 1
+    assert events[0]["duration_ms"] == 1040.0
+    assert (
+        events[0]["build_ms"],
+        events[0]["stage_ms"],
+        events[0]["load_ms"],
+        events[0]["init_ms"],
+        events[0]["migrate_ms"],
+    ) == (1040.0, 1.0, 1.3, 0.2, 0.1), events[0]
+    assert events[1]["transaction_ms"] == 3520.0
+    failed_events = host_logs.parse_hot_reload_blocks(
+        [
+            "Hot reload finished - Failure",
+            "│ duration=0.44s (build=430ms, stage=3.0ms, load=1.0ms, init=0.3ms, migrate=0.0ms)",
+            "│ size=2.4MB",
+            "│ module=pill_editor_shell::shell::rows::row_in",
+            "│ kind=function hot reload",
+            "│ number=10",
+            "│ route=prologue",
+            "│ copies=7",
+        ]
     )
-    assert reload == {
-        "module": "pill_spline",
-        "build_ms": 1040.0,
-        "stage_ms": 1.0,
-        "load_ms": 1.3,
-        "init_ms": 0.2,
-        "migrate_ms": 0.1,
-    }, reload
+    assert failed_events == [
+        {
+            "outcome": "failure",
+            "duration_ms": 440.0,
+            "build_ms": 430.0,
+            "stage_ms": 3.0,
+            "load_ms": 1.0,
+            "init_ms": 0.3,
+            "migrate_ms": 0.0,
+            "size": "2.4MB",
+            "module": "pill_editor_shell::shell::rows::row_in",
+            "kind": "function hot reload",
+            "number": 10,
+            "route": "prologue",
+            "copies": 7,
+        }
+    ], failed_events
+    assert [event for event in host_logs.parse_hot_reload_blocks(["Heartbeat | fps=60 entity_count=3"])] == []
     crates = host_logs.parse_crates_rebuilt("    crates rebuilt by cargo: pill_spline 370ms | host_module_pill_spline 1.22s")
     assert crates == [("pill_spline", 370.0), ("host_module_pill_spline", 1220.0)], crates
-    assert host_logs.parse_total_reload_milliseconds("Total cascaded reload duration: 3.52s (3516ms)") == 3516.0
     assert host_logs.parse_duration_milliseconds("1m 2s") == 62000.0
     table = [
         "│ elapsed: 2.99s    builds: 2    reloads: 0",

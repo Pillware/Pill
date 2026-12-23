@@ -88,9 +88,7 @@ from core import frame_timeline, runner  # noqa: E402
 from core.host_logs import (  # noqa: E402
     HOT_RELOAD_FINISHED_PATTERN,
     STARTUP_TOKEN,
-    TOTAL_RELOAD_PATTERN,
-    parse_hot_reload_finished,
-    parse_total_reload_milliseconds,
+    parse_hot_reload_blocks,
 )
 from core.host_runs import (  # noqa: E402
     OPTIMIZED_DEVELOPMENT_PROFILE,
@@ -157,13 +155,13 @@ WINDOW_SHOWN_PATTERN = re.compile(r"[Ww]indow shown")
 UPLOADS_DRAINED_TOKEN = "Uploads drained"
 LOOP_PERIOD_METRIC = "engine.loop_period_ms"
 LOAD_READY_PATTERN = re.compile(r"Load `[^`]+` ready")
-# A reload's window for over-budget lines runs this long past its total line.
+# A reload's window for over-budget lines runs this long past its report.
 RELOAD_BUDGET_TAIL_SECONDS = 0.5
-# A reload can queue more, each with its own total line (a data crate edit
+# A reload can queue more, each with its own report (a data crate edit
 # rebuilds the project, then the renderer). An edit is done once every reload
 # that started after it has ended, and none starts within this long after.
 RELOAD_TRIGGERED_PATTERN = re.compile(r"reload triggered")
-RELOAD_ENDED_PATTERN = re.compile(rf"(?:{TOTAL_RELOAD_PATTERN.pattern})|reload failed")
+RELOAD_ENDED_PATTERN = re.compile(rf"(?:{HOT_RELOAD_FINISHED_PATTERN.pattern})|reload failed")
 RELOAD_CASCADE_SETTLE_SECONDS = 1.0
 # Shipping builds, one folder per project, profile and baked settings.
 SHIPPING_ARTIFACTS = SCRATCH_ROOT / "flythrough" / "artifacts"
@@ -542,13 +540,13 @@ def _measure_reloads(
                 anchor = process.line_count
                 written = process.elapsed_seconds
                 edit_point.apply()
-                total_line = process.wait_for(
-                    TOTAL_RELOAD_PATTERN,
+                report_line = process.wait_for(
+                    HOT_RELOAD_FINISHED_PATTERN,
                     context.timeout(RELOAD_TIMEOUT_SECONDS),
                     start_index=anchor,
-                    description="the reload's total line",
+                    description="the reload's report heading",
                 )
-                ended_line = total_line
+                ended_line = report_line
                 while True:
                     time.sleep(RELOAD_CASCADE_SETTLE_SECONDS)
                     lines = process.lines(anchor)
@@ -562,21 +560,19 @@ def _measure_reloads(
                         start_index=ended_line.index + 1,
                         description="the queued reload's end",
                     )
-                    if TOTAL_RELOAD_PATTERN.search(ended_line.text):
-                        total_line = ended_line
-                wall = (total_line.seconds - written) * 1000.0
+                    if HOT_RELOAD_FINISHED_PATTERN.search(ended_line.text):
+                        report_line = ended_line
+                wall = (report_line.seconds - written) * 1000.0
                 edit_name = f"edit {edit_index}" if edit_index else "warm-up edit"
-                edit_events.extend([(written, f"{edit_name} saved"), (total_line.seconds, f"{edit_name} reloaded")])
+                edit_events.extend([(written, f"{edit_name} saved"), (report_line.seconds, f"{edit_name} reloaded")])
                 if edit_index == 0:
                     context.log(f"  [warm-up] reload {wall:.0f} ms, not recorded")
                     continue
-                phases = next(
-                    (parse_hot_reload_finished(line.text) for line in process.lines(anchor) if HOT_RELOAD_FINISHED_PATTERN.search(line.text)),
-                    None,
-                ) or {}
+                events = parse_hot_reload_blocks(line.text for line in process.lines(anchor))
+                phases = events[0] if events else {}
                 rows = [
-                    ("reload.wall", "save to reload done", wall, "From the file write to the reload's total line, the watcher included."),
-                    ("reload.total", "host reload total", parse_total_reload_milliseconds(total_line.text), "The host's own total for the reload transaction."),
+                    ("reload.wall", "save to reload done", wall, "From the file write to the reload's report, the watcher included."),
+                    ("reload.total", "host reload total", phases.get("duration_ms"), "The host's own total for the reload transaction."),
                     ("reload.build", "build", phases.get("build_ms"), "The project crate's cargo build."),
                     ("reload.load", "load", phases.get("load_ms"), "Loading the new image."),
                     ("reload.init", "init", phases.get("init_ms"), "The new image's registration (its init, when it has no registration entry point)."),
@@ -585,7 +581,7 @@ def _measure_reloads(
                     if value is not None:
                         context.recorder.add_sample(identifier, value, label=label, unit="ms", better="lower", group=group, description=description)
                 time.sleep(RELOAD_BUDGET_TAIL_SECONDS)
-                spans = _over_budget(process, written, total_line.seconds + RELOAD_BUDGET_TAIL_SECONDS)
+                spans = _over_budget(process, written, report_line.seconds + RELOAD_BUDGET_TAIL_SECONDS)
                 _record_budget(context, group, "reload.main", "reload", spans)
                 context.progress(edit_index, f"reload {wall:.0f} ms (host {phases.get('build_ms', 0):.0f} ms build)")
         return frame_timeline.write(

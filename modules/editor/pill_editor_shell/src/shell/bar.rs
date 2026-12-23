@@ -309,7 +309,7 @@ pub fn play_button(ui: &mut egui::Ui, icon: icons::Icon, label: &str, shortcut: 
     let response = widgets::record_response(
         ElementRole::Button,
         Some(label),
-        ui.add(icons::IconButton::new(icon, "").fixed_size(egui::Vec2::splat(side))),
+        ui.add(icons::IconButton::new(icon, "").fixed_size(egui::Vec2::new(side + 12.0, side))),
     );
     kit::tooltip::on_hover_text(response, format!("{label} ({shortcut})")).clicked()
 }

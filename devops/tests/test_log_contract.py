@@ -37,7 +37,7 @@ DESCRIPTION
     `{...}` placeholders a format string carries, since most host lines are
     built at runtime:
 
-        "| module=pill_spline"  <-  "... | size={} | module={} | kind={} ..."
+        "module=pill_spline"  <-  "module={}"  (the reload report's detail line)
 
     A placeholder stands for one or more non-whitespace characters, and a token
     may start and stop in the middle of the literal, because a suite waits for

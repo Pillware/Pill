@@ -788,29 +788,37 @@ def verify_managed_reload_report(scenario_name: str, output: str) -> bool:
     """Asserts a managed swap printed the shared reload report block.
 
     The block has to name the project and carry the managed phase mapping:
-    `kind=reload` (it is a reload of the project subject) with zero `init` and
-    `migrate`, which are the two phases the loader has no equivalent of. A
-    block that only appears for a module reload does not prove anything.
+    `kind=module hot reload` (it is a reload of the project subject) with zero
+    `init` and `migrate`, which are the two phases the loader has no equivalent
+    of. A block that only appears for a module reload does not prove anything.
     """
-    lines = [line for line in output.splitlines() if CSHARP_RELOAD_REPORT_TOKEN in line]
-    if not lines:
+    lines = output.splitlines()
+    reports: List[str] = []
+    for index, line in enumerate(lines):
+        if CSHARP_RELOAD_REPORT_TOKEN not in line:
+            continue
+        report_lines = [line]
+        for following in lines[index + 1 :]:
+            if not following.startswith("│"):
+                break
+            report_lines.append(following)
+        reports.append("\n".join(report_lines))
+        if any("kind=module hot reload" in report_line for report_line in report_lines) and any(
+            "init=0.0" in report_line and "migrate=0.0" in report_line for report_line in report_lines
+        ):
+            print(f"  [OK] {scenario_name}: the managed swap is in the shared reload report.")
+            return True
+    if not reports:
         print(f"  [FAIL] {scenario_name}: no {CSHARP_RELOAD_REPORT_TOKEN!r} line")
         return False
-    matching = [
-        line
-        for line in lines
-        if "kind=reload" in line and "init=0.0" in line and "migrate=0.0" in line
-    ]
-    if not matching:
-        print(
-            f"  [FAIL] {scenario_name}: the reload report does not describe the "
-            "managed swap (expected kind=reload with init=0.0 and migrate=0.0):"
-        )
-        for line in lines:
-            print(f"    {line}")
-        return False
-    print(f"  [OK] {scenario_name}: the managed swap is in the shared reload report.")
-    return True
+    print(
+        f"  [FAIL] {scenario_name}: the reload report does not describe the "
+        "managed swap (expected kind=module hot reload with init=0.0 and migrate=0.0):"
+    )
+    for report in reports:
+        for report_line in report.splitlines():
+            print(f"    {report_line}")
+    return False
 
 
 # The engine formatter's line prefix: the local time in brackets, to the

@@ -791,9 +791,10 @@ impl ModuleAnalytics {
 
 /// How a generation of code reached the running process.
 ///
-/// Both kinds print the same `Hot reload finished ...` line, so one parser
-/// reads both; the `kind=` field tells them apart. A patch is not a second
-/// format. It is a reload whose phases happen to be much cheaper.
+/// Both kinds print the same `Hot reload finished - Success` block, one detail
+/// group each, so one parser reads both; the `kind=` field tells them apart. A
+/// patch is not a second format. It is a reload whose phases happen to be much
+/// cheaper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventKind {
     /// A module or project DLL was rebuilt, reloaded and re-registered.
@@ -806,18 +807,31 @@ impl EventKind {
     /// The value printed after `kind=`.
     fn label(self) -> &'static str {
         match self {
-            Self::Reload => "reload",
-            Self::Patch => "patch",
+            Self::Reload => "module hot reload",
+            Self::Patch => "function hot reload",
         }
     }
 }
 
+/// Whether the edit a block reports reached the process on its own or had to
+/// fall back.
+///
+/// A failure is a change the fast path declined or failed to apply: the reload
+/// that followed is what carried the edit, and the block's first line says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventOutcome {
+    /// The reload or patch completed with nothing to fall back from.
+    Success,
+    /// The fast path declined or failed, and the reload carried the change.
+    Failure,
+}
+
 /// Which of the three mechanisms delivered a patch.
 ///
-/// `kind=patch` on its own hides a real difference in guarantees, which is why
-/// the route is reported separately. A slot route is provable: the replacement
-/// is one atomic pointer store, and any call that reaches the dispatcher runs
-/// the new code. The prologue route is best-effort: it overwrites the first
+/// `kind=function hot reload` on its own hides a real difference in guarantees,
+/// which is why the route is reported separately. A slot route is provable:
+/// the replacement is one atomic pointer store, and any call that reaches the
+/// dispatcher runs the new code. The prologue route is best-effort: it overwrites the first
 /// bytes of a live function, so it cannot reach a caller that inlined the body,
 /// and the twelve-byte write is not atomic. Averaging the two would mix a
 /// guarantee with an approximation.
@@ -859,6 +873,8 @@ impl PatchRoute {
 struct ReloadEvent {
     /// Whether this was a whole-artifact reload or an in-place patch.
     event_kind: EventKind,
+    /// Whether the edit reached the process on its own or through a fallback.
+    outcome: EventOutcome,
     /// Which mechanisms delivered a patch, and how many copies they reached in
     /// total. `None` for a reload, which has no route because it replaces the
     /// whole artifact instead of redirecting a function.
@@ -934,6 +950,10 @@ struct Analytics {
     patch_failure_count: u64,
     /// Why the fast path did not take, one entry per distinct cause.
     patch_fallbacks: Vec<PatchFallback>,
+    /// What the last attempt at the fast path did. A refusal or a failure marks
+    /// the reload that carries the change as a failure; the event that reports
+    /// it consumes the mark, so a later reload is not blamed for it.
+    pending_patch_outcome: EventOutcome,
 }
 
 /// The process-wide collector, initialized on first use.
@@ -955,6 +975,7 @@ fn global_collector() -> &'static Mutex<Analytics> {
             patch_refusal_count: 0,
             patch_failure_count: 0,
             patch_fallbacks: Vec::new(),
+            pending_patch_outcome: EventOutcome::Success,
         })
     })
 }
@@ -1107,6 +1128,8 @@ pub(crate) fn record_migrate(module_name: &str, migrate_ms: f64) {
 /// Record a completed hot reload and queue its report entry.
 pub(crate) fn record_reload(module_name: &str) {
     with_collector(|collector| {
+        let outcome =
+            std::mem::replace(&mut collector.pending_patch_outcome, EventOutcome::Success);
         let index = find_or_create_module(collector, module_name, ModuleKind::Extension);
         collector.modules[index].reload_count += 1;
         collector.reload_event_count += 1;
@@ -1125,6 +1148,7 @@ pub(crate) fn record_reload(module_name: &str) {
             let module = &mut collector.modules[index];
             ReloadEvent {
                 event_kind: EventKind::Reload,
+                outcome,
                 route: None,
                 subject_name: module_name.to_string(),
                 build_ms: module.build_wall_ms,
@@ -1166,8 +1190,12 @@ pub(crate) fn record_patch(
         collector.patch_count += 1;
         collector.reload_event_count += 1;
         let event_number = collector.reload_event_count;
+        // A patch that went live answers the edit itself, so a refusal or
+        // failure left by an earlier attempt does not mark the next reload.
+        collector.pending_patch_outcome = EventOutcome::Success;
         collector.pending_reload_events.push(ReloadEvent {
             event_kind: EventKind::Patch,
+            outcome: EventOutcome::Success,
             route: Some((routes.to_vec(), copies)),
             subject_name: function.to_string(),
             build_ms,
@@ -1202,10 +1230,13 @@ pub(crate) fn record_patch(
 /// no measured build to report.
 pub(crate) fn record_managed_reload(module_name: &str, stage_ms: f64, build_ms: f64, load_ms: f64) {
     with_collector(|collector| {
+        let outcome =
+            std::mem::replace(&mut collector.pending_patch_outcome, EventOutcome::Success);
         collector.reload_event_count += 1;
         let event_number = collector.reload_event_count;
         collector.pending_reload_events.push(ReloadEvent {
             event_kind: EventKind::Reload,
+            outcome,
             route: None,
             subject_name: module_name.to_string(),
             // A `NaN` build (no timed assembly) rounds to 0, the report's value for
@@ -1228,6 +1259,7 @@ pub(crate) fn record_managed_reload(module_name: &str, stage_ms: f64, build_ms: 
 pub(crate) fn record_patch_refusal(cause_code: &str, detail: &str) {
     with_collector(|collector| {
         collector.patch_refusal_count += 1;
+        collector.pending_patch_outcome = EventOutcome::Failure;
         remember_fallback(collector, None, "refused", cause_code, detail);
     });
 }
@@ -1236,6 +1268,7 @@ pub(crate) fn record_patch_refusal(cause_code: &str, detail: &str) {
 pub(crate) fn record_patch_failure(function: &str, cause_code: &str, detail: &str) {
     with_collector(|collector| {
         collector.patch_failure_count += 1;
+        collector.pending_patch_outcome = EventOutcome::Failure;
         remember_fallback(collector, Some(function), "failed", cause_code, detail);
     });
 }
@@ -1720,90 +1753,28 @@ fn wrap_dependency_names(dependency_names: &[&str], width: usize) -> Vec<String>
     lines
 }
 
-/// Log one line per completed hot reload and a summary of the whole
-/// transaction, as a single multi-line entry.
+/// Log the block that reports completed hot reloads, one detail group per
+/// event, as a single multi-line entry.
 ///
 /// Called at the end of the reload step, once the frame's reloads are done, so
 /// the console shows the build → stage → load → init → migrate breakdown as it
 /// happens. `reload_started_at` is the moment the reload transaction began,
-/// before the first build, so the total spans the whole cascade - the edited
+/// before the first build, so the duration spans the whole cascade - the edited
 /// module plus the queued project reload - and not only the last reload.
 /// Returns the number of reload events reported.
 ///
-/// The `Hot reload finished ...` and `crates rebuilt by cargo:` lines keep the
-/// exact text the suites and the benchmark harness's line parser read.
-/// Their colors reach an interactive terminal only (see `log_block_colored`).
+/// The `Hot reload finished - Success` heading and the `crates rebuilt by
+/// cargo:` line keep the exact text the suites and the benchmark harness's
+/// parsers read. Their colors reach an interactive terminal only (see
+/// `log_block_colored`).
 pub(crate) fn print_reload_events(reload_started_at: Instant) -> usize {
     let events = drain_reload_events();
     let event_count = events.len();
     if event_count == 0 {
         return 0;
     }
-    // Step 1: One line per recorded event, plus its cargo breakdown.
-    let mut lines = Vec::new();
-    for event in &events {
-        lines.push(format!(
-            "Hot reload finished | duration=(build={}ms, stage={}ms, load={}ms, init={}ms, \
-             migrate={}ms) | size={} | module={} | kind={} | number={}{}",
-            // The template carries the unit, so every duration prints as a
-            // plain number of milliseconds; a reload that built nothing is 0.
-            event.build_ms.to_string().yellow(),
-            format!("{:.1}", event.stage_ms).yellow(),
-            format!("{:.1}", event.load_ms).yellow(),
-            format!("{:.1}", event.init_ms).yellow(),
-            format!("{:.1}", event.migrate_ms).yellow(),
-            if event.artifact_bytes > 0 {
-                format_bytes(event.artifact_bytes)
-            } else {
-                "-".to_string()
-            }
-            .yellow(),
-            event.subject_name.yellow(),
-            event.event_kind.label().yellow(),
-            event.event_number.to_string().yellow(),
-            // Appended rather than folded into `kind=`, so the field the
-            // harness already parses keeps its exact meaning and vocabulary.
-            // A reload has no route, and prints none.
-            match &event.route {
-                Some((routes, copies)) => {
-                    let joined = routes
-                        .iter()
-                        .map(|route| route.label())
-                        .collect::<Vec<_>>()
-                        .join("+");
-                    format!(
-                        " | route={} | copies={}",
-                        joined.yellow(),
-                        copies.to_string().yellow()
-                    )
-                }
-                None => String::new(),
-            },
-        ));
-        // The module line above is only the transaction's own timings; the
-        // cargo `--timings` breakdown shows every crate the build actually
-        // recompiled or relinked (dependents included).
-        if !event.cargo_crate_times.is_empty() {
-            let crate_time_texts: Vec<String> = event
-                .cargo_crate_times
-                .iter()
-                .map(|(crate_name, duration_ms)| {
-                    format!(
-                        "{} {}",
-                        crate_name.green(),
-                        format_ms(*duration_ms).yellow()
-                    )
-                })
-                .collect();
-            lines.push(format!(
-                "    {} {}",
-                "crates rebuilt by cargo:".bold(),
-                crate_time_texts.join(&" | ".dimmed().to_string())
-            ));
-        }
-    }
-    // Step 2: Whole-ms phases are subtracted from the transaction total; the rest (cascade waits,
-    // scheduling) gets its own term. An off-frame build started earlier and opens the transaction.
+    // Step 1: How long the transaction took. An off-frame build started earlier
+    // and opens the transaction.
     let transaction_started_at = events
         .iter()
         .filter_map(|event| event.build_started_at)
@@ -1811,55 +1782,122 @@ pub(crate) fn print_reload_events(reload_started_at: Instant) -> usize {
             earliest.min(started_at)
         });
     let total_ms = transaction_started_at.elapsed().as_millis() as u64;
-    let segment_ms: Vec<u64> = events
-        .iter()
-        .map(|event| {
-            event.build_ms
-                + (event.stage_ms + event.load_ms + event.init_ms + event.migrate_ms) as u64
-        })
-        .collect();
-    let phases_ms: u64 = segment_ms.iter().sum();
-    let gap_ms = total_ms.saturating_sub(phases_ms);
-    // Step 3: The running fast-path tally, reported alongside the transaction
-    // it belongs to rather than in the startup report, where these are always
-    // zero. Left out entirely until the fast path has done something, so a
-    // project that has not opted in sees no extra noise.
+    // Step 2: One detail group per event, then the fast-path tally.
+    let mut lines = reload_report_lines(&events, total_ms);
+    // The running fast-path tally belongs with the transaction it explains
+    // rather than in the startup report, where it is always zero. It is left
+    // out entirely until the fast path has done something, so a project that
+    // has not opted in sees no extra noise.
     lines.extend(patch_tally_lines());
-
-    let label = if event_count > 1 {
-        "Total cascaded reload duration"
-    } else {
-        "Total reload duration"
-    };
-    lines.push(format!(
-        "{}: {} {}",
-        label,
-        format_ms(total_ms).yellow(),
-        format!("({total_ms}ms)").dimmed(),
-    ));
-    let segment_texts: Vec<String> = events
-        .iter()
-        .zip(&segment_ms)
-        .map(|(event, segment)| {
-            format!(
-                "{} {}ms",
-                event.subject_name.cyan(),
-                segment.to_string().yellow()
-            )
-        })
-        .collect();
-    lines.push(format!(
-        "    = {} + {} {}ms",
-        segment_texts.join(&" + ".dimmed().to_string()),
-        "gap/scheduling".dimmed(),
-        gap_ms.to_string().yellow(),
-    ));
     info!(
         target: telemetry_target::HOT_RELOAD,
         "{}",
-        log_block_colored("Reload analytics", lines)
+        log_block_colored(reload_report_heading(&events), lines)
     );
     event_count
+}
+
+/// One report's lines: a detail group per event, then the transaction's total
+/// when one edit reloaded more than one artifact.
+///
+/// A single event is the whole transaction, so its duration is the measured
+/// wall time. In a cascade only the transaction has a wall time: each event
+/// carries the sum of its own phases and `total duration` names the whole.
+fn reload_report_lines(events: &[ReloadEvent], total_ms: u64) -> Vec<String> {
+    let mut lines = Vec::new();
+    let cascaded = events.len() > 1;
+    for event in events {
+        let event_ms = event.build_ms
+            + (event.stage_ms + event.load_ms + event.init_ms + event.migrate_ms) as u64;
+        let duration_ms = if cascaded { event_ms } else { total_ms };
+        lines.extend(reload_event_detail_lines(event, duration_ms));
+    }
+    if cascaded {
+        lines.push(format!(
+            "total duration={}",
+            format_seconds(total_ms).yellow()
+        ));
+    }
+    lines
+}
+
+/// The block's first line: what the transaction did, in the color that names
+/// it.
+fn reload_report_heading(events: &[ReloadEvent]) -> String {
+    let failed = events
+        .iter()
+        .any(|event| event.outcome == EventOutcome::Failure);
+    if failed {
+        "Hot reload finished - Failure".red().bold().to_string()
+    } else {
+        "Hot reload finished - Success".green().bold().to_string()
+    }
+}
+
+/// One event's detail lines: its timing, size, subject, kind and number, then
+/// the patch's route and copies and the crates the build recompiled, when it
+/// has any.
+fn reload_event_detail_lines(event: &ReloadEvent, duration_ms: u64) -> Vec<String> {
+    let size = if event.artifact_bytes > 0 {
+        format_bytes(event.artifact_bytes)
+    } else {
+        "-".to_string()
+    };
+    // The template carries the unit, so every phase prints as a plain number of
+    // milliseconds; a phase that did not run is 0.
+    let mut lines = vec![
+        format!(
+            "duration={} (build={}ms, stage={}ms, load={}ms, init={}ms, migrate={}ms)",
+            format_seconds(duration_ms).yellow(),
+            event.build_ms.to_string().yellow(),
+            format!("{:.1}", event.stage_ms).yellow(),
+            format!("{:.1}", event.load_ms).yellow(),
+            format!("{:.1}", event.init_ms).yellow(),
+            format!("{:.1}", event.migrate_ms).yellow(),
+        ),
+        format!("size={}", size.yellow()),
+        format!("module={}", event.subject_name.cyan()),
+        format!("kind={}", event.event_kind.label().yellow()),
+        format!("number={}", event.event_number.to_string().yellow()),
+    ];
+    // A reload has no route, and prints none.
+    if let Some((routes, copies)) = &event.route {
+        let joined = routes
+            .iter()
+            .map(|route| route.label())
+            .collect::<Vec<_>>()
+            .join("+");
+        lines.push(format!("route={}", joined.yellow()));
+        lines.push(format!("copies={}", copies.to_string().yellow()));
+    }
+    // The duration line above is only the event's own timings; the cargo
+    // `--timings` breakdown shows every crate the build actually recompiled or
+    // relinked (dependents included).
+    if !event.cargo_crate_times.is_empty() {
+        let crate_time_texts: Vec<String> = event
+            .cargo_crate_times
+            .iter()
+            .map(|(crate_name, duration_ms)| {
+                format!(
+                    "{} {}",
+                    crate_name.green(),
+                    format_ms(*duration_ms).yellow()
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "    {} {}",
+            "crates rebuilt by cargo:".bold(),
+            crate_time_texts.join(&" | ".dimmed().to_string())
+        ));
+    }
+    lines
+}
+
+/// Format a millisecond count as seconds, the unit the report's `duration=`
+/// field carries.
+fn format_seconds(milliseconds: u64) -> String {
+    format!("{:.2}s", milliseconds as f64 / 1000.0)
 }
 
 /// Take and clear the pending reload events for the current frame.
@@ -1911,6 +1949,7 @@ mod tests {
             patch_refusal_count: 0,
             patch_failure_count: 0,
             patch_fallbacks: Vec::new(),
+            pending_patch_outcome: EventOutcome::Success,
         };
 
         // Checked the way a piped reader receives it: whether `colored` emits
@@ -2067,6 +2106,7 @@ const CONCURRENCY_DATA = [
     fn a_reload_carries_no_route() {
         let event = ReloadEvent {
             event_kind: EventKind::Reload,
+            outcome: EventOutcome::Success,
             route: None,
             subject_name: "project".to_string(),
             build_ms: 100,
@@ -2080,7 +2120,192 @@ const CONCURRENCY_DATA = [
             cargo_crate_times: Vec::new(),
         };
         assert!(event.route.is_none());
-        assert_eq!(event.event_kind.label(), "reload");
+        assert_eq!(event.event_kind.label(), "module hot reload");
+    }
+
+    /// The report prints one field per line under the heading: the seconds and
+    /// the phase breakdown together, then size, subject, kind and number, and a
+    /// patch's route and copies.
+    #[test]
+    fn a_patch_event_prints_one_field_per_line() {
+        let event = ReloadEvent {
+            event_kind: EventKind::Patch,
+            outcome: EventOutcome::Success,
+            route: Some((vec![PatchRoute::Prologue], 7)),
+            subject_name: "pill_editor_shell::shell::rows::row_in".to_string(),
+            build_ms: 450,
+            build_started_at: None,
+            stage_ms: 4.7,
+            load_ms: 1.0,
+            init_ms: 0.3,
+            migrate_ms: 0.0,
+            artifact_bytes: 2 * 1024 * 1024,
+            event_number: 10,
+            cargo_crate_times: Vec::new(),
+        };
+
+        let lines: Vec<String> = reload_event_detail_lines(&event, 4634)
+            .iter()
+            .map(|line| pill_core::telemetry::strip_color_codes(line))
+            .collect();
+
+        assert_eq!(
+            lines,
+            [
+                "duration=4.63s (build=450ms, stage=4.7ms, load=1.0ms, init=0.3ms, migrate=0.0ms)",
+                "size=2.0MB",
+                "module=pill_editor_shell::shell::rows::row_in",
+                "kind=function hot reload",
+                "number=10",
+                "route=prologue",
+                "copies=7",
+            ]
+        );
+    }
+
+    /// A reload prints no route or copies line, and carries the crates its
+    /// build recompiled under its own fields.
+    #[test]
+    fn a_reload_event_prints_its_cargo_crates() {
+        let event = ReloadEvent {
+            event_kind: EventKind::Reload,
+            outcome: EventOutcome::Success,
+            route: None,
+            subject_name: "pill_editor_shell".to_string(),
+            build_ms: 4502,
+            build_started_at: None,
+            stage_ms: 20.6,
+            load_ms: 6.3,
+            init_ms: 0.5,
+            migrate_ms: 0.2,
+            artifact_bytes: 0,
+            event_number: 2,
+            cargo_crate_times: vec![("pill_editor_shell".to_string(), 4502)],
+        };
+
+        let lines: Vec<String> = reload_event_detail_lines(&event, 4634)
+            .iter()
+            .map(|line| pill_core::telemetry::strip_color_codes(line))
+            .collect();
+
+        assert_eq!(
+            lines[0],
+            "duration=4.63s (build=4502ms, stage=20.6ms, load=6.3ms, init=0.5ms, migrate=0.2ms)"
+        );
+        assert_eq!(lines[1], "size=-");
+        assert_eq!(lines[2], "module=pill_editor_shell");
+        assert_eq!(lines[3], "kind=module hot reload");
+        assert_eq!(lines[4], "number=2");
+        assert!(
+            lines[5].contains("crates rebuilt by cargo: pill_editor_shell 4.50s"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("route=") || line.starts_with("copies=")),
+            "a reload has no route: {lines:?}"
+        );
+    }
+
+    /// A cascade prints one group per reloaded artifact, each timed by its own
+    /// phases, and the transaction's wall time on a line of its own.
+    #[test]
+    fn a_cascade_times_each_event_and_the_whole_transaction() {
+        let reload = |name: &str, build_ms: u64, number: u32| ReloadEvent {
+            event_kind: EventKind::Reload,
+            outcome: EventOutcome::Success,
+            route: None,
+            subject_name: name.to_string(),
+            build_ms,
+            build_started_at: None,
+            stage_ms: 2.0,
+            load_ms: 1.0,
+            init_ms: 0.0,
+            migrate_ms: 0.0,
+            artifact_bytes: 0,
+            event_number: number,
+            cargo_crate_times: Vec::new(),
+        };
+        let events = [
+            reload("pill_spline", 300, 1),
+            reload("host_project_native", 2000, 2),
+        ];
+
+        let lines: Vec<String> = reload_report_lines(&events, 3520)
+            .iter()
+            .map(|line| pill_core::telemetry::strip_color_codes(line))
+            .collect();
+
+        assert_eq!(
+            lines[0],
+            "duration=0.30s (build=300ms, stage=2.0ms, load=1.0ms, init=0.0ms, migrate=0.0ms)"
+        );
+        assert_eq!(lines[2], "module=pill_spline");
+        assert_eq!(
+            lines[5],
+            "duration=2.00s (build=2000ms, stage=2.0ms, load=1.0ms, init=0.0ms, migrate=0.0ms)"
+        );
+        assert_eq!(lines[7], "module=host_project_native");
+        assert_eq!(lines[10], "total duration=3.52s");
+    }
+
+    /// The heading names the outcome: green for a transaction that went in,
+    /// red when a refusal or a failure left the reload to carry the change.
+    #[test]
+    fn the_heading_reports_the_outcome() {
+        let reload = |outcome: EventOutcome, number: u32| ReloadEvent {
+            event_kind: EventKind::Reload,
+            outcome,
+            route: None,
+            subject_name: "project".to_string(),
+            build_ms: 10,
+            build_started_at: None,
+            stage_ms: 0.0,
+            load_ms: 0.0,
+            init_ms: 0.0,
+            migrate_ms: 0.0,
+            artifact_bytes: 0,
+            event_number: number,
+            cargo_crate_times: Vec::new(),
+        };
+
+        let success = pill_core::telemetry::strip_color_codes(&reload_report_heading(&[reload(
+            EventOutcome::Success,
+            1,
+        )]));
+        let failure = pill_core::telemetry::strip_color_codes(&reload_report_heading(&[
+            reload(EventOutcome::Success, 2),
+            reload(EventOutcome::Failure, 3),
+        ]));
+
+        assert_eq!(success, "Hot reload finished - Success");
+        assert_eq!(failure, "Hot reload finished - Failure");
+        assert_ne!(
+            reload_report_heading(&[reload(EventOutcome::Success, 4)]),
+            reload_report_heading(&[reload(EventOutcome::Failure, 5)]),
+            "the two outcomes are colored differently"
+        );
+    }
+
+    /// A refusal marks the reload that carries the change as a failure, and
+    /// the event that reports it consumes the mark, so the next reload is a
+    /// success again.
+    #[test]
+    fn a_refused_patch_marks_the_reload_that_carries_the_change() {
+        record_patch_refusal("outside-hot-body", "test refusal");
+        record_reload("test_module_after_refusal");
+        record_reload("test_module_after_failure_report");
+
+        with_collector(|collector| {
+            let outcomes: Vec<EventOutcome> = collector
+                .pending_reload_events
+                .iter()
+                .filter(|event| event.subject_name.starts_with("test_module_after_"))
+                .map(|event| event.outcome)
+                .collect();
+            assert_eq!(outcomes, [EventOutcome::Failure, EventOutcome::Success]);
+        });
     }
 
     /// A managed swap records one reload event with the loader's phases: no
