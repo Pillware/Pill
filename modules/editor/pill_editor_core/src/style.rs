@@ -915,6 +915,9 @@ pub fn dock_style(egui_style: &egui::Style, palette: &Palette) -> egui_dock::Sty
     style.tab_bar.corner_radius = CornerRadius::ZERO;
     style.tab_bar.hline_color = palette.line;
     style.tab_bar.inner_margin = egui::Margin::symmetric(6, 3);
+    // Tabs that do not fit scroll with the wheel over the strip, and the bar
+    // the dock would draw under them is hidden, so the strip keeps its height.
+    style.tab_bar.show_scroll_bar_on_overflow = false;
     style.tab.active = tab_face(palette.panel, palette.text_strong);
     style.tab.focused = tab_face(palette.panel, palette.text_strong);
     style.tab.active_with_kb_focus = tab_face(palette.panel, palette.text_strong);
@@ -1324,6 +1327,10 @@ mod tests {
         let dock = dock_style(&egui::Style::default(), &palette);
         assert_eq!(dock.tab_bar.bg_fill, palette.frame);
         assert_eq!(dock.tab_bar.hline_color, palette.line);
+        assert!(
+            !dock.tab_bar.show_scroll_bar_on_overflow,
+            "the tab bar hides its scroll bar; the wheel still scrolls the tabs"
+        );
         assert!(
             !dock.tab.hline_below_active_tab_name,
             "the shell paints the active tab's accent underline itself"
