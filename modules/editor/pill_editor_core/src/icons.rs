@@ -165,11 +165,13 @@ pub enum Icon {
     Perspective,
     /// A square: stop the running session.
     Stop,
+    /// A left-turning arc: reset a stored value to its default.
+    ArrowArcLeft,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 42] = [
+    pub const ALL: [Icon; 43] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -212,6 +214,7 @@ impl Icon {
         Icon::MagnifyingGlass,
         Icon::Perspective,
         Icon::Stop,
+        Icon::ArrowArcLeft,
     ];
 
     /// The icon's codepoint in the vendored fonts: the regular font draws
@@ -260,6 +263,7 @@ impl Icon {
             Icon::MagnifyingGlass => 0xe30c,
             Icon::Perspective => 0xebe6,
             Icon::Stop => 0xe46c,
+            Icon::ArrowArcLeft => 0xe014,
         }
     }
 
@@ -308,6 +312,7 @@ impl Icon {
             Icon::MagnifyingGlass => "magnifying-glass",
             Icon::Perspective => "perspective",
             Icon::Stop => "stop",
+            Icon::ArrowArcLeft => "arrow-arc-left",
         }
     }
 
@@ -351,6 +356,7 @@ pub struct IconButton<'a> {
     active: bool,
     fill_override: Option<Color32>,
     fixed_size: Option<Vec2>,
+    small_framed: bool,
 }
 
 impl<'a> IconButton<'a> {
@@ -363,6 +369,7 @@ impl<'a> IconButton<'a> {
             active: false,
             fill_override: None,
             fixed_size: None,
+            small_framed: false,
         }
     }
 
@@ -370,6 +377,14 @@ impl<'a> IconButton<'a> {
     /// that is on.
     pub fn active(mut self, active: bool) -> Self {
         self.active = active;
+        self
+    }
+
+    /// Draws the button as a small framed button, the look egui's
+    /// [`egui::Button::small`] gives: the theme's button fill, outline and
+    /// corners with no vertical padding, so the button is one text line tall.
+    pub fn small_framed(mut self) -> Self {
+        self.small_framed = true;
         self
     }
 
@@ -413,7 +428,14 @@ impl Widget for IconButton<'_> {
             icon_size + gap + label_galley.size().x,
             label_galley.size().y.max(icon_size),
         );
-        let button_size = self.fixed_size.unwrap_or(content_size + padding * 2.0);
+        let button_padding = if self.small_framed {
+            Vec2::new(padding.x, 0.0)
+        } else {
+            padding
+        };
+        let button_size = self
+            .fixed_size
+            .unwrap_or(content_size + button_padding * 2.0);
         // Step 3: Allocate the rectangle and draw the button when it is visible.
         let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
         if ui.is_rect_visible(rect) {
@@ -427,7 +449,11 @@ impl Widget for IconButton<'_> {
                         override_fill
                     }
                 });
-            let corner_radius = ui.style().visuals.widgets.inactive.corner_radius;
+            let corner_radius = if self.small_framed {
+                visuals.corner_radius
+            } else {
+                ui.style().visuals.widgets.inactive.corner_radius
+            };
             ui.painter().rect(
                 rect,
                 corner_radius,
@@ -681,6 +707,75 @@ mod tests {
         assert_eq!(Icon::Stop.name(), "stop");
         assert_eq!(Icon::Stop.codepoint(), 0xe46c);
         assert_eq!(Icon::Stop.duotone(), ('\u{e46c}', '\u{e46d}'));
+    }
+
+    /// The reset arc the stored value row's reset button shows, pinned to the
+    /// number and name the Phosphor stylesheet gives it;
+    /// `every_icon_is_in_the_vendored_fonts` proves both faces carry the pair.
+    #[test]
+    fn the_reset_icon_is_the_packages_arrow_arc_left() {
+        assert_eq!(Icon::ArrowArcLeft.name(), "arrow-arc-left");
+        assert_eq!(Icon::ArrowArcLeft.codepoint(), 0xe014);
+        assert_eq!(Icon::ArrowArcLeft.duotone(), ('\u{e014}', '\u{e015}'));
+    }
+
+    /// A small framed icon button stands in for egui's small button: one text
+    /// line tall, painted with the same button fill, and dimmed while
+    /// disabled.
+    #[test]
+    fn a_small_framed_icon_button_matches_a_small_button() {
+        let egui_context = egui::Context::default();
+        crate::style::apply(&egui_context);
+        let mut small_rect = Rect::NOTHING;
+        let mut framed_rect = Rect::NOTHING;
+        let mut frame_output = egui_context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(400.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    small_rect = ui.add(egui::Button::new("reset").small()).rect;
+                    framed_rect = ui
+                        .add(IconButton::new(Icon::ArrowArcLeft, "").small_framed())
+                        .rect;
+                });
+            },
+        );
+        frame_output.textures_delta.clear();
+        assert!(
+            (framed_rect.height() - small_rect.height()).abs() < 0.01,
+            "the framed icon button is {} tall, the small button {}",
+            framed_rect.height(),
+            small_rect.height()
+        );
+        assert_eq!(
+            find_painted_rect_fill(&frame_output.shapes, framed_rect),
+            find_painted_rect_fill(&frame_output.shapes, small_rect),
+            "the framed icon button does not take the small button's fill"
+        );
+    }
+
+    /// The fill of the first rectangle shape painted exactly at `rect`.
+    fn find_painted_rect_fill(
+        shapes: &[egui::epaint::ClippedShape],
+        rect: Rect,
+    ) -> Option<Color32> {
+        fn find(shape: &egui::epaint::Shape, rect: Rect) -> Option<Color32> {
+            match shape {
+                egui::epaint::Shape::Rect(rect_shape) if rect_shape.rect == rect => {
+                    Some(rect_shape.fill)
+                }
+                egui::epaint::Shape::Vec(children) => {
+                    children.iter().find_map(|child| find(child, rect))
+                }
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| find(&clipped.shape, rect))
     }
 
     /// Checks that the inline form starts with the icon's line art and ends

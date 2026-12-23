@@ -40,6 +40,7 @@ use egui::{Align, Layout, Response, Ui};
 
 // Current crate
 use crate::hooks::FieldEditPhase;
+use crate::icons::{Icon, IconButton};
 use crate::slider::ValueSlider;
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 
@@ -782,6 +783,8 @@ pub fn draw_stored_value(
 /// The reset button removes the value so its default applies again; it is
 /// drawn disabled when `is_resettable` is false (nothing is stored), so every
 /// row's control keeps the same width. `reset_tooltip` says what a reset does.
+/// The button is the shared [`IconButton`] with the reset arc icon, sized to
+/// the small "reset" button it replaced so the row keeps its layout.
 #[track_caller]
 pub fn draw_stored_value_row(
     ui: &mut Ui,
@@ -794,9 +797,14 @@ pub fn draw_stored_value_row(
     let caller = Location::caller();
     let row_height = ui.spacing().interact_size.y;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let reset_response = ui.add_enabled(is_resettable, egui::Button::new("reset").small());
+        let reset_response = ui.add_enabled(
+            is_resettable,
+            IconButton::new(Icon::ArrowArcLeft, "")
+                .small_framed()
+                .fixed_size(reset_button_size(ui)),
+        );
         record_element(
-            ElementRole::Button,
+            ElementRole::IconButton,
             Some("reset"),
             reset_response.rect,
             caller,
@@ -819,6 +827,23 @@ pub fn draw_stored_value_row(
     .inner
 }
 
+/// The size a small button labelled "reset" takes: the word in the button text
+/// style, padded left and right by the theme's button padding. The reset icon
+/// button keeps that size, so every row's control keeps its width and right
+/// edge.
+fn reset_button_size(ui: &Ui) -> egui::Vec2 {
+    let font = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Button)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::proportional(13.0));
+    let word = ui
+        .painter()
+        .layout_no_wrap("reset".to_owned(), font, ui.visuals().text_color());
+    word.size() + egui::Vec2::new(ui.spacing().button_padding.x * 2.0, 0.0)
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -826,6 +851,7 @@ pub fn draw_stored_value_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui_debugger::{begin_pass, end_pass, EditorUiDebugger};
     use egui::{pos2, Context, RawInput, Rect, Vec2};
 
     /// The width of the column the tests below draw in, in points.
@@ -907,6 +933,7 @@ mod tests {
     #[test]
     fn an_untouched_stored_value_writes_nothing() {
         let egui_context = Context::default();
+        crate::style::apply(&egui_context);
         let rows: [(ValueKind, &str); 5] = [
             (ValueKind::Bool, "true"),
             (ValueKind::Number(NumberShape::FRACTIONAL), "0.07"),
@@ -927,6 +954,122 @@ mod tests {
                 );
             });
             assert_eq!(edit, None, "{kind:?} with {stored_text:?}");
+        }
+    }
+
+    /// The reset button is the shared icon button showing the reset arc, at
+    /// the size the small "reset" button took, and the UI debugger records it
+    /// as `reset`.
+    #[test]
+    fn the_reset_button_is_a_reset_arc_the_size_of_the_small_button() {
+        let egui_context = Context::default();
+        crate::style::apply(&egui_context);
+        let mut debugger = EditorUiDebugger::default();
+        debugger.set_enabled(true);
+        let mut small_button_rect = Rect::NOTHING;
+        begin_pass(&debugger);
+        draw_column_pass(&egui_context, &mut |ui| {
+            let edit = draw_stored_value_row(
+                ui,
+                egui::Id::new("value_field_test_reset_size"),
+                &ValueKind::Text,
+                "code",
+                true,
+                "remove the value",
+            );
+            assert_eq!(edit, None, "an untouched row reported an edit");
+            small_button_rect = ui.add(egui::Button::new("reset").small()).rect;
+        });
+        end_pass(&mut debugger);
+        let reset_element = debugger
+            .elements
+            .iter()
+            .find(|recorded_element| recorded_element.label.as_deref() == Some("reset"))
+            .expect("the reset button is recorded under its label");
+        assert_eq!(reset_element.role, ElementRole::IconButton);
+        let size = reset_element.rect.size();
+        let expected = small_button_rect.size();
+        assert!(
+            (size - expected).length() < 0.05,
+            "the reset button is {size:?}, the small reset button {expected:?}"
+        );
+    }
+
+    /// A click on the reset button reports a reset while a value is stored, and
+    /// a reset button with nothing stored is disabled and takes no click.
+    #[test]
+    fn the_reset_button_resets_only_while_a_value_is_stored() {
+        let egui_context = Context::default();
+        crate::style::apply(&egui_context);
+        for is_resettable in [true, false] {
+            let row_id = egui::Id::new(("value_field_test_reset_click", is_resettable));
+            let mut debugger = EditorUiDebugger::default();
+            debugger.set_enabled(true);
+            begin_pass(&debugger);
+            draw_column_pass(&egui_context, &mut |ui| {
+                draw_stored_value_row(
+                    ui,
+                    row_id,
+                    &ValueKind::Text,
+                    "code",
+                    is_resettable,
+                    "remove the value",
+                );
+            });
+            end_pass(&mut debugger);
+            let reset_rect = debugger
+                .elements
+                .iter()
+                .find(|recorded_element| recorded_element.label.as_deref() == Some("reset"))
+                .expect("the reset button is recorded under its label")
+                .rect;
+            let click = reset_rect.center();
+            let mut edit = None;
+            let mut frame_output = egui_context.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(400.0, 200.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(click),
+                        egui::Event::PointerButton {
+                            pos: click,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::default(),
+                        },
+                        egui::Event::PointerButton {
+                            pos: click,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::default(),
+                        },
+                    ],
+                    ..RawInput::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(COLUMN_WIDTH, 26.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                edit = draw_stored_value_row(
+                                    ui,
+                                    row_id,
+                                    &ValueKind::Text,
+                                    "code",
+                                    is_resettable,
+                                    "remove the value",
+                                );
+                            },
+                        );
+                    });
+                },
+            );
+            frame_output.textures_delta.clear();
+            if is_resettable {
+                assert_eq!(edit, Some(StoredValueEdit::Reset));
+            } else {
+                assert_eq!(edit, None, "a disabled reset button took the click");
+            }
         }
     }
 
