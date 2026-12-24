@@ -761,6 +761,7 @@ mod tests {
                         pressed_badge: None,
                         pending,
                         viewport_toolbar: session,
+                        label_columns: &mut LabelColumnSession::default(),
                         navigation: &mut NavigationSession::default(),
                         sections: &mut section::SectionSession::default(),
                         browser: &mut ProjectBrowser::default(),

@@ -432,6 +432,7 @@ mod tests {
             pressed_badge: None,
             pending: &mut pending,
             viewport_toolbar: &mut ViewportToolbarSession::default(),
+            label_columns: &mut LabelColumnSession::default(),
             navigation: &mut navigation,
             sections: &mut sections,
             browser: &mut browser,

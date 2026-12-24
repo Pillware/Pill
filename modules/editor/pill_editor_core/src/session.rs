@@ -247,6 +247,40 @@ pub struct EditorShellState {
     /// The reveal in progress: the assets or entities panel flashes the one
     /// item a focus button asked for, without selecting it.
     pub reveal: RevealSession,
+    /// Per panel, the label column width a person dragged the divider to. A
+    /// panel without an entry fits its column to its labels.
+    pub label_columns: LabelColumnSession,
+}
+
+/// The label column widths people dragged the rows divider to, by panel key.
+///
+/// A panel key is the one its row scope uses: the tab's name, or
+/// `module:{slot}` for a module panel. The map outlives a shell reload because
+/// it lives in [`EditorShellState`]; it is not written to disk.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LabelColumnSession {
+    /// The dragged width per panel key, in points.
+    widths: std::collections::BTreeMap<String, f32>,
+}
+
+impl LabelColumnSession {
+    /// The width the person dragged the divider of `panel_key` to, when they
+    /// did.
+    #[must_use]
+    pub fn get_width(&self, panel_key: &str) -> Option<f32> {
+        self.widths.get(panel_key).copied()
+    }
+
+    /// Keeps `width` as the dragged column width of `panel_key`.
+    pub fn remember_width(&mut self, panel_key: &str, width: f32) {
+        self.widths.insert(panel_key.to_string(), width);
+    }
+
+    /// Drops the dragged width of `panel_key`, so the panel fits its labels
+    /// again.
+    pub fn clear_width(&mut self, panel_key: &str) {
+        self.widths.remove(panel_key);
+    }
 }
 
 /// One window a panel asked the shell for.
@@ -1198,6 +1232,7 @@ impl EditorShellState {
             ui_debugger: crate::ui_debugger::EditorUiDebugger::default(),
             popout_contexts: std::collections::BTreeMap::new(),
             reveal: RevealSession::default(),
+            label_columns: LabelColumnSession::default(),
         }
     }
 }

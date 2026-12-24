@@ -64,12 +64,12 @@ pub use pill_editor_core::reference_field;
 pub use pill_editor_core::requests::{HistoryRequest, ShellRequests, WindowControl, WindowEdge};
 pub use pill_editor_core::section;
 pub use pill_editor_core::session::{
-    EditorShellState, InspectorSession, LoggedRects, LoggedTexts, MenubarSession, MenubarSlot,
-    NavigationSession, PaletteState, PanelBudget, PanelTiming, PanelWindowAnswer,
-    PanelWindowSession, PanelWindowState, RevealFlash, RevealSession, RevealTarget,
-    StatisticsSession, Toast, ToastSession, ViewportToolbarPopup, ViewportToolbarSession,
-    PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX, REVEAL_FLASH_SECONDS,
-    REVEAL_REPAINT_MILLIS, TOASTS_MAX, TOAST_FRAMES,
+    EditorShellState, InspectorSession, LabelColumnSession, LoggedRects, LoggedTexts,
+    MenubarSession, MenubarSlot, NavigationSession, PaletteState, PanelBudget, PanelTiming,
+    PanelWindowAnswer, PanelWindowSession, PanelWindowState, RevealFlash, RevealSession,
+    RevealTarget, StatisticsSession, Toast, ToastSession, ViewportToolbarPopup,
+    ViewportToolbarSession, PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX,
+    REVEAL_FLASH_SECONDS, REVEAL_REPAINT_MILLIS, TOASTS_MAX, TOAST_FRAMES,
 };
 pub use pill_editor_core::slider;
 pub use pill_editor_core::style;

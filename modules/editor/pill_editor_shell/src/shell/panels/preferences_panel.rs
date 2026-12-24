@@ -312,7 +312,7 @@ mod tests {
             run_pass_with(egui_context, Vec::new(), &mut |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.set_max_width(PANEL_WIDTH);
-                    begin_panel_rows(ui, "preferences_test");
+                    begin_panel_rows(ui, "preferences_test", None);
                     preferences_panel(
                         ui,
                         &snapshot,

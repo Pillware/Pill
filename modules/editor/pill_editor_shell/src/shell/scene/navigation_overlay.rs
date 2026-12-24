@@ -291,6 +291,7 @@ mod tests {
                     pressed_badge: None,
                     pending: &mut pending,
                     viewport_toolbar: &mut ViewportToolbarSession::default(),
+                    label_columns: &mut LabelColumnSession::default(),
                     navigation: &mut navigation_session,
                     sections: &mut section::SectionSession::default(),
                     browser: &mut ProjectBrowser::default(),

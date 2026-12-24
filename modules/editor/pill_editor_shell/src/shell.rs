@@ -142,6 +142,8 @@ pub struct EditorPanelViewer<'a> {
     /// The viewport toolbars' session state: the open popup per scene view and
     /// the rectangles the log already reported.
     pub viewport_toolbar: &'a mut ViewportToolbarSession,
+    /// Per panel, the label column width a person dragged the rows divider to.
+    pub label_columns: &'a mut LabelColumnSession,
     /// The viewport navigation gizmos' session state: the rectangles their log
     /// already reported.
     pub navigation: &'a mut NavigationSession,
@@ -474,6 +476,7 @@ pub fn run_frame(
         dock,
         asset_dialog,
         viewport_toolbar,
+        label_columns,
         navigation,
         sections,
         browser,
@@ -520,6 +523,7 @@ pub fn run_frame(
         asset_dialog,
         pending,
         viewport_toolbar,
+        label_columns,
         navigation,
         sections,
         browser,
@@ -921,7 +925,7 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
         Some(slot) => format!("module:{slot}"),
         None => tab.name(),
     };
-    begin_panel_rows(ui, &panel_key);
+    begin_panel_rows(ui, &panel_key, viewer.label_columns.get_width(&panel_key));
     // Everything the tab draws is recorded inside this container, so a picked
     // element climbs to its tab before its panel.
     let tab_container = begin_container(|| {
@@ -1036,6 +1040,7 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
         ),
         EditorPanel::Module(slot) => draw_module_panel(viewer, ui, slot),
     }
+    draw_label_column_divider(ui, &panel_key, viewer.label_columns);
     end_panel_rows(ui);
     viewer
         .stats
