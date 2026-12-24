@@ -2737,8 +2737,15 @@ impl EditorWindow {
             .get_resource::<EditorSelection>()
             .map(|selection| selection.entities().to_vec())
             .unwrap_or_default();
-        let mut snapshot =
-            EditorSnapshot::capture_engine_tiers(engine, self.frame_index, &[], Vec::new());
+        // The Systems tab's rows, rebuilt only when the registered system list
+        // moved since the last frame.
+        let systems = self.systems_cache.refresh(engine, &[]);
+        let mut snapshot = EditorSnapshot::capture_engine_tiers_with_systems(
+            engine,
+            self.frame_index,
+            Vec::new(),
+            systems,
+        );
         snapshot.detail =
             selected.and_then(|entity| EditorSnapshot::capture_detail(engine, entity));
         // Every selected entity's detail: a shared-field edit

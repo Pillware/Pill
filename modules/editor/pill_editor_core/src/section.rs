@@ -9,6 +9,13 @@
 //!   space reserved at its right end for the caller's own buttons.
 //! - [`draw_section`]: a header and its body, folded by a click on the header,
 //!   with the fold state kept in a [`SectionSession`].
+//! - [`draw_nested_section_header`]: the same header for a row nested inside a
+//!   section - no separator line, an optional trailing mark, and the caller's
+//!   buttons in the reserved actions space.
+//! - [`draw_section_heading`]: a small muted heading naming a group of rows
+//!   inside a section, such as a run phase.
+//! - [`apply_section_click`] and [`apply_row_click`]: the fold flip and log a
+//!   click on either header causes.
 //! - [`SectionSession`]: which sections are folded, by key, kept in the shell's
 //!   session so a reload of the shell keeps them.
 //!
@@ -29,7 +36,7 @@ use egui::{Rect, Response, Ui};
 use pill_core::telemetry::telemetry_target;
 
 use crate::icons::{paint_duotone, Icon};
-use crate::ui_debugger::{show_frame, ElementRole};
+use crate::ui_debugger::{record_element, show_frame, ElementRole, HelperOrigin};
 
 // =============================================================================
 // Constants
@@ -60,6 +67,9 @@ pub const SECTION_BOTTOM_GAP: f32 = 6.0;
 pub struct SectionSession {
     /// The keys of the folded sections.
     collapsed: BTreeSet<String>,
+    /// The keys of the nested rows that were opened. A row starts folded, so
+    /// a list of rows opens only the rows the person asked for.
+    opened_rows: BTreeSet<String>,
 }
 
 impl SectionSession {
@@ -73,6 +83,22 @@ impl SectionSession {
     pub fn toggle(&mut self, section_key: &str) {
         if !self.collapsed.remove(section_key) {
             self.collapsed.insert(section_key.to_string());
+        }
+    }
+
+    /// Returns whether the nested row named `row_key` is folded.
+    ///
+    /// A row starts folded and stays open once [`Self::toggle_row`] opened it,
+    /// which is the opposite of a section header.
+    pub fn is_row_collapsed(&self, row_key: &str) -> bool {
+        !self.opened_rows.contains(row_key)
+    }
+
+    /// Opens the nested row named `row_key` when it is folded, and folds it
+    /// when it is open.
+    pub fn toggle_row(&mut self, row_key: &str) {
+        if !self.opened_rows.remove(row_key) {
+            self.opened_rows.insert(row_key.to_string());
         }
     }
 }
@@ -109,26 +135,96 @@ pub fn draw_section_header(
     is_collapsed: bool,
     actions_width: f32,
 ) -> SectionHeader {
+    draw_header_bar(
+        ui,
+        SectionHeaderBar {
+            section_key,
+            title,
+            note,
+            icon,
+            mark: None,
+            is_collapsed,
+            actions_width,
+            separator: true,
+        },
+    )
+}
+
+/// Draws the header of a row nested inside a section: the foldout caret,
+/// `title`, `note` (weak, after the title) and `mark` (a small muted icon
+/// after the note), with no separator line above it.
+///
+/// `actions_width` points are reserved at the right end exactly as
+/// [`draw_section_header`] reserves them, so a row can carry the switch that
+/// belongs to it. `section_key` names the row's click area and its frame in
+/// the editor UI debugger.
+#[track_caller]
+pub fn draw_nested_section_header(
+    ui: &mut Ui,
+    section_key: &str,
+    title: &str,
+    note: Option<&str>,
+    mark: Option<Icon>,
+    is_collapsed: bool,
+    actions_width: f32,
+) -> SectionHeader {
+    draw_header_bar(
+        ui,
+        SectionHeaderBar {
+            section_key,
+            title,
+            note,
+            icon: None,
+            mark,
+            is_collapsed,
+            actions_width,
+            separator: false,
+        },
+    )
+}
+
+/// What one header bar draws: its key, its text, its icons and whether the
+/// separator line above it draws.
+struct SectionHeaderBar<'a> {
+    section_key: &'a str,
+    title: &'a str,
+    note: Option<&'a str>,
+    icon: Option<Icon>,
+    mark: Option<Icon>,
+    is_collapsed: bool,
+    actions_width: f32,
+    separator: bool,
+}
+
+/// The gap between a header's note and its mark icon, in points.
+const SECTION_MARK_GAP: f32 = 4.0;
+
+/// Draws one header bar for [`draw_section_header`] and
+/// [`draw_nested_section_header`].
+#[track_caller]
+fn draw_header_bar(ui: &mut Ui, bar: SectionHeaderBar<'_>) -> SectionHeader {
     let mut actions_rect = None;
-    let caret = if is_collapsed {
+    let caret = if bar.is_collapsed {
         Icon::CaretRight
     } else {
         Icon::CaretDown
     };
-    // The line separates this section from whatever is above it, across the
-    // whole panel.
-    let line_y = ui.cursor().top();
-    let panel_rect = ui.max_rect();
-    ui.painter().hline(
-        panel_rect.x_range(),
-        line_y,
-        egui::Stroke::new(1.0, crate::style::line()),
-    );
-    ui.add_space(SECTION_LINE_GAP);
+    if bar.separator {
+        // The line separates this section from whatever is above it, across
+        // the whole panel.
+        let line_y = ui.cursor().top();
+        let panel_rect = ui.max_rect();
+        ui.painter().hline(
+            panel_rect.x_range(),
+            line_y,
+            egui::Stroke::new(1.0, crate::style::line()),
+        );
+        ui.add_space(SECTION_LINE_GAP);
+    }
     let frame = show_frame(
         ui,
         ElementRole::Section,
-        section_key,
+        bar.section_key,
         egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 2)),
         |ui| {
             ui.set_min_width(ui.available_width());
@@ -138,23 +234,50 @@ pub fn draw_section_header(
                     egui::Sense::hover(),
                 );
                 paint_duotone(ui.painter(), caret_rect, caret, crate::style::text_muted());
-                if let Some(icon) = icon {
+                if let Some(icon) = bar.icon {
                     let (icon_rect, _) = ui.allocate_exact_size(
                         egui::vec2(SECTION_ICON_SIZE, SECTION_ICON_SIZE),
                         egui::Sense::hover(),
                     );
                     paint_duotone(ui.painter(), icon_rect, icon, ui.visuals().text_color());
                 }
-                ui.label(egui::RichText::new(title).strong());
-                if let Some(note) = note {
-                    ui.weak(note);
+                // The title and the note share what the mark and the reserved
+                // buttons leave, so a long title truncates instead of pushing
+                // the buttons past the panel's edge.
+                let mark_width = if bar.mark.is_some() {
+                    SECTION_MARK_GAP + SECTION_ICON_SIZE
+                } else {
+                    0.0
+                };
+                let gap = ui.spacing().item_spacing.x;
+                let text_width =
+                    (ui.available_width() - bar.actions_width - mark_width - gap * 2.0).max(0.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(text_width, ui.available_height()),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(bar.title).strong()).truncate(),
+                        );
+                        if let Some(note) = bar.note {
+                            ui.add(egui::Label::new(egui::RichText::new(note).weak()).truncate());
+                        }
+                    },
+                );
+                if let Some(mark) = bar.mark {
+                    ui.add_space(SECTION_MARK_GAP);
+                    let (mark_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(SECTION_ICON_SIZE, SECTION_ICON_SIZE),
+                        egui::Sense::hover(),
+                    );
+                    paint_duotone(ui.painter(), mark_rect, mark, crate::style::text_muted());
                 }
                 // The buttons' space is only reserved here; the caller draws
                 // them once the header's click area exists.
-                if actions_width > 0.0 {
+                if bar.actions_width > 0.0 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (reserved_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(actions_width, SECTION_ICON_SIZE),
+                            egui::vec2(bar.actions_width, SECTION_ICON_SIZE),
                             egui::Sense::hover(),
                         );
                         actions_rect = Some(reserved_rect);
@@ -166,7 +289,7 @@ pub fn draw_section_header(
     let response = ui
         .interact(
             frame.response.rect,
-            ui.id().with(("pill_editor_core.section", section_key)),
+            ui.id().with(("pill_editor_core.section", bar.section_key)),
             egui::Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -174,6 +297,56 @@ pub fn draw_section_header(
         response,
         actions_rect,
     }
+}
+
+/// Applies a click on a section header to `sections` and logs the change:
+/// the section named `section_key` folds or opens.
+pub fn apply_section_click(
+    header: &SectionHeader,
+    sections: &mut SectionSession,
+    section_key: &str,
+) {
+    if !header.response.clicked() {
+        return;
+    }
+    let is_collapsed = sections.is_collapsed(section_key);
+    sections.toggle(section_key);
+    log_section_toggle(section_key, !is_collapsed);
+}
+
+/// Applies a click on a nested row's header to `sections` and logs the
+/// change: the row named `row_key` folds or opens.
+pub fn apply_row_click(header: &SectionHeader, sections: &mut SectionSession, row_key: &str) {
+    if !header.response.clicked() {
+        return;
+    }
+    let is_collapsed = sections.is_row_collapsed(row_key);
+    sections.toggle_row(row_key);
+    log_section_toggle(row_key, !is_collapsed);
+}
+
+/// Logs one fold change, under the key the fold state uses.
+fn log_section_toggle(section_key: &str, collapsed: bool) {
+    pill_core::info!(
+        target: telemetry_target::EDITOR,
+        section = section_key,
+        collapsed,
+        "section toggled"
+    );
+}
+
+/// Draws a small muted heading that names a group of rows inside a section,
+/// such as the run phases of the Systems tab. A heading does not fold.
+#[track_caller]
+pub fn draw_section_heading(ui: &mut Ui, heading: &str) {
+    let response = ui.label(egui::RichText::new(heading).color(crate::style::text_muted()));
+    record_element(
+        ElementRole::SectionHeading,
+        Some(heading),
+        response.rect,
+        std::panic::Location::caller(),
+        HelperOrigin::new("draw_section_heading", file!(), line!()),
+    );
 }
 
 /// Draws one collapsible section: its header, and `add_contents` below it
@@ -208,15 +381,7 @@ pub fn draw_section_with_note(
 ) -> Response {
     let is_collapsed = sections.is_collapsed(section_key);
     let header = draw_section_header(ui, section_key, title, note, icon, is_collapsed, 0.0);
-    if header.response.clicked() {
-        sections.toggle(section_key);
-        pill_core::info!(
-            target: telemetry_target::EDITOR,
-            section = section_key,
-            collapsed = !is_collapsed,
-            "section toggled"
-        );
-    }
+    apply_section_click(&header, sections, section_key);
     if !is_collapsed {
         add_contents(ui);
         ui.add_space(SECTION_BOTTOM_GAP);
@@ -271,6 +436,38 @@ mod tests {
         );
         sections.toggle("preferences.editor");
         assert!(!sections.is_collapsed("preferences.editor"));
+    }
+
+    /// A nested row starts folded and stays open once opened, unlike a section
+    /// header, which starts open.
+    #[test]
+    fn a_row_starts_folded_and_opens_on_toggle() {
+        let mut sections = SectionSession::default();
+        assert!(sections.is_row_collapsed("systems.system.0"));
+        assert!(
+            !sections.is_collapsed("systems.system.0"),
+            "a row key is not a section key"
+        );
+        sections.toggle_row("systems.system.0");
+        assert!(!sections.is_row_collapsed("systems.system.0"));
+        assert!(
+            sections.is_row_collapsed("systems.system.1"),
+            "row keys are separate"
+        );
+        sections.toggle_row("systems.system.0");
+        assert!(sections.is_row_collapsed("systems.system.0"));
+        sections.toggle("preferences.editor");
+        assert!(sections.is_collapsed("preferences.editor"));
+        assert!(
+            sections.is_row_collapsed("preferences.editor"),
+            "a section toggle leaves the row fold state alone"
+        );
+        sections.toggle_row("preferences.editor");
+        assert!(
+            sections.is_collapsed("preferences.editor"),
+            "a row toggle leaves the section fold state alone"
+        );
+        assert!(!sections.is_row_collapsed("preferences.editor"));
     }
 
     /// An open section draws its body and a folded one does not.

@@ -941,6 +941,12 @@ impl EditorWindow {
             "[test] systems"
         );
         for system in &systems {
+            // The access lists travel as one comma-separated field each, so a
+            // row stays one log line whatever the system touches.
+            let component_reads = system.component_reads.join(", ");
+            let component_writes = system.component_writes.join(", ");
+            let resource_reads = system.resource_reads.join(", ");
+            let resource_writes = system.resource_writes.join(", ");
             info!(
                 target: telemetry_target::EDITOR,
                 index = system.index,
@@ -949,6 +955,14 @@ impl EditorWindow {
                 enabled = system.enabled,
                 hot_patchable = system.hot_patchable,
                 ambiguous = system.name_is_ambiguous,
+                phase = system.phase.label(),
+                order = system.order,
+                run_in_edit_mode = system.run_in_edit_mode,
+                uses_commands = system.uses_commands,
+                component_reads = component_reads.as_str(),
+                component_writes = component_writes.as_str(),
+                resource_reads = resource_reads.as_str(),
+                resource_writes = resource_writes.as_str(),
                 "[test] system"
             );
         }

@@ -4387,3 +4387,49 @@ fn a_reload_pass_that_walks_archetypes_reaches_the_held_storage() {
         "the held storage was never visited"
     );
 }
+
+/// `resource_display_name` names a resource by the table that describes it:
+/// the Rust type path, a foreign declaration's declared shared name, and a
+/// persist name recorded for an id no table names.
+#[test]
+fn resource_display_name_prefers_the_declaring_type_then_the_claim() {
+    struct Budget;
+    impl Resource for Budget {}
+    struct Recorded;
+    impl Resource for Recorded {}
+    struct NeverRegistered;
+    impl Resource for NeverRegistered {}
+
+    let mut world = World::new();
+    world.register_resource::<Budget>();
+    assert_eq!(
+        world.resource_display_name(ResourceId::of::<Budget>()),
+        Some(std::any::type_name::<Budget>()),
+        "a Rust resource is named by its type path"
+    );
+
+    let foreign_id = world
+        .register_foreign_resource("tests::ForeignSettings", "ForeignSettings", 4, 4, 7)
+        .expect("the foreign declaration registers");
+    assert_eq!(
+        world.resource_display_name(foreign_id),
+        Some("tests::ForeignSettings"),
+        "a foreign resource has no Rust type, so its declared shared name names it"
+    );
+
+    let recorded_id = ResourceId::of::<Recorded>();
+    world
+        .persist_resource_names
+        .insert(recorded_id, "tests::Recorded".to_owned());
+    assert_eq!(
+        world.resource_display_name(recorded_id),
+        Some("tests::Recorded"),
+        "a persist name names a resource no table names"
+    );
+
+    assert_eq!(
+        world.resource_display_name(ResourceId::of::<NeverRegistered>()),
+        None,
+        "an id no table names has no display name"
+    );
+}

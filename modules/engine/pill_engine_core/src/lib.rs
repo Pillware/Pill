@@ -206,7 +206,10 @@ pub use ecs::resource::{
     KeptLayoutDeclaration, PlayState, ResHandle, Resource, ResourceId, RestoreEpoch,
 };
 pub use ecs::{archetype, commands, common_components, component, entity, query, resource, world};
-pub use engine::{Engine, PlayRefusal, RunMode, SystemOptions, SystemOwner, SystemSnapshot};
+pub use engine::{
+    Engine, PlayRefusal, RunMode, SystemDetail, SystemOptions, SystemOwner, SystemSnapshot,
+    UNNAMED_COMPONENT, UNNAMED_RESOURCE,
+};
 pub use error::{EngineError, SystemError, SystemFailure};
 pub use frame_breakdown::{
     phase_rows_overlap, FrameBreakdown, FrameBreakdownState, FrameSectionTiming, FrameStep,

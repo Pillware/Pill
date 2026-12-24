@@ -170,7 +170,12 @@ mod tests {
                         invocations: &mut Vec::new(),
                     },
                 );
-                systems_panel(ui, &snapshot, &mut pending);
+                systems_panel(
+                    ui,
+                    &snapshot,
+                    &mut pending,
+                    &mut section::SectionSession::default(),
+                );
                 inspector_panel(
                     ui,
                     &snapshot,
@@ -271,7 +276,12 @@ mod tests {
         extents.push((
             "systems",
             narrow_tab_extent(&context, TAB_WIDTH, &mut |ui| {
-                systems_panel(ui, &snapshot, &mut pending);
+                systems_panel(
+                    ui,
+                    &snapshot,
+                    &mut pending,
+                    &mut section::SectionSession::default(),
+                );
             }),
         ));
         extents.push((

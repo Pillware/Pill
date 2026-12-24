@@ -37,10 +37,11 @@ use pill_core::warn;
 
 // Current crate
 use crate::commands::{CommandError, CommandQueue};
-use crate::component::Tick;
+use crate::component::{ComponentId, Tick};
 use crate::config::ParallelProcessingConfig;
 use crate::error::{SystemError, SystemFailure};
 use crate::frame_breakdown::FrameStep;
+use crate::resource::ResourceId;
 use crate::scheduler::{RunPhase, SystemAccess, SystemScheduler};
 use crate::system::{IntoSystem, ReadOnlySystemParam, System, SystemParam};
 use crate::world::{
@@ -276,6 +277,48 @@ pub struct SystemSnapshot {
     /// True when another registered system shares this name, so the UI can
     /// warn instead of toggling an ambiguous target.
     pub name_is_ambiguous: bool,
+}
+
+// =============================================================================
+// SystemDetail
+// =============================================================================
+
+/// The name a system's component access reports when the component registry
+/// holds no name for it.
+pub const UNNAMED_COMPONENT: &str = "<unnamed component>";
+
+/// The name a system's resource access reports when the world holds no name
+/// for it.
+pub const UNNAMED_RESOURCE: &str = "<unnamed resource>";
+
+/// Where a registered system sits in the frame and what it touches, with its
+/// access pattern resolved to names.
+///
+/// [`SystemSnapshot`] is the cheap view the UI reads every frame;
+/// [`Engine::system_details`] builds this expensive companion, resolving every
+/// access id to a name, so a caller builds it when the system list changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemDetail {
+    /// Position in the registration vector; the same index as
+    /// [`SystemSnapshot::index`].
+    pub index: usize,
+    /// The phase of the frame this system runs in.
+    pub phase: RunPhase,
+    /// Sort key within the phase, as registered.
+    pub order: i32,
+    /// Whether the system also runs in edit mode, and while paused.
+    pub run_in_edit_mode: bool,
+    /// Whether the system uses [`Commands`](crate::Commands), and so needs
+    /// exclusive access to the world.
+    pub uses_commands: bool,
+    /// The names of the components the system reads, sorted and deduplicated.
+    pub component_reads: Vec<String>,
+    /// The names of the components the system writes, sorted and deduplicated.
+    pub component_writes: Vec<String>,
+    /// The names of the resources the system reads, sorted and deduplicated.
+    pub resource_reads: Vec<String>,
+    /// The names of the resources the system writes, sorted and deduplicated.
+    pub resource_writes: Vec<String>,
 }
 
 // =============================================================================
@@ -1261,6 +1304,71 @@ impl Engine {
                 }
             })
             .collect()
+    }
+
+    /// The run options and the named access of every registered system, in
+    /// registration order.
+    ///
+    /// This resolves every access id to a name, so it is the expensive
+    /// companion of [`Self::system_snapshots`]: a caller builds it when the
+    /// system list changes rather than every frame. `index` matches
+    /// [`SystemSnapshot::index`].
+    pub fn system_details(&self) -> Vec<SystemDetail> {
+        self.systems
+            .iter()
+            .enumerate()
+            .map(|(index, system)| {
+                let access = &system.system_access;
+                SystemDetail {
+                    index,
+                    phase: system.phase,
+                    order: system.order,
+                    run_in_edit_mode: system.run_in_edit_mode,
+                    uses_commands: access.uses_commands,
+                    component_reads: self.resolve_component_access_names(access.component_reads()),
+                    component_writes: self
+                        .resolve_component_access_names(access.component_writes()),
+                    resource_reads: self.resolve_resource_access_names(access.resource_reads()),
+                    resource_writes: self.resolve_resource_access_names(access.resource_writes()),
+                }
+            })
+            .collect()
+    }
+
+    /// Resolves component access ids to their registered names, sorted and
+    /// deduplicated.
+    fn resolve_component_access_names(
+        &self,
+        ids: impl Iterator<Item = ComponentId>,
+    ) -> Vec<String> {
+        let mut component_names: Vec<String> = ids
+            .map(|component_id| {
+                self.world
+                    .component_registry
+                    .get_name(&component_id)
+                    .unwrap_or(UNNAMED_COMPONENT)
+                    .to_owned()
+            })
+            .collect();
+        component_names.sort_unstable();
+        component_names.dedup();
+        component_names
+    }
+
+    /// Resolves resource access ids to their display names, sorted and
+    /// deduplicated.
+    fn resolve_resource_access_names(&self, ids: impl Iterator<Item = ResourceId>) -> Vec<String> {
+        let mut resource_names: Vec<String> = ids
+            .map(|resource_id| {
+                self.world
+                    .resource_display_name(resource_id)
+                    .unwrap_or(UNNAMED_RESOURCE)
+                    .to_owned()
+            })
+            .collect();
+        resource_names.sort_unstable();
+        resource_names.dedup();
+        resource_names
     }
 
     /// Enables or disables the system at `index`.
@@ -3546,6 +3654,90 @@ mod tests {
         assert!(after_toggle[1].enabled);
         // The name-keyed query sees the first (now disabled) registration.
         assert_eq!(engine.is_system_enabled("duplicate"), Some(false));
+    }
+
+    /// `system_details` carries each system's phase, order and edit-mode gate,
+    /// and resolves its access ids to names: components from the registry,
+    /// resources from the world's tables, and a fixed placeholder for an id the
+    /// world cannot name.
+    #[test]
+    fn system_details_name_the_run_options_and_access() {
+        struct Budget;
+        impl crate::Resource for Budget {}
+        struct Clock;
+        impl crate::Resource for Clock {}
+        struct NeverDeclared;
+        impl crate::Resource for NeverDeclared {}
+
+        let mut engine = Engine::new();
+        // The details indices below assume that no other system is registered.
+        engine.set_ecs_diagnostics_interval(None);
+        engine
+            .world_mut()
+            .register_component::<crate::test_fixtures::Position>();
+        engine
+            .world_mut()
+            .register_component::<crate::test_fixtures::Velocity>();
+        engine.world_mut().register_resource::<Budget>();
+        engine.world_mut().register_resource::<Clock>();
+
+        engine.register_system_with_options(
+            "move",
+            SystemOptions::new(RunPhase::PreProject, 40).with_run_in_edit_mode(true),
+            |_positions: crate::Query<(
+                &crate::test_fixtures::Position,
+                &mut crate::test_fixtures::Velocity,
+            )>,
+             _budget: crate::Res<Budget>,
+             _clock: crate::ResMut<Clock>,
+             _never: crate::Res<NeverDeclared>,
+             _commands: crate::Commands| {},
+        );
+        engine.register_system_with_options(
+            "idle",
+            SystemOptions::new(RunPhase::PostProject, -5),
+            || {},
+        );
+
+        let details = engine.system_details();
+        assert_eq!(details.len(), 2, "one detail per registered system");
+        let moved = &details[0];
+        assert_eq!(moved.index, 0);
+        assert_eq!(moved.phase, RunPhase::PreProject);
+        assert_eq!(moved.order, 40);
+        assert!(moved.run_in_edit_mode, "the system opted into edit mode");
+        assert!(moved.uses_commands, "the system takes Commands");
+        assert_eq!(
+            moved.component_reads,
+            [crate::type_names::stable_type_name::<
+                crate::test_fixtures::Position,
+            >()],
+            "the query's shared component is a read, named as the registry names it"
+        );
+        assert_eq!(
+            moved.component_writes,
+            [crate::type_names::stable_type_name::<
+                crate::test_fixtures::Velocity,
+            >()],
+            "the query's mutable component is a write"
+        );
+        assert_eq!(
+            moved.resource_reads,
+            [UNNAMED_RESOURCE, std::any::type_name::<Budget>()],
+            "a declared resource is named by its type, and no table names the other"
+        );
+        assert_eq!(moved.resource_writes, [std::any::type_name::<Clock>()]);
+
+        let idle = &details[1];
+        assert_eq!(idle.index, 1);
+        assert_eq!(idle.phase, RunPhase::PostProject);
+        assert_eq!(idle.order, -5);
+        assert!(!idle.run_in_edit_mode);
+        assert!(!idle.uses_commands);
+        assert!(idle.component_reads.is_empty());
+        assert!(idle.component_writes.is_empty());
+        assert!(idle.resource_reads.is_empty());
+        assert!(idle.resource_writes.is_empty());
     }
 
     /// The ECS report is opt-in. A fresh engine registers nothing, and the

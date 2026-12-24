@@ -109,8 +109,8 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     # engine (the rows heartbeat carries the pause state the tab's
     # button reads).
 
-    def dump_systems_state() -> "tuple[dict[int, bool], bool]":
-        """One `dump systems` round-trip: index -> enabled, and the pause flag."""
+    def dump_systems_state() -> "tuple[dict[int, bool], bool, str]":
+        """One `dump systems` round-trip: index -> enabled, the pause flag and the dump text."""
         seen = occurrence_count(session, re.escape(SYSTEMS_DUMP_TOKEN))
         begin = session.length()
         session.send("dump systems")
@@ -125,10 +125,27 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
             int(match.group(1)): match.group(4) == "true"
             for match in re.finditer(SYSTEM_ROW_PATTERN, dump)
         }
-        return states, "paused=true" in dumped
+        return states, "paused=true" in dumped, dump
 
-    states, paused = dump_systems_state()
+    states, paused, dump = dump_systems_state()
     assert states, "the systems dump carried no rows"
+    # Each row carries where the system runs and what it touches: the phase
+    # and order it is listed by, the edit-mode gate the play mark reads, and
+    # the access lists the expanded row names.
+    assert re.search(
+        r'\s+phase="(?:pre_project|project|post_project)"\s+order=-?\d+'
+        r"\s+run_in_edit_mode=(?:true|false)\s+uses_commands=(?:true|false)"
+        r'\s+component_reads="[^"]*"\s+component_writes="[^"]*"'
+        r'\s+resource_reads="[^"]*"\s+resource_writes="[^"]*"',
+        dump,
+    ), "a system row lists its phase, order, edit mode and access lists"
+    assert any(
+        match.group(1)
+        for match in re.finditer(
+            r'\s+(?:component_reads|component_writes|resource_reads|resource_writes)="([^"]*)"',
+            dump,
+        )
+    ), "no system row names anything it touches"
     assert all(states.values()), f"a system started disabled: {states}"
     first_index = min(states)
     # The areas share one editor, and under some keymap presets a key pressed
@@ -146,7 +163,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
             "the engine resumed before the pause checks",
             begin,
         )
-        states, paused = dump_systems_state()
+        states, paused, _ = dump_systems_state()
         assert not paused, "the engine stayed paused after the resume"
     print_ok(f"systems dumped: {len(states)} rows, index {first_index} first")
 
@@ -169,7 +186,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
         begin,
     )
     wait_applied(session, applied_before, "system toggle applied")
-    states, _ = dump_systems_state()
+    states, _, _ = dump_systems_state()
     assert states.get(first_index) is False, "the system toggle did not reach the world"
     begin = session.length()
     applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
@@ -181,7 +198,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
         begin,
     )
     wait_applied(session, applied_before, "system undo applied")
-    states, _ = dump_systems_state()
+    states, _, _ = dump_systems_state()
     assert states.get(first_index) is True, "the undo did not restore the system"
 
     # Pause, step and resume: the commands the tab's header row queues;

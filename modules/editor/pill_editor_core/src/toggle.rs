@@ -5,6 +5,8 @@
 //!
 //! - [`ToggleButton`]: the widget, which shows the two labels side by side and
 //!   writes the value a clicked segment stands for.
+//! - [`toggle_width`]: the width the widget takes with a pair of labels, for a
+//!   caller that reserves the space before drawing it.
 //! - [`add_toggle_button`]: adds a toggle from the shell and records it for
 //!   the editor UI debugger.
 
@@ -57,13 +59,7 @@ impl Widget for ToggleButton<'_> {
         // Step 1: Measure the labels and the style values the track and its
         // segments draw with. Each segment takes the wider label's width, so
         // the two halves are the same size.
-        let button_font = ui
-            .style()
-            .text_styles
-            .get(&TextStyle::Button)
-            .cloned()
-            .unwrap_or_else(|| FontId::proportional(13.0));
-        let padding = ui.style().spacing.button_padding;
+        let button_font = toggle_button_font(ui);
         let corner_radius = ui.style().visuals.widgets.inactive.corner_radius;
         let track_fill = ui.style().visuals.extreme_bg_color;
         let chosen_fill = ui.style().visuals.widgets.active.weak_bg_fill;
@@ -80,20 +76,11 @@ impl Widget for ToggleButton<'_> {
             ui.painter()
                 .layout_no_wrap(self.labels[1].to_owned(), button_font, text_colour),
         ];
-        let segment_width = label_galleys
-            .iter()
-            .map(|galley| galley.size().x)
-            .fold(0.0_f32, f32::max)
-            + padding.x * 2.0;
-        let track_height = label_galleys
-            .iter()
-            .map(|galley| galley.size().y)
-            .fold(0.0_f32, f32::max)
-            + padding.y * 2.0;
+        let (track_width, track_height) = measure_track_size(ui, self.labels);
         // Step 2: Claim the track and split it into its two segments.
         let chosen = *self.selected;
         let (track_rect, mut response) =
-            ui.allocate_exact_size(Vec2::new(segment_width * 2.0, track_height), Sense::click());
+            ui.allocate_exact_size(Vec2::new(track_width, track_height), Sense::click());
         let segment_rects = [
             Rect::from_min_max(
                 track_rect.min,
@@ -153,6 +140,42 @@ impl Widget for ToggleButton<'_> {
         }
         response
     }
+}
+
+/// The button font a toggle's labels are laid out in.
+fn toggle_button_font(ui: &Ui) -> FontId {
+    ui.style()
+        .text_styles
+        .get(&TextStyle::Button)
+        .cloned()
+        .unwrap_or_else(|| FontId::proportional(13.0))
+}
+
+/// The width and height of the track a toggle with `labels` takes in `ui`, in
+/// points: the wider label plus the button padding on each side, doubled for
+/// the two segments, and the taller label plus the same padding.
+fn measure_track_size(ui: &Ui, labels: [&str; 2]) -> (f32, f32) {
+    let button_font = toggle_button_font(ui);
+    let padding = ui.style().spacing.button_padding;
+    let text_colour = ui.style().visuals.text_color();
+    let label_sizes = labels.map(|label| {
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), button_font.clone(), text_colour)
+            .size()
+    });
+    let segment_width = label_sizes[0].x.max(label_sizes[1].x) + padding.x * 2.0;
+    let track_height = label_sizes[0].y.max(label_sizes[1].y) + padding.y * 2.0;
+    (segment_width * 2.0, track_height)
+}
+
+/// The width a toggle showing `off_label` and `on_label` takes in `ui`, in
+/// points.
+///
+/// A caller that lays the toggle out in a reserved rectangle - a nested
+/// section row's actions area - reserves this width, so the space it leaves
+/// matches the widget.
+pub fn toggle_width(ui: &Ui, off_label: &str, on_label: &str) -> f32 {
+    measure_track_size(ui, [off_label, on_label]).0
 }
 
 /// Adds `button` to `ui` and records the toggle it drew for the editor UI

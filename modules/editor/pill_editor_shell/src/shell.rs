@@ -967,7 +967,7 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
                 invocations: &mut viewer.requests.invocations,
             },
         ),
-        EditorPanel::Systems => systems_panel(ui, viewer.snapshot, viewer.pending),
+        EditorPanel::Systems => systems_panel(ui, viewer.snapshot, viewer.pending, viewer.sections),
         EditorPanel::Inspector => inspector_panel(
             ui,
             viewer.snapshot,

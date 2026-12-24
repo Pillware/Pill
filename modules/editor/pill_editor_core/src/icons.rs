@@ -172,11 +172,13 @@ pub enum Icon {
     FileMagnifyingGlass,
     /// A cross: clear a reference.
     X,
+    /// An eye: the read access of a system.
+    Eye,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 45] = [
+    pub const ALL: [Icon; 46] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -222,6 +224,7 @@ impl Icon {
         Icon::ArrowArcLeft,
         Icon::FileMagnifyingGlass,
         Icon::X,
+        Icon::Eye,
     ];
 
     /// The icon's codepoint in the vendored fonts: the regular font draws
@@ -273,6 +276,7 @@ impl Icon {
             Icon::ArrowArcLeft => 0xe014,
             Icon::FileMagnifyingGlass => 0xe238,
             Icon::X => 0xe4f6,
+            Icon::Eye => 0xe220,
         }
     }
 
@@ -324,6 +328,7 @@ impl Icon {
             Icon::ArrowArcLeft => "arrow-arc-left",
             Icon::FileMagnifyingGlass => "file-magnifying-glass",
             Icon::X => "x",
+            Icon::Eye => "eye",
         }
     }
 
@@ -645,6 +650,17 @@ fn brighten(color: Color32, amount: u8) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The eye a system's read access shows, pinned to the number and the
+    /// package name the Phosphor stylesheets give it: an edit to either is a
+    /// deliberate one, and `every_icon_is_in_the_vendored_fonts` proves both
+    /// faces carry the pair.
+    #[test]
+    fn the_eye_is_the_packages_eye() {
+        assert_eq!(Icon::Eye.name(), "eye");
+        assert_eq!(Icon::Eye.codepoint(), 0xe220);
+        assert_eq!(Icon::Eye.duotone(), ('\u{e220}', '\u{e221}'));
+    }
 
     /// Checks that both vendored fonts map every icon's codepoint and that the
     /// duotone font also maps the line art one codepoint further. A typo or a

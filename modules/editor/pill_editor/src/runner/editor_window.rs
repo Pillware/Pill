@@ -225,6 +225,9 @@ pub(super) struct EditorWindow {
     /// The file an OS drag is carrying over the editor, if one is. It is the
     /// subject of the drop preview.
     pub(super) drop_preview: Option<std::path::PathBuf>,
+    /// The Systems tab's rows across frames: the access names resolve only
+    /// when the registered system list changes.
+    pub(super) systems_cache: pill_editor_core::editor_state::SystemsCache,
     /// The recovery document a previous run left behind. It is applied on the
     /// first frame where the shell's session exists.
     pub(super) recovered: Option<pill_editor_core::layout::RecoveryDocument>,
@@ -922,6 +925,7 @@ impl EditorWindow {
             standalone_types: Vec::new(),
             asset_listing_dirty: true,
             drop_preview: None,
+            systems_cache: pill_editor_core::editor_state::SystemsCache::default(),
             recovered: pill_editor_core::layout::read_recovery(),
             last_recovery_key: None,
             ime_allowed: false,

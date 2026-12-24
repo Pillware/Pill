@@ -28,11 +28,12 @@
 // Standard library
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // External crates
 use pill_core::telemetry::telemetry_target;
 use pill_engine::component_registry::ComponentFieldDescriptor;
-use pill_engine::{Engine, Entity, FieldValue, SystemOwner};
+use pill_engine::{Engine, Entity, FieldValue, RunPhase, SystemDetail, SystemOwner};
 
 // Current crate
 use command::CommandOutcome;
@@ -40,6 +41,8 @@ pub use command::{CommandFamily, EditorCommand, RecordedApply};
 
 mod apply;
 mod command;
+mod systems_cache;
+pub use systems_cache::SystemsCache;
 
 // =============================================================================
 // Batch observers
@@ -362,8 +365,27 @@ pub struct SystemSummary {
     /// `"engine"`, `"renderer"`, a module's name, or `"extension <n>"` when the
     /// host does not name it.
     pub owner_label: String,
+    /// What registered the system, which decides the section the tab lists it
+    /// under.
+    pub system_owner: SystemOwner,
     /// Whether the system participates in frame execution.
     pub enabled: bool,
+    /// The phase of the frame the system runs in.
+    pub phase: RunPhase,
+    /// Sort key within the phase.
+    pub order: i32,
+    /// Whether the system also runs in edit mode, and while paused.
+    pub run_in_edit_mode: bool,
+    /// Whether the system uses commands, which needs exclusive world access.
+    pub uses_commands: bool,
+    /// The names of the components the system reads, sorted.
+    pub component_reads: Arc<[String]>,
+    /// The names of the components the system writes, sorted.
+    pub component_writes: Arc<[String]>,
+    /// The names of the resources the system reads, sorted.
+    pub resource_reads: Arc<[String]>,
+    /// The names of the resources the system writes, sorted.
+    pub resource_writes: Arc<[String]>,
     /// Whether a hot-patch dispatch slot exists (host built with the engine's
     /// `development` feature).
     pub hot_patchable: bool,
@@ -1216,12 +1238,26 @@ impl EditorSnapshot {
         extension_names: &[String],
         errors: Vec<String>,
     ) -> Self {
+        let systems = Self::capture_systems(engine, extension_names);
+        Self::capture_engine_tiers_with_systems(engine, revision, errors, systems)
+    }
+
+    /// [`Self::capture_engine_tiers`] with the system tier supplied by the
+    /// caller: a caller that keeps a
+    /// [`SystemsCache`](super::SystemsCache) hands the tier it already holds,
+    /// so the access names resolve only when the system list changes.
+    pub fn capture_engine_tiers_with_systems(
+        engine: &Engine,
+        revision: u64,
+        errors: Vec<String>,
+        systems: Vec<SystemSummary>,
+    ) -> Self {
         Self {
             revision,
             entities: Self::capture_entities(engine),
             detail: None,
             selected_details: Vec::new(),
-            systems: Self::capture_systems(engine, extension_names),
+            systems,
             components: Self::capture_components(engine),
             assets: Vec::new(),
             engine_assets: Vec::new(),
@@ -1542,20 +1578,14 @@ impl EditorSnapshot {
             .collect()
     }
 
-    /// Builds the system tier: one summary per registered system. It is cheap.
+    /// Builds the system tier: one summary per registered system, with each
+    /// system's run options and access names resolved by the engine.
     pub fn capture_systems(engine: &Engine, extension_names: &[String]) -> Vec<SystemSummary> {
-        engine
-            .system_snapshots()
-            .into_iter()
-            .map(|system| SystemSummary {
-                index: system.index,
-                owner_label: system_owner_label(system.owner, extension_names),
-                name: system.name,
-                enabled: system.enabled,
-                hot_patchable: system.hot_patchable,
-                name_is_ambiguous: system.name_is_ambiguous,
-            })
-            .collect()
+        build_system_summaries(
+            &engine.system_snapshots(),
+            &engine.system_details(),
+            extension_names,
+        )
     }
 
     /// Builds the component tier: every registered component type and whether
@@ -1715,6 +1745,40 @@ fn system_owner_label(system_owner: SystemOwner, extension_names: &[String]) -> 
             .cloned()
             .unwrap_or_else(|| system_owner.to_string()),
     }
+}
+
+/// Joins the engine's system snapshots with its system details into the
+/// Systems tab's rows.
+///
+/// Both lists are in registration order, so the two read position for
+/// position; a detail beyond the snapshots is dropped rather than listed under
+/// a made-up name.
+fn build_system_summaries(
+    snapshots: &[pill_engine::SystemSnapshot],
+    details: &[SystemDetail],
+    extension_names: &[String],
+) -> Vec<SystemSummary> {
+    snapshots
+        .iter()
+        .zip(details)
+        .map(|(snapshot, detail)| SystemSummary {
+            index: snapshot.index,
+            name: snapshot.name.clone(),
+            owner_label: system_owner_label(snapshot.owner, extension_names),
+            system_owner: snapshot.owner,
+            enabled: snapshot.enabled,
+            phase: detail.phase,
+            order: detail.order,
+            run_in_edit_mode: detail.run_in_edit_mode,
+            uses_commands: detail.uses_commands,
+            component_reads: Arc::from(detail.component_reads.as_slice()),
+            component_writes: Arc::from(detail.component_writes.as_slice()),
+            resource_reads: Arc::from(detail.resource_reads.as_slice()),
+            resource_writes: Arc::from(detail.resource_writes.as_slice()),
+            hot_patchable: snapshot.hot_patchable,
+            name_is_ambiguous: snapshot.name_is_ambiguous,
+        })
+        .collect()
 }
 
 /// Returns the registered component types for the add picker, one entry per
@@ -2832,6 +2896,37 @@ mod tests {
                 FieldValue::I16(3)
             ])
         );
+    }
+
+    /// The system tier carries each system's owner, run options and access
+    /// names, so the Systems tab can group and expand its rows without the
+    /// engine.
+    #[test]
+    fn the_system_tier_carries_the_run_options_and_access_names() {
+        struct Budget;
+        impl pill_engine::Resource for Budget {}
+
+        let mut engine = Engine::new();
+        engine.set_ecs_diagnostics_interval(None);
+        engine.world_mut().register_resource::<Budget>();
+        engine.register_system_with_options(
+            "move",
+            pill_engine::SystemOptions::new(RunPhase::PreProject, 30).with_run_in_edit_mode(true),
+            |_budget: pill_engine::Res<Budget>, _commands: pill_engine::Commands| {},
+        );
+
+        let systems = EditorSnapshot::capture_systems(&engine, &[]);
+        assert_eq!(systems.len(), 1);
+        let system = &systems[0];
+        assert_eq!(system.system_owner, SystemOwner::PROJECT);
+        assert_eq!(system.owner_label, "project");
+        assert_eq!(system.phase, RunPhase::PreProject);
+        assert_eq!(system.order, 30);
+        assert!(system.run_in_edit_mode);
+        assert!(system.uses_commands);
+        assert!(system.component_reads.is_empty());
+        assert_eq!(system.resource_reads.len(), 1);
+        assert_eq!(system.resource_reads[0], std::any::type_name::<Budget>());
     }
 
     #[test]

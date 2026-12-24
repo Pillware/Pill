@@ -1,10 +1,16 @@
-//! The Systems tab's shared logic: the row and button labels, and the editor
-//! command each control queues.
+//! The Systems tab's shared logic: the section and phase a system is listed
+//! under, the row and button labels, and the editor command each control
+//! queues.
 //!
 //! # Responsibilities
 //!
-//! - [`system_row_label`]: the row text `name (owner)`, with `[ambiguous]`
-//!   added when another system has the same name.
+//! - [`SystemSection`] and [`find_system_section`]: the two sections the tab draws,
+//!   and which one a system's owner puts it in.
+//! - [`collect_systems_by_phase`] and [`build_phase_heading`]: a section's systems in run
+//!   order under their phase headings.
+//! - [`build_system_row_key`] and [`build_system_row_title`]: the row's fold
+//!   key and its text, marked `[ambiguous]` when another system has the same
+//!   name.
 //! - [`system_state_label`] and [`system_toggle`]: the `on`/`off` button text
 //!   and the recorded `SetSystemEnabled` edit it queues, under the history
 //!   label `system {index} on|off`.
@@ -21,20 +27,116 @@
 //! shared [`PendingEditorCommands`](crate::commands::PendingEditorCommands)
 //! queue and apply at the frame boundary like every other editor edit.
 
+// External crates
+use pill_engine::{RunPhase, SystemOwner};
+
 // Current crate
 use crate::editor_state::{EditorCommand, SystemSummary};
+
+// =============================================================================
+// SystemSection
+// =============================================================================
+
+/// Which of the Systems tab's two sections a system is listed under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemSection {
+    /// The project's own systems and its editor crate's.
+    Project,
+    /// The engine's own systems, the renderer's and every extension's.
+    Engine,
+}
+
+impl SystemSection {
+    /// Both sections, in the order the tab draws them.
+    pub const ALL: [Self; 2] = [Self::Project, Self::Engine];
+
+    /// The section's key in the fold session and the UI debugger:
+    /// `systems.project` or `systems.engine`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Project => "systems.project",
+            Self::Engine => "systems.engine",
+        }
+    }
+
+    /// The section's header title.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Project => "Project",
+            Self::Engine => "Engine",
+        }
+    }
+}
 
 // =============================================================================
 // Free Functions
 // =============================================================================
 
-/// The row label for one system: `name (owner)`, marked `[ambiguous]` when
-/// another system shares the name.
-pub fn system_row_label(system: &SystemSummary) -> String {
-    if system.name_is_ambiguous {
-        format!("{} ({}) [ambiguous]", system.name, system.owner_label)
+/// The section a system is listed under: the project's and its editor crate's
+/// in [`SystemSection::Project`], the engine's, the renderer's and every
+/// extension's in [`SystemSection::Engine`].
+pub fn find_system_section(system_owner: SystemOwner) -> SystemSection {
+    if system_owner == SystemOwner::PROJECT || system_owner == SystemOwner::PROJECT_EDITOR {
+        SystemSection::Project
     } else {
-        format!("{} ({})", system.name, system.owner_label)
+        SystemSection::Engine
+    }
+}
+
+/// The systems of `section` in run order, split by phase: each entry is the
+/// phase and the indices of its systems in `systems`. A phase with no system
+/// in the section is left out.
+///
+/// The list is already in run order (the engine keeps its systems sorted by
+/// `(phase, order)`), so the indices of one phase come out in the order they
+/// run.
+pub fn collect_systems_by_phase(
+    systems: &[SystemSummary],
+    section: SystemSection,
+) -> Vec<(RunPhase, Vec<usize>)> {
+    RunPhase::ALL
+        .into_iter()
+        .filter_map(|phase| {
+            let indices: Vec<usize> = systems
+                .iter()
+                .enumerate()
+                .filter(|(_, system)| {
+                    system.phase == phase && find_system_section(system.system_owner) == section
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if indices.is_empty() {
+                None
+            } else {
+                Some((phase, indices))
+            }
+        })
+        .collect()
+}
+
+/// The heading a phase gets in the Systems tab: `Pre-project`, `Project` or
+/// `Post-project`.
+pub fn build_phase_heading(phase: RunPhase) -> &'static str {
+    match phase {
+        RunPhase::PreProject => "Pre-project",
+        RunPhase::Project => "Project",
+        RunPhase::PostProject => "Post-project",
+    }
+}
+
+/// The fold-session and UI-debugger key of one system's row:
+/// `systems.system.{index}`.
+pub fn build_system_row_key(index: usize) -> String {
+    format!("systems.system.{index}")
+}
+
+/// The title a system's row shows: its name, marked `[ambiguous]` when another
+/// system shares the name.
+pub fn build_system_row_title(system: &SystemSummary) -> String {
+    if system.name_is_ambiguous {
+        format!("{} [ambiguous]", system.name)
+    } else {
+        system.name.clone()
     }
 }
 
@@ -79,28 +181,116 @@ pub fn pause_toggle_command(paused: bool) -> EditorCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
-    fn summary(name: &str, owner_label: &str, name_is_ambiguous: bool) -> SystemSummary {
+    fn build_summary(
+        index: usize,
+        name: &str,
+        system_owner: SystemOwner,
+        phase: RunPhase,
+    ) -> SystemSummary {
         SystemSummary {
-            index: 0,
+            index,
             name: name.to_string(),
-            owner_label: owner_label.to_string(),
+            owner_label: system_owner.to_string(),
+            system_owner,
             enabled: true,
+            phase,
+            order: 0,
+            run_in_edit_mode: true,
+            uses_commands: false,
+            component_reads: Arc::from(Vec::new()),
+            component_writes: Arc::from(Vec::new()),
+            resource_reads: Arc::from(Vec::new()),
+            resource_writes: Arc::from(Vec::new()),
             hot_patchable: false,
-            name_is_ambiguous,
+            name_is_ambiguous: false,
         }
     }
 
     #[test]
-    fn the_row_label_carries_the_owner_and_the_ambiguity_marker() {
+    fn the_row_title_marks_an_ambiguous_name() {
+        assert_eq!(build_system_row_key(3), "systems.system.3");
+        let plain_system = build_summary(0, "tick", SystemOwner::PROJECT, RunPhase::Project);
+        assert_eq!(build_system_row_title(&plain_system), "tick");
+        let mut ambiguous_system =
+            build_summary(0, "tick", SystemOwner::PROJECT_EDITOR, RunPhase::Project);
+        ambiguous_system.name_is_ambiguous = true;
         assert_eq!(
-            system_row_label(&summary("tick", "project", false)),
-            "tick (project)"
+            build_system_row_title(&ambiguous_system),
+            "tick [ambiguous]"
+        );
+    }
+
+    #[test]
+    fn the_owner_picks_the_section() {
+        assert_eq!(
+            find_system_section(SystemOwner::PROJECT),
+            SystemSection::Project
         );
         assert_eq!(
-            system_row_label(&summary("tick", "pill_spline", true)),
-            "tick (pill_spline) [ambiguous]"
+            find_system_section(SystemOwner::PROJECT_EDITOR),
+            SystemSection::Project
         );
+        assert_eq!(
+            find_system_section(SystemOwner::ENGINE),
+            SystemSection::Engine
+        );
+        assert_eq!(
+            find_system_section(SystemOwner::RENDERER),
+            SystemSection::Engine
+        );
+        assert_eq!(
+            find_system_section(SystemOwner::extension(2)),
+            SystemSection::Engine
+        );
+    }
+
+    #[test]
+    fn the_systems_are_grouped_by_section_then_phase_in_run_order() {
+        let systems = [
+            build_summary(0, "engine_pre", SystemOwner::ENGINE, RunPhase::PreProject),
+            build_summary(1, "project_frame", SystemOwner::PROJECT, RunPhase::Project),
+            build_summary(
+                2,
+                "extension_frame",
+                SystemOwner::extension(0),
+                RunPhase::Project,
+            ),
+            build_summary(
+                3,
+                "project_editor_frame",
+                SystemOwner::PROJECT_EDITOR,
+                RunPhase::Project,
+            ),
+            build_summary(4, "engine_post", SystemOwner::ENGINE, RunPhase::PostProject),
+        ];
+
+        assert_eq!(
+            collect_systems_by_phase(&systems, SystemSection::Project),
+            vec![(RunPhase::Project, vec![1, 3])],
+            "the project's section holds its own systems and its editor crate's"
+        );
+        assert_eq!(
+            collect_systems_by_phase(&systems, SystemSection::Engine),
+            vec![
+                (RunPhase::PreProject, vec![0]),
+                (RunPhase::Project, vec![2]),
+                (RunPhase::PostProject, vec![4]),
+            ],
+            "the engine's section keeps run order and leaves out empty phases"
+        );
+        assert!(
+            collect_systems_by_phase(&[], SystemSection::Project).is_empty(),
+            "a section without systems has no phase headings"
+        );
+    }
+
+    #[test]
+    fn the_phase_headings_read_as_titles() {
+        assert_eq!(build_phase_heading(RunPhase::PreProject), "Pre-project");
+        assert_eq!(build_phase_heading(RunPhase::Project), "Project");
+        assert_eq!(build_phase_heading(RunPhase::PostProject), "Post-project");
     }
 
     #[test]
