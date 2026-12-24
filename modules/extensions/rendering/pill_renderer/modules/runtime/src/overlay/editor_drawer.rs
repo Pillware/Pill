@@ -79,9 +79,10 @@ struct OutlineParameters {
     width_and_padding: [f32; 4],
 }
 
-/// The grid uniform: the cell size in `cell_size[0]`, the drawing region in
-/// `viewport`, in pixels, and the line colour in `colour`. The fragment shader
-/// turns each pixel back into a clip-space ray through that region.
+/// The grid uniform: the finest level's floor in `cell_size[0]`, the drawing
+/// region in `viewport`, in pixels, and the line colour in `colour`. The
+/// fragment shader turns each pixel back into a clip-space ray through that
+/// region and picks its cell level from the ray's screen density.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct GridParameters {
@@ -131,7 +132,7 @@ pub(crate) struct EditorDrawInputs<'a, 'b> {
     /// The surface's frame as the overlay sees it.
     pub overlay_frame: &'a OverlayFrame<'b>,
     pub outlined_slots: &'a [u32],
-    /// The scene grid's cell size, when the surface draws one.
+    /// The scene grid's finest level floor, when the surface draws one.
     pub grid_cell_size: Option<f32>,
     /// The scene grid's line colour, in linear channels; its alpha scales the
     /// line opacity.

@@ -3,9 +3,9 @@
 //! # Responsibilities
 //!
 //! - Carry a frontend's grid settings ([`SceneGrid`]: whether the grid is on,
-//!   the distance between its lines and the line colour) beside the surface
+//!   the finest level its lines may use and the line colour) beside the surface
 //!   camera bindings.
-//! - Work out the spacing and colour one frame's grid uses ([`frame_grid`]).
+//! - Work out the finest level and colour one frame's grid uses ([`frame_grid`]).
 //!
 //! # Design
 //!
@@ -19,10 +19,13 @@
 //! The renderer draws the grid as one fullscreen triangle. For each pixel, the
 //! fragment shader follows the view ray out until it meets the ground plane,
 //! so the grid never ends and nothing needs rebuilding when the view moves.
-//! The spacing and the line colour travel in the frame; the fade, the line
-//! opacity and the axis colours are in the shader.
+//! The spacing adapts per pixel to the on-screen density of the lines
+//! (powers of ten between [`FINEST_GRID_LEVEL`] and [`COARSEST_GRID_LEVEL`]);
+//! the frame carries the finest level the grid may go down to and the line
+//! colour, and the blend across levels, the fade, the line opacity and the
+//! axis colours are in the shader.
 //!
-//! The frame carries that spacing value, and it carries the surfaces the grid
+//! The frame carries that finest level, and it carries the surfaces the grid
 //! goes on as its editor views. Everything else the editor draws over the
 //! scene uses the same list, so the grid and the rest always agree about which
 //! surfaces belong to the editor.
@@ -37,10 +40,18 @@ use super::views::view_bound_surfaces;
 // Constants
 // =============================================================================
 
-/// The cell size the grid falls back to when a frontend sets a value the
-/// shader cannot use. The shader divides world positions by the cell size, so
-/// the value has to be positive and finite.
-const DEFAULT_CELL_SIZE: f32 = 1.0;
+/// The finest level the grid draws, in world units: the smallest power of ten
+/// the shader picks cell sizes from.
+pub const FINEST_GRID_LEVEL: f32 = 0.01;
+
+/// The coarsest level the grid draws, in world units: the largest power of ten
+/// the shader picks cell sizes from.
+pub const COARSEST_GRID_LEVEL: f32 = 10000.0;
+
+/// The finest level the grid falls back to when a frontend sets a cell size
+/// the shader cannot use: a value that is negative or not finite. It is the
+/// finest level allowed, so such a grid still refines down to it.
+const DEFAULT_CELL_SIZE: f32 = FINEST_GRID_LEVEL;
 
 /// The line colour the grid draws with when a frontend sets none, in linear
 /// red, green, blue and alpha: the colour the grid shader's minor lines had
@@ -51,16 +62,21 @@ pub const DEFAULT_GRID_COLOUR: [f32; 4] = [0.42, 0.43, 0.46, 1.0];
 // SceneGrid
 // =============================================================================
 
-/// Whether the scene grid is on, how far apart its lines are and what colour
-/// they draw in.
+/// Whether the scene grid is on, the finest level its lines may use and what
+/// colour they draw in.
 ///
 /// A frontend sets it through [`SurfaceCameras`], next to the surface camera
-/// bindings.
+/// bindings. The spacing itself is not fixed: the renderer's shader picks each
+/// pixel's cell size from how many world units a pixel spans there, between
+/// [`SceneGrid::cell_size`] and [`COARSEST_GRID_LEVEL`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneGrid {
     /// Whether the surfaces bound to a view camera draw the grid.
     pub enabled: bool,
-    /// The distance between the grid's minor lines, in world units.
+    /// The finest level the grid draws, in world units: no cell finer than
+    /// this is shown, and the shader's per-pixel level never goes below it.
+    /// Clamped to [`FINEST_GRID_LEVEL`]..=[`COARSEST_GRID_LEVEL`] by
+    /// [`frame_grid`].
     pub cell_size: f32,
     /// The line colour in linear red, green, blue and alpha. The alpha scales
     /// the line opacity, and an alpha of zero hides the lines.
@@ -84,11 +100,12 @@ impl Default for SceneGrid {
 // FrameGrid
 // =============================================================================
 
-/// What one frame's scene grid draws with: the spacing of its minor lines and
-/// its line colour.
+/// What one frame's scene grid draws with: the finest level its lines may use
+/// and its line colour.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameGrid {
-    /// The distance between the grid's minor lines, in world units.
+    /// The finest level the grid draws, in world units, clamped to
+    /// [`FINEST_GRID_LEVEL`]..=[`COARSEST_GRID_LEVEL`].
     pub cell_size: f32,
     /// The line colour in linear red, green, blue and alpha.
     pub colour: [f32; 4],
@@ -98,14 +115,16 @@ pub struct FrameGrid {
 // Free Functions
 // =============================================================================
 
-/// Returns the spacing and colour of the grid one frame draws, or `None` when
-/// the frame draws no grid.
+/// Returns the finest level and colour of the grid one frame draws, or `None`
+/// when the frame draws no grid.
 ///
 /// The grid is drawn on the surfaces bound to a view camera, which are the
 /// surfaces [`editor_view_surfaces`](super::views::editor_view_surfaces)
 /// returns. This function returns `None` when the grid is off, when no surface
-/// is bound to a view camera, or when the grid colour's alpha is zero. A cell
-/// size that is not positive and finite becomes `DEFAULT_CELL_SIZE`.
+/// is bound to a view camera, or when the grid colour's alpha is zero. The
+/// cell size is the finest level's floor, clamped to
+/// [`FINEST_GRID_LEVEL`]..=[`COARSEST_GRID_LEVEL`]; a value that is not finite
+/// becomes `DEFAULT_CELL_SIZE`.
 pub fn frame_grid(surface_cameras: &SurfaceCameras) -> Option<FrameGrid> {
     if !surface_cameras.grid.enabled {
         return None;
@@ -118,12 +137,13 @@ pub fn frame_grid(surface_cameras: &SurfaceCameras) -> Option<FrameGrid> {
         return None;
     }
     let requested_cell_size = surface_cameras.grid.cell_size;
+    let cell_size = if requested_cell_size.is_finite() {
+        requested_cell_size.clamp(FINEST_GRID_LEVEL, COARSEST_GRID_LEVEL)
+    } else {
+        DEFAULT_CELL_SIZE
+    };
     Some(FrameGrid {
-        cell_size: if requested_cell_size > 0.0 && requested_cell_size.is_finite() {
-            requested_cell_size
-        } else {
-            DEFAULT_CELL_SIZE
-        },
+        cell_size,
         colour: requested_colour,
     })
 }
@@ -216,8 +236,9 @@ mod tests {
         );
     }
 
-    /// With no view binding there is no grid. A cell size the shader cannot
-    /// use becomes the default, and a colour with no alpha draws no grid.
+    /// With no view binding there is no grid. A cell size that is not finite
+    /// becomes the finest level, a value below it clamps to it, and a colour
+    /// with no alpha draws no grid.
     #[test]
     fn an_empty_binding_set_draws_nothing_and_a_bad_cell_falls_back() {
         let mut surface_cameras = SurfaceCameras {
@@ -248,6 +269,36 @@ mod tests {
                 colour,
             };
             assert_eq!(frame_grid(&surface_cameras), None);
+        }
+    }
+
+    /// The cell size is the finest level's floor: a value inside the level
+    /// range passes through, a finer one clamps to `FINEST_GRID_LEVEL` and a
+    /// coarser one to `COARSEST_GRID_LEVEL`. The default floor is the finest
+    /// level, so an editor that sets none refines down to it.
+    #[test]
+    fn cell_size_is_clamped_to_the_level_range() {
+        assert_eq!(SceneGrid::default().cell_size, FINEST_GRID_LEVEL);
+        let mut surface_cameras = SurfaceCameras::default();
+        surface_cameras.set(SurfaceId(1), Some(view_camera_binding()));
+        for (requested, expected) in [
+            (0.001, FINEST_GRID_LEVEL),
+            (FINEST_GRID_LEVEL, FINEST_GRID_LEVEL),
+            (0.1, 0.1),
+            (1.0, 1.0),
+            (COARSEST_GRID_LEVEL, COARSEST_GRID_LEVEL),
+            (50000.0, COARSEST_GRID_LEVEL),
+        ] {
+            surface_cameras.grid = SceneGrid {
+                enabled: true,
+                cell_size: requested,
+                colour: DEFAULT_GRID_COLOUR,
+            };
+            assert_eq!(
+                frame_grid(&surface_cameras).map(|grid| grid.cell_size),
+                Some(expected),
+                "cell size {requested}"
+            );
         }
     }
 }

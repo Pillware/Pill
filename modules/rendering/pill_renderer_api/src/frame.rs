@@ -517,8 +517,9 @@ pub struct RenderFrame {
     /// The values come from [`crate::RayTracedShadows`] and
     /// [`crate::RayTracedReflections`].
     pub provider_toggles: crate::providers::ProviderToggles,
-    /// The distance between the scene grid's minor lines, in world units, when
-    /// a frontend turned the grid on. `None` draws no grid.
+    /// The finest level the scene grid draws, in world units, when a frontend
+    /// turned the grid on; the renderer picks each pixel's level from the
+    /// screen and never goes below it. `None` draws no grid.
     ///
     /// The grid is drawn only on the surfaces in [`Self::editor_views`], which
     /// are the same view-bound surfaces that carry the editor's other drawing.

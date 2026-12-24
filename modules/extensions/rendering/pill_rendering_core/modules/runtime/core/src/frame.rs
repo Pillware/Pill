@@ -810,10 +810,10 @@ pub fn update_frame(
             }
         }
     }
-    // The scene grid's spacing and colour, when a frontend turned the grid on
-    // and at least one surface is bound to a view camera. Only those view-bound
-    // surfaces draw the grid, and they are the editor views listed below; a
-    // surface drawn through a world camera never draws it.
+    // The scene grid's finest level and colour, when a frontend turned the grid
+    // on and at least one surface is bound to a view camera. Only those
+    // view-bound surfaces draw the grid, and they are the editor views listed
+    // below; a surface drawn through a world camera never draws it.
     let scene_grid = frame_input
         .surface_cameras
         .and_then(pill_renderer_api::editor::frame_grid);

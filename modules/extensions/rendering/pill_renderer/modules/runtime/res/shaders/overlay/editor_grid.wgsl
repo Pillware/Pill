@@ -1,12 +1,20 @@
 // The scene grid: an infinite ground plane, drawn as one fullscreen triangle
 // whose fragment shader intersects each pixel's ray with y = 0 and lays the
-// lines out in world space, so the grid never ends, never pops while the view
-// moves, and costs one draw per surface.
+// lines out in world space, so the grid never ends and costs one draw per
+// surface.
+//
+// The spacing adapts per pixel, the way Blender's grid does: each fragment
+// measures how many world units one pixel spans where its ray meets the plane
+// and picks the power-of-ten cell size that keeps the cells about
+// `LEVEL_DENSITY_PIXELS` pixels apart. The level blends across the power of
+// ten, so near ground shows fine cells, the horizon coarse ones, at any camera
+// height or angle, in perspective views and orthographic ones alike, and a
+// level change fades instead of popping.
 
 // The `Camera` uniform block is prepended from `wgsl.rs`.
 
-// The grid's spacing (in `cell.x`), the drawing region in pixels and the line
-// colour in `colour` (its alpha scales the line opacity).
+// The grid's finest level floor in `cell.x`, the drawing region in pixels and
+// the line colour in `colour` (its alpha scales the line opacity).
 struct Grid {
     cell: vec4<f32>,
     viewport: vec4<f32>,
@@ -19,11 +27,26 @@ struct Grid {
 const X_AXIS_COLOR: vec3<f32> = vec3<f32>(0.72, 0.32, 0.32);
 const Z_AXIS_COLOR: vec3<f32> = vec3<f32>(0.32, 0.46, 0.76);
 const LINE_OPACITY: f32 = 0.55;
-// How much brighter the ten-cell lines are than the minor ones.
+// How much brighter the lines of the level above are than the fine ones when
+// it takes over as the coarse level.
 const MAJOR_BRIGHTNESS: f32 = 1.35;
-// Where the grid starts fading and where it is gone, measured in cells.
-const FADE_START_CELLS: f32 = 24.0;
-const FADE_END_CELLS: f32 = 80.0;
+// The levels the grid draws, in world units: powers of ten from the finest to
+// the coarsest.
+const FINEST_LEVEL: f32 = 0.01;
+const COARSEST_LEVEL: f32 = 10000.0;
+// How many pixels a cell should span while its level is the fine one.
+const LEVEL_DENSITY_PIXELS: f32 = 32.0;
+// How many decades past the coarsest level the grid fades out over, because
+// past it the cells can no longer be kept above a pixel wide.
+const FADE_DECADES: f32 = 1.0;
+const LOG2_OF_10: f32 = 3.321928;
+
+// The lines drawn so far, as a premultiplied colour and the coverage that
+// colour covers.
+struct LineLayers {
+    color: vec3<f32>,
+    coverage: f32,
+};
 
 // One triangle that covers the whole target, pinned to the far plane: the
 // depth test then keeps the grid behind whatever geometry the rendering chain drew and
@@ -42,6 +65,15 @@ fn line_coverage(value: f32, spacing: f32) -> f32 {
     let width = max(fwidth(coordinate), 1e-5);
     let distance = abs(fract(coordinate - 0.5) - 0.5) / width;
     return 1.0 - min(distance, 1.0);
+}
+
+// Lays one level's lines over the lines already drawn.
+fn lay_lines(lines: LineLayers, line_colour: vec3<f32>, line: f32) -> LineLayers {
+    let kept = 1.0 - line;
+    return LineLayers(
+        line_colour * line + lines.color * kept,
+        line + lines.coverage * kept,
+    );
 }
 
 @fragment
@@ -66,37 +98,55 @@ fn grid_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f3
         discard;
     }
     let point = origin + direction * distance;
-    // The lines: minor every cell, major every ten, and the two axes.
-    let cell = max(grid.cell.x, 1e-5);
-    let minor = max(line_coverage(point.x, cell), line_coverage(point.z, cell));
-    let major = max(
-        line_coverage(point.x, cell * 10.0),
-        line_coverage(point.z, cell * 10.0),
-    );
-    // The axes: a one-pixel band around x = 0 and z = 0.
+    // Step 1: the level. The world units one pixel spans at this point set the
+    // exponent of the cell size, kept between the fine floor the uniform names
+    // and the coarsest level.
+    let pixel_span = max(max(fwidth(point.x), fwidth(point.z)), 1e-5);
+    let finest_floor = clamp(grid.cell.x, FINEST_LEVEL, COARSEST_LEVEL);
+    let finest_exponent = log2(finest_floor) / LOG2_OF_10;
+    let coarsest_exponent = log2(COARSEST_LEVEL) / LOG2_OF_10;
+    let wanted_exponent = log2(pixel_span * LEVEL_DENSITY_PIXELS) / LOG2_OF_10;
+    let exponent = clamp(wanted_exponent, finest_exponent, coarsest_exponent);
+    let level_exponent = floor(exponent);
+    let level_blend = exponent - level_exponent;
+    let fine_cell = pow(10.0, level_exponent);
+    let coarse_cell = fine_cell * 10.0;
+    let major_cell = coarse_cell * 10.0;
+    // Step 2: the lines of the three neighbouring levels. The fine lines fade
+    // out as the blend nears the next level, the coarse lines slide from the
+    // major colour down to the fine one, and the next coarser level fades in
+    // at the major colour; at the end of the blend the picture equals the next
+    // level's start, so a level change never pops.
+    let minor_colour = grid.colour.rgb;
+    let major_colour = min(grid.colour.rgb * MAJOR_BRIGHTNESS, vec3<f32>(1.0));
+    let fine_line = max(line_coverage(point.x, fine_cell), line_coverage(point.z, fine_cell));
+    let coarse_line = max(line_coverage(point.x, coarse_cell), line_coverage(point.z, coarse_cell));
+    let major_line = max(line_coverage(point.x, major_cell), line_coverage(point.z, major_cell));
+    var lines = LineLayers(vec3<f32>(0.0), 0.0);
+    lines = lay_lines(lines, minor_colour, fine_line * (1.0 - level_blend));
+    lines = lay_lines(lines, mix(major_colour, minor_colour, level_blend), coarse_line);
+    lines = lay_lines(lines, mix(minor_colour, major_colour, level_blend), major_line * level_blend);
+    // Step 3: the axes - a one-pixel band around x = 0 and z = 0, drawn over
+    // the lines.
+    var colour = lines.color;
+    var coverage = lines.coverage;
     let x_axis = 1.0 - min(abs(point.z) / max(fwidth(point.z), 1e-5), 1.0);
     let z_axis = 1.0 - min(abs(point.x) / max(fwidth(point.x), 1e-5), 1.0);
-    var color = grid.colour.rgb;
-    var coverage = minor;
-    if major > coverage {
-        color = min(grid.colour.rgb * MAJOR_BRIGHTNESS, vec3<f32>(1.0));
-        coverage = major;
-    }
     if z_axis > coverage {
-        color = Z_AXIS_COLOR;
+        colour = Z_AXIS_COLOR * z_axis;
         coverage = z_axis;
     }
     if x_axis > coverage {
-        color = X_AXIS_COLOR;
+        colour = X_AXIS_COLOR * x_axis;
         coverage = x_axis;
     }
-    // The grid dissolves with distance instead of shimmering as its lines
-    // fall under a pixel.
-    let travelled = length(point - origin);
-    let fade = 1.0 - smoothstep(cell * FADE_START_CELLS, cell * FADE_END_CELLS, travelled);
+    // Step 4: the fade. Past the coarsest level the cells would fall under a
+    // pixel, so the grid dissolves over the next decade instead of shimmering.
+    let overflow = max(wanted_exponent - coarsest_exponent, 0.0);
+    let fade = 1.0 - smoothstep(0.0, FADE_DECADES, overflow);
     let alpha = coverage * fade * LINE_OPACITY * grid.colour.a;
     if alpha <= 0.001 {
         discard;
     }
-    return vec4<f32>(color, alpha);
+    return vec4<f32>(colour / max(coverage, 1e-5), alpha);
 }

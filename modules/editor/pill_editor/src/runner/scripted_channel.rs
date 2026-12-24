@@ -449,9 +449,9 @@ impl EditorWindow {
         );
     }
 
-    /// Logs the scene grid's state: whether it is on, its cell size, and the
-    /// surfaces the renderer draws it on. This is the same resolution the
-    /// renderer makes from the same bindings.
+    /// Logs the scene grid's state: whether it is on, its finest level floor,
+    /// and the surfaces the renderer draws it on. This is the same resolution
+    /// the renderer makes from the same bindings.
     pub(super) fn dump_grid(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let cameras = world.get_resource::<SurfaceCameras>();
@@ -470,7 +470,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             enabled = grid.enabled,
-            cell = grid.cell_size,
+            cell = ?grid.cell_size,
             surfaces = %surface_ids_text,
             "[test] scene grid"
         );
