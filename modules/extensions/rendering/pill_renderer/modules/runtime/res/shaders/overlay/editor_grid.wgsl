@@ -5,20 +5,22 @@
 
 // The `Camera` uniform block is prepended from `wgsl.rs`.
 
-// The grid's spacing (in `cell.x`) and the drawing region in pixels.
+// The grid's spacing (in `cell.x`), the drawing region in pixels and the line
+// colour in `colour` (its alpha scales the line opacity).
 struct Grid {
     cell: vec4<f32>,
     viewport: vec4<f32>,
+    colour: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var<uniform> grid: Grid;
 
-const MINOR_COLOR: vec3<f32> = vec3<f32>(0.42, 0.43, 0.46);
-const MAJOR_COLOR: vec3<f32> = vec3<f32>(0.58, 0.60, 0.64);
 const X_AXIS_COLOR: vec3<f32> = vec3<f32>(0.72, 0.32, 0.32);
 const Z_AXIS_COLOR: vec3<f32> = vec3<f32>(0.32, 0.46, 0.76);
 const LINE_OPACITY: f32 = 0.55;
+// How much brighter the ten-cell lines are than the minor ones.
+const MAJOR_BRIGHTNESS: f32 = 1.35;
 // Where the grid starts fading and where it is gone, measured in cells.
 const FADE_START_CELLS: f32 = 24.0;
 const FADE_END_CELLS: f32 = 80.0;
@@ -74,10 +76,10 @@ fn grid_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f3
     // The axes: a one-pixel band around x = 0 and z = 0.
     let x_axis = 1.0 - min(abs(point.z) / max(fwidth(point.z), 1e-5), 1.0);
     let z_axis = 1.0 - min(abs(point.x) / max(fwidth(point.x), 1e-5), 1.0);
-    var color = MINOR_COLOR;
+    var color = grid.colour.rgb;
     var coverage = minor;
     if major > coverage {
-        color = MAJOR_COLOR;
+        color = min(grid.colour.rgb * MAJOR_BRIGHTNESS, vec3<f32>(1.0));
         coverage = major;
     }
     if z_axis > coverage {
@@ -92,7 +94,7 @@ fn grid_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f3
     // fall under a pixel.
     let travelled = length(point - origin);
     let fade = 1.0 - smoothstep(cell * FADE_START_CELLS, cell * FADE_END_CELLS, travelled);
-    let alpha = coverage * fade * LINE_OPACITY;
+    let alpha = coverage * fade * LINE_OPACITY * grid.colour.a;
     if alpha <= 0.001 {
         discard;
     }

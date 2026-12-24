@@ -524,6 +524,10 @@ pub struct RenderFrame {
     /// are the same view-bound surfaces that carry the editor's other drawing.
     /// One surface list therefore serves both.
     pub grid_cell_size: Option<f32>,
+    /// The scene grid's line colour in linear red, green, blue and alpha. The
+    /// alpha scales the line opacity. It is read only while
+    /// [`Self::grid_cell_size`] is `Some`.
+    pub grid_colour: [f32; 4],
     /// Which G-buffer channel the editor's scene views show this frame, or
     /// `None` for the normal picture. The renderer draws it only on
     /// [`Self::editor_views`].
@@ -607,6 +611,7 @@ impl Default for RenderFrame {
             outlines: crate::editor::SelectionOutlines::default(),
             provider_toggles: crate::providers::ProviderToggles::new(),
             grid_cell_size: None,
+            grid_colour: crate::editor::DEFAULT_GRID_COLOUR,
             gbuffer_debug_view: None,
             editor_views: Vec::new(),
             snapshot_requests: Vec::new(),

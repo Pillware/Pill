@@ -44,10 +44,11 @@ use pill_editor_core::cadence::{Cadence, FrameDemand, FrameWake};
 use pill_editor_core::camera::{self, CameraButton, CameraNavigation, Modifiers, OrbitCamera};
 use pill_editor_core::clipboard::{self, ClipboardAction, ClipboardRequest, EditorClipboard};
 use pill_editor_core::commands::{
-    ensure_command_resources, read_gizmo_settings, write_gizmo_hidden_types,
-    write_gizmo_preferences, CommandInbox, CommandInvocation, CommandRegistrations,
-    CommandRegistry, CommandTarget, EditorPreferences, KeybindingsFile, KeymapPreset,
-    PendingEditorCommands, BUILTIN_OWNER, KEYBINDINGS_FILE, PREFERENCES_FILE,
+    ensure_command_resources, read_gizmo_settings, read_viewport_settings,
+    write_gizmo_hidden_types, write_gizmo_preferences, CommandInbox, CommandInvocation,
+    CommandRegistrations, CommandRegistry, CommandTarget, EditorPreferences, KeybindingsFile,
+    KeymapPreset, PendingEditorCommands, ViewportSettings, BUILTIN_OWNER, KEYBINDINGS_FILE,
+    PREFERENCES_FILE,
 };
 use pill_editor_core::console::{ConsoleChannel, ConsoleLine, ConsoleState};
 use pill_editor_core::drain::{self, HistoryDirection};
@@ -1174,10 +1175,7 @@ impl EditorWindow {
             return;
         }
         let (_, height) = self.scene_pixel_size(view).unwrap_or((1.0, 1.0));
-        let vertical_fov_radians = CameraComponent::default()
-            .vertical_fov
-            .clamp(1.0, 179.0)
-            .to_radians();
+        let vertical_fov_radians = self.viewport_settings.fov.clamp(1.0, 179.0).to_radians();
         let camera = &mut self.cameras[view];
         match navigation {
             CameraNavigation::Orbit => camera.orbit(delta_x, delta_y),
@@ -1306,7 +1304,7 @@ impl EditorWindow {
             let Some(surface_id) = self.views[view].as_ref().map(|scene| scene.surface_id) else {
                 continue;
             };
-            let binding = camera_binding(&self.cameras[view]);
+            let binding = camera_binding(&self.cameras[view], self.viewport_settings.fov);
             self.host.set_surface_camera(surface_id, Some(binding));
             self.camera_dirty[view] = false;
         }
@@ -2772,6 +2770,7 @@ impl EditorWindow {
             &self.preferences_document,
             self.gizmo_project.as_deref(),
         );
+        snapshot.viewport = self.viewport_settings;
         snapshot.project_settings = project_settings_view;
         // The project's switch for the Game tab focus, read from the
         // settings' `editor:` entry and defaulting to on when it says
@@ -3111,7 +3110,9 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 project = project_key.as_str(),
                 mode = ?gizmo_settings.mode,
-                snap = gizmo_settings.snap,
+                snap = gizmo_settings.is_snapping(gizmo_settings.mode),
+                snap_grid = gizmo_settings.snap_grid,
+                snap_angle = gizmo_settings.snap_angle,
                 "gizmo preferences written"
             ),
             Err(error) => warn!(
@@ -3314,6 +3315,35 @@ impl EditorWindow {
             state.settings.translate_step = steps.translation;
             state.settings.rotate_step_degrees = steps.rotation_degrees;
             state.settings.scale_step = steps.scale;
+        }
+        // Step 3b: the scene viewport's settings: the camera's field of view,
+        // the background colour and the grid's colour. A moved field of view
+        // republishes every view's camera binding, and a grid whose colour
+        // gained or lost its alpha moves the renderer's grid switch.
+        let viewport_settings = ViewportSettings::from_preferences(&file_preferences);
+        if viewport_settings != self.viewport_settings {
+            if viewport_settings.fov != self.viewport_settings.fov {
+                self.camera_dirty.fill(true);
+            }
+            let previous_viewport = self.viewport_settings;
+            self.viewport_settings = viewport_settings;
+            if let Some(surface_cameras) = world.get_resource_mut::<SurfaceCameras>() {
+                write_viewport_settings(surface_cameras, &viewport_settings);
+                if viewport_settings.is_grid_visible() != previous_viewport.is_grid_visible() {
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        enabled = viewport_settings.is_grid_visible(),
+                        "scene grid"
+                    );
+                }
+            }
+            info!(
+                target: telemetry_target::EDITOR,
+                fov = viewport_settings.fov,
+                background = ?viewport_settings.background,
+                grid_colour = ?viewport_settings.grid_colour,
+                "viewport settings"
+            );
         }
         // Step 4: the component gizmo types the file hides. Applying the list
         // here is what brings a hidden type back hidden after a reload, and
@@ -4704,7 +4734,13 @@ impl SceneView {
     /// The one attach path: the startup window, a popped-out top-level and a
     /// redocked child all come through here, so the camera publish cannot be
     /// forgotten on one of them.
-    fn attach_to(&mut self, host: &mut RenderingHost, camera: &OrbitCamera, rebound: bool) {
+    fn attach_to(
+        &mut self,
+        host: &mut RenderingHost,
+        camera: &OrbitCamera,
+        rebound: bool,
+        vertical_fov: f32,
+    ) {
         let size = self.window.size();
         match host.attach_surface(
             self.surface_id,
@@ -4714,7 +4750,10 @@ impl SceneView {
             SurfaceOptions::default(),
         ) {
             Ok(()) => {
-                host.set_surface_camera(self.surface_id, Some(camera_binding(camera)));
+                host.set_surface_camera(
+                    self.surface_id,
+                    Some(camera_binding(camera, vertical_fov)),
+                );
                 if rebound {
                     info!(
                         target: telemetry_target::EDITOR,
@@ -4741,8 +4780,8 @@ impl SceneView {
     }
 
     /// Attach the view to the window it was opened with.
-    fn attach(&mut self, host: &mut RenderingHost, camera: &OrbitCamera) {
-        self.attach_to(host, camera, false);
+    fn attach(&mut self, host: &mut RenderingHost, camera: &OrbitCamera, vertical_fov: f32) {
+        self.attach_to(host, camera, false, vertical_fov);
     }
 
     /// Move the view onto `window` and attach to it: a popped-out view needs a
@@ -4755,10 +4794,11 @@ impl SceneView {
         window: SurfaceWindow,
         popped: bool,
         camera: &OrbitCamera,
+        vertical_fov: f32,
     ) {
         self.window = window;
         self.popped = popped;
-        self.attach_to(host, camera, true);
+        self.attach_to(host, camera, true, vertical_fov);
     }
 }
 
@@ -5252,13 +5292,24 @@ fn offset_pointer(event: InputEvent, (delta_x, delta_y): (f32, f32)) -> InputEve
 // Camera
 // =============================================================================
 
+/// Writes the scene viewport's settings into the renderer's surface camera
+/// resource: the grid's visibility and line colour, and the colour the
+/// editor's views clear their background to. The grid's cell size stays what
+/// the renderer was given.
+fn write_viewport_settings(cameras: &mut SurfaceCameras, viewport: &ViewportSettings) {
+    cameras.grid.enabled = viewport.is_grid_visible();
+    cameras.grid.colour = viewport.grid_colour;
+    cameras.background = Some(viewport.background);
+}
+
 /// The camera binding the scene surface draws through: the view's orbit
 /// camera as a camera transform, never a world entity.
-fn camera_binding(camera: &OrbitCamera) -> CameraBinding {
+fn camera_binding(camera: &OrbitCamera, vertical_fov: f32) -> CameraBinding {
     CameraBinding::View {
         camera: CameraComponent {
             orthographic: camera.orthographic,
             orthographic_height: camera.orthographic_height,
+            vertical_fov,
             ..CameraComponent::default()
         },
         transform: TransformComponent {
@@ -5514,8 +5565,8 @@ fn element_pivot(elements: &[(u64, tools::ElementTransform)], fallback: [f32; 3]
 }
 
 /// The tangent of half the vertical field of view, and the aspect ratio.
-fn projection_terms(width: f32, height: f32) -> (f32, f32) {
-    let vertical_fov_degrees = CameraComponent::default().vertical_fov.clamp(1.0, 179.0);
+fn projection_terms(width: f32, height: f32, vertical_fov: f32) -> (f32, f32) {
+    let vertical_fov_degrees = vertical_fov.clamp(1.0, 179.0);
     let tangent = (vertical_fov_degrees.to_radians() * 0.5).tan();
     (tangent, (width / height).max(1e-3))
 }

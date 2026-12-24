@@ -688,12 +688,14 @@ pub fn rendering_system(
         lights.3.iter_mut().next(),
         scene_sky.map(|(_, scene_sky)| scene_sky.light),
     );
-    // The colour the frame starts from: whatever the world's rendering manager
-    // names, or the engine default when it names nothing. A scene's sky draws
-    // over it, so a scene that stands in a sky never shows it.
-    let background = rendering_manager
+    // The colour the frame starts from: the editor's viewport colour when the
+    // world carries one, else whatever the world's rendering manager names, or
+    // the engine default when it names nothing. A scene's sky draws over it,
+    // so a scene that stands in a sky never shows it.
+    let background = surface_cameras
         .get()
-        .map(RenderingManager::background)
+        .and_then(|surface_cameras| surface_cameras.background)
+        .or_else(|| rendering_manager.get().map(RenderingManager::background))
         .unwrap_or(pill_renderer_api::DEFAULT_BACKGROUND);
 
     // Step 4: Fill the frame through the shared builder, then set the switches

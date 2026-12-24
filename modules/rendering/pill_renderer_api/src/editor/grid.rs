@@ -2,9 +2,10 @@
 //!
 //! # Responsibilities
 //!
-//! - Carry a frontend's grid settings ([`SceneGrid`]: whether the grid is on
-//!   and the distance between its lines) beside the surface camera bindings.
-//! - Work out the spacing one frame's grid uses ([`frame_grid`]).
+//! - Carry a frontend's grid settings ([`SceneGrid`]: whether the grid is on,
+//!   the distance between its lines and the line colour) beside the surface
+//!   camera bindings.
+//! - Work out the spacing and colour one frame's grid uses ([`frame_grid`]).
 //!
 //! # Design
 //!
@@ -18,8 +19,8 @@
 //! The renderer draws the grid as one fullscreen triangle. For each pixel, the
 //! fragment shader follows the view ray out until it meets the ground plane,
 //! so the grid never ends and nothing needs rebuilding when the view moves.
-//! Only the spacing travels in the frame; the fade and the colours are in the
-//! shader.
+//! The spacing and the line colour travel in the frame; the fade, the line
+//! opacity and the axis colours are in the shader.
 //!
 //! The frame carries that spacing value, and it carries the surfaces the grid
 //! goes on as its editor views. Everything else the editor draws over the
@@ -41,11 +42,17 @@ use super::views::view_bound_surfaces;
 /// the value has to be positive and finite.
 const DEFAULT_CELL_SIZE: f32 = 1.0;
 
+/// The line colour the grid draws with when a frontend sets none, in linear
+/// red, green, blue and alpha: the colour the grid shader's minor lines had
+/// before the editor chose one.
+pub const DEFAULT_GRID_COLOUR: [f32; 4] = [0.42, 0.43, 0.46, 1.0];
+
 // =============================================================================
 // SceneGrid
 // =============================================================================
 
-/// Whether the scene grid is on, and how far apart its lines are.
+/// Whether the scene grid is on, how far apart its lines are and what colour
+/// they draw in.
 ///
 /// A frontend sets it through [`SurfaceCameras`], next to the surface camera
 /// bindings.
@@ -55,6 +62,9 @@ pub struct SceneGrid {
     pub enabled: bool,
     /// The distance between the grid's minor lines, in world units.
     pub cell_size: f32,
+    /// The line colour in linear red, green, blue and alpha. The alpha scales
+    /// the line opacity, and an alpha of zero hides the lines.
+    pub colour: [f32; 4],
 }
 
 impl Default for SceneGrid {
@@ -65,37 +75,57 @@ impl Default for SceneGrid {
         Self {
             enabled: false,
             cell_size: DEFAULT_CELL_SIZE,
+            colour: DEFAULT_GRID_COLOUR,
         }
     }
+}
+
+// =============================================================================
+// FrameGrid
+// =============================================================================
+
+/// What one frame's scene grid draws with: the spacing of its minor lines and
+/// its line colour.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameGrid {
+    /// The distance between the grid's minor lines, in world units.
+    pub cell_size: f32,
+    /// The line colour in linear red, green, blue and alpha.
+    pub colour: [f32; 4],
 }
 
 // =============================================================================
 // Free Functions
 // =============================================================================
 
-/// Returns the spacing between the grid's lines, in world units, or `None`
-/// when the frame draws no grid.
+/// Returns the spacing and colour of the grid one frame draws, or `None` when
+/// the frame draws no grid.
 ///
 /// The grid is drawn on the surfaces bound to a view camera, which are the
 /// surfaces [`editor_view_surfaces`](super::views::editor_view_surfaces)
-/// returns. This function works out only the spacing. It returns `None` when
-/// the grid is off, or when no surface is bound to a view camera. A cell size
-/// that is not positive and finite becomes `DEFAULT_CELL_SIZE`.
-pub fn frame_grid(surface_cameras: &SurfaceCameras) -> Option<f32> {
+/// returns. This function returns `None` when the grid is off, when no surface
+/// is bound to a view camera, or when the grid colour's alpha is zero. A cell
+/// size that is not positive and finite becomes `DEFAULT_CELL_SIZE`.
+pub fn frame_grid(surface_cameras: &SurfaceCameras) -> Option<FrameGrid> {
     if !surface_cameras.grid.enabled {
         return None;
     }
     if view_bound_surfaces(&surface_cameras.bindings).is_empty() {
         return None;
     }
+    let requested_colour = surface_cameras.grid.colour;
+    if requested_colour[3] <= 0.0 {
+        return None;
+    }
     let requested_cell_size = surface_cameras.grid.cell_size;
-    Some(
-        if requested_cell_size > 0.0 && requested_cell_size.is_finite() {
+    Some(FrameGrid {
+        cell_size: if requested_cell_size > 0.0 && requested_cell_size.is_finite() {
             requested_cell_size
         } else {
             DEFAULT_CELL_SIZE
         },
-    )
+        colour: requested_colour,
+    })
 }
 
 // =============================================================================
@@ -134,7 +164,8 @@ mod tests {
     }
 
     /// With the grid on, the editor views hold only the surfaces bound to a
-    /// view camera. A surface bound to an entity is not on the list.
+    /// view camera. A surface bound to an entity is not on the list. The
+    /// frame's grid carries the spacing and the colour the frontend chose.
     #[test]
     fn only_view_bound_surfaces_draw_the_grid() {
         let mut world = pill_engine::World::new();
@@ -146,8 +177,15 @@ mod tests {
         surface_cameras.grid = SceneGrid {
             enabled: true,
             cell_size: 0.5,
+            colour: [1.0, 0.0, 0.0, 1.0],
         };
-        assert_eq!(frame_grid(&surface_cameras), Some(0.5));
+        assert_eq!(
+            frame_grid(&surface_cameras),
+            Some(FrameGrid {
+                cell_size: 0.5,
+                colour: [1.0, 0.0, 0.0, 1.0],
+            })
+        );
         assert_eq!(
             editor_view_surfaces(&surface_cameras),
             vec![SurfaceId(1), SurfaceId(2)]
@@ -163,8 +201,15 @@ mod tests {
         surface_cameras.grid = SceneGrid {
             enabled: true,
             cell_size: 1.0,
+            colour: DEFAULT_GRID_COLOUR,
         };
-        assert_eq!(frame_grid(&surface_cameras), Some(1.0));
+        assert_eq!(
+            frame_grid(&surface_cameras),
+            Some(FrameGrid {
+                cell_size: 1.0,
+                colour: DEFAULT_GRID_COLOUR,
+            })
+        );
         assert_eq!(
             editor_view_surfaces(&surface_cameras),
             vec![SurfaceId::PRIMARY]
@@ -172,13 +217,14 @@ mod tests {
     }
 
     /// With no view binding there is no grid. A cell size the shader cannot
-    /// use becomes the default.
+    /// use becomes the default, and a colour with no alpha draws no grid.
     #[test]
     fn an_empty_binding_set_draws_nothing_and_a_bad_cell_falls_back() {
         let mut surface_cameras = SurfaceCameras {
             grid: SceneGrid {
                 enabled: true,
                 cell_size: 1.0,
+                colour: DEFAULT_GRID_COLOUR,
             },
             ..SurfaceCameras::default()
         };
@@ -188,8 +234,20 @@ mod tests {
             surface_cameras.grid = SceneGrid {
                 enabled: true,
                 cell_size,
+                colour: DEFAULT_GRID_COLOUR,
             };
-            assert_eq!(frame_grid(&surface_cameras), Some(DEFAULT_CELL_SIZE));
+            assert_eq!(
+                frame_grid(&surface_cameras).map(|grid| grid.cell_size),
+                Some(DEFAULT_CELL_SIZE)
+            );
+        }
+        for colour in [[0.5, 0.5, 0.5, 0.0], [0.5, 0.5, 0.5, -1.0]] {
+            surface_cameras.grid = SceneGrid {
+                enabled: true,
+                cell_size: 1.0,
+                colour,
+            };
+            assert_eq!(frame_grid(&surface_cameras), None);
         }
     }
 }

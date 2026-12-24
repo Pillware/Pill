@@ -131,13 +131,15 @@ pub fn component_menu_items(
 /// Draws the scene viewport's context menu: the three transform tools,
 /// snapping, the two spaces and the scene grid. A row shows as active when the
 /// snapshot's settings say so. A click queues a `SetGizmoTool` edit for a tool,
-/// a space or snapping, and a `SetGrid` edit for the grid.
+/// a space or snapping, and a `SetPreferences` edit for the grid, which writes
+/// the grid colour's alpha.
 #[pill_hot_fn]
 pub fn scene_context_menu(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui) {
     let settings = viewer.snapshot.gizmo;
-    let state = toolbox::ToolboxState {
+    let controls = gizmo_controls::GizmoControlsState {
         gizmo: settings,
-        grid: viewer.snapshot.grid_enabled,
+        grid: viewer.snapshot.viewport.is_grid_visible(),
+        grid_colour: viewer.snapshot.viewport.grid_colour,
         gizmos: viewer.snapshot.gizmos_enabled,
         frame: viewer.snapshot.gizmo_frame.as_deref(),
         component_tools: &viewer.snapshot.component_tools,
@@ -175,47 +177,48 @@ pub fn scene_context_menu(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui)
             }
             ui.separator();
         }
-        // Step 1: the three tool rows. They come from the toolbox's own list,
+        // Step 1: the three tool rows. They come from the shared control list,
         // so a row here and on the panel share their icon, their active state
         // and the command a click queues. Each label comes from `menu_label`,
         // which holds the menu's own wording where it differs.
-        for item in toolbox::TOOL_ROWS {
-            let button = icons::IconButton::new(item.icon(&state), item.menu_label(&state))
-                .active(item.active(&state));
+        for control in gizmo_controls::TOOL_ROWS {
+            let button =
+                icons::IconButton::new(control.icon(&controls), control.menu_label(&controls))
+                    .active(control.active(&controls));
             if icons::add_icon_button(ui, button).clicked() {
-                pending.push(vec![item.command(&state)]);
+                pending.push(vec![control.command(&controls)]);
                 ui.close();
             }
         }
         ui.separator();
         // Step 2: the snapping row.
         let snapping = icons::IconButton::new(
-            toolbox::ToolboxItem::Snap.icon(&state),
-            toolbox::ToolboxItem::Snap.menu_label(&state),
+            gizmo_controls::GizmoControl::Snap.icon(&controls),
+            gizmo_controls::GizmoControl::Snap.menu_label(&controls),
         )
-        .active(toolbox::ToolboxItem::Snap.active(&state));
+        .active(gizmo_controls::GizmoControl::Snap.active(&controls));
         if icons::add_icon_button(ui, snapping).clicked() {
-            pending.push(vec![toolbox::ToolboxItem::Snap.command(&state)]);
+            pending.push(vec![gizmo_controls::GizmoControl::Snap.command(&controls)]);
             ui.close();
         }
         // Step 3: the two space rows.
-        for row in toolbox::SPACE_ROWS {
+        for row in gizmo_controls::SPACE_ROWS {
             let button =
                 icons::IconButton::new(row.icon, row.menu).active(settings.space == row.space);
             if icons::add_icon_button(ui, button).clicked() {
-                pending.push(vec![toolbox::space_command(row.space)]);
+                pending.push(vec![gizmo_controls::space_command(row.space)]);
                 ui.close();
             }
         }
         ui.separator();
         // Step 4: the scene grid's switch.
         let grid = icons::IconButton::new(
-            toolbox::ToolboxItem::Grid.icon(&state),
-            toolbox::ToolboxItem::Grid.menu_label(&state),
+            gizmo_controls::GizmoControl::Grid.icon(&controls),
+            gizmo_controls::GizmoControl::Grid.menu_label(&controls),
         )
-        .active(toolbox::ToolboxItem::Grid.active(&state));
+        .active(gizmo_controls::GizmoControl::Grid.active(&controls));
         if icons::add_icon_button(ui, grid).clicked() {
-            pending.push(vec![toolbox::ToolboxItem::Grid.command(&state)]);
+            pending.push(vec![gizmo_controls::GizmoControl::Grid.command(&controls)]);
             ui.close();
         }
         ui.separator();

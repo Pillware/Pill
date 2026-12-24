@@ -177,14 +177,12 @@ pub enum EditorCommand {
         mode: Option<crate::gizmo::GizmoMode>,
         /// The space to select.
         space: Option<crate::gizmo::GizmoSpace>,
-        /// The snapping toggle's new state.
-        snap: Option<bool>,
-    },
-    /// Turn the scene grid on or off. The grid is the infinite ground plane
-    /// that the editor's view-bound surfaces draw.
-    SetGrid {
-        /// The grid's new state.
-        enabled: bool,
+        /// The grid snapping toggle's new state, which the translate and
+        /// scale tools follow.
+        snap_grid: Option<bool>,
+        /// The angle snapping toggle's new state, which the rotate tool
+        /// follows.
+        snap_angle: Option<bool>,
     },
     /// Select one G-buffer channel for the editor's scene views, or `None` to
     /// return them to the normal picture.
@@ -193,8 +191,8 @@ pub enum EditorCommand {
         view: Option<pill_renderer_api::editor::GBufferDebugView>,
     },
     /// Turn the engine's component gizmos on or off. Every component that
-    /// declares a gizmo stops drawing while this is off, which is the toolbox
-    /// row's switch.
+    /// declares a gizmo stops drawing while this is off, which is the visibility
+    /// popup's switch.
     SetGizmos {
         /// The gizmos' new state.
         enabled: bool,
@@ -202,8 +200,8 @@ pub enum EditorCommand {
     /// Make one registered tool the active one, or clear the active tool with
     /// `None`.
     ///
-    /// This is how a component tool is entered from the UI: its toolbox row
-    /// queues this command. The built-in tool rows reach the registry through
+    /// This is how a component tool is entered from the UI: the viewport
+    /// toolbar's tool mode toggle and picker queue this command. The built-in tool rows reach the registry through
     /// `SetGizmoTool`, which also owns the gizmo's mode; a component tool has
     /// no mode of its own, so its activation is this command alone.
     SetTool {
@@ -718,7 +716,6 @@ impl EditorCommand {
             | EditorCommand::EnterPlay
             | EditorCommand::ExitPlay
             | EditorCommand::SetGizmoTool { .. }
-            | EditorCommand::SetGrid { .. }
             | EditorCommand::SetGBufferDebugView { .. }
             | EditorCommand::SetGizmos { .. }
             | EditorCommand::SetTool { .. }
@@ -826,7 +823,6 @@ impl EditorCommand {
             | EditorCommand::EnterPlay
             | EditorCommand::ExitPlay
             | EditorCommand::SetGizmoTool { .. }
-            | EditorCommand::SetGrid { .. }
             | EditorCommand::SetGBufferDebugView { .. }
             | EditorCommand::SetGizmos { .. }
             | EditorCommand::SetTool { .. }
@@ -887,7 +883,6 @@ impl EditorCommand {
             EditorCommand::SetSystemEnabled { .. }
             | EditorCommand::SetPaused { .. }
             | EditorCommand::SetGizmoTool { .. }
-            | EditorCommand::SetGrid { .. }
             | EditorCommand::SetGBufferDebugView { .. }
             | EditorCommand::SetGizmos { .. }
             | EditorCommand::SetTool { .. }

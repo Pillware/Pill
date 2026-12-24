@@ -810,13 +810,17 @@ pub fn update_frame(
             }
         }
     }
-    // The scene grid's spacing, when a frontend turned the grid on and at least
-    // one surface is bound to a view camera. Only those view-bound surfaces draw
-    // the grid, and they are the editor views listed below; a surface drawn
-    // through a world camera never draws it.
-    frame.grid_cell_size = frame_input
+    // The scene grid's spacing and colour, when a frontend turned the grid on
+    // and at least one surface is bound to a view camera. Only those view-bound
+    // surfaces draw the grid, and they are the editor views listed below; a
+    // surface drawn through a world camera never draws it.
+    let scene_grid = frame_input
         .surface_cameras
         .and_then(pill_renderer_api::editor::frame_grid);
+    frame.grid_cell_size = scene_grid.map(|grid| grid.cell_size);
+    frame.grid_colour = scene_grid
+        .map(|grid| grid.colour)
+        .unwrap_or(pill_renderer_api::editor::DEFAULT_GRID_COLOUR);
     // The surfaces the editor draws its own gizmo handles and selection
     // outlines on. This is the view-bound set whether the grid is on or off, so
     // switching the grid off never moves the gizmo onto the game's surface.

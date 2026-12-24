@@ -129,16 +129,37 @@ pub const RESOURCE_FIELDS: &[ResourceField] = &[
         },
     },
     ResourceField {
-        name: "settings.snap",
-        label: "Snapping",
-        read: |settings| FieldValue::Bool(settings.snap),
+        name: "settings.snap_grid",
+        label: "Grid snapping",
+        read: |settings| FieldValue::Bool(settings.snap_grid),
         write: |settings, field_value| {
-            let previous = settings.snap;
-            settings.snap = match field_value {
+            let previous_grid = settings.snap_grid;
+            settings.snap_grid = match field_value {
                 FieldValue::Bool(value) => *value,
-                other => return Err(format!("`settings.snap` expects a Bool, got {other:?}")),
+                other => {
+                    return Err(format!(
+                        "`settings.snap_grid` expects a Bool, got {other:?}"
+                    ))
+                }
             };
-            Ok(FieldValue::Bool(previous))
+            Ok(FieldValue::Bool(previous_grid))
+        },
+    },
+    ResourceField {
+        name: "settings.snap_angle",
+        label: "Angle snapping",
+        read: |settings| FieldValue::Bool(settings.snap_angle),
+        write: |settings, field_value| {
+            let previous_angle = settings.snap_angle;
+            settings.snap_angle = match field_value {
+                FieldValue::Bool(value) => *value,
+                other => {
+                    return Err(format!(
+                        "`settings.snap_angle` expects a Bool, got {other:?}"
+                    ))
+                }
+            };
+            Ok(FieldValue::Bool(previous_angle))
         },
     },
     ResourceField {
@@ -351,9 +372,12 @@ pub struct GizmoSettings {
     /// Whether the handles align with the entity's own orientation.
     #[serde(default = "default_space")]
     pub space: GizmoSpace,
-    /// Whether dragging snaps.
+    /// Whether the translate and scale drags snap to the grid step.
     #[serde(default)]
-    pub snap: bool,
+    pub snap_grid: bool,
+    /// Whether the rotate drag snaps to the angle step.
+    #[serde(default)]
+    pub snap_angle: bool,
     /// Translate snapping step, in world units.
     #[serde(default = "default_translate_step")]
     pub translate_step: f32,
@@ -390,7 +414,8 @@ impl Default for GizmoSettings {
         Self {
             mode: default_mode(),
             space: default_space(),
-            snap: false,
+            snap_grid: false,
+            snap_angle: false,
             translate_step: default_translate_step(),
             rotate_step_degrees: default_rotate_step(),
             scale_step: default_scale_step(),
@@ -399,6 +424,15 @@ impl Default for GizmoSettings {
 }
 
 impl GizmoSettings {
+    /// Returns whether a drag in `mode` snaps: the grid flag for the translate
+    /// and scale tools, the angle flag for the rotate tool.
+    pub fn is_snapping(&self, mode: GizmoMode) -> bool {
+        match mode {
+            GizmoMode::Translate | GizmoMode::Scale => self.snap_grid,
+            GizmoMode::Rotate => self.snap_angle,
+        }
+    }
+
     /// The snapping step that belongs to `mode`.
     pub fn step_for(&self, mode: GizmoMode) -> f32 {
         match mode {

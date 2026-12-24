@@ -132,8 +132,13 @@ pub mod error;
 /// Undoable edits whose state only an editor extension understands, and the
 /// inbox that hands replayed states back to that extension.
 pub mod extension_edits;
+/// The floating viewport panel: its geometry, its per-panel anchor state and
+/// the draw that paints it.
+pub mod floating_panel;
 /// Transform gizmos: handle geometry, the drag calculations and snapping.
 pub mod gizmo;
+/// The gizmo's shared controls: the tool and space rows, snapping and the scene grid's switch.
+pub mod gizmo_controls;
 /// The undo and redo history of editor edits.
 pub mod history;
 /// The editor API an `_editor` crate registers against: callbacks for the
@@ -218,7 +223,6 @@ pub mod systems;
 /// one filled.
 pub mod toggle;
 /// The floating viewport toolbox: rows, geometry and the edits its rows queue.
-pub mod toolbox;
 /// The tool layer: the modes a scene view can be in, the registry that holds
 /// them and which one is active.
 pub mod tools;

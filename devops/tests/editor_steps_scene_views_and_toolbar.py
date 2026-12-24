@@ -1,4 +1,4 @@
-"""The editor suite's scene views and toolboxes steps.
+"""The editor suite's scene views and toolbar steps.
 
 Moved verbatim from `test_editor_egui.py`; the tools it reads through come
 from `editor_step_support`, the log vocabulary from `editor_log_tokens`.
@@ -29,9 +29,8 @@ from core.editor_log_tokens import (
     SPLITTER_PROBE_OFFSETS,
     SPLITTER_PROBE_TIMEOUT,
     PANEL_ACTIVATED_TOKEN,
-    TOOLBOX_ITEM_TOKEN,
-    TOOLBOX_MOVED_TOKEN,
-    TOOLBOX_RECT_TOKEN,
+    VIEWPORT_TOOLBAR_ITEM_TOKEN,
+    VIEWPORT_TOOLBAR_RECT_TOKEN,
     VIEWPORT_CAMERA_TOKEN,
     VIEWPORT_DUMP_TOKEN,
 )
@@ -46,9 +45,9 @@ from editor_step_support import (
     occurrence_count,
     rect_center,
     rect_contains,
-    toolbox_click,
-    toolbox_panel,
-    toolbox_row,
+    send_toolbar_cell_click,
+    read_toolbar_group,
+    read_toolbar_cell,
     wait_applied,
     wait_for_frame_advance,
     write_editor_theme,
@@ -63,7 +62,7 @@ from editor_step_support import (
 APPEND_FIXTURE_PASS = "append_depth_probe.render_pass"
 
 
-def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
+def run_scene_views_and_toolbar_steps(state: StepState) -> None:
     """The steps through: three scene views hold three independent cameras."""
     session = state.session
 
@@ -377,81 +376,95 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
     )
     print_ok("role, history and graph-summary debug views select and run")
 
-    # Step 4f: the floating toolbox - the gizmo's tools, its
-    # space and its snapping as a panel over the scene viewport. A row
-    # click switches the tool without picking the scene, the panel is
-    # draggable inside the viewport and keeps taking input where it
-    # lands, and the second viewport carries its own.
+    # Step 4f: the viewport toolbar - the gizmo's tools, its space and its
+    # snapping as two floating groups over the scene viewport's top edge. A
+    # cell click switches the tool without picking the scene, the gap between
+    # the groups stays the scene's, and the second viewport carries its own.
     step_begin = session.length()
-    session.wait(log_layout.message_then_fields_pattern(re.escape(TOOLBOX_RECT_TOKEN), r"\s+view=0"), 30, "the toolbox placed")
-    session.wait(re.escape(TOOLBOX_ITEM_TOKEN), 30, "the toolbox rows reported")
-    panel = toolbox_panel(session, 0)
-    viewport = logged_scene_rect(session, 0)
-    assert rect_contains(viewport, panel), (
-        f"the toolbox {panel} is not inside the scene viewport {viewport[:4]}"
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(VIEWPORT_TOOLBAR_RECT_TOKEN), r'\s+view=0\s+group="left"'
+        ),
+        30,
+        "the viewport toolbar placed",
     )
-    row = toolbox_row(session, 0, "translate")
-    assert rect_contains(panel, row), f"the translate row {row} is outside the panel {panel}"
-    print_ok(f"the toolbox floats at {panel} inside the viewport")
+    session.wait(re.escape(VIEWPORT_TOOLBAR_ITEM_TOKEN), 30, "the toolbar cells reported")
+    left_group = read_toolbar_group(session, 0, "left")
+    right_group = read_toolbar_group(session, 0, "right")
+    viewport = logged_scene_rect(session, 0)
+    for group_name, group in (("left", left_group), ("right", right_group)):
+        assert rect_contains(viewport, group), (
+            f"the {group_name} toolbar group {group} is not inside the scene viewport {viewport[:4]}"
+        )
+    assert left_group[0] + left_group[2] < right_group[0], (
+        f"the toolbar groups overlap: left {left_group}, right {right_group}"
+    )
+    cell = read_toolbar_cell(session, 0, "translate")
+    assert rect_contains(left_group, cell), (
+        f"the translate cell {cell} is outside the left group {left_group}"
+    )
+    print_ok(f"the toolbar floats at {left_group} and {right_group} inside the viewport")
 
-    # The rows act: each click queues the same `SetGizmoTool` edit the
-    # viewport menu's items queue, and the anchor line carries the state
-    # the edit left - the clicks read entry mode=rotate from step 4d, so
-    # every switch below is a real change.
+    # The cells act: each click queues the same `SetGizmoTool` edit the
+    # viewport menu's items queue, and the anchor line carries the state the
+    # edit left - the clicks read entry mode=rotate from step 4d, so every
+    # switch below is a real change.
     begin = session.length()
     applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
-    toolbox_click(session, 0, "translate", "the toolbox switched to translate")
-    wait_applied(session, applied_before, "the toolbox tool applied")
+    send_toolbar_cell_click(session, 0, "translate", "the toolbar switched to translate")
+    wait_applied(session, applied_before, "the toolbar tool applied")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(GIZMO_ANCHOR_TOKEN), r'[^\n]*mode="translate"'),
+        log_layout.message_then_fields_pattern(
+            re.escape(GIZMO_ANCHOR_TOKEN), r'[^\n]*mode="translate"'
+        ),
         60,
-        "the anchor carries the toolbox's tool",
+        "the anchor carries the toolbar's tool",
         begin,
     )
-    for item, expected, label in (
-        ("snap", "snapped=true", "the toolbox turned snapping on"),
-        ("snap", "snapped=false", "the toolbox turned snapping off"),
-        ("space", 'space="local"', "the toolbox switched the space to local"),
-        ("space", 'space="world"', "the toolbox switched the space back"),
+    for cell_name, expected_anchor, step_label in (
+        ("snap_grid", "snapped=true", "the grid snap turned on"),
+        ("snap_grid", "snapped=false", "the grid snap turned off"),
+        ("space", 'space="local"', "the toolbar switched the space to local"),
+        ("space", 'space="world"', "the toolbar switched the space back"),
     ):
         begin = session.length()
-        toolbox_click(session, 0, item, label + " click")
-        session.wait(re.escape(GIZMO_ANCHOR_TOKEN) + r"[^\n]*" + expected, 60, label, begin)
-    print_ok("the toolbox rows switch the tool")
+        send_toolbar_cell_click(session, 0, cell_name, step_label + " click")
+        session.wait(
+            re.escape(GIZMO_ANCHOR_TOKEN) + r"[^\n]*" + expected_anchor,
+            60,
+            step_label,
+            begin,
+        )
+    print_ok("the toolbar cells switch the tool, its space and its grid snapping")
 
-    # The handle drags the panel: the runner injects the press, the
-    # move and the release one frame apart, and the shell logs where the
-    # panel landed.
-    handle = toolbox_row(session, 0, "handle")
-    start_x, start_y = rect_center(handle)
-    rect_before = toolbox_panel(session, 0)
+    # The angle snap is its own flag: on the rotate tool it turns snapping on
+    # and off without touching the grid flag.
     begin = session.length()
-    session.send(f"drag {start_x:.0f} {start_y:.0f} {start_x + 120:.0f} {start_y + 80:.0f}")
-    session.wait(re.escape(POINTER_DRAG_TOKEN), 30, "the drag completed", begin)
-    session.wait(re.escape(TOOLBOX_MOVED_TOKEN), 30, "the toolbox moved", begin)
-    panel_after = toolbox_panel(session, 0)
-    moved_x = panel_after[0] - rect_before[0]
-    moved_y = panel_after[1] - rect_before[1]
-    assert abs(moved_x - 120) <= 2 and abs(moved_y - 80) <= 2, (
-        f"the dragged toolbox moved by ({moved_x}, {moved_y}), not (120, 80)"
-    )
-    assert rect_contains(viewport, panel_after), (
-        f"the dragged toolbox left the viewport: {panel_after}"
-    )
-    print_ok(f"the toolbox dragged to {panel_after}")
-
-    # The moved panel still takes input where it landed.
-    begin = session.length()
-    toolbox_click(session, 0, "rotate", "the moved toolbox switched to rotate")
+    send_toolbar_cell_click(session, 0, "rotate", "the toolbar switched to rotate")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(GIZMO_ANCHOR_TOKEN), r'[^\n]*mode="rotate"'),
+        log_layout.message_then_fields_pattern(
+            re.escape(GIZMO_ANCHOR_TOKEN), r'[^\n]*mode="rotate"'
+        ),
         60,
-        "the anchor followed the moved toolbox",
+        "the anchor carries the rotate tool",
         begin,
     )
+    for angle_anchor, angle_label in (
+        ("snapped=true", "the angle snap turned on"),
+        ("snapped=false", "the angle snap turned off"),
+    ):
+        begin = session.length()
+        send_toolbar_cell_click(session, 0, "snap_angle", angle_label + " click")
+        session.wait(
+            re.escape(GIZMO_ANCHOR_TOKEN) + r"[^\n]*" + angle_anchor,
+            60,
+            angle_label,
+            begin,
+        )
+    print_ok("the angle snap flips on the rotate tool")
 
-    # The second viewport carries its own toolbox, parked at its own
-    # default corner (each scene view keeps its own position).
+    # The second viewport carries its own toolbar, aligned to its own top
+    # edge; the first viewport's stays where it was.
     begin = session.length()
     session.send("panel scene2")
     session.wait(
@@ -461,9 +474,11 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TOOLBOX_RECT_TOKEN), r"\s+view=1"),
+        log_layout.message_then_fields_pattern(
+            re.escape(VIEWPORT_TOOLBAR_RECT_TOKEN), r'\s+view=1\s+group="left"'
+        ),
         30,
-        "the second viewport's toolbox placed",
+        "the second viewport's toolbar placed",
         begin,
     )
     session.request(
@@ -471,11 +486,13 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
     )
     second_view = logged_scene_rect(session, 1)
     assert second_view[4], "the second viewport did not become visible"
-    second_panel = toolbox_panel(session, 1)
-    assert rect_contains(second_view, second_panel), (
-        f"the second toolbox {second_panel} is not inside its viewport {second_view[:4]}"
+    second_left = read_toolbar_group(session, 1, "left")
+    assert rect_contains(second_view, second_left), (
+        f"the second toolbar {second_left} is not inside its viewport {second_view[:4]}"
     )
-    assert second_panel != panel_after, "the two viewports share one toolbox position"
+    assert second_left[1] - second_view[1] == left_group[1] - viewport[1], (
+        "the second viewport's toolbar is not at the same inset from its top edge"
+    )
     begin = session.length()
     session.send("panel scene")
     session.wait(
@@ -484,16 +501,16 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
         "the scene tab back",
         begin,
     )
-    assert toolbox_panel(session, 0) == panel_after, (
-        "the first toolbox did not keep the place the drag left it"
+    assert read_toolbar_group(session, 0, "left") == left_group, (
+        "the first viewport's toolbar moved while the second was shown"
     )
-    # No toolbox click picked the scene: every one landed in the panel's
-    # own overlay region, whatever its position.
+    # No toolbar cell click picked the scene: every one landed in a group's
+    # overlay region, and only the gaps between the groups stay the scene's.
     picks = session.read_since(step_begin)
     assert "scene pick" not in picks, (
-        "a toolbox click reached the scene: {}".format(picks[-500:])
+        "a toolbar click reached the scene: {}".format(picks[-500:])
     )
-    print_ok("the second viewport's toolbox and the parked position")
+    print_ok("the second viewport's toolbar stays inside its own viewport")
 
     # The active viewport: a click inside a viewport makes it
     # the one camera navigation addresses, and navigation moves only
@@ -619,14 +636,14 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
         begin,
     )
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TOOLBOX_RECT_TOKEN), r"\s+view=2\b"),
+        log_layout.message_then_fields_pattern(re.escape(VIEWPORT_TOOLBAR_RECT_TOKEN), r"\s+view=2\b"),
         30,
-        "the third view's toolbox",
+        "the third view's toolbar",
         begin,
     )
     third_rect = logged_scene_rect(session, 2)
     assert third_rect[4], "the third viewport did not become visible"
-    print_ok("a third scene view opened its own window and toolbox")
+    print_ok("a third scene view opened its own window and toolbar")
 
     # The third viewport becomes the active one, so navigation may move
     # it; the other two keep their cameras.
@@ -664,11 +681,11 @@ def run_scene_views_and_toolboxes_steps(state: StepState) -> None:
 
 def _area_entry(context: "StepContext") -> None:
     """Runs this area against the run's shared state."""
-    run_scene_views_and_toolboxes_steps(context.state)
+    run_scene_views_and_toolbar_steps(context.state)
 
 
 AREA = StepArea(
-    name="scene_views_and_toolboxes",
+    name="scene_views_and_toolbar",
     order=9,
     run=_area_entry,
     needs=(),

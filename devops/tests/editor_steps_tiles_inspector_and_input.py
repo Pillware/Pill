@@ -588,8 +588,8 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     # `dump field`.
     #
     # What the suite drags first is a translate handle, so the tool is set
-    # rather than assumed: the steps above click the toolbox's own rows, which
-    # switch the gizmo to another tool and leave it there. No token is waited
+    # rather than assumed: the steps above click the viewport toolbar's cells,
+    # which switch the gizmo to another tool and leave it there. No token is waited
     # for on the switch itself - the editor logs a tool change only when the
     # mode actually moves, and a run that arrives already on translate prints
     # nothing - so the anchor wait below is what proves it took. The point is

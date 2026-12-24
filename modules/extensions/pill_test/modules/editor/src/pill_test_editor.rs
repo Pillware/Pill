@@ -147,7 +147,9 @@ pub fn before_every_field_edit(
         phase = edit.phase.name(),
         primary = edit.is_primary,
         gizmo = %gizmo_text,
-        snap = gizmo.map(|settings| settings.snap).unwrap_or(false),
+        snap = gizmo
+            .map(|gizmo_state| gizmo_state.is_snapping(gizmo_state.mode))
+            .unwrap_or(false),
         tool = context.active_tool().unwrap_or_default(),
         selection = context.selection().entities().len(),
         view = viewport.active_view.map_or(-1, |view| view as i64),

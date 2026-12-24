@@ -23,9 +23,9 @@ use crate::assets;
 use crate::commands::{CommandInvocation, CommandView};
 use crate::editor_state::{EditorCommand, EditorSelection, EditorSnapshot};
 use crate::entities;
+use crate::gizmo_controls::{GizmoControl, GizmoControlsState};
 use crate::layout::EditorPanel;
 use crate::systems;
-use crate::toolbox::{ToolboxItem, ToolboxState};
 
 // =============================================================================
 // Constants
@@ -147,7 +147,7 @@ pub enum MenuEntry {
     Separator,
     /// An item the reader can click.
     Action {
-        /// The row's label. It is the command's title, except on a toolbox
+        /// The row's label. It is the command's title, except on a gizmo control
         /// row, whose label shows the current state.
         label: String,
         /// What a click asks the editor to do.
@@ -162,7 +162,7 @@ pub enum MenuEntry {
 
 /// What a menu item asks the editor to do, as plain data.
 ///
-/// The shell turns an action into the same calls the tabs, the toolbox and
+/// The shell turns an action into the same calls the tabs, the viewport toolbar and
 /// the scripted channel make. Nothing here touches the world.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuAction {
@@ -190,7 +190,7 @@ pub enum MenuAction {
     Redo,
     /// Bring a dock tab to the front.
     ActivatePanel(EditorPanel),
-    /// Dock one more scene view, with its own camera and toolbox.
+    /// Dock one more scene view, with its own camera.
     NewSceneView,
     /// Start a play session, or stop the one that is running. The toolbar's
     /// first button and the View menu's Play row both carry it.
@@ -296,9 +296,10 @@ fn selected_scene_path(selection: &EditorSelection) -> Option<String> {
 /// row, and [`entries`] and [`action_for`] both treat it that way. A command a
 /// module registered always gets a row, whose action runs it in that module.
 fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<MenuEntry> {
-    let toolbox_state = ToolboxState {
+    let controls_state = GizmoControlsState {
         gizmo: view.snapshot.gizmo,
-        grid: view.snapshot.grid_enabled,
+        grid: view.snapshot.viewport.is_grid_visible(),
+        grid_colour: view.snapshot.viewport.grid_colour,
         gizmos: view.snapshot.gizmos_enabled,
         frame: view.snapshot.gizmo_frame.as_deref(),
         component_tools: &view.snapshot.component_tools,
@@ -386,40 +387,46 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
         "editor.quit" => MenuAction::Quit,
         "editor.about" => MenuAction::About,
         "editor.tool_translate" => {
-            let menu_row = menu_row_for_toolbox_item(ToolboxItem::Translate, &toolbox_state);
-            label = menu_row.0;
-            checked = menu_row.2;
-            menu_row.1
+            let (translate_label, translate_action, translate_checked) =
+                build_gizmo_control_menu_row(GizmoControl::Translate, &controls_state);
+            label = translate_label;
+            checked = translate_checked;
+            translate_action
         }
         "editor.tool_rotate" => {
-            let menu_row = menu_row_for_toolbox_item(ToolboxItem::Rotate, &toolbox_state);
-            label = menu_row.0;
-            checked = menu_row.2;
-            menu_row.1
+            let (rotate_label, rotate_action, rotate_checked) =
+                build_gizmo_control_menu_row(GizmoControl::Rotate, &controls_state);
+            label = rotate_label;
+            checked = rotate_checked;
+            rotate_action
         }
         "editor.tool_scale" => {
-            let menu_row = menu_row_for_toolbox_item(ToolboxItem::Scale, &toolbox_state);
-            label = menu_row.0;
-            checked = menu_row.2;
-            menu_row.1
+            let (scale_label, scale_action, scale_checked) =
+                build_gizmo_control_menu_row(GizmoControl::Scale, &controls_state);
+            label = scale_label;
+            checked = scale_checked;
+            scale_action
         }
         "editor.tool_space_toggle" => {
-            let menu_row = menu_row_for_toolbox_item(ToolboxItem::Space, &toolbox_state);
-            label = menu_row.0;
-            checked = menu_row.2;
-            menu_row.1
+            let (space_label, space_action, space_checked) =
+                build_gizmo_control_menu_row(GizmoControl::Space, &controls_state);
+            label = space_label;
+            checked = space_checked;
+            space_action
         }
         "editor.tool_snap_toggle" => {
-            let menu_row = menu_row_for_toolbox_item(ToolboxItem::Snap, &toolbox_state);
-            label = menu_row.0;
-            checked = menu_row.2;
-            menu_row.1
+            let (snap_label, snap_action, snap_checked) =
+                build_gizmo_control_menu_row(GizmoControl::Snap, &controls_state);
+            label = snap_label;
+            checked = snap_checked;
+            snap_action
         }
         "editor.grid_toggle" => {
-            let menu_row = menu_row_for_toolbox_item(ToolboxItem::Grid, &toolbox_state);
-            label = menu_row.0;
-            checked = menu_row.2;
-            menu_row.1
+            let (grid_label, grid_action, grid_checked) =
+                build_gizmo_control_menu_row(GizmoControl::Grid, &controls_state);
+            label = grid_label;
+            checked = grid_checked;
+            grid_action
         }
         // The play row shows the action a press takes, so it reads `Play`
         // while the editor is being edited and `Stop` while a game runs.
@@ -481,18 +488,18 @@ pub fn play_toggle_command(run_mode: RunMode) -> EditorCommand {
     }
 }
 
-/// Returns a toolbox row as menu data: the label it shows for the current
+/// Returns a gizmo control row as menu data: the label it shows for the current
 /// state, the recorded command a click queues, and whether it reads as active.
-fn menu_row_for_toolbox_item(
-    item: ToolboxItem,
-    toolbox_state: &ToolboxState,
+fn build_gizmo_control_menu_row(
+    control: GizmoControl,
+    controls_state: &GizmoControlsState,
 ) -> (String, MenuAction, Option<bool>) {
-    let label = item.label(toolbox_state).to_string();
+    let label = control.label(controls_state).to_string();
     let action = MenuAction::Queue {
         label: label.clone(),
-        commands: vec![item.command(toolbox_state)],
+        commands: vec![control.command(controls_state)],
     };
-    (label, action, Some(item.active(toolbox_state)))
+    (label, action, Some(control.active(controls_state)))
 }
 
 // =============================================================================
@@ -725,12 +732,12 @@ mod tests {
     }
 
     #[test]
-    fn the_view_menu_mirrors_the_toolbox_rows_and_checks_the_active_ones() {
+    fn the_view_menu_mirrors_the_gizmo_control_rows_and_checks_the_active_ones() {
         let commands = commands_fixture();
         let snapshot = snapshot_fixture();
         let selection = EditorSelection::default();
         let menu_entries = entries(Menu::View, &view_over(&snapshot, &selection, &commands));
-        // The toolbox's six rows in the panel's order, then the simulation
+        // The gizmo controls in the panel's order, then the simulation
         // controls after the last rule, and the editor UI debugger behind the
         // rule that closes them. The play row shows what a press does, so it
         // reads `Play` while the editor is being edited.
@@ -755,13 +762,12 @@ mod tests {
         assert_eq!(action_rows[0].2, Some(true));
         assert_eq!(action_rows[1].2, Some(false));
         assert_eq!(action_rows[3].2, Some(false));
-        // The grid row mirrors the renderer's switch, which is off on a fresh
-        // engine.
-        assert_eq!(action_rows[5].2, Some(snapshot.grid_enabled));
+        // The grid row mirrors the viewport's grid colour, which starts visible.
+        assert_eq!(action_rows[5].2, Some(snapshot.viewport.is_grid_visible()));
         // Four rules split the rows: before the space row, before the grid
         // row, before the simulation controls and before the debugger.
         assert_eq!(separator_count(&menu_entries), 4);
-        // The six toolbox rows that toggle carry a check state. The three
+        // The six control rows that toggle carry a check state. The three
         // simulation rows are plain actions, and the debugger row shows
         // whether the debugger is on.
         assert!(action_rows[..6].iter().all(|row| row.2.is_some()));

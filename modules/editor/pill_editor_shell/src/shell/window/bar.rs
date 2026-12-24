@@ -701,7 +701,6 @@ mod tests {
         };
         let mut frame_output = egui_context.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let mut toolbox = ToolboxSession::default();
                 let mut inspector = InspectorSession::default();
                 let mut browser = ProjectBrowser::default();
                 let mut navigation = NavigationSession::default();
@@ -723,7 +722,7 @@ mod tests {
                     ui_debugger: debugger,
                     asset_dialog: &mut dialog,
                     pending,
-                    toolbox: &mut toolbox,
+                    viewport_toolbar: &mut ViewportToolbarSession::default(),
                     navigation: &mut navigation,
                     sections: &mut section::SectionSession::default(),
                     browser: &mut browser,
@@ -824,7 +823,6 @@ mod tests {
         command: EditorCommand,
     ) -> Vec<EditorCommand> {
         let mut pending = PendingEditorCommands::default();
-        let mut toolbox = ToolboxSession::default();
         let mut inspector = InspectorSession::default();
         let mut browser = ProjectBrowser::default();
         let mut navigation = NavigationSession::default();
@@ -846,7 +844,7 @@ mod tests {
             ui_debugger: &mut EditorUiDebugger::default(),
             asset_dialog: &mut dialog,
             pending: &mut pending,
-            toolbox: &mut toolbox,
+            viewport_toolbar: &mut ViewportToolbarSession::default(),
             navigation: &mut navigation,
             sections: &mut section::SectionSession::default(),
             browser: &mut browser,

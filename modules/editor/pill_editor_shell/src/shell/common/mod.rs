@@ -72,6 +72,6 @@ pub use placed_commands::paint_state_dots;
 pub use placed_commands::remember_command_rect;
 pub use placed_commands::PLACED_COMMAND_SIZE;
 pub use placed_commands::{
-    asset_menu_rows, component_menu_rows, draw_placed_command, draw_placed_menu_row,
-    entity_menu_rows, rows_for_slot, toolbox_rows, PlacementHost,
+    asset_menu_rows, collect_viewport_toolbar_rows, component_menu_rows, draw_placed_command,
+    draw_placed_menu_row, entity_menu_rows, rows_for_slot, PlacementHost,
 };

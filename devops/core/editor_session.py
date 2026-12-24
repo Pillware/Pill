@@ -393,7 +393,7 @@ class EditorSession:
         # session reads the user's own layout, preferences or recovery file.
         environment["XDG_STATE_HOME"] = str(self.sandbox)
         # A scripted `click x y` is in physical pixels, while the UI rectangles
-        # the suites click (menus, toolbox rows, badges) are logged in egui
+        # the suites click (menus, toolbar cells, badges) are logged in egui
         # points, so the two agree only at a scale factor of 1. Under X11 winit
         # guesses the factor from the display; pin it so a HiDPI machine clicks
         # where a 100% Windows desktop does.

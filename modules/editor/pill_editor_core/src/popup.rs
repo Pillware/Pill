@@ -20,6 +20,12 @@
 //! picked fights the person who changed their mind. The press that opened the
 //! popup landed on its anchor, so it never closes the popup it just opened.
 //!
+//! Contents that open a popup of their own within the popup - a colour field's
+//! picker, say - push that popup's rectangle into the nested rectangle list;
+//! a press inside one of those rectangles keeps the floating popup open, so
+//! choosing a colour inside the Viewport popup does not close the Viewport
+//! popup under it.
+//!
 //! The popup is an egui `Area` in the context its caller passes; the shell
 //! clears egui's data map on the first frame of every generation
 //! (`pill_editor_shell::shell::pass::claim`), so nothing a popup kept there
@@ -56,16 +62,19 @@ pub struct FloatingPopup {
 /// floats over the rows below instead of pushing them down. The popup's
 /// rectangle joins the frame's overlay regions, so a click inside it never
 /// becomes a scene pick. `width` is the popup's minimum width in points, and
-/// `contents` draws the popup's body.
+/// `contents` draws the popup's body. A nested popup the contents opens pushes
+/// its rectangle into `nested_popups`, which keeps a press inside that popup
+/// from counting as outside this one.
 pub fn draw_floating_popup(
     ui: &egui::Ui,
     id: egui::Id,
     anchor: egui::Rect,
     width: f32,
     regions: &mut Vec<ShellRect>,
-    contents: &mut dyn FnMut(&mut egui::Ui),
+    contents: &mut dyn FnMut(&mut egui::Ui, &mut Vec<egui::Rect>),
 ) -> FloatingPopup {
     // Step 1: draw the popup under the anchor and claim its area.
+    let mut nested_popups: Vec<egui::Rect> = Vec::new();
     let area = egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(anchor.left(), anchor.bottom() + 2.0))
@@ -77,7 +86,7 @@ pub fn draw_floating_popup(
                 egui::Frame::popup(ui.style()),
                 |ui| {
                     ui.set_min_width(width);
-                    contents(ui);
+                    contents(ui, &mut nested_popups);
                 },
             );
         });
@@ -88,11 +97,17 @@ pub fn draw_floating_popup(
         width: popup_rect.width(),
         height: popup_rect.height(),
     });
-    // Step 2: decide whether this frame's press landed outside both the anchor
-    // and the popup.
+    // Step 2: decide whether this frame's press landed outside the anchor, the
+    // popup and every popup the contents opened inside it.
     let press = ui.input(|input| (input.pointer.any_pressed(), input.pointer.interact_pos()));
     let pressed_outside = match press {
-        (true, Some(at)) => !anchor.contains(at) && !popup_rect.contains(at),
+        (true, Some(at)) => {
+            !anchor.contains(at)
+                && !popup_rect.contains(at)
+                && !nested_popups
+                    .iter()
+                    .any(|nested_popup| nested_popup.contains(at))
+        }
         _ => false,
     };
     FloatingPopup {
@@ -139,7 +154,7 @@ mod tests {
                         anchor,
                         120.0,
                         &mut regions,
-                        &mut |ui| {
+                        &mut |ui, _nested_popups| {
                             ui.label("a candidate");
                         },
                     );
@@ -170,5 +185,59 @@ mod tests {
         assert_eq!(on_anchor, Some(false), "the press that opened it keeps it");
         assert_eq!(inside, Some(false), "a press inside the list keeps it");
         assert_eq!(outside, Some(true), "a press away from it closes it");
+    }
+
+    /// A popup whose contents open a popup of their own keeps itself open when
+    /// the press is inside that nested popup, and closes on a press away from
+    /// both.
+    #[test]
+    fn a_press_in_a_nested_popup_keeps_the_floating_popup_open() {
+        let egui_context = egui::Context::default();
+        crate::style::apply(&egui_context);
+        let anchor = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(120.0, 20.0));
+        let nested_popup =
+            egui::Rect::from_min_size(egui::pos2(300.0, 200.0), egui::vec2(80.0, 60.0));
+        let press_at = |at: egui::Pos2| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let run_nested_pass = |events: Vec<egui::Event>, answered: &mut Option<bool>| {
+            let mut frame_output = egui_context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    let mut regions: Vec<ShellRect> = Vec::new();
+                    let popup = draw_floating_popup(
+                        ui,
+                        egui::Id::new("pill_editor_core.test_nested_picker"),
+                        anchor,
+                        120.0,
+                        &mut regions,
+                        &mut |ui, nested_popups| {
+                            ui.label("a colour");
+                            nested_popups.push(nested_popup);
+                        },
+                    );
+                    *answered = Some(popup.pressed_outside);
+                },
+            );
+            frame_output.textures_delta.clear();
+        };
+        let mut drew = None;
+        run_nested_pass(Vec::new(), &mut drew);
+        let mut nested_answer = None;
+        run_nested_pass(vec![press_at(nested_popup.center())], &mut nested_answer);
+        let mut away_answer = None;
+        run_nested_pass(vec![press_at(egui::pos2(900.0, 600.0))], &mut away_answer);
+        assert_eq!(
+            nested_answer,
+            Some(false),
+            "a press in the nested popup keeps it open"
+        );
+        assert_eq!(away_answer, Some(true), "a press away from both closes it");
     }
 }

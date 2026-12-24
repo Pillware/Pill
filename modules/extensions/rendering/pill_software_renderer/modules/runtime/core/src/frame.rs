@@ -176,11 +176,17 @@ pub fn rendering_system(
             density: fog.density.max(0.0),
         })
         .unwrap_or_default();
-    // The colour the frame starts from: whatever the world's rendering manager
-    // names, or the engine default when it names nothing.
-    let background = rendering_manager
+    // The colour the frame starts from: the editor's viewport colour when the
+    // world carries one, else whatever the world's rendering manager names, or
+    // the engine default when it names nothing.
+    let background = surface_cameras
         .get()
-        .map(pill_rendering::RenderingManager::background)
+        .and_then(|surface_cameras| surface_cameras.background)
+        .or_else(|| {
+            rendering_manager
+                .get()
+                .map(pill_rendering::RenderingManager::background)
+        })
         .unwrap_or(pill_renderer_api::DEFAULT_BACKGROUND);
 
     pill_rendering_core::frame::update_frame(

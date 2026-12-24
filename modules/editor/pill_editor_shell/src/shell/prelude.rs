@@ -43,6 +43,7 @@ pub use pill_editor_core::egui_dock::{
 };
 pub use pill_editor_core::entities;
 pub use pill_editor_core::gizmo::{GizmoMode, GizmoSpace};
+pub use pill_editor_core::gizmo_controls;
 pub use pill_editor_core::icons;
 pub use pill_editor_core::inspector;
 pub use pill_editor_core::kit;
@@ -66,15 +67,14 @@ pub use pill_editor_core::session::{
     EditorShellState, InspectorSession, LoggedRects, LoggedTexts, MenubarSession, MenubarSlot,
     NavigationSession, PaletteState, PanelBudget, PanelTiming, PanelWindowAnswer,
     PanelWindowSession, PanelWindowState, RevealFlash, RevealSession, RevealTarget,
-    StatisticsSession, Toast, ToastSession, ToolboxSession, PANEL_BUDGET_FRAMES,
-    PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX, REVEAL_FLASH_SECONDS, REVEAL_REPAINT_MILLIS,
-    TOASTS_MAX, TOAST_FRAMES,
+    StatisticsSession, Toast, ToastSession, ViewportToolbarPopup, ViewportToolbarSession,
+    PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX, REVEAL_FLASH_SECONDS,
+    REVEAL_REPAINT_MILLIS, TOASTS_MAX, TOAST_FRAMES,
 };
 pub use pill_editor_core::slider;
 pub use pill_editor_core::style;
 pub use pill_editor_core::systems;
 pub use pill_editor_core::toggle;
-pub use pill_editor_core::toolbox;
 pub use pill_editor_core::ui_debugger::{
     begin_container, begin_pass, end_container, end_pass, format_colour, format_margin,
     format_rect, format_size, is_recording, record_element, record_widget, set_pass_view,

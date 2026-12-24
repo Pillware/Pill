@@ -315,7 +315,11 @@ impl EditorWindow {
             self.scene_cursor.push(None);
             let opened_scene = SceneView::open(event_loop, &self.window, view_index);
             if let Some(mut scene) = opened_scene {
-                scene.attach(&mut self.host, &self.cameras[view_index]);
+                scene.attach(
+                    &mut self.host,
+                    &self.cameras[view_index],
+                    self.viewport_settings.fov,
+                );
                 info!(
                     target: telemetry_target::EDITOR,
                     view = view_index,
@@ -399,7 +403,13 @@ impl EditorWindow {
                     let host = &mut self.host;
                     let camera = self.cameras[view];
                     if let Some(Some(scene)) = self.views.get_mut(view) {
-                        scene.rebind_window(host, window, true, &camera);
+                        scene.rebind_window(
+                            host,
+                            window,
+                            true,
+                            &camera,
+                            self.viewport_settings.fov,
+                        );
                     }
                 }
                 Err(error) => {
@@ -438,7 +448,7 @@ impl EditorWindow {
                 let host = &mut self.host;
                 let camera = self.cameras[view];
                 if let Some(Some(scene)) = self.views.get_mut(view) {
-                    scene.rebind_window(host, window, false, &camera);
+                    scene.rebind_window(host, window, false, &camera, self.viewport_settings.fov);
                 }
             }
             Err(error) => warn!(

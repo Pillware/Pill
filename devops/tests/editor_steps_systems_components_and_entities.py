@@ -277,7 +277,7 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
 
     # The viewport's menu opens on a real right-click over the scene:
     # the bottom-left of the viewport, clear of both the overlay chips
-    # (top-right) and the floating toolbox (top-left), which consumes
+    # (top-right) and the viewport toolbar (top edge), which consumes
     # whatever lands on it.
     begin = session.length()
     session.send(f"rclick {state.scene_x + 60} {state.scene_y + state.scene_height - 60}")

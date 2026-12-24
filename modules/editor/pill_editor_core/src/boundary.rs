@@ -263,6 +263,17 @@ pub struct ShellRect {
 }
 
 impl ShellRect {
+    /// Builds a shell rectangle from egui's geometry, for the overlay regions a
+    /// shell panel reports.
+    pub fn from_rect(rect: egui::Rect) -> Self {
+        Self {
+            x: rect.min.x,
+            y: rect.min.y,
+            width: rect.width(),
+            height: rect.height(),
+        }
+    }
+
     /// Whether a logical point lies inside the rectangle, edges included.
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x <= self.x + self.width && y >= self.y && y <= self.y + self.height

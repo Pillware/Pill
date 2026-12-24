@@ -4,13 +4,13 @@ The tools framework is only worth anything if a real tool, in a real extension,
 edits a real component. These steps start two editor sessions of their own, each
 on an extension example project, and drive one tool end to end:
 
-- the spline tool on `extensions/pill_spline/examples/uber_spline`: its row
-  in the floating toolbox appearing for the entity that carries a spline and
-  entering the tool, its points
-  and tangents reported as elements, two points selected, the `Spline` frame
-  reached through the space row, a drag written back through the tool and undone
-  as one step, a point inserted from the context menu and deleted with Delete,
-  and the row going away for an entity that carries no spline;
+- the spline tool on `extensions/pill_spline/examples/uber_spline`: the
+  viewport toolbar's tool-mode toggle appearing for the entity that carries a
+  spline and entering the tool, its points and tangents reported as elements,
+  two points selected, the `Spline` frame reached through the space row, a drag
+  written back through the tool and undone as one step, a point inserted from
+  the context menu and deleted with Delete, and the toggle going away for an
+  entity that carries no spline;
 - the collider tool on `extensions/pill_physics/examples/collider_edit`: six
   face handles on the cuboid, a face drag that changes `dimensions` and undoes
   in one step, and the ball's single radius handle.
@@ -45,8 +45,8 @@ from core.editor_log_tokens import (
     NEW_ENTITY_TOKEN,
     SELECTION_CHANGED_TOKEN,
     TOOL_ACTIVATED_TOKEN,
-    TOOLBOX_ITEM_TOKEN,
-    TOOLBOX_RECT_TOKEN,
+    VIEWPORT_TOOLBAR_ITEM_TOKEN,
+    VIEWPORT_TOOLBAR_RECT_TOKEN,
 )
 from core.editor_session import EditorSession
 from core.projects import EXTENSION_EXAMPLES_ROOT, host_project_path
@@ -54,7 +54,7 @@ from editor_step_support import (
     entity_count,
     occurrence_count,
     print_ok,
-    toolbox_click,
+    send_toolbar_cell_click,
     wait_applied,
     wait_for_entity_count,
 )
@@ -216,7 +216,8 @@ def run_spline_tool_steps(binary) -> None:
     session = open_session(binary, UBER_SPLINE_PROJECT, "tools_spline")
     try:
         # Step 1: the entity the spline crate's example spawned is the subject,
-        # and the floating toolbox's own row is how a person enters its tool.
+        # and the toolbar's tool-mode toggle is how a person enters its tool:
+        # with one tool offered, the toggle enters it.
         rows = read_entities(session)
         spline_entity = next(
             display for display, components in rows if "Spline" in components
@@ -224,20 +225,20 @@ def run_spline_tool_steps(binary) -> None:
         begin = session.length()
         select_entity(session, spline_entity, "the spline entity selected")
         session.wait(
-            message_pattern(TOOLBOX_ITEM_TOKEN, r'\s+view=0\s+item="spline"'),
+            message_pattern(VIEWPORT_TOOLBAR_ITEM_TOKEN, r'\s+view=0\s+item="editor_tool"'),
             30,
-            "the spline row appears for the entity that carries a spline",
+            "the tool toggle appears for the entity that carries a spline",
             begin,
         )
         begin = session.length()
-        toolbox_click(session, 0, "spline", "the toolbox row entered the spline tool")
+        send_toolbar_cell_click(session, 0, "editor_tool", "the toolbar toggle entered the spline tool")
         session.wait(
             message_pattern(TOOL_ACTIVATED_TOKEN, r'\s+tool="spline"'),
             30,
             "the spline tool activated",
             begin,
         )
-        print_ok("the toolbox row enters the spline tool for the entity that carries one")
+        print_ok("the toolbar toggle enters the spline tool for the entity that carries one")
 
         # Step 2: it reports the four control points and their four tangents.
         count, elements, _ = read_elements(session)
@@ -357,7 +358,7 @@ def run_spline_tool_steps(binary) -> None:
         begin = session.length()
         select_entity(session, plain_entity, "the entity with no spline selected")
         session.wait(
-            message_pattern(TOOLBOX_RECT_TOKEN, r"\s+view=0"),
+            message_pattern(VIEWPORT_TOOLBAR_RECT_TOKEN, r"\s+view=0"),
             30,
             "the panel re-laid out for the entity with no spline",
             begin,
@@ -368,7 +369,7 @@ def run_spline_tool_steps(binary) -> None:
                 block[-500:]
             )
         )
-        print_ok("an entity with no spline offers no toolbox row")
+        print_ok("an entity with no spline offers no tool toggle")
 
         # Step 8: back to no tool, so the session ends the way it started.
         begin = session.length()

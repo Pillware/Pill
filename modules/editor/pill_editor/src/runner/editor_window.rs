@@ -260,6 +260,10 @@ pub(super) struct EditorWindow {
     /// The parsed preferences document the snapshot's view and the scripted
     /// dump build on.
     pub(super) preferences_document: serde_json::Map<String, serde_json::Value>,
+    /// The scene viewport's settings, resolved from the preferences file: the
+    /// camera's field of view, the background colour and the grid's colour.
+    /// The camera bindings, the frame's background and the grid all read it.
+    pub(super) viewport_settings: ViewportSettings,
     /// The theme the editor's UI paints with: the code default, merged with
     /// the user's file and the project's layer.
     pub(super) theme: pill_ui_theme::Theme,
@@ -762,6 +766,7 @@ impl EditorWindow {
             Some(project) => read_gizmo_settings(&layout_directory(), project),
             None => GizmoSettings::default(),
         };
+        let viewport_settings = read_viewport_settings(&layout_directory());
         // The frontend owns the drags. The tool's mode, space and snapping
         // change through the shortcuts, the scripted channel and the recorded
         // `SetGizmoTool` edits; the file's settings stand until one of them
@@ -826,7 +831,7 @@ impl EditorWindow {
             let Some(mut scene) = SceneView::open(event_loop, &window, view) else {
                 continue;
             };
-            scene.attach(&mut host, &cameras[view]);
+            scene.attach(&mut host, &cameras[view], viewport_settings.fov);
             views[view] = Some(scene);
         }
         // The editor starts in edit mode. The project's game systems and its
@@ -836,16 +841,18 @@ impl EditorWindow {
         host.host_mut()
             .engine_mut()
             .set_run_mode(pill_engine_core::RunMode::Editing);
-        // The scene grid starts on, because the editor's view-bound viewports
-        // draw it. The toolbox's grid row and the viewport menu toggle it
-        // through `SetGrid`, which flips this same switch.
+        // The scene viewport's settings reach the renderer through the surface
+        // camera resource: the grid starts on because its colour's alpha starts
+        // above zero, and the viewport's background and grid colours come from
+        // the preferences file. The toolbox's grid row and the viewport menu
+        // toggle it by writing the grid colour's alpha.
         {
             let world = host.host_mut().engine_mut().world_mut();
             if world.get_resource::<SurfaceCameras>().is_none() {
                 world.insert_resource(SurfaceCameras::default());
             }
             if let Some(cameras) = world.get_resource_mut::<SurfaceCameras>() {
-                cameras.grid.enabled = true;
+                write_viewport_settings(cameras, &viewport_settings);
             }
         }
         let mut editor = EditorWindow {
@@ -937,6 +944,7 @@ impl EditorWindow {
             keybindings_applied: false,
             log_buffer,
             preferences_document: serde_json::Map::new(),
+            viewport_settings,
             // The code default until the first poll resolves the layers. The
             // generation matches what `EditorShellState::new` installed, so a
             // project with no layers never re-applies at startup.

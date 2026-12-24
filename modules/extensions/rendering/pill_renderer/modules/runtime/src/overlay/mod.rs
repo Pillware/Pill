@@ -239,6 +239,7 @@ impl Overlay {
                 overlay_frame: &overlay_frame,
                 outlined_slots: &outlined_slots,
                 grid_cell_size,
+                grid_colour: render_frame.grid_colour,
             },
         );
         let view_projection = &overlay_frame.camera.parameters_data.view_projection_matrix;

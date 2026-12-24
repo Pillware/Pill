@@ -191,8 +191,8 @@ pub fn asset_menu_rows(
     )
 }
 
-/// The rows the floating toolbox offers: the `ViewportToolbox` placements.
-pub fn toolbox_rows(
+/// The rows the viewport toolbar offers: the `ViewportToolbox` placements.
+pub fn collect_viewport_toolbar_rows(
     commands: &[CommandView],
     states: &CommandStates,
     target: &CommandTarget,
@@ -816,7 +816,11 @@ mod tests {
             vec!["asset.menu"]
         );
         assert_eq!(
-            row_ids(toolbox_rows(&commands, &states, &view_target)),
+            row_ids(collect_viewport_toolbar_rows(
+                &commands,
+                &states,
+                &view_target
+            )),
             vec!["toolbox"]
         );
 
@@ -827,11 +831,15 @@ mod tests {
             std::collections::HashMap::from([(view_target.clone(), CommandState::hidden())]),
         );
         assert!(
-            toolbox_rows(&commands, &hidden, &view_target).is_empty(),
+            collect_viewport_toolbar_rows(&commands, &hidden, &view_target).is_empty(),
             "a hidden row takes no place"
         );
         assert_eq!(
-            row_ids(toolbox_rows(&commands, &hidden, &CommandTarget::View(1))),
+            row_ids(collect_viewport_toolbar_rows(
+                &commands,
+                &hidden,
+                &CommandTarget::View(1)
+            )),
             vec!["toolbox"],
             "the same command stays on another view"
         );

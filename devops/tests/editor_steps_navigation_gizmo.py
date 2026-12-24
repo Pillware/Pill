@@ -13,7 +13,7 @@ drive what the person asked the item for:
 The log vocabulary comes from `editor_log_tokens`; the tokens' field order is
 the contract these patterns pin.
 
-The area runs inside the shared session right after the toolboxes area: its
+The area runs inside the shared session right after the scene views and toolbar area: its
 clicks need a scene view in front, which that area leaves there.
 """
 

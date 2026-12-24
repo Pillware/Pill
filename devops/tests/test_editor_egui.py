@@ -1,6 +1,6 @@
 """End-to-end acceptance for the egui editor frontend.
 
-PROTECTS: The egui editor: startup, shell patch and reload, dock and viewports, selection and gizmo, inspector and assets, systems and preferences, theme layers, game view, toolbox and grid, recovery and clean exit.
+PROTECTS: The egui editor: startup, shell patch and reload, dock and viewports, selection and gizmo, inspector and assets, systems and preferences, theme layers, game view, viewport toolbar and grid, recovery and clean exit.
 TIER: editor
 SETS: editor
 
@@ -39,11 +39,11 @@ refused with the rule, a legacy name reported and a broken user file
 refused while the other layer applies - each checked through `dump theme`),
 the Game tab's viewport
 (the primary surface's child window placed at the tab's body while that tab
-is the visible one, and hidden with it), the floating toolbox (its rows
-switching the tool without picking the scene, and a scripted pointer drag
-parking it inside the viewport while it keeps taking input), the infinite
+is the visible one, and hidden with it), the viewport toolbar (two groups
+over the scene viewport's top edge whose cells switch the tool, its space and
+its snapping without picking the scene), the infinite
 scene grid (on over the scene viewports by default, switched off and on
-through the toolbox's grid row while the game viewport never draws it), a dock
+through the View menu's Grid row while the game viewport never draws it), a dock
 rearrangement (an undocked
 tab) through the scripted channel, a live patch of the shell that keeps its
 frame counter running, a structural edit that reloads the shell and keeps the

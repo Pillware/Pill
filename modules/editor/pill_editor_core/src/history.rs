@@ -516,7 +516,6 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
             | EditorCommand::EnterPlay
             | EditorCommand::ExitPlay
             | EditorCommand::SetGizmoTool { .. }
-            | EditorCommand::SetGrid { .. }
             | EditorCommand::SetGBufferDebugView { .. }
             | EditorCommand::SetGizmos { .. }
             | EditorCommand::SetTool { .. }

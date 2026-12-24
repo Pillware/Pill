@@ -29,11 +29,11 @@ from core.editor_log_tokens import (
     REFERENCE_ROW_TOKEN,
     SCENE_BADGE_RECT_TOKEN,
     SCENE_RECT_PATTERN,
-    TOOLBOX_CLICK_TOKEN,
-    TOOLBOX_ITEM_PATTERN,
-    TOOLBOX_RECT_PATTERN,
     TRANSFORM_COMPONENT,
     VIEWPORT_DUMP_TOKEN,
+    VIEWPORT_TOOLBAR_CLICK_TOKEN,
+    VIEWPORT_TOOLBAR_ITEM_PATTERN,
+    VIEWPORT_TOOLBAR_RECT_PATTERN,
 )
 from core.editor_session import EditorSession, print_step_ok
 
@@ -118,24 +118,13 @@ def latest_log_match(session: EditorSession, pattern: str, view: int, label: str
     )
 
 
-def toolbox_panel(session: EditorSession, view: int) -> tuple:
-    """The toolbox panel's last logged rectangle: (x, y, width, height)."""
-    match = latest_log_match(session, TOOLBOX_RECT_PATTERN, view, "toolbox rect")
-    return (
-        float(match.group(2)),
-        float(match.group(3)),
-        float(match.group(4)),
-        float(match.group(5)),
-    )
-
-
-def toolbox_row(session: EditorSession, view: int, item: str) -> tuple:
-    """One toolbox row's last logged rectangle, looked up by its name."""
+def read_toolbar_group(session: EditorSession, view: int, group: str) -> tuple:
+    """One viewport toolbar group's last logged rectangle: (x, y, width, height)."""
     last = newest_log_match(
         session,
-        TOOLBOX_ITEM_PATTERN,
-        ((1, str(view)), (2, item)),
-        label=f"no toolbox row {item!r} for view {view} in the log",
+        VIEWPORT_TOOLBAR_RECT_PATTERN,
+        ((1, str(view)), (2, group)),
+        label=f"no viewport toolbar {group!r} group rect for view {view} in the log",
     )
     return (
         float(last.group(3)),
@@ -145,16 +134,34 @@ def toolbox_row(session: EditorSession, view: int, item: str) -> tuple:
     )
 
 
-def toolbox_click(session: EditorSession, view: int, item: str, label: str) -> None:
-    """Clicks one toolbox row at its logged center and waits for its token.
+def read_toolbar_cell(session: EditorSession, view: int, cell_name: str) -> tuple:
+    """One viewport toolbar cell's last logged rectangle, looked up by its name."""
+    last = newest_log_match(
+        session,
+        VIEWPORT_TOOLBAR_ITEM_PATTERN,
+        ((1, str(view)), (2, cell_name)),
+        label=f"no viewport toolbar cell {cell_name!r} for view {view} in the log",
+    )
+    return (
+        float(last.group(3)),
+        float(last.group(4)),
+        float(last.group(5)),
+        float(last.group(6)),
+    )
 
-    Like a menu item, a toolbox row's click is delivered on one frame and can
-    be swallowed while the panel is moving or the pointer is settling, so a
-    miss is retried once with the row's rectangle read again.
+
+def send_toolbar_cell_click(session: EditorSession, view: int, cell_name: str, label: str) -> None:
+    """Clicks one viewport toolbar cell at its logged center and waits for its token.
+
+    Like a menu item, a toolbar cell's click is delivered on one frame and can
+    be swallowed while the pointer is settling, so a miss is retried once with
+    the cell's rectangle read again.
     """
-    pattern = log_layout.message_then_fields_pattern(re.escape(TOOLBOX_CLICK_TOKEN), rf'\s+view={view}\s+item="{item}"')
+    pattern = log_layout.message_then_fields_pattern(
+        re.escape(VIEWPORT_TOOLBAR_CLICK_TOKEN), rf'\s+view={view}\s+item="{cell_name}"'
+    )
     for attempt in (1, 2):
-        x, y = rect_center(toolbox_row(session, view, item))
+        x, y = rect_center(read_toolbar_cell(session, view, cell_name))
         begin = session.length()
         session.send(f"click {x:.0f} {y:.0f}")
         try:
@@ -163,7 +170,11 @@ def toolbox_click(session: EditorSession, view: int, item: str, label: str) -> N
         except TimeoutError:
             if attempt == 2:
                 raise
-            print("  [RETRY] the toolbox row {!r} click missed; retrying once".format(item))
+            print(
+                "  [RETRY] the viewport toolbar cell {!r} click missed; retrying once".format(
+                    cell_name
+                )
+            )
 
 
 def menu_title_rect(session: EditorSession, name: str) -> tuple:

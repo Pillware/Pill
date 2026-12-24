@@ -118,6 +118,9 @@ pub struct SurfaceCameras {
     /// The scene grid drawn on surfaces bound to a view camera
     /// ([`CameraBinding::View`]). It is off until a frontend turns it on.
     pub grid: crate::editor::SceneGrid,
+    /// The colour the editor's own views clear their background to, in linear
+    /// red, green, blue and alpha. `None` keeps the frame's own background.
+    pub background: Option<[f32; 4]>,
     /// Which G-buffer channel the editor's scene views show, or `None` for the
     /// normal picture. The debug view is editor vocabulary and draws only on
     /// surfaces in [`RenderFrame::editor_views`](crate::RenderFrame).

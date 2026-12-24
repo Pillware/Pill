@@ -74,14 +74,19 @@ pub(super) fn apply(
             Ok(CommandOutcome::plain())
         }
 
-        EditorCommand::SetGizmoTool { mode, space, snap } => {
+        EditorCommand::SetGizmoTool {
+            mode,
+            space,
+            snap_grid,
+            snap_angle,
+        } => {
             let world = engine.world_mut();
             if world.get_resource::<crate::gizmo::GizmoState>().is_none() {
                 world.insert_resource(crate::gizmo::GizmoState::default());
             }
             // Step 1: write the settings this row names. A field the command
             // leaves as `None` keeps its current value, so a row that changes
-            // one setting leaves the other two alone.
+            // one setting leaves the others alone.
             let mut chosen = None;
             if let Some(gizmo_state) = world.get_resource_mut::<crate::gizmo::GizmoState>() {
                 if let Some(mode) = mode {
@@ -93,8 +98,11 @@ pub(super) fn apply(
                     // it leaves whichever tool frame the cycle had reached.
                     gizmo_state.tool_frame = None;
                 }
-                if let Some(snap) = snap {
-                    gizmo_state.settings.snap = *snap;
+                if let Some(snap_grid) = snap_grid {
+                    gizmo_state.settings.snap_grid = *snap_grid;
+                }
+                if let Some(snap_angle) = snap_angle {
+                    gizmo_state.settings.snap_angle = *snap_angle;
                 }
             } else {
                 return Err(format!("{command:?}: the gizmo state could not be claimed"));
@@ -161,34 +169,6 @@ pub(super) fn apply(
                 );
             }
             remember_active_space(world, space, tool_frame);
-            Ok(CommandOutcome::plain())
-        }
-
-        EditorCommand::SetGrid { enabled } => {
-            let world = engine.world_mut();
-            if world
-                .get_resource::<pill_renderer_api::SurfaceCameras>()
-                .is_none()
-            {
-                world.insert_resource(pill_renderer_api::SurfaceCameras::default());
-            }
-            let Some(surface_cameras) =
-                world.get_resource_mut::<pill_renderer_api::SurfaceCameras>()
-            else {
-                return Err(format!(
-                    "{command:?}: the surface cameras could not be claimed"
-                ));
-            };
-            // Log only a real change, so sending the current state again adds
-            // no line.
-            if surface_cameras.grid.enabled != *enabled {
-                surface_cameras.grid.enabled = *enabled;
-                pill_core::info!(
-                    target: telemetry_target::EDITOR,
-                    enabled = *enabled,
-                    "scene grid"
-                );
-            }
             Ok(CommandOutcome::plain())
         }
 

@@ -274,14 +274,19 @@ impl<'a> HookContext<'a> {
         &mut self,
         mode: Option<GizmoMode>,
         space: Option<GizmoSpace>,
-        snap: Option<bool>,
+        snap_grid: Option<bool>,
+        snap_angle: Option<bool>,
     ) {
         if self.cause == FieldEditCause::HistoryRestored {
             self.queue.report_drop(self.source);
             return;
         }
-        self.queue
-            .push_control(EditorCommand::SetGizmoTool { mode, space, snap });
+        self.queue.push_control(EditorCommand::SetGizmoTool {
+            mode,
+            space,
+            snap_grid,
+            snap_angle,
+        });
     }
 
     /// Queues the recorded attach of a zero-initialised component, under the

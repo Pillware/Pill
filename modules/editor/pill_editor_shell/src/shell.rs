@@ -139,9 +139,9 @@ pub struct EditorPanelViewer<'a> {
     pub asset_dialog: &'a mut Option<AssetDialog>,
     /// The queue the assets actions push their recorded batches into.
     pub pending: &'a mut PendingEditorCommands,
-    /// The floating viewport toolboxes' session state: where each scene
-    /// view's toolbox floats and what the log already reported.
-    pub toolbox: &'a mut ToolboxSession,
+    /// The viewport toolbars' session state: the open popup per scene view and
+    /// the rectangles the log already reported.
+    pub viewport_toolbar: &'a mut ViewportToolbarSession,
     /// The viewport navigation gizmos' session state: the rectangles their log
     /// already reported.
     pub navigation: &'a mut NavigationSession,
@@ -473,7 +473,7 @@ pub fn run_frame(
     let EditorShellState {
         dock,
         asset_dialog,
-        toolbox,
+        viewport_toolbar,
         navigation,
         sections,
         browser,
@@ -519,7 +519,7 @@ pub fn run_frame(
         ui_debugger,
         asset_dialog,
         pending,
-        toolbox,
+        viewport_toolbar,
         navigation,
         sections,
         browser,
@@ -941,7 +941,7 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
             scene_context_menu(viewer, ui);
             scene_overlay(ui, viewer.frames_per_second, &mut viewer.overlay_regions);
             navigation_overlay(viewer, ui, view);
-            toolbox_overlay(viewer, ui, view);
+            draw_viewport_toolbar(viewer, ui, view);
             scene_badges(viewer, ui, view);
             scene_marquee(ui, viewer.marquee.as_ref(), view);
             let gizmo_label = viewer.gizmo_label;

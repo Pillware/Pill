@@ -999,6 +999,9 @@ pub struct ToolRegistry {
     extensions: Vec<RegisteredExtension>,
     /// The active tool's name, or `None` when no tool is active.
     active_tool: Option<String>,
+    /// The built-in tool that was active last, so leaving a component tool
+    /// returns to it.
+    last_builtin: Option<BuiltinTool>,
 }
 
 impl Default for ToolRegistry {
@@ -1007,6 +1010,7 @@ impl Default for ToolRegistry {
             tools: Vec::new(),
             extensions: Vec::new(),
             active_tool: None,
+            last_builtin: None,
         };
         for tool in BuiltinTool::ALL {
             registry.register(&tool);
@@ -1600,6 +1604,12 @@ impl ToolRegistry {
         self.active_tool.as_deref()
     }
 
+    /// The built-in tool that was active last, or Translate when no built-in
+    /// has been chosen yet. It is where leaving a component tool goes back to.
+    pub fn last_builtin(&self) -> BuiltinTool {
+        self.last_builtin.unwrap_or(BuiltinTool::Translate)
+    }
+
     /// Returns whether `name` is a registered tool's name.
     pub fn contains(&self, name: &str) -> bool {
         self.tools
@@ -1633,6 +1643,9 @@ impl ToolRegistry {
                         known_names.join(", ")
                     ));
                 };
+                if let Some(builtin) = BuiltinTool::from_name(&tool.name) {
+                    self.last_builtin = Some(builtin);
+                }
                 self.active_tool = Some(tool.name.clone());
                 Ok(())
             }
@@ -1900,6 +1913,33 @@ mod tests {
         assert_eq!(tool_names, ["translate", "rotate", "scale"]);
         assert_eq!(registry.active(), None);
         assert!(registry.tools().iter().all(|tool| tool.global));
+    }
+
+    /// The registry keeps the last built-in that activated, so leaving a
+    /// component tool knows which built-in to go back to.
+    #[test]
+    fn leaving_a_component_tool_returns_to_the_last_builtin() {
+        let mut registry = ToolRegistry::default();
+        assert_eq!(
+            registry.last_builtin(),
+            BuiltinTool::Translate,
+            "the default tool stands in until a built-in is chosen"
+        );
+        registry.set_active(Some("rotate")).unwrap();
+        registry.register(&ProbeTool);
+        registry.set_active(Some("probe")).unwrap();
+        assert_eq!(registry.active(), Some("probe"));
+        assert_eq!(
+            registry.last_builtin(),
+            BuiltinTool::Rotate,
+            "the built-in chosen before the component tool is the one kept"
+        );
+        registry.set_active(None).unwrap();
+        assert_eq!(
+            registry.last_builtin(),
+            BuiltinTool::Rotate,
+            "clearing the active tool keeps the last built-in"
+        );
     }
 
     /// A component tool over the engine's transform component, named by its

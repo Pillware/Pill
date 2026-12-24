@@ -79,14 +79,15 @@ struct OutlineParameters {
     width_and_padding: [f32; 4],
 }
 
-/// The grid uniform: the cell size in `cell_size[0]`, and the drawing region in
-/// `viewport`, in pixels. The fragment shader turns each pixel back into a
-/// clip-space ray through that region.
+/// The grid uniform: the cell size in `cell_size[0]`, the drawing region in
+/// `viewport`, in pixels, and the line colour in `colour`. The fragment shader
+/// turns each pixel back into a clip-space ray through that region.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct GridParameters {
     cell_size: [f32; 4],
     viewport: [f32; 4],
+    colour: [f32; 4],
 }
 
 /// One corner of a scene icon's quad after projection: the spot on the icon
@@ -132,6 +133,9 @@ pub(crate) struct EditorDrawInputs<'a, 'b> {
     pub outlined_slots: &'a [u32],
     /// The scene grid's cell size, when the surface draws one.
     pub grid_cell_size: Option<f32>,
+    /// The scene grid's line colour, in linear channels; its alpha scales the
+    /// line opacity.
+    pub grid_colour: [f32; 4],
 }
 
 /// What one surface's editor chrome needs when the overlay's pass opens.
@@ -526,6 +530,7 @@ impl EditorDrawer {
         let render_frame = overlay_frame.frame;
         let outlined_slots = inputs.outlined_slots;
         let grid_cell_size = inputs.grid_cell_size;
+        let grid_colour = inputs.grid_colour;
         let draws_outline = !outlined_slots.is_empty();
         if draws_outline {
             self.record_outline_mask(encoder, overlay_targets, overlay_frame, outlined_slots);
@@ -591,6 +596,7 @@ impl EditorDrawer {
                     overlay_frame.viewport.width.max(1) as f32,
                     overlay_frame.viewport.height.max(1) as f32,
                 ],
+                colour: grid_colour,
             };
             queue.write_buffer(
                 &self.grid_parameters_buffer,

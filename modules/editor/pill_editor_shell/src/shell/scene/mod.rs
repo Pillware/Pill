@@ -1,12 +1,13 @@
 //! What the shell draws over the scene and game viewports: the viewport
-//! geometry and chips, the floating toolbox and the navigation gizmo.
+//! geometry and chips, the floating toolbox, the navigation gizmo and the
+//! viewport toolbar.
 //!
 //! # Responsibilities
 //!
 //! - [`views`]: the scene and game viewports, their geometry and their
 //!   overlay chips.
-//! - [`toolbox_overlay`]: the floating toolbox over a scene viewport.
 //! - [`navigation_overlay`]: the navigation gizmo over a scene viewport.
+//! - [`viewport_toolbar`]: the toolbar over a scene viewport.
 //!
 //! # Design
 //!
@@ -39,12 +40,13 @@ pub use views::SCENE_COUNTER_MARGIN;
 pub use views::SCENE_COUNTER_WIDTH;
 pub use views::SLOW_UPDATE_MICROS;
 
-/// The [`toolbox_overlay`] module: the floating toolbox over a scene viewport.
-pub mod toolbox_overlay;
-
-pub use toolbox_overlay::toolbox_overlay;
-
 /// The [`navigation_overlay`] module: the navigation gizmo over a scene viewport.
 pub mod navigation_overlay;
 
 pub use navigation_overlay::navigation_overlay;
+
+/// The [`viewport_toolbar`] module: the toolbar over a scene viewport.
+pub mod viewport_toolbar;
+
+pub use viewport_toolbar::draw_viewport_toolbar;
+pub use viewport_toolbar::measure_navigation_top_inset;

@@ -73,12 +73,7 @@ pub const SCENE_DRAG_LABEL_CORNER: u8 = 4;
 
 /// Converts an egui rectangle into the boundary's plain rectangle.
 pub fn shell_rect(rect: egui::Rect) -> ShellRect {
-    ShellRect {
-        x: rect.min.x,
-        y: rect.min.y,
-        width: rect.width(),
-        height: rect.height(),
-    }
+    ShellRect::from_rect(rect)
 }
 
 /// Draws the marquee a drag in `view` is holding open, when one is.
@@ -413,7 +408,6 @@ mod tests {
         let mut ui_debugger = EditorUiDebugger::default();
         let mut asset_dialog = None;
         let mut pending = PendingEditorCommands::default();
-        let mut toolbox = ToolboxSession::default();
         let mut navigation = NavigationSession::default();
         let mut sections = section::SectionSession::default();
         let mut browser = ProjectBrowser::default();
@@ -437,7 +431,7 @@ mod tests {
             hot_badge: None,
             pressed_badge: None,
             pending: &mut pending,
-            toolbox: &mut toolbox,
+            viewport_toolbar: &mut ViewportToolbarSession::default(),
             navigation: &mut navigation,
             sections: &mut sections,
             browser: &mut browser,
@@ -563,8 +557,11 @@ mod tests {
                 && (counter_rect.height() - SCENE_COUNTER_HEIGHT).abs() < 0.01,
             "the counter keeps its size: {counter_rect:?}"
         );
-        let figure =
-            navigation::NavigationLayout::at(body_rect, &navigation::SceneCameraView::default());
+        let figure = navigation::NavigationLayout::at(
+            body_rect,
+            &navigation::SceneCameraView::default(),
+            0.0,
+        );
         assert!(
             !counter_rect.intersects(figure.circle),
             "the counter {counter_rect:?} overlaps the navigation circle {:?}",

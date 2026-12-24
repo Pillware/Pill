@@ -732,7 +732,8 @@ impl EditorWindow {
             remembered = preferences_view.project_remembered,
             mode = ?preferences_view.project_gizmo.mode,
             space = ?preferences_view.project_gizmo.space,
-            snap = ?preferences_view.project_gizmo.snap,
+            snap_grid = ?preferences_view.project_gizmo.snap_grid,
+            snap_angle = ?preferences_view.project_gizmo.snap_angle,
             "[test] preferences project"
         );
     }
@@ -1654,8 +1655,9 @@ impl EditorWindow {
             ScriptedCommand::EntityCreate => self.scripted_entity_create(),
             ScriptedCommand::EntityDelete => self.scripted_entity_delete(),
             ScriptedCommand::SnapToggle => {
-                let snap = self.gizmo_settings().snap;
-                self.scripted_gizmo_tool(None, None, Some(!snap))
+                let gizmo_settings = self.gizmo_settings();
+                let next_snap = !gizmo_settings.is_snapping(gizmo_settings.mode);
+                self.scripted_gizmo_tool(None, None, Some(next_snap), Some(next_snap))
             }
             ScriptedCommand::SpaceToggle => self.scripted_space_cycle(),
         }
@@ -2698,11 +2700,17 @@ impl EditorWindow {
         &mut self,
         mode: Option<GizmoMode>,
         space: Option<GizmoSpace>,
-        snap: Option<bool>,
+        snap_grid: Option<bool>,
+        snap_angle: Option<bool>,
     ) {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-            pending.push(vec![EditorCommand::SetGizmoTool { mode, space, snap }]);
+            pending.push(vec![EditorCommand::SetGizmoTool {
+                mode,
+                space,
+                snap_grid,
+                snap_angle,
+            }]);
         }
     }
 
@@ -3439,7 +3447,8 @@ impl EditorWindow {
                     vec![EditorCommand::SetGizmoTool {
                         mode: Some(mode),
                         space: None,
-                        snap: None,
+                        snap_grid: None,
+                        snap_angle: None,
                     }],
                     format!("tool {}", tools::BuiltinTool::from(mode).name()),
                     Some("editor.tool".to_string()),

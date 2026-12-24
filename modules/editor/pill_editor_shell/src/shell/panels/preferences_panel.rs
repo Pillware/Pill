@@ -127,11 +127,13 @@ pub fn preferences_panel(
                     );
                     value_row(
                         ui,
-                        "remembered snap",
-                        &view
-                            .project_gizmo
-                            .snap
-                            .map_or("(unset)".to_string(), |snap| snap.to_string()),
+                        "remembered grid snap",
+                        &format_snap_flag(view.project_gizmo.snap_grid),
+                    );
+                    value_row(
+                        ui,
+                        "remembered angle snap",
+                        &format_snap_flag(view.project_gizmo.snap_angle),
                     );
                 } else {
                     row(ui, "remembered", None, &mut |ui| {
@@ -140,41 +142,53 @@ pub fn preferences_panel(
                 }
                 value_row(ui, "active mode", gizmo_mode_label(snapshot.gizmo.mode));
                 value_row(ui, "active space", gizmo_space_label(snapshot.gizmo.space));
-                value_row(ui, "active snap", &snapshot.gizmo.snap.to_string());
+                value_row(
+                    ui,
+                    "active grid snap",
+                    &snapshot.gizmo.snap_grid.to_string(),
+                );
+                value_row(
+                    ui,
+                    "active angle snap",
+                    &snapshot.gizmo.snap_angle.to_string(),
+                );
                 row(ui, "gizmo", None, &mut |ui| {
-                    let toolbox_state = toolbox::ToolboxState {
+                    let controls_state = gizmo_controls::GizmoControlsState {
                         gizmo: snapshot.gizmo,
-                        grid: snapshot.grid_enabled,
+                        grid: snapshot.viewport.is_grid_visible(),
+                        grid_colour: snapshot.viewport.grid_colour,
                         gizmos: snapshot.gizmos_enabled,
                         frame: snapshot.gizmo_frame.as_deref(),
                         component_tools: &snapshot.component_tools,
                     };
-                    for tool_item in toolbox::TOOL_ROWS {
+                    for tool_item in gizmo_controls::TOOL_ROWS {
                         let tool_button = icons::IconButton::new(
-                            tool_item.icon(&toolbox_state),
-                            tool_item.label(&toolbox_state),
+                            tool_item.icon(&controls_state),
+                            tool_item.label(&controls_state),
                         )
-                        .active(tool_item.active(&toolbox_state));
+                        .active(tool_item.active(&controls_state));
                         if icons::add_icon_button(ui, tool_button).clicked() {
-                            pending.push(vec![tool_item.command(&toolbox_state)]);
+                            pending.push(vec![tool_item.command(&controls_state)]);
                         }
                     }
                     // The row is narrow, so the spaces show their short names here
                     // instead of the long labels the viewport menu uses.
-                    for space_row in toolbox::SPACE_ROWS {
+                    for space_row in gizmo_controls::SPACE_ROWS {
                         let space_button = icons::IconButton::new(space_row.icon, space_row.short)
                             .active(snapshot.gizmo.space == space_row.space);
                         if icons::add_icon_button(ui, space_button).clicked() {
-                            pending.push(vec![toolbox::space_command(space_row.space)]);
+                            pending.push(vec![gizmo_controls::space_command(space_row.space)]);
                         }
                     }
                     let snap_button = icons::IconButton::new(
-                        toolbox::ToolboxItem::Snap.icon(&toolbox_state),
-                        toolbox::ToolboxItem::Snap.label(&toolbox_state),
+                        gizmo_controls::GizmoControl::Snap.icon(&controls_state),
+                        gizmo_controls::GizmoControl::Snap.label(&controls_state),
                     )
-                    .active(toolbox::ToolboxItem::Snap.active(&toolbox_state));
+                    .active(gizmo_controls::GizmoControl::Snap.active(&controls_state));
                     if icons::add_icon_button(ui, snap_button).clicked() {
-                        pending.push(vec![toolbox::ToolboxItem::Snap.command(&toolbox_state)]);
+                        pending.push(vec![
+                            gizmo_controls::GizmoControl::Snap.command(&controls_state)
+                        ]);
                     }
                 });
             },
@@ -238,6 +252,15 @@ pub fn gizmo_space_label(space: GizmoSpace) -> &'static str {
     match space {
         GizmoSpace::World => "world",
         GizmoSpace::Local => "local",
+    }
+}
+
+/// Returns the text a remembered snapping flag shows: its value, or `(unset)`
+/// when the preferences file never saved it.
+pub fn format_snap_flag(snap_state: Option<bool>) -> String {
+    match snap_state {
+        Some(snap_value) => snap_value.to_string(),
+        None => "(unset)".to_string(),
     }
 }
 

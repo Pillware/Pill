@@ -30,7 +30,7 @@ fn looking_forward() -> SceneCameraView {
 
 #[test]
 fn the_figure_sits_in_the_viewports_top_right_corner() {
-    let layout = NavigationLayout::at(viewport(), &looking_forward());
+    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     let expected_centre = Pos2::new(
         viewport().right() - NAVIGATION_MARGIN - NAVIGATION_RADIUS,
         viewport().top() + NAVIGATION_MARGIN + NAVIGATION_RADIUS,
@@ -44,7 +44,7 @@ fn the_figure_sits_in_the_viewports_top_right_corner() {
 
 #[test]
 fn a_view_down_the_forward_axis_puts_that_axis_in_the_middle() {
-    let layout = NavigationLayout::at(viewport(), &looking_forward());
+    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     // The camera looks down -Z, so +Z faces the viewer and draws at the centre.
     let towards_viewer = layout
         .ball(NavigationAxis::PositiveZ)
@@ -61,7 +61,7 @@ fn a_view_down_the_forward_axis_puts_that_axis_in_the_middle() {
 
 #[test]
 fn the_side_axes_land_on_the_sides_the_camera_puts_them() {
-    let layout = NavigationLayout::at(viewport(), &looking_forward());
+    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     let x = layout.ball(NavigationAxis::PositiveX).expect("+X draws");
     let y = layout.ball(NavigationAxis::PositiveY).expect("+Y draws");
     // +X is to the camera's right, which is the viewport's right.
@@ -81,7 +81,7 @@ fn a_quarter_turn_carries_the_axis_that_faced_the_viewer_to_the_centre() {
         pitch: 0.0,
         ..SceneCameraView::default()
     };
-    let layout = NavigationLayout::at(viewport(), &camera);
+    let layout = NavigationLayout::at(viewport(), &camera, 0.0);
     let x = layout
         .ball(NavigationAxis::PositiveX)
         .expect("the axis facing the viewer draws");
@@ -96,7 +96,7 @@ fn looking_down_the_up_axis_keeps_the_other_two_on_their_sides() {
         pitch: -std::f32::consts::FRAC_PI_2 + 0.001,
         ..SceneCameraView::default()
     };
-    let layout = NavigationLayout::at(viewport(), &camera);
+    let layout = NavigationLayout::at(viewport(), &camera, 0.0);
     // A view from below: -Y faces the viewer, and the two horizontal axes are
     // still on opposite sides of the centre.
     let negative_y = layout.ball(NavigationAxis::NegativeY).expect("-Y draws");
@@ -113,7 +113,7 @@ fn looking_down_the_up_axis_keeps_the_other_two_on_their_sides() {
 
 #[test]
 fn a_point_over_a_ball_names_its_axis() {
-    let layout = NavigationLayout::at(viewport(), &looking_forward());
+    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     let x = layout.ball(NavigationAxis::PositiveX).expect("+X draws");
     let point = layout.centre + x.offset;
     assert_eq!(
@@ -137,7 +137,7 @@ fn a_point_over_a_ball_names_its_axis() {
 
 #[test]
 fn a_point_over_a_row_names_that_row() {
-    let layout = NavigationLayout::at(viewport(), &looking_forward());
+    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     for row in NavigationRow::ALL {
         let rect = layout.row_rect(row);
         assert_eq!(
@@ -151,7 +151,7 @@ fn a_point_over_a_row_names_that_row() {
 
 #[test]
 fn the_hidden_axis_of_a_straight_on_view_does_not_take_a_click() {
-    let layout = NavigationLayout::at(viewport(), &looking_forward());
+    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     // The covered ball sits at the centre, under the one that draws.
     assert_eq!(
         layout.hit(layout.centre),
@@ -162,7 +162,7 @@ fn the_hidden_axis_of_a_straight_on_view_does_not_take_a_click() {
 
 #[test]
 fn the_overlay_rectangles_cover_the_figure_and_its_rows() {
-    let layout = NavigationLayout::at(viewport(), &looking_forward());
+    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     let rects = layout.overlay_rects();
     // The circle, every ball that draws, and the rows: a ball on the rim reaches
     // past the circle, so each is a region of its own.
@@ -236,7 +236,7 @@ fn each_row_draws_its_icon() {
 
 #[test]
 fn the_rows_form_one_centred_column_below_the_circle() {
-    let layout = NavigationLayout::at(viewport(), &looking_forward());
+    let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     assert_eq!(layout.rows.len(), NAVIGATION_ROW_COUNT);
     let mut above = layout.circle.bottom();
     for (row, rect) in &layout.rows {

@@ -50,14 +50,14 @@ from core.editor_log_tokens import (
 from core.editor_session import EditorSession, ScriptedCommandRejected
 from core.projects import REPOSITORY_ROOT
 from editor_step_areas import StepArea, StepContext
-from editor_step_support import menu_click, print_ok, toolbox_click
+from editor_step_support import menu_click, print_ok, send_toolbar_cell_click
 
 # The command the proving crate registers, and the row its menu path adds.
 MODULE_COMMAND = "pill_test.editor_command"
 MODULE_COMMAND_ROW = "Test Editor Command"
 # The chord the command binds in every preset.
 MODULE_COMMAND_CHORD = "ctrl+alt+t"
-# The command the crate places in the context menus and the viewport toolbox.
+# The command the crate places in the context menus and the viewport toolbar.
 CONTEXT_COMMAND = "pill_test.editor_context_command"
 
 # The rectangle the shell logs for a placed command's button, once per
@@ -201,10 +201,10 @@ def _drive_api(session: EditorSession) -> None:
 
     # Step 2c: the buttons the module placed on the Inspector header and the
     # toolbar report the target their place was drawn for, and so does the row
-    # it placed in the viewport toolbox.
+    # it placed in the viewport toolbar.
     _module_header_button(session, entity)
     _module_toolbar_button(session)
-    _module_toolbox_row(session)
+    _module_toolbar_cell(session)
 
     # Step 3: a committed field edit reports the phase, the primary flag and
     # the state the callback read.
@@ -500,25 +500,25 @@ def _module_toolbar_button(session: EditorSession) -> None:
     print_ok("the toolbar button reported the command with no target")
 
 
-def _module_toolbox_row(session: EditorSession) -> None:
-    """Clicks the row a module placed in the floating viewport toolbox."""
-    # A frame drawn with the scene viewport on screen lays the panel and its
-    # rows out. Their rectangles log once per placement, so they are read from
+def _module_toolbar_cell(session: EditorSession) -> None:
+    """Clicks the cell a module placed in the viewport toolbar."""
+    # A frame drawn with the scene viewport on screen lays the toolbar and its
+    # cells out. Their rectangles log once per placement, so they are read from
     # the whole log rather than from this step's window.
     frame_begin = session.length()
     session.send("dump viewport")
     session.wait(re.escape(VIEWPORT_DUMP_TOKEN), 30, "a frame drawn", frame_begin)
     begin = session.length()
-    toolbox_click(session, 0, CONTEXT_COMMAND, "the toolbox row's click")
+    send_toolbar_cell_click(session, 0, CONTEXT_COMMAND, "the toolbar cell's click")
     session.wait(
         re.escape(TEST_COMMAND_INVOKED_TOKEN),
         30,
-        "the toolbox row's invocation",
+        "the toolbar cell's invocation",
         begin,
     )
     fields = _invoked_line(session.read_since(begin))
-    assert 'target="view 0"' in fields, "the toolbox row's target: {}".format(fields)
-    print_ok("the viewport toolbox row reported the view it was drawn over")
+    assert 'target="view 0"' in fields, "the toolbar cell's target: {}".format(fields)
+    print_ok("the viewport toolbar cell reported the view it was drawn over")
 
 
 def _module_command_pruned(session: EditorSession) -> None:

@@ -427,11 +427,13 @@ pub struct NavigationLayout {
 }
 
 impl NavigationLayout {
-    /// Builds the figure for `viewport`, drawn for `camera`.
-    pub fn at(viewport: Rect, camera: &SceneCameraView) -> Self {
+    /// Builds the figure for `viewport`, drawn for `camera`, with its top
+    /// `top_inset` points below the viewport's edge so a toolbar drawn there
+    /// never covers it.
+    pub fn at(viewport: Rect, camera: &SceneCameraView, top_inset: f32) -> Self {
         let centre = Pos2::new(
             viewport.right() - NAVIGATION_MARGIN - NAVIGATION_RADIUS,
-            viewport.top() + NAVIGATION_MARGIN + NAVIGATION_RADIUS,
+            viewport.top() + top_inset + NAVIGATION_MARGIN + NAVIGATION_RADIUS,
         );
         let circle = Rect::from_center_size(centre, Vec2::splat(NAVIGATION_RADIUS * 2.0));
         let mut balls = place_balls(camera);

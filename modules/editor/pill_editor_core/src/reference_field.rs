@@ -366,7 +366,7 @@ pub fn draw_reference_dropdown<T: Clone>(
         anchor,
         width,
         overlay_regions,
-        &mut |ui| {
+        &mut |ui, _nested_popups| {
             ui.set_width(width);
             let search_width = ui.available_width();
             let search_field = ui.add(

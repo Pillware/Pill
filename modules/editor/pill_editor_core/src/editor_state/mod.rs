@@ -1090,15 +1090,25 @@ pub struct EditorSnapshot {
     /// current selection, in the tool's own order. The Scene tab's context
     /// menu draws them and a click queues the row's `RunElementMenu`.
     pub element_menu: Vec<crate::tools::ElementMenuEntry>,
-    /// Whether the scene grid is on. The toolbox's grid row and the Scene tab's
-    /// menu check it against the renderer's switch.
-    pub grid_enabled: bool,
+    /// The scene viewport's settings: the camera's field of view, the
+    /// background colour and the grid's line colour. The toolbox's grid row,
+    /// the Scene tab's menu and the viewport toolbar read them.
+    pub viewport: crate::commands::ViewportSettings,
     /// Whether the engine's component gizmos draw. The toolbox's gizmos row
     /// checks it against the registry's switch.
     pub gizmos_enabled: bool,
     /// One row per component tool the primary selection's entity is offered,
-    /// in registration order. The floating toolbox draws one button per row.
+    /// in registration order. The floating toolbox draws one button per row,
+    /// and the viewport toolbar's editor-tool-mode toggle offers them.
     pub component_tools: Vec<ComponentToolRow>,
+    /// The active tool's registered name, when one is active. A name that is
+    /// not a built-in's is a component tool, which the viewport toolbar's
+    /// editor-tool-mode toggle shows as on.
+    pub active_tool: Option<String>,
+    /// The gizmo mode of the built-in tool that was active last: where leaving
+    /// a component tool goes back to. `None` when the world carries no tool
+    /// registry.
+    pub last_builtin_mode: Option<crate::gizmo::GizmoMode>,
     /// One row per registered component gizmo: the type, the package that
     /// declared it and whether an editor hid it. The Preferences tab draws a
     /// switch for each of them.
@@ -1276,17 +1286,21 @@ impl EditorSnapshot {
             scene_view_cameras: Vec::new(),
             gizmo_frame: Self::capture_gizmo_frame(engine),
             element_menu: Self::capture_element_menu(engine),
-            grid_enabled: engine
-                .world()
-                .get_resource::<pill_renderer_api::SurfaceCameras>()
-                .map(|cameras| cameras.grid.enabled)
-                .unwrap_or(false),
+            viewport: crate::commands::ViewportSettings::default(),
             gizmos_enabled: engine
                 .world()
                 .get_resource::<pill_renderer_api::gizmos::GizmoRegistry>()
                 .map(pill_renderer_api::gizmos::GizmoRegistry::is_enabled)
                 .unwrap_or(false),
             component_tools: Self::capture_component_tools(engine),
+            active_tool: engine
+                .world()
+                .get_resource::<crate::tools::ToolRegistry>()
+                .and_then(|registry| registry.active().map(str::to_string)),
+            last_builtin_mode: engine
+                .world()
+                .get_resource::<crate::tools::ToolRegistry>()
+                .map(|registry| registry.last_builtin().gizmo_mode()),
             gizmo_types: engine
                 .world()
                 .get_resource::<pill_renderer_api::gizmos::GizmoRegistry>()
@@ -1477,14 +1491,20 @@ impl EditorSnapshot {
         if previous.element_menu != current.element_menu {
             changed.push("element_menu");
         }
-        if previous.grid_enabled != current.grid_enabled {
-            changed.push("grid_enabled");
+        if previous.viewport != current.viewport {
+            changed.push("viewport");
         }
         if previous.gizmos_enabled != current.gizmos_enabled {
             changed.push("gizmos_enabled");
         }
         if previous.component_tools != current.component_tools {
             changed.push("component_tools");
+        }
+        if previous.active_tool != current.active_tool {
+            changed.push("active_tool");
+        }
+        if previous.last_builtin_mode != current.last_builtin_mode {
+            changed.push("last_builtin_mode");
         }
         if previous.gizmo_types != current.gizmo_types {
             changed.push("gizmo_types");

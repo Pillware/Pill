@@ -729,18 +729,19 @@ fn run_scripted_command(
             );
         }
         ScriptedCommand::GizmoTool(mode) => {
-            queue_gizmo_tool(engine, Some(mode), None, None);
+            queue_gizmo_tool(engine, Some(mode), None, None, None);
         }
         ScriptedCommand::SnapToggle => {
-            let snap = gizmo_settings(engine).snap;
-            queue_gizmo_tool(engine, None, None, Some(!snap));
+            let gizmo = gizmo_settings(engine);
+            let next_snap = !gizmo.is_snapping(gizmo.mode);
+            queue_gizmo_tool(engine, None, None, Some(next_snap), Some(next_snap));
         }
         ScriptedCommand::SpaceToggle => {
             let space = match gizmo_settings(engine).space {
                 GizmoSpace::World => GizmoSpace::Local,
                 GizmoSpace::Local => GizmoSpace::World,
             };
-            queue_gizmo_tool(engine, None, Some(space), None);
+            queue_gizmo_tool(engine, None, Some(space), None, None);
         }
         // The run mode, the pause flag and the world's restore epoch. The
         // browser has no hot reload, so nothing there moves the epoch; the
@@ -938,13 +939,19 @@ fn queue_gizmo_tool(
     engine: &mut pill_engine_core::Engine,
     mode: Option<GizmoMode>,
     space: Option<GizmoSpace>,
-    snap: Option<bool>,
+    snap_grid: Option<bool>,
+    snap_angle: Option<bool>,
 ) {
     if let Some(pending_commands) = engine
         .world_mut()
         .get_resource_mut::<PendingEditorCommands>()
     {
-        pending_commands.push(vec![EditorCommand::SetGizmoTool { mode, space, snap }]);
+        pending_commands.push(vec![EditorCommand::SetGizmoTool {
+            mode,
+            space,
+            snap_grid,
+            snap_angle,
+        }]);
     }
 }
 

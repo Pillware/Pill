@@ -320,7 +320,7 @@ def run_startup_and_hover_steps(state: StepState) -> None:
             )
         except TimeoutError:
             # Nothing answered: the shell took the click - a badge, a chip or the
-            # floating toolbox - and no scene pick was ever asked.
+            # viewport toolbar - and no scene pick was ever asked.
             print_ok(f"click at ({click_x:.0f}, {click_y:.0f}) was the UI's, next")
             continue
         if found == PICK_ENTITY_PATTERN:

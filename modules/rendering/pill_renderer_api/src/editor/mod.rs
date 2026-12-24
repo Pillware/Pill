@@ -30,7 +30,8 @@
 //!
 //! The editor's inputs reach a renderer inside one frame
 //! ([`crate::RenderFrame`]), as plain fields such as `editor_views`,
-//! `grid_cell_size`, `snapshot_requests`, `outlines` and `icon_quads`.
+//! `grid_cell_size`, `grid_colour`, `snapshot_requests`, `outlines` and
+//! `icon_quads`.
 //! `PillRenderer::render` therefore receives the editor's input only through
 //! that frame.
 
@@ -43,7 +44,8 @@
 pub mod defaults;
 
 /// The scene grid the editor's own surfaces draw: whether the grid is on, how
-/// far apart its lines sit, and the spacing one frame ends up using.
+/// far apart its lines sit, their colour, and the spacing and colour one frame
+/// ends up using.
 pub mod grid;
 
 /// The scene icons an editor asks a renderer to draw, and the sheet they are
@@ -75,7 +77,7 @@ pub mod gbuffer;
 
 pub use defaults::{ensure_editor_resources, DefaultShader};
 pub use gbuffer::GBufferDebugView;
-pub use grid::{frame_grid, SceneGrid};
+pub use grid::{frame_grid, FrameGrid, SceneGrid, DEFAULT_GRID_COLOUR};
 pub use picking::{PickHit, PickRequest, PickRequests, PickResult, PickResults};
 pub use preview::{
     ensure_preview_resources, PreviewAsset, PreviewGeneration, PreviewImage, PreviewRequest,

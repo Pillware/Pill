@@ -52,7 +52,8 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
         .get(view)
         .copied()
         .unwrap_or_default();
-    let layout = navigation::NavigationLayout::at(ui.max_rect(), &camera);
+    let layout =
+        navigation::NavigationLayout::at(ui.max_rect(), &camera, measure_navigation_top_inset());
     // Step 2: The one press target over the whole figure, taken before the
     // circle is painted so its look reads this pass's hover and held state. It
     // holds the whole figure, because a ball on the circle's rim reaches past
@@ -289,7 +290,7 @@ mod tests {
                     hot_badge: None,
                     pressed_badge: None,
                     pending: &mut pending,
-                    toolbox: &mut ToolboxSession::default(),
+                    viewport_toolbar: &mut ViewportToolbarSession::default(),
                     navigation: &mut navigation_session,
                     sections: &mut section::SectionSession::default(),
                     browser: &mut ProjectBrowser::default(),
@@ -326,7 +327,11 @@ mod tests {
                 };
                 let viewport = ui.max_rect();
                 navigation_overlay(&mut viewer, ui, 0);
-                drawn_layout = Some(navigation::NavigationLayout::at(viewport, &camera));
+                drawn_layout = Some(navigation::NavigationLayout::at(
+                    viewport,
+                    &camera,
+                    measure_navigation_top_inset(),
+                ));
             });
         });
         rendered.textures_delta.clear();

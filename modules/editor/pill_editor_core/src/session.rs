@@ -7,7 +7,7 @@
 //!   executable exchange.
 //! - Own the per-tab and chrome state those groups are made of: the menu bar's
 //!   geometry ([`MenubarSession`]), the Inspector's rows and geometry
-//!   ([`InspectorSession`]), the toolbox ([`ToolboxSession`]), the command
+//!   ([`InspectorSession`]), the viewport toolbar ([`ViewportToolbarSession`]), the command
 //!   palette ([`PaletteState`]), the toasts ([`ToastSession`]), the windows
 //!   modules open ([`PanelWindowSession`]), the asset previews
 //!   ([`PreviewStates`]) and the reveal flash a focus request starts
@@ -25,7 +25,7 @@
 //!   `applied_theme_generation`, `panels_remapped`: what a shell generation
 //!   must find exactly where the previous one left it. The executable never
 //!   writes these.
-//! - **pass scratch** - the dialog, the toolbox, the
+//! - **pass scratch** - the dialog, the
 //!   browser, the Inspector, the menu bar, the toasts, the palette, the panel
 //!   windows and the previews: the shell owns them, and they survive a reload
 //!   only so a redraw continues where it was.
@@ -177,8 +177,9 @@ pub struct EditorShellState {
     /// The open asset dialog, if there is one: the create or rename window's
     /// state, kept here so a shell reload finds it.
     pub asset_dialog: Option<AssetDialog>,
-    /// The floating viewport toolboxes' session state.
-    pub toolbox: ToolboxSession,
+    /// The viewport toolbars' session state: the open popup per scene view and
+    /// the rectangles the log already reported.
+    pub viewport_toolbar: ViewportToolbarSession,
     /// Which collapsible sections the panels have folded, by section key.
     pub sections: crate::section::SectionSession,
     /// The viewport navigation gizmo's session state: the rectangles the log
@@ -427,71 +428,71 @@ pub struct PaletteState {
     pub logged_query: Option<String>,
 }
 
-/// The floating viewport toolbox's session state. A drag moves one scene
-/// view's toolbox, and the log reports each new placement once.
-///
-/// Session-scoped, like the dock's floating tabs' positions: a restart starts
-/// every toolbox at its default corner.
-pub struct ToolboxSession {
-    /// One panel origin per scene view, in logical points. A view's entry
-    /// stays `None` until the user drags its toolbox, so the default anchor
-    /// keeps following the viewport until then; the list has a slot for every
-    /// view index, opened or not.
-    pub origins: Vec<Option<Pos2>>,
-    /// Per-scene-view panel rectangles whose rows the log already reported,
-    /// so the rect lines appear once per placement and once per drag.
-    pub logged: LoggedRects<usize>,
-    /// Per-scene-view row rectangles, in [`crate::toolbox::rows`] order: the
-    /// face a row's button drew this pass, which is what a click aims at. A
-    /// row's face is narrower than the row it sits in, so the logged row
-    /// rectangle alone would not say where the button is.
-    pub faces: Vec<Vec<Rect>>,
+/// The popup one scene view's viewport toolbar has open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewportToolbarPopup {
+    /// The grid snapping step popup.
+    GridSnapSteps,
+    /// The angle snapping step popup.
+    AngleSnapSteps,
+    /// The editor tool's picker, when the selection offers several component
+    /// tools.
+    ToolPicker,
+    /// The visibility popup.
+    Visibility,
+    /// The viewport popup: field of view, background and grid colour.
+    Viewport,
 }
 
-impl Default for ToolboxSession {
+/// The viewport toolbar's session state: the open popup per scene view and the
+/// rectangles its log already reported.
+///
+/// Session-scoped, so a shell reload finds the popup that was open and does
+/// not report a placement twice.
+pub struct ViewportToolbarSession {
+    /// The popup open in each scene view, by view index.
+    popups: Vec<Option<ViewportToolbarPopup>>,
+    /// Per scene view and group name, the rectangle the log already reported.
+    logged_groups: LoggedRects<(usize, &'static str)>,
+    /// Per scene view and item name, the rectangle the log already reported.
+    logged_items: LoggedRects<(usize, String)>,
+}
+
+impl Default for ViewportToolbarSession {
     fn default() -> Self {
         Self {
-            origins: vec![None; SCENE_VIEWS_MAX],
-            logged: LoggedRects::default(),
-            faces: vec![Vec::new(); SCENE_VIEWS_MAX],
+            popups: vec![None; SCENE_VIEWS_MAX],
+            logged_groups: LoggedRects::default(),
+            logged_items: LoggedRects::default(),
         }
     }
 }
 
-impl ToolboxSession {
-    /// The placed origin of `view`'s toolbox.
-    pub fn origin(&self, view: usize) -> Option<Pos2> {
-        self.origins.get(view).copied().flatten()
+impl ViewportToolbarSession {
+    /// The popup open in `view`, when one is.
+    pub fn get_popup(&self, view: usize) -> Option<ViewportToolbarPopup> {
+        self.popups.get(view).copied().flatten()
     }
 
-    /// Move `view`'s toolbox to `origin`.
-    pub fn set_origin(&mut self, view: usize, origin: Pos2) {
-        if self.origins.len() <= view {
-            self.origins.resize(view + 1, None);
+    /// Opens `popup` in `view`, or closes the view's popup with `None`.
+    pub fn set_popup(&mut self, view: usize, popup: Option<ViewportToolbarPopup>) {
+        if self.popups.len() <= view {
+            self.popups.resize(view + 1, None);
         }
-        self.origins[view] = Some(origin);
+        self.popups[view] = popup;
     }
 
-    /// Record `view`'s toolbox rectangle as logged, answering whether this is
+    /// Records `view`'s `group` rectangle as logged, answering whether this is
     /// a placement the log has not reported yet.
-    ///
-    /// Pixel-exact: the panel is dragged as a whole, so a fraction of a point
-    /// is a move the user made.
-    pub fn remember_logged(&mut self, view: usize, rect: Rect) -> bool {
-        self.logged.remember_exact(view, rect)
+    pub fn remember_logged_group(&mut self, view: usize, group: &'static str, rect: Rect) -> bool {
+        self.logged_groups.remember_exact((view, group), rect)
     }
 
-    /// The face `view`'s row `index` drew this pass, when it drew one.
-    pub fn face(&self, view: usize, index: usize) -> Option<Rect> {
-        self.faces.get(view)?.get(index).copied()
-    }
-
-    /// Record the faces `view`'s rows drew this pass, in row order.
-    pub fn set_faces(&mut self, view: usize, faces: Vec<Rect>) {
-        if self.faces.len() <= view {
-            self.faces.resize(view + 1, Vec::new());
-        }
-        self.faces[view] = faces;
+    /// Records `view`'s cell called `item_name` as logged, answering whether
+    /// this is a placement the log has not reported yet.
+    pub fn remember_logged_item(&mut self, view: usize, item_name: &str, rect: Rect) -> bool {
+        self.logged_items
+            .remember_exact((view, item_name.to_string()), rect)
     }
 }
 
@@ -531,7 +532,7 @@ pub enum MenubarSlot {
 /// and each open menu's entries, which menu is open, and whether the About
 /// window is open.
 ///
-/// The log reports each placement once, as the toolbox does, so a suite can
+/// The log reports each placement once, so a suite can
 /// click the titles. The requests the menu items raise do not live here: a
 /// pass's asks for the executable are [`crate::requests::ShellRequests`], and
 /// a dock edit the pass cannot make while the dock draws is the shell's
@@ -870,7 +871,7 @@ impl<K: Ord + Clone> LoggedTexts<K> {
 /// The Inspector's session state: which component sections are collapsed, and
 /// the geometry its log already reported.
 ///
-/// Session-scoped like the toolbox: a shell reload keeps it, a restart starts
+/// Session-scoped like the viewport toolbar: a shell reload keeps it, a restart starts
 /// every section expanded. The collapse state is keyed by the registered type
 /// name, so selecting another entity keeps a type's foldout where the user
 /// left it (Unity's behaviour).
@@ -1175,7 +1176,7 @@ impl EditorShellState {
             // until the next generation arrives.
             applied_theme_generation: crate::style::generation(),
             asset_dialog: None,
-            toolbox: ToolboxSession::default(),
+            viewport_toolbar: ViewportToolbarSession::default(),
             sections: crate::section::SectionSession::default(),
             navigation: NavigationSession::default(),
             browser: ProjectBrowser::default(),

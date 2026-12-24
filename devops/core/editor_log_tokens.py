@@ -444,10 +444,9 @@ POPOUT_CLOSED_TOKEN = "popout closed"
 POPOUT_PRESENTED_TOKEN = "popout presented"
 DOCK_POPOUT_TOKEN = "egui dock popout"
 SCENE_VIEW_REBOUND_TOKEN = "scene view rebound"
-TOOLBOX_RECT_TOKEN = "toolbox rect"
-TOOLBOX_ITEM_TOKEN = "toolbox item"
-TOOLBOX_CLICK_TOKEN = "toolbox click"
-TOOLBOX_MOVED_TOKEN = "toolbox moved"
+VIEWPORT_TOOLBAR_RECT_TOKEN = "viewport toolbar rect"
+VIEWPORT_TOOLBAR_ITEM_TOKEN = "viewport toolbar item"
+VIEWPORT_TOOLBAR_CLICK_TOKEN = "viewport toolbar click"
 POINTER_DRAG_TOKEN = "pointer drag injected"
 SCENE_GRID_TOKEN = "[test] scene grid"
 RENDER_GRAPH_TOKEN = "[test] render graph"
@@ -526,16 +525,22 @@ GAME_RECT_PATTERN = (
     log_layout.message_then_fields_pattern(re.escape(GAME_VIEW_RECT_TOKEN), r"\s+x=(-?\d+)\s+y=(-?\d+)\s+width=(\d+)\s+height=(\d+)")
     + r"\s+visible=(true|false)"
 )
-# The floating toolbox's runtime values, in the field order the shell logs
-# them: the panel's rectangle, and one row's - both in logical points, which
-# are the physical pixels of the click injections while the suite runs at a
-# scale factor of 1.
-TOOLBOX_RECT_PATTERN = (
-    log_layout.message_then_fields_pattern(re.escape(TOOLBOX_RECT_TOKEN), r"\s+view=(\d+)\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)")
+# The viewport toolbar's runtime values, in the field order the shell logs
+# them: one group's rectangle (named by its side), and one cell's - both in
+# logical points, which are the physical pixels of the click injections while
+# the suite runs at a scale factor of 1.
+VIEWPORT_TOOLBAR_RECT_PATTERN = (
+    log_layout.message_then_fields_pattern(
+        re.escape(VIEWPORT_TOOLBAR_RECT_TOKEN),
+        r'\s+view=(\d+)\s+group="([^"]+)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)',
+    )
     + r"\s+width=([0-9.]+)\s+height=([0-9.]+)"
 )
-TOOLBOX_ITEM_PATTERN = (
-    log_layout.message_then_fields_pattern(re.escape(TOOLBOX_ITEM_TOKEN), r'\s+view=(\d+)\s+item="([^"]+)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)')
+VIEWPORT_TOOLBAR_ITEM_PATTERN = (
+    log_layout.message_then_fields_pattern(
+        re.escape(VIEWPORT_TOOLBAR_ITEM_TOKEN),
+        r'\s+view=(\d+)\s+item="([^"]+)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)',
+    )
     + r"\s+width=([0-9.]+)\s+height=([0-9.]+)"
 )
 # The menu bar's runtime values, in the field order the shell logs them: the
@@ -639,7 +644,7 @@ PICK_ENTITY_PATTERN = log_layout.message_then_fields_pattern(re.escape(SCENE_PIC
 PICK_NOTHING_PATTERN = re.escape(SCENE_PICK_NOTHING_TOKEN)
 # How long one probe click waits for either answer. An answer arrives within a
 # frame or two, so the only way to wait this long is a click the shell took
-# itself - a badge, a chip or the toolbox - which is a reason to try the next
+# itself - a badge, a chip or the viewport toolbar - which is a reason to try the next
 # point, not to fail the step.
 PICK_PROBE_TIMEOUT = 15
 # The points above the scene's bottom edge the splitter hover tries, nearest

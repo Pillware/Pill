@@ -222,7 +222,7 @@ impl EditorWindow {
                     x,
                     y,
                     handles = geometry.lines.len() + geometry.triangles.len(),
-                    snapped = gizmo_settings.snap,
+                    snapped = gizmo_settings.is_snapping(gizmo_settings.mode),
                     length = handle_length,
                     "gizmo anchor"
                 );
@@ -276,7 +276,8 @@ impl EditorWindow {
             pending.push(vec![EditorCommand::SetGizmoTool {
                 mode: Some(mode),
                 space: None,
-                snap: None,
+                snap_grid: None,
+                snap_angle: None,
             }]);
         }
         info!(
@@ -307,7 +308,7 @@ impl EditorWindow {
         if camera.orthographic {
             return Some(camera.orthographic_height / height.max(1.0));
         }
-        let (tangent, _) = projection_terms(width, height);
+        let (tangent, _) = projection_terms(width, height, self.viewport_settings.fov);
         Some(2.0 * gizmo::distance(camera.eye(), point) * tangent / height.max(1.0))
     }
 
@@ -394,7 +395,7 @@ impl EditorWindow {
     /// what a pixel looks at.
     pub(super) fn scene_ray(&self, view: usize, x: f32, y: f32) -> Option<([f32; 3], [f32; 3])> {
         let (width, height) = self.scene_pixel_size(view)?;
-        let (tangent, aspect) = projection_terms(width, height);
+        let (tangent, aspect) = projection_terms(width, height, self.viewport_settings.fov);
         let camera = &self.cameras[view];
         let forward = camera.forward();
         let right = camera.right();
@@ -430,7 +431,7 @@ impl EditorWindow {
     /// recompute them per point. Returns `None` when the view has no window.
     pub(super) fn screen_projection(&self, view: usize) -> Option<ScreenProjection> {
         let (width, height) = self.scene_pixel_size(view)?;
-        let (tangent, aspect) = projection_terms(width, height);
+        let (tangent, aspect) = projection_terms(width, height, self.viewport_settings.fov);
         let camera = &self.cameras[view];
         let forward = camera.forward();
         let right = camera.right();
@@ -629,7 +630,7 @@ impl EditorWindow {
                 let delta = gizmo::wrap_angle(
                     gizmo::plane_angle(gizmo_origin, basis[axis], point) - start_value,
                 );
-                let degrees = if gizmo_settings.snap {
+                let degrees = if gizmo_settings.snap_angle {
                     gizmo::snap_value(delta.to_degrees(), gizmo_settings.rotate_step_degrees)
                 } else {
                     delta.to_degrees()
@@ -656,7 +657,7 @@ impl EditorWindow {
                     return;
                 };
                 let mut delta = value - start_value;
-                if gizmo_settings.snap {
+                if gizmo_settings.snap_grid {
                     delta = gizmo::snap_value(delta, gizmo_settings.translate_step);
                 }
                 // The displacement is along the handle's axis, not one world
@@ -685,7 +686,7 @@ impl EditorWindow {
                 };
                 let scale_factor = 1.0 + (value - start_value) / reference.max(1e-4);
                 let mut axis_scale = original.scale[axis] * scale_factor;
-                if gizmo_settings.snap {
+                if gizmo_settings.snap_grid {
                     axis_scale = gizmo::snap_value(axis_scale, gizmo_settings.scale_step);
                 }
                 // A zero or negative scale would make the mesh degenerate, so
@@ -723,7 +724,7 @@ impl EditorWindow {
                     gizmo::plane_coordinates(gizmo_origin, basis[first], basis[second], point);
                 let (mut delta_first, mut delta_second) =
                     (along_first - start_first, along_second - start_second);
-                if gizmo_settings.snap {
+                if gizmo_settings.snap_grid {
                     delta_first = gizmo::snap_value(delta_first, gizmo_settings.translate_step);
                     delta_second = gizmo::snap_value(delta_second, gizmo_settings.translate_step);
                 }
@@ -788,7 +789,7 @@ impl EditorWindow {
                 let delta = gizmo::wrap_angle(
                     gizmo::plane_angle(origin, basis[axis], point) - drag.start_value,
                 );
-                let degrees = if gizmo_settings.snap {
+                let degrees = if gizmo_settings.snap_angle {
                     gizmo::snap_value(delta.to_degrees(), gizmo_settings.rotate_step_degrees)
                 } else {
                     delta.to_degrees()
@@ -808,7 +809,7 @@ impl EditorWindow {
                     return;
                 };
                 let mut axis_delta = translate_along - drag.start_value;
-                if gizmo_settings.snap {
+                if gizmo_settings.snap_grid {
                     axis_delta = gizmo::snap_value(axis_delta, gizmo_settings.translate_step);
                 }
                 (
@@ -831,7 +832,7 @@ impl EditorWindow {
                 let measured_factor = 1.0 + (scale_along - drag.start_value) / reference.max(1e-4);
                 // Snapping rounds the factor, not each element's own scale, so
                 // every element grows by the same amount.
-                let snapped_factor = if gizmo_settings.snap {
+                let snapped_factor = if gizmo_settings.snap_grid {
                     gizmo::snap_value(measured_factor, gizmo_settings.scale_step)
                 } else {
                     measured_factor
@@ -857,7 +858,7 @@ impl EditorWindow {
                     gizmo::plane_coordinates(origin, basis[first], basis[second], point);
                 let (mut delta_first, mut delta_second) =
                     (along_first - start_first, along_second - start_second);
-                if gizmo_settings.snap {
+                if gizmo_settings.snap_grid {
                     delta_first = gizmo::snap_value(delta_first, gizmo_settings.translate_step);
                     delta_second = gizmo::snap_value(delta_second, gizmo_settings.translate_step);
                 }
@@ -1097,7 +1098,7 @@ impl EditorWindow {
                 plane = gizmo_plane_name(first, second),
                 entity = %drag.entity,
                 value = ?value,
-                snapped = gizmo_settings.snap,
+                snapped = gizmo_settings.is_snapping(mode),
                 "gizmo drag ended"
             ),
             (Some((first, second)), None) => info!(
@@ -1113,7 +1114,7 @@ impl EditorWindow {
                 axis = gizmo_axis_name(drag.kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
                 entity = %drag.entity,
                 value = ?value,
-                snapped = gizmo_settings.snap,
+                snapped = gizmo_settings.is_snapping(mode),
                 "gizmo drag ended"
             ),
             (None, None) => info!(

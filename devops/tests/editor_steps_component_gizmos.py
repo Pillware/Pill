@@ -7,7 +7,7 @@ to the entity the reference names:
 
 - the pass drew it, and the surfaces it draws on are the frame's editor views,
   never the game's own surface (`dump gizmos` names them);
-- the toolbox's gizmos row switches the whole pass off and on;
+- the toolbar's Visibility popup switches the whole pass off and on;
 - hiding the type through the preferences stops it, and the list survives a
   project reload;
 - showing it again brings the drawing back.
@@ -16,9 +16,9 @@ The log vocabulary comes from `editor_log_tokens`; the tokens' field order is
 the contract these patterns pin.
 
 The area runs inside the shared session, right after the scene views and
-toolboxes area: it clicks a viewport toolbox row, so it needs the panel and its
-logged rectangles as that area leaves them, and it reloads the project once,
-which the areas after it count from rather than assume.
+toolbar area: it clicks the viewport toolbar's visibility cell, so it needs
+the toolbar and its logged rectangles as that area leaves them, and it reloads
+the project once, which the areas after it count from rather than assume.
 """
 
 import re
@@ -34,12 +34,13 @@ from core.editor_log_tokens import (
     HISTORY_PUSH_TOKEN,
     PROJECT_RELOAD_TOKEN,
     PANEL_ACTIVATED_TOKEN,
+    VIEWPORT_TOOLBAR_ITEM_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
     occurrence_count,
     print_ok,
-    toolbox_click,
+    send_toolbar_cell_click,
     wait_applied,
     wait_for_frame_advance,
     StepState,
@@ -134,7 +135,7 @@ def run_component_gizmo_steps(state: StepState) -> None:
     """The steps through: a declared gizmo draws, hides and comes back."""
     session = state.session
 
-    # Step 1: the first scene view is the one on top, so its toolbox is the one
+    # Step 1: the first scene view is the one on top, so its toolbar is the one
     # a click reaches. Every viewport has a child window of its own, and the tab
     # an earlier area left in front covers the others.
     front_view(session)
@@ -180,12 +181,21 @@ def run_component_gizmo_steps(state: StepState) -> None:
     )
     print_ok("the witness gizmo reports its own declaration as its source")
 
-    # Step 3: the toolbox row switches the whole pass off, which the pass
-    # reports by drawing nothing. Each anchor is taken before the click: the
-    # click's own line and the switch's land in the same few milliseconds, so
-    # an anchor taken after the click has already read past the switch.
+    # Step 3: the Visibility popup's gizmos checkbox switches the whole pass
+    # off, which the pass reports by drawing nothing. Each anchor is taken
+    # before the click: the click's own line and the switch's land in the same
+    # few milliseconds, so an anchor taken after the click has already read
+    # past the switch.
+    open_begin = session.length()
+    send_toolbar_cell_click(session, 0, "visibility", "the visibility popup opened")
+    session.wait(
+        message_pattern(VIEWPORT_TOOLBAR_ITEM_TOKEN, r'\s+view=0\s+item="gizmos"'),
+        30,
+        "the visibility popup's gizmos box reported its rectangle",
+        open_begin,
+    )
     begin = session.length()
-    toolbox_click(session, 0, "gizmos", "the toolbox gizmos row")
+    send_toolbar_cell_click(session, 0, "gizmos", "the visibility popup's gizmos box")
     session.wait(
         message_pattern(GIZMOS_STATE_TOKEN, r"\s+enabled=false"),
         60,
@@ -196,7 +206,7 @@ def run_component_gizmo_steps(state: StepState) -> None:
         drawn_count(session, "the switched-off dump") == 0
     ), "a switched-off pass still drew"
     begin = session.length()
-    toolbox_click(session, 0, "gizmos", "the toolbox gizmos row again")
+    send_toolbar_cell_click(session, 0, "gizmos", "the visibility popup's gizmos box again")
     session.wait(
         message_pattern(GIZMOS_STATE_TOKEN, r"\s+enabled=true"),
         60,
@@ -206,7 +216,7 @@ def run_component_gizmo_steps(state: StepState) -> None:
     assert (
         drawn_count(session, "the switched-on dump") >= 1
     ), "a switched-on pass drew nothing"
-    print_ok("the toolbox row switches the whole gizmo pass, and the drawing follows")
+    print_ok("the visibility popup's gizmos box switches the whole gizmo pass, and the drawing follows")
 
     # Step 4: hiding the type through the preferences stops it. The scripted
     # verb writes the same key the Preferences tab's switch writes, so the file

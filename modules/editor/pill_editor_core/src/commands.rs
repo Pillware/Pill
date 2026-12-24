@@ -1081,6 +1081,9 @@ pub struct EditorPreferences {
     /// The gizmo tool's persisted state.
     #[serde(default)]
     pub gizmo: Option<GizmoPreferences>,
+    /// The scene viewport's persisted settings.
+    #[serde(default)]
+    pub viewport: Option<ViewportPreferences>,
     /// The command that opens the user's code editor.
     #[serde(default)]
     pub code_editor_command: Option<String>,
@@ -1113,6 +1116,96 @@ fn default_scale_step() -> f32 {
     0.1
 }
 
+/// The scene viewport's persisted settings: the camera's field of view, its
+/// background colour and the grid's line colour.
+///
+/// The colours are `#rrggbbaa` text in the file, and the grid colour's alpha is
+/// the grid's visibility.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ViewportPreferences {
+    /// The scene camera's vertical field of view, in degrees.
+    #[serde(default)]
+    pub fov: Option<f32>,
+    /// The colour each scene view's background clears to, as `#rrggbbaa` text.
+    #[serde(default)]
+    pub background: Option<String>,
+    /// The scene grid's line colour, as `#rrggbbaa` text; an alpha of zero
+    /// hides the grid.
+    #[serde(default)]
+    pub grid_colour: Option<String>,
+}
+
+/// The scene viewport's settings resolved against their defaults: the camera's
+/// vertical field of view in degrees, the background colour and the grid's line
+/// colour, both in linear channels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewportSettings {
+    /// The scene camera's vertical field of view, in degrees.
+    pub fov: f32,
+    /// The colour each scene view's background clears to.
+    pub background: [f32; 4],
+    /// The scene grid's line colour; an alpha of zero hides the grid.
+    pub grid_colour: [f32; 4],
+}
+
+impl Default for ViewportSettings {
+    fn default() -> Self {
+        Self {
+            fov: crate::preferences::VIEWPORT_FOV_DEFAULT,
+            background: crate::preferences::VIEWPORT_BACKGROUND_DEFAULT,
+            grid_colour: crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT,
+        }
+    }
+}
+
+impl ViewportSettings {
+    /// Returns whether the scene grid draws: its colour's alpha is above zero.
+    pub fn is_grid_visible(&self) -> bool {
+        self.grid_colour[3] > 0.0
+    }
+
+    /// Resolves the viewport settings a preferences document holds, using the
+    /// default for any value the document leaves out or spells unusably.
+    pub fn from_preferences(preferences: &EditorPreferences) -> Self {
+        let Some(viewport) = &preferences.viewport else {
+            return Self::default();
+        };
+        let mut resolved = Self::default();
+        if let Some(fov) = viewport.fov.filter(|fov| fov.is_finite()) {
+            resolved.fov = fov.clamp(
+                crate::preferences::VIEWPORT_FOV_RANGE.0,
+                crate::preferences::VIEWPORT_FOV_RANGE.1,
+            );
+        }
+        if let Some(background) = viewport
+            .background
+            .as_deref()
+            .and_then(crate::preferences::parse_preference_color)
+        {
+            resolved.background = background;
+        }
+        if let Some(grid_colour) = viewport
+            .grid_colour
+            .as_deref()
+            .and_then(crate::preferences::parse_preference_color)
+        {
+            resolved.grid_colour = grid_colour;
+        }
+        resolved
+    }
+}
+
+/// Reads the scene viewport's settings the preferences file holds. A missing or
+/// unreadable file gives the defaults and never an error.
+pub fn read_viewport_settings(directory: &std::path::Path) -> ViewportSettings {
+    let preferences =
+        crate::editor_files::read_yaml::<EditorPreferences>(&directory.join(PREFERENCES_FILE))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    ViewportSettings::from_preferences(&preferences)
+}
+
 /// The gizmo tool's persisted state.
 ///
 /// The top-level fields hold the last-used values; `projects` remembers a
@@ -1126,7 +1219,15 @@ pub struct GizmoPreferences {
     /// The last active space, when one was chosen.
     #[serde(default)]
     pub space: Option<crate::gizmo::GizmoSpace>,
-    /// Whether dragging snapped, when the toggle was used.
+    /// Whether the translate and scale drags snapped, when the toggle was
+    /// used.
+    #[serde(default)]
+    pub snap_grid: Option<bool>,
+    /// Whether the rotate drag snapped, when the toggle was used.
+    #[serde(default)]
+    pub snap_angle: Option<bool>,
+    /// The older single snapping toggle an existing file may still hold. It is
+    /// read as the value of both flags and never written.
     #[serde(default)]
     pub snap: Option<bool>,
     /// The component gizmo types the editor hides.
@@ -1146,7 +1247,14 @@ pub struct GizmoProjectPreferences {
     /// The project's last active space.
     #[serde(default)]
     pub space: Option<crate::gizmo::GizmoSpace>,
-    /// The project's last snapping toggle.
+    /// The project's last grid snapping toggle.
+    #[serde(default)]
+    pub snap_grid: Option<bool>,
+    /// The project's last angle snapping toggle.
+    #[serde(default)]
+    pub snap_angle: Option<bool>,
+    /// The project's older single snapping toggle, read as both flags and
+    /// never written.
     #[serde(default)]
     pub snap: Option<bool>,
 }
@@ -1199,7 +1307,14 @@ pub fn read_gizmo_settings(
         gizmo_settings.space = space;
     }
     if let Some(snap) = gizmo.snap {
-        gizmo_settings.snap = snap;
+        gizmo_settings.snap_grid = snap;
+        gizmo_settings.snap_angle = snap;
+    }
+    if let Some(snap_grid) = gizmo.snap_grid {
+        gizmo_settings.snap_grid = snap_grid;
+    }
+    if let Some(snap_angle) = gizmo.snap_angle {
+        gizmo_settings.snap_angle = snap_angle;
     }
     // Step 3: let this project's own entry win.
     if let Some(project_entry) = gizmo.projects.get(project) {
@@ -1210,7 +1325,14 @@ pub fn read_gizmo_settings(
             gizmo_settings.space = space;
         }
         if let Some(snap) = project_entry.snap {
-            gizmo_settings.snap = snap;
+            gizmo_settings.snap_grid = snap;
+            gizmo_settings.snap_angle = snap;
+        }
+        if let Some(snap_grid) = project_entry.snap_grid {
+            gizmo_settings.snap_grid = snap_grid;
+        }
+        if let Some(snap_angle) = project_entry.snap_angle {
+            gizmo_settings.snap_angle = snap_angle;
         }
     }
     gizmo_settings
@@ -1244,7 +1366,15 @@ pub fn write_gizmo_preferences(
             .unwrap_or_default();
         gizmo.insert("mode".to_string(), serde_json::json!(settings.mode));
         gizmo.insert("space".to_string(), serde_json::json!(settings.space));
-        gizmo.insert("snap".to_string(), serde_json::json!(settings.snap));
+        gizmo.insert(
+            "snap_grid".to_string(),
+            serde_json::json!(settings.snap_grid),
+        );
+        gizmo.insert(
+            "snap_angle".to_string(),
+            serde_json::json!(settings.snap_angle),
+        );
+        gizmo.remove("snap");
         let mut projects = gizmo
             .get("projects")
             .and_then(|value| value.as_object().cloned())
@@ -1254,7 +1384,8 @@ pub fn write_gizmo_preferences(
             serde_json::json!({
                 "mode": settings.mode,
                 "space": settings.space,
-                "snap": settings.snap,
+                "snap_grid": settings.snap_grid,
+                "snap_angle": settings.snap_angle,
             }),
         );
         gizmo.insert("projects".to_string(), serde_json::Value::Object(projects));
@@ -1690,7 +1821,8 @@ mod tests {
         let gizmo_settings = crate::gizmo::GizmoSettings {
             mode: crate::gizmo::GizmoMode::Rotate,
             space: crate::gizmo::GizmoSpace::Local,
-            snap: true,
+            snap_grid: true,
+            snap_angle: true,
             ..crate::gizmo::GizmoSettings::default()
         };
         write_gizmo_preferences(&directory, "italian_brainrot", &gizmo_settings).unwrap();
@@ -1714,7 +1846,8 @@ mod tests {
         let read_back_settings = read_gizmo_settings(&directory, "italian_brainrot");
         assert_eq!(read_back_settings.mode, crate::gizmo::GizmoMode::Rotate);
         assert_eq!(read_back_settings.space, crate::gizmo::GizmoSpace::Local);
-        assert!(read_back_settings.snap);
+        assert!(read_back_settings.snap_grid);
+        assert!(read_back_settings.snap_angle);
         // A project the file never saw keeps the last-used values.
         let unknown_project_settings = read_gizmo_settings(&directory, "circus_demo");
         assert_eq!(
@@ -1734,6 +1867,114 @@ mod tests {
             crate::gizmo::GizmoMode::Rotate
         );
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A preferences file written by the older single snapping toggle starts a
+    /// session with both snapping flags on, and the next save replaces the old
+    /// key with the two new ones.
+    #[test]
+    fn an_old_single_snap_preference_turns_both_snapping_flags_on() {
+        let directory = std::env::temp_dir().join(format!(
+            "ecs-gizmo-snap-migration-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join(PREFERENCES_FILE),
+            "gizmo:\n  snap: true\n  projects:\n    legacy_project:\n      snap: true\n",
+        )
+        .unwrap();
+        for project in ["another_project", "legacy_project"] {
+            assert!(
+                read_gizmo_settings(&directory, project).snap_grid,
+                "{project} starts with grid snapping on"
+            );
+            assert!(
+                read_gizmo_settings(&directory, project).snap_angle,
+                "{project} starts with angle snapping on"
+            );
+        }
+
+        // The next save replaces the old key with the two new ones.
+        let gizmo_settings = crate::gizmo::GizmoSettings {
+            snap_grid: true,
+            snap_angle: true,
+            ..crate::gizmo::GizmoSettings::default()
+        };
+        write_gizmo_preferences(&directory, "legacy_project", &gizmo_settings).unwrap();
+        let document: serde_json::Value = crate::editor_files::parse_yaml(
+            &std::fs::read(directory.join(PREFERENCES_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert!(document["gizmo"].get("snap").is_none());
+        assert_eq!(document["gizmo"]["snap_grid"], true);
+        assert_eq!(document["gizmo"]["snap_angle"], true);
+        assert_eq!(
+            document["gizmo"]["projects"]["legacy_project"]["snap_grid"],
+            true
+        );
+        assert!(document["gizmo"]["projects"]["legacy_project"]
+            .get("snap")
+            .is_none());
+
+        // A new key beside the old one wins over it, so a file carrying both
+        // never turns a flag the person switched off back on.
+        std::fs::write(
+            directory.join(PREFERENCES_FILE),
+            "gizmo:\n  snap: true\n  snap_grid: false\n  snap_angle: false\n",
+        )
+        .unwrap();
+        assert!(!read_gizmo_settings(&directory, "another_project").snap_grid);
+        assert!(!read_gizmo_settings(&directory, "another_project").snap_angle);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// The viewport settings start at their defaults, take the file's values
+    /// when it holds them, and keep the default for a value it spells
+    /// unusably.
+    #[test]
+    fn viewport_settings_resolve_from_preferences_with_defaults() {
+        assert_eq!(
+            ViewportSettings::from_preferences(&EditorPreferences::default()),
+            ViewportSettings::default()
+        );
+        assert!(
+            ViewportSettings::default().is_grid_visible(),
+            "the grid starts visible"
+        );
+        let mut preferences = EditorPreferences {
+            viewport: Some(ViewportPreferences {
+                fov: Some(42.0),
+                background: Some("#00000000".to_string()),
+                grid_colour: Some("#ff0000ff".to_string()),
+            }),
+            ..EditorPreferences::default()
+        };
+        let mut resolved = ViewportSettings::from_preferences(&preferences);
+        assert_eq!(resolved.fov, 42.0);
+        assert_eq!(resolved.background[3], 0.0);
+        assert!((resolved.grid_colour[0] - 1.0).abs() < 0.001);
+        assert!(resolved.is_grid_visible());
+
+        preferences.viewport = Some(ViewportPreferences {
+            fov: Some(500.0),
+            background: Some("not a colour".to_string()),
+            grid_colour: Some("#ff000000".to_string()),
+        });
+        resolved = ViewportSettings::from_preferences(&preferences);
+        assert_eq!(resolved.fov, crate::preferences::VIEWPORT_FOV_RANGE.1);
+        assert_eq!(
+            resolved.background,
+            crate::preferences::VIEWPORT_BACKGROUND_DEFAULT
+        );
+        assert!(
+            !resolved.is_grid_visible(),
+            "a grid colour with no alpha hides the grid"
+        );
     }
 
     #[test]

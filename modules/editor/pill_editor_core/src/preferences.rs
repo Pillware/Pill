@@ -122,6 +122,33 @@ pub const GIZMO_ICON_SIZE_RANGE: (f32, f32) = (8.0, 64.0);
 /// them. [`keymap_preset`] reads the same names.
 pub const KEYMAP_PRESET_NAMES: &[&str] = &["blender", "unity", "godot", "unreal"];
 
+/// The preference key the scene viewport's camera field of view lives under, in
+/// degrees.
+pub const VIEWPORT_FOV_KEY: &str = "viewport.fov";
+
+/// The preference key the scene viewport's background colour lives under, as
+/// `#rrggbbaa` text.
+pub const VIEWPORT_BACKGROUND_KEY: &str = "viewport.background";
+
+/// The preference key the scene grid's line colour lives under, as `#rrggbbaa`
+/// text. An alpha of zero hides the grid.
+pub const VIEWPORT_GRID_COLOUR_KEY: &str = "viewport.grid_colour";
+
+/// The field of view the scene camera uses when the file says nothing: the
+/// camera component's own default, in degrees.
+pub const VIEWPORT_FOV_DEFAULT: f32 = 60.0;
+
+/// The range a file's viewport field of view is clamped into, in degrees.
+pub const VIEWPORT_FOV_RANGE: (f32, f32) = (10.0, 120.0);
+
+/// The background colour the scene viewport clears to when the file says
+/// nothing: the engine's default background.
+pub const VIEWPORT_BACKGROUND_DEFAULT: [f32; 4] = pill_renderer_api::DEFAULT_BACKGROUND;
+
+/// The grid colour the scene grid draws with when the file says nothing: the
+/// renderer contract's default grid line colour.
+pub const VIEWPORT_GRID_COLOUR_DEFAULT: [f32; 4] = pill_renderer_api::editor::DEFAULT_GRID_COLOUR;
+
 /// A number that cannot go below zero, edited with fractional steps.
 const NON_NEGATIVE_FRACTIONAL: NumberShape = NumberShape::FRACTIONAL.with_bounds(Some(0.0), None);
 
@@ -591,6 +618,32 @@ pub fn set_key(document: &mut Map<String, Value>, key: &str, value: Value) -> Re
     Ok(())
 }
 
+/// Parses the `#rrggbbaa` text a colour preference stores into linear colour
+/// channels. The code may start with `#` and may use either case; anything
+/// that is not eight hex digits gives `None`.
+pub fn parse_preference_color(text: &str) -> Option<[f32; 4]> {
+    let digits = text.trim().trim_start_matches('#');
+    if digits.len() != 8 || !digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte_at = |position: usize| u8::from_str_radix(&digits[position..position + 2], 16).ok();
+    Some([
+        egui::ecolor::linear_f32_from_gamma_u8(byte_at(0)?),
+        egui::ecolor::linear_f32_from_gamma_u8(byte_at(2)?),
+        egui::ecolor::linear_f32_from_gamma_u8(byte_at(4)?),
+        f32::from(byte_at(6)?) / 255.0,
+    ])
+}
+
+/// Formats linear colour channels as the `#rrggbbaa` text a colour preference
+/// stores, in lowercase.
+pub fn format_preference_color(channels: &[f32; 4]) -> String {
+    format!(
+        "#{}",
+        crate::value_field::format_color_hex(channels, 4).to_ascii_lowercase()
+    )
+}
+
 /// Removes one dotted key, and then every parent object the removal left
 /// empty. A key that is not there leaves the document as it was.
 pub fn remove_key(document: &mut Map<String, Value>, key: &str) {
@@ -750,6 +803,46 @@ mod tests {
         )
         .unwrap();
         assert!(StartupPreferences::from_document(&document).ui_overlay);
+    }
+
+    #[test]
+    fn a_preference_colour_round_trips_and_refuses_unusable_text() {
+        let grid_colour = [0.42, 0.43, 0.46, 1.0];
+        let formatted = format_preference_color(&grid_colour);
+        assert!(formatted.starts_with('#'), "{formatted}");
+        assert_eq!(formatted.len(), 9, "{formatted}");
+        let parsed = parse_preference_color(&formatted).expect("the formatted colour parses");
+        for (channel, expected) in parsed.iter().zip(grid_colour) {
+            assert!((channel - expected).abs() < 0.01, "{parsed:?}");
+        }
+        // The alpha scales linearly and the code may be written either way up
+        // and with or without the hash.
+        let half_alpha = parse_preference_color("80000080").expect("no hash parses");
+        assert_eq!(half_alpha[3], 128.0 / 255.0);
+        assert_eq!(
+            parse_preference_color("#00000000").map(|channels| channels[3]),
+            Some(0.0)
+        );
+        assert_eq!(parse_preference_color("#fff"), None);
+        assert_eq!(parse_preference_color("#gggggggg"), None);
+        assert_eq!(parse_preference_color(""), None);
+    }
+
+    #[test]
+    fn the_viewport_defaults_match_the_renderer_contract() {
+        assert_eq!(
+            VIEWPORT_FOV_DEFAULT,
+            pill_renderer_api::CameraComponent::default().vertical_fov,
+            "the fallback field of view is the camera component's own default"
+        );
+        assert_eq!(
+            VIEWPORT_BACKGROUND_DEFAULT,
+            pill_renderer_api::DEFAULT_BACKGROUND
+        );
+        assert_eq!(
+            VIEWPORT_GRID_COLOUR_DEFAULT,
+            pill_renderer_api::editor::DEFAULT_GRID_COLOUR
+        );
     }
 
     #[test]

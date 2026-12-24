@@ -38,7 +38,6 @@ from editor_step_support import (
     menu_click,
     menu_title_rect,
     rect_center,
-    toolbox_click,
     visible_scene_rect,
     wait_for_detail_components,
     wait_for_entity_count,
@@ -62,7 +61,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     )
 
     # Step 4g: the infinite scene grid - the view-bound scene
-    # viewports draw it under the world; the toolbox's grid row flips the
+    # viewports draw it under the world; the View menu's Grid row flips the
     # renderer's one switch, and the resolution names only the scene
     # surfaces (the game viewport never draws it).
     step_begin = session.length()
@@ -73,7 +72,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     assert on_line.group(1) == "true" and on_line.group(3) == "1,2,3", on_line.group(0)
     print_ok(f"the grid is on over the scene viewports ({on_line.group(3)})")
     begin = session.length()
-    toolbox_click(session, 0, "grid", "the toolbox turned the grid off")
+    menu_click(session, "view", "Grid", "Grid")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(SCENE_GRID_STATE_TOKEN), r"\s+enabled=false"),
         30,
@@ -91,7 +90,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     )
     print_ok("the grid switched off and stopped naming surfaces")
     begin = session.length()
-    toolbox_click(session, 0, "grid", "the toolbox turned the grid back on")
+    menu_click(session, "view", "Grid", "Grid")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(SCENE_GRID_STATE_TOKEN), r"\s+enabled=true"),
         30,
@@ -102,7 +101,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     assert "scene pick" not in picks, (
         "a grid row click reached the scene: {}".format(picks[-500:])
     )
-    print_ok("the grid toggles through the toolbox row")
+    print_ok("the grid toggles through the View menu's Grid row")
 
     # Step 4h: the menu bar - the pill mark and the six titles
     # above the dock. Every item runs the action its panel runs, so the
@@ -162,8 +161,8 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     wait_for_entity_count(session, count_before, "the undo removed the menu's entity")
     print_ok("the Create and Edit menus round-trip a recorded step")
 
-    # View -> Snap flips the same switch the toolbox's row does, twice, so
-    # the suite leaves it where it found it.
+    # View -> Snap flips both snapping flags at once, twice, so the suite
+    # leaves them where it found them.
     begin = session.length()
     menu_click(session, "view", "Snap", "Snap")
     session.wait(

@@ -705,6 +705,46 @@ fn brighten(color: Color32, amount: u8) -> Color32 {
 mod tests {
     use super::*;
 
+    /// The active state paints the theme's selected fill, so a selected tool
+    /// button reads differently from an idle one.
+    #[test]
+    fn an_active_icon_button_paints_the_selected_fill() {
+        let egui_context = egui::Context::default();
+        crate::style::apply(&egui_context);
+        let mut painted_buttons: Vec<(bool, egui::Rect)> = Vec::new();
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            for active in [false, true] {
+                let response =
+                    add_icon_button(ui, IconButton::new(Icon::Magnet, "snap").active(active));
+                painted_buttons.push((active, response.rect));
+            }
+        });
+        frame_output.textures_delta.clear();
+        let mut painted_idle_fill = None;
+        let mut painted_active_fill = None;
+        for clipped in &frame_output.shapes {
+            let egui::Shape::Rect(rect_shape) = &clipped.shape else {
+                continue;
+            };
+            for (active, rect) in &painted_buttons {
+                if rect_shape.rect != *rect {
+                    continue;
+                }
+                if *active {
+                    painted_active_fill = Some(rect_shape.fill);
+                } else {
+                    painted_idle_fill = Some(rect_shape.fill);
+                }
+            }
+        }
+        let idle_fill = painted_idle_fill.expect("the idle button painted a rectangle");
+        let active_fill = painted_active_fill.expect("the active button painted a rectangle");
+        assert_ne!(
+            idle_fill, active_fill,
+            "an active button wears the selected fill"
+        );
+    }
+
     /// The eye a system's read access shows, pinned to the number and the
     /// package name the Phosphor stylesheets give it: an edit to either is a
     /// deliberate one, and `every_icon_is_in_the_vendored_fonts` proves both

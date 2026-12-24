@@ -761,7 +761,8 @@ fn the_tool_event_fires_when_a_command_switches_the_tool() {
         vec![EditorCommand::SetGizmoTool {
             mode: Some(crate::gizmo::GizmoMode::Rotate),
             space: None,
-            snap: None,
+            snap_grid: None,
+            snap_angle: None,
         }],
     );
 
@@ -918,7 +919,7 @@ fn record_editor_state(context: &mut HookContext<'_>, _edit: &ComponentEdit<'_>)
         .push((
             format!("{:?}", gizmo.mode),
             format!("{:?}", gizmo.space),
-            gizmo.snap,
+            gizmo.snap_grid,
             context.active_tool(),
             viewport.active_view,
             viewport.pointer_in_view,
@@ -944,7 +945,8 @@ fn a_hook_reads_the_editor_state() {
         if let Some(state) = world.get_resource_mut::<crate::gizmo::GizmoState>() {
             state.settings.mode = crate::gizmo::GizmoMode::Rotate;
             state.settings.space = crate::gizmo::GizmoSpace::Local;
-            state.settings.snap = true;
+            state.settings.snap_grid = true;
+            state.settings.snap_angle = true;
         }
         let mut selection = EditorSelection::default();
         selection.set_entities(vec![entity]);
@@ -1105,7 +1107,12 @@ fn an_after_hook_that_adds_a_component_joins_the_step() {
 /// Rotates the gizmo whenever the probe's `value` is written.
 fn rotate_after(context: &mut HookContext<'_>, edit: &FieldEdit<'_, HookProbe>) {
     if edit.field == HookProbeField::Value {
-        context.queue_gizmo(Some(crate::gizmo::GizmoMode::Rotate), None, Some(true));
+        context.queue_gizmo(
+            Some(crate::gizmo::GizmoMode::Rotate),
+            None,
+            Some(true),
+            Some(true),
+        );
     }
 }
 
@@ -1133,7 +1140,14 @@ fn a_queued_gizmo_change_records_no_step() {
     write_field(&mut engine, entity, "value", 5.0);
     let settings = gizmo_settings(&engine);
     assert_eq!(settings.mode, crate::gizmo::GizmoMode::Rotate);
-    assert!(settings.snap, "both settings the builder named applied");
+    assert!(
+        settings.snap_grid,
+        "both settings the builder named applied"
+    );
+    assert!(
+        settings.snap_angle,
+        "both settings the builder named applied"
+    );
     assert_eq!(
         undo_depth(&engine),
         1,
@@ -1147,6 +1161,42 @@ fn a_queued_gizmo_change_records_no_step() {
         crate::gizmo::GizmoMode::Rotate,
         "undo does not walk a tool choice back"
     );
+}
+
+#[test]
+fn a_gizmo_command_naming_one_snapping_flag_leaves_the_other_alone() {
+    let mut engine = probe_engine();
+    queue_plain(
+        &mut engine,
+        vec![EditorCommand::SetGizmoTool {
+            mode: None,
+            space: None,
+            snap_grid: Some(true),
+            snap_angle: None,
+        }],
+    );
+    assert!(
+        gizmo_settings(&engine).snap_grid,
+        "the flag the command named changed"
+    );
+    assert!(
+        !gizmo_settings(&engine).snap_angle,
+        "the flag the command left out kept its value"
+    );
+    queue_plain(
+        &mut engine,
+        vec![EditorCommand::SetGizmoTool {
+            mode: None,
+            space: None,
+            snap_grid: None,
+            snap_angle: Some(true),
+        }],
+    );
+    assert!(
+        gizmo_settings(&engine).snap_grid,
+        "the grid flag survived the angle edit"
+    );
+    assert!(gizmo_settings(&engine).snap_angle, "the angle flag applied");
 }
 
 /// The entity a selection hook selects.
@@ -1249,7 +1299,12 @@ fn every_builder_queues_the_editors_own_command() {
         context.queue_create_entity();
         context.queue_destroy_entity(entity);
         context.queue_selection(vec![entity]);
-        context.queue_gizmo(Some(crate::gizmo::GizmoMode::Rotate), None, Some(true));
+        context.queue_gizmo(
+            Some(crate::gizmo::GizmoMode::Rotate),
+            None,
+            Some(true),
+            Some(true),
+        );
     }
 
     let (edits, source) = queue.take_edits();
@@ -1277,7 +1332,8 @@ fn every_builder_queues_the_editors_own_command() {
         vec![crate::editor_state::EditorCommand::SetGizmoTool {
             mode: Some(crate::gizmo::GizmoMode::Rotate),
             space: None,
-            snap: Some(true),
+            snap_grid: Some(true),
+            snap_angle: Some(true),
         }],
         "a gizmo change is a control, not an edit"
     );
@@ -1335,7 +1391,12 @@ fn every_builder_is_a_no_op_under_a_replay_and_reports_once() {
         context.queue_create_entity();
         context.queue_destroy_entity(entity);
         context.queue_selection(vec![entity]);
-        context.queue_gizmo(Some(crate::gizmo::GizmoMode::Rotate), None, Some(true));
+        context.queue_gizmo(
+            Some(crate::gizmo::GizmoMode::Rotate),
+            None,
+            Some(true),
+            Some(true),
+        );
         context.queue(EditorCommand::SetSelection {
             entities: Vec::new(),
             asset: None,
@@ -1365,7 +1426,7 @@ fn every_builder_is_a_no_op_under_a_replay_and_reports_once() {
             FieldEditCause::HistoryRestored,
             "test.hooks",
         );
-        context.queue_gizmo(None, Some(crate::gizmo::GizmoSpace::Local), None);
+        context.queue_gizmo(None, Some(crate::gizmo::GizmoSpace::Local), None, None);
     }
     assert!(
         queue.take_controls().is_empty(),
