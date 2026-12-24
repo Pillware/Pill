@@ -174,10 +174,9 @@ pub struct EditorPanelViewer<'a> {
     pub pressed_badge: Option<pill_engine::Entity>,
     /// The editor's smoothed frame rate, for the scene's counter.
     pub frames_per_second: f32,
-    /// The active tab of each leaf this pass, one entry per leaf. The tab bar
-    /// draws its accent underline under these tabs only, so an unselected tab
-    /// keeps the strip's neutral line.
-    pub active_panels: &'a [EditorPanel],
+    /// The tab the accent line marks this pass: the focused leaf's active tab.
+    /// The other groups' active tabs keep the raised block without a line.
+    pub accent_panel: Option<EditorPanel>,
     /// What the pass could not do while the dock and its tabs were borrowed:
     /// pop a tab out or re-dock one, open a new scene view, hand a dragged
     /// tile to the OS, or quit. Each request is written where it is raised and
@@ -501,14 +500,10 @@ pub fn run_frame(
     // The rows record their rectangles either way - the shell's own tests read
     // them - but only a scripted run asks for them in the log.
     inspector.log_rects = shell_input.scripted;
-    // Only a leaf's active tab gets the accent underline, and the dock draws
-    // its own line under every tab in one colour. The pass therefore reads
-    // which tabs are active before the dock paints them.
-    let active_panels: Vec<EditorPanel> = dock
-        .state()
-        .iter_leaves()
-        .filter_map(|(_path, leaf)| leaf.tabs.get(leaf.active.0).copied())
-        .collect();
+    // Only the focused group's active tab gets the accent line, and the dock
+    // draws its own line under every tab in one colour. The pass therefore
+    // reads the tab to mark before the dock paints the tabs.
+    let accent_panel = dock.focused_panel();
     // The asset files with unsaved module work, which the Assets tab marks.
     let unsaved_asset_paths: Vec<String> = unsaved_work
         .items()
@@ -536,7 +531,7 @@ pub fn run_frame(
         hot_badge: None,
         pressed_badge: None,
         frames_per_second: shell_input.frames_per_second,
-        active_panels: &active_panels,
+        accent_panel,
         console_filters,
         console_session,
         requests: shell_requests,
@@ -593,14 +588,18 @@ pub fn run_frame(
             if shell_input.has_caption {
                 caption_bar(ui.ctx(), menubar, shell_input, &mut viewer);
             }
-            // Tab bars carry the tabs and their close buttons only. With no
-            // collapse chevron and no panel-level close-all button, a panel closes
-            // exactly when its last tab closes.
+            // Tab bars carry the tabs only: no close button, no collapse
+            // chevron and no panel-level close-all button, so a tab closes from
+            // its context menu's Close row or a middle click and a panel closes
+            // exactly when its last tab closes. The dock's own close controls
+            // would all come back with `show_close_buttons(true)`, whose menu
+            // Close row the shell replaces with its own.
             DockArea::new(dock.state_mut())
                 .style(style::dock_style(
                     ui.ctx().global_style().as_ref(),
                     &style::palette(),
                 ))
+                .show_close_buttons(false)
                 .show_leaf_collapse_buttons(false)
                 .show_leaf_close_all_buttons(false)
                 .show_inside(ui, &mut viewer);
@@ -1116,7 +1115,7 @@ pub fn draw_module_panel(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, 
 }
 
 /// The dock tab's menu rows: Pop Out wherever a tab is, Redock on a floating
-/// surface.
+/// surface, and Close.
 #[pill_hot_fn]
 pub fn panel_context_menu(
     viewer: &mut EditorPanelViewer<'_>,
@@ -1145,6 +1144,12 @@ pub fn panel_context_menu(
         viewer.deferred.panel_redock = Some(path.surface);
         ui.close();
     }
+    // The tab carries no close button, so the menu is the visible way to close
+    // it; the dock's own Close row is off with `show_close_buttons`.
+    if icons::add_icon_button(ui, icons::IconButton::new(icons::Icon::X, "Close")).clicked() {
+        viewer.deferred.panel_close = Some(tab);
+        ui.close();
+    }
     // This menu's frame belongs to the dock, so only the content drawn here is
     // reported. With its rectangle in the overlay regions, a click on a menu
     // item over the viewport never becomes a scene pick.
@@ -1157,16 +1162,19 @@ pub fn panel_context_menu(
     });
 }
 
-/// The tab button hook: the active tab's accent underline, and the tab menu's
-/// once-per-click log.
+/// The tab button hook: the focused tab's accent line, a middle click that
+/// closes the tab, and the tab menu's once-per-click log.
 #[pill_hot_fn]
 pub fn panel_button(
     viewer: &mut EditorPanelViewer<'_>,
     tab: EditorPanel,
     response: &egui::Response,
 ) {
-    if viewer.active_panels.contains(&tab) {
-        paint_active_panel_underline(response);
+    if viewer.accent_panel == Some(tab) {
+        paint_panel_accent_line(response);
+    }
+    if response.middle_clicked() {
+        viewer.deferred.panel_close = Some(tab);
     }
     if response.secondary_clicked() {
         log_context_menu("panel");

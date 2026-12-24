@@ -3,7 +3,7 @@
 //!
 //! # Responsibilities
 //!
-//! - [`dock_chrome`]: a panel's icon, the active panel's underline and the
+//! - [`dock_chrome`]: a panel's icon, the focused tab's accent line and the
 //!   redock a panel menu asks for.
 //! - [`overlay_regions`]: the rectangles the frame reports as the UI's.
 //! - [`selection`]: the selection moves the panels and the scene views make.
@@ -21,11 +21,13 @@ use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
 /// The [`dock_chrome`] module: the dock's own chrome - the tab icons, the
-/// active tab's accent line and the redock a tab menu asks for.
+/// focused tab's accent line and the redock a tab menu asks for.
 pub mod dock_chrome;
 
 pub use dock_chrome::apply_panel_redock;
-pub use dock_chrome::paint_active_panel_underline;
+pub use dock_chrome::build_panel_accent_corners;
+pub use dock_chrome::build_panel_accent_rect;
+pub use dock_chrome::paint_panel_accent_line;
 pub use dock_chrome::panel_icon;
 
 /// The [`overlay_regions`] module: the rectangles the frame reports as the

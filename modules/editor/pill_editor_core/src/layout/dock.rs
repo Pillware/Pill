@@ -371,6 +371,20 @@ impl EditorDock {
         self.state.find_tab(&tab).is_some()
     }
 
+    /// The tab the shell's accent line marks: the active tab of the focused
+    /// leaf.
+    ///
+    /// A fresh dock has no focused leaf until a click or [`activate_panel`]
+    /// picks one, so the first leaf's active tab stands in until then and the
+    /// strip always shows one focused group.
+    pub fn focused_panel(&self) -> Option<EditorPanel> {
+        let leaf = match self.state.focused_leaf() {
+            Some(path) => self.state[path.surface][path.node].get_leaf()?,
+            None => self.state.iter_leaves().next().map(|(_path, leaf)| leaf)?,
+        };
+        leaf.tabs.get(leaf.active.0).copied()
+    }
+
     /// The tab a new scene view takes: one past the highest view index the
     /// dock holds today.
     ///
@@ -469,6 +483,19 @@ impl EditorDock {
         self.popouts.remove(index);
         self.state.push_to_focused_leaf(tab);
         true
+    }
+
+    /// Closes `tab` if the dock holds it: the tab leaves its group, and a
+    /// group left empty goes with it. Reports whether a docked tab was
+    /// removed.
+    ///
+    /// A tab that is popped out is not in the dock tree, so closing it is
+    /// refused: its own window carries the button that brings it back.
+    pub fn close_tab(&mut self, tab: EditorPanel) -> bool {
+        let Some(path) = self.state.find_tab(&tab) else {
+            return false;
+        };
+        self.state.remove_tab(path).is_some()
     }
 
     /// Rewrite every module tab's slot from the ids the document carried to
@@ -708,6 +735,24 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_tab_removes_it_and_its_empty_group() {
+        let mut dock = EditorDock::new();
+        assert!(dock.close_tab(EditorPanel::Statistics));
+        assert!(!dock.contains(EditorPanel::Statistics));
+        // A tab the dock no longer holds, and one popped out into its own
+        // window, are refused.
+        assert!(!dock.close_tab(EditorPanel::Statistics));
+        assert!(dock.pop_out(EditorPanel::Inspector));
+        assert!(!dock.close_tab(EditorPanel::Inspector));
+        assert_eq!(dock.popouts(), [EditorPanel::Inspector]);
+        // Entities sits alone in its group: closing it takes the group too.
+        let leaves_before = dock.state().iter_leaves().count();
+        assert!(dock.close_tab(EditorPanel::Entities));
+        assert_eq!(dock.state().iter_leaves().count(), leaves_before - 1);
+        assert!(!dock.contains(EditorPanel::Entities));
+    }
+
+    #[test]
     fn the_last_docked_tab_is_never_popped_out() {
         let mut dock = EditorDock::new();
         for tab in [
@@ -760,6 +805,25 @@ mod tests {
             .expect("the tab sits in a leaf");
         let active = leaf.tabs[leaf.active.0];
         assert_eq!(active, EditorPanel::Systems);
+    }
+
+    #[test]
+    fn the_focused_panel_is_the_active_tab_of_the_focused_leaf() {
+        let mut dock = EditorDock::new();
+        assert!(
+            dock.focused_panel().is_some(),
+            "a fresh dock still marks one tab before the first click"
+        );
+        // Bringing Scene 2 forward focuses the centre group and marks it, not
+        // the group's first tab.
+        assert!(activate_panel(dock.state_mut(), EditorPanel::Scene(1)));
+        assert_eq!(dock.focused_panel(), Some(EditorPanel::Scene(1)));
+        // Another group's tab takes the mark over with its own leaf.
+        assert!(activate_panel(dock.state_mut(), EditorPanel::Inspector));
+        assert_eq!(dock.focused_panel(), Some(EditorPanel::Inspector));
+        // Within the focused group, the mark follows the active tab.
+        assert!(activate_panel(dock.state_mut(), EditorPanel::Systems));
+        assert_eq!(dock.focused_panel(), Some(EditorPanel::Systems));
     }
 
     #[test]

@@ -447,7 +447,7 @@ mod tests {
             game_rect: None,
             overlay_regions: Vec::new(),
             frames_per_second: 60.0,
-            active_panels: &[],
+            accent_panel: None,
             deferred: &mut deferred,
             console_filters: &mut console_filters,
             console_session: &mut ConsoleSession::default(),

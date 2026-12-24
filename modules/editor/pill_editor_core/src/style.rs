@@ -240,6 +240,12 @@ pub fn current_layers() -> Vec<ThemeLayerInfo> {
     read_resolved_theme(|resolved| resolved.layers.clone())
 }
 
+/// The active dock tab's accent line width, in points, from the theme's
+/// `shape.tab_underline_width`.
+pub fn tab_underline_width() -> f32 {
+    read_resolved_theme(|resolved| resolved.theme.shape.tab_underline_width)
+}
+
 /// The window frame and tab-strip background.
 pub fn frame() -> Color32 {
     palette().frame
@@ -936,40 +942,50 @@ pub fn caption_line(theme: &Theme, run_mode: RunMode) -> Option<Color32> {
     Some(Palette::from_theme(theme).caption_accent)
 }
 
+/// The rounded top corner radius of a dock tab, in points.
+///
+/// An active tab is a raised block whose top corners are rounded and whose
+/// bottom edge joins the panel body. The shell reads this radius for the accent
+/// line it paints across the block's top edge.
+pub const DOCK_TAB_CORNER_RADIUS: u8 = 5;
+
 /// The `egui_dock` styling for the shell's `DockArea`.
 ///
-/// It starts from `egui_style` and changes it to the editor's look: flat tabs
-/// that join their active bodies, a dark tab strip and thin separators between
-/// panels. The colours come from `palette`; only an inactive tab's fill is
-/// transparent.
+/// It starts from `egui_style` and changes it to the editor's look: the active
+/// tab is a raised block in the panel body's colour with rounded top corners,
+/// joined to its panel; inactive tabs have no fill, no border and muted text;
+/// the tab strip is a darker band and panel boundaries are thin separators. The
+/// colours come from `palette`; only an inactive tab's fill is transparent.
 pub fn dock_style(egui_style: &egui::Style, palette: &Palette) -> egui_dock::Style {
     let mut style = egui_dock::Style::from_egui(egui_style);
     style.main_surface_border_stroke = Stroke::NONE;
     style.dock_area_padding = None;
-    // The tab strip is a darker band. The active tab takes the body's fill and
-    // carries the accent underline, so it reads as one surface with its panel.
-    // The line under the tabs is the neutral separator. The accent underline
-    // belongs to the selected tab only, and the shell paints it, because the
-    // dock uses one line colour for every tab.
+    // The tab strip is a darker band under raised tab blocks. No vertical
+    // margin, so a tab fills the strip's height and the active block's bottom
+    // edge meets the panel body it joins. The line under the tabs is the
+    // neutral separator.
     style.tab_bar.bg_fill = palette.frame;
-    style.tab_bar.height = 26.0;
+    style.tab_bar.height = 30.0;
     style.tab_bar.corner_radius = CornerRadius::ZERO;
     style.tab_bar.hline_color = palette.line;
-    style.tab_bar.inner_margin = egui::Margin::symmetric(6, 3);
+    style.tab_bar.inner_margin = egui::Margin::symmetric(6, 0);
     // Tabs that do not fit scroll with the wheel over the strip, and the bar
     // the dock would draw under them is hidden, so the strip keeps its height.
     style.tab_bar.show_scroll_bar_on_overflow = false;
-    style.tab.active = tab_face(palette.panel, palette.text_strong);
-    style.tab.focused = tab_face(palette.panel, palette.text_strong);
-    style.tab.active_with_kb_focus = tab_face(palette.panel, palette.text_strong);
-    style.tab.inactive = tab_face(Color32::TRANSPARENT, palette.text_muted);
-    style.tab.inactive_with_kb_focus = tab_face(Color32::TRANSPARENT, palette.text_muted);
-    style.tab.hovered = tab_face(palette.panel_raised, palette.text);
-    style.tab.focused_with_kb_focus = tab_face(palette.panel_raised, palette.text);
-    // The active tab joins its body. The shell paints the accent underline
-    // there itself, so the dock must not draw the neutral line under it.
+    style.tab.active = build_raised_tab_face(palette.panel, palette.text_strong);
+    style.tab.focused = build_raised_tab_face(palette.panel, palette.text_strong);
+    style.tab.active_with_kb_focus = build_raised_tab_face(palette.panel, palette.text_strong);
+    style.tab.inactive = build_flat_tab_face(Color32::TRANSPARENT, palette.text_muted);
+    style.tab.inactive_with_kb_focus =
+        build_flat_tab_face(Color32::TRANSPARENT, palette.text_muted);
+    style.tab.hovered = build_raised_tab_face(palette.panel_raised, palette.text);
+    style.tab.focused_with_kb_focus = build_raised_tab_face(palette.panel_raised, palette.text);
+    // The active tab joins its body. The shell paints the accent line along
+    // the block's top edge itself, because the dock draws one line colour for
+    // every tab.
     style.tab.hline_below_active_tab_name = false;
-    style.tab.spacing = 0.0;
+    // Inactive tabs have no fill or border, so the gap is what separates them.
+    style.tab.spacing = 8.0;
     style.tab.tab_body.bg_fill = palette.panel;
     style.tab.tab_body.inner_margin = egui::Margin::same(6);
     style.tab.tab_body.corner_radius = CornerRadius::ZERO;
@@ -1016,9 +1032,31 @@ pub fn dock_style(egui_style: &egui::Style, palette: &Palette) -> egui_dock::Sty
     style
 }
 
-/// One `egui_dock` tab face: square corners and no outline, so the fill
-/// alone separates the states.
-fn tab_face(bg_fill: Color32, text_color: Color32) -> egui_dock::TabInteractionStyle {
+/// Returns the rounded top corners of a raised dock tab: the top two rounded,
+/// the bottom two square so the block joins its panel body.
+fn raised_tab_corners() -> CornerRadius {
+    CornerRadius {
+        nw: DOCK_TAB_CORNER_RADIUS,
+        ne: DOCK_TAB_CORNER_RADIUS,
+        sw: 0,
+        se: 0,
+    }
+}
+
+/// One raised `egui_dock` tab face: a filled block with rounded top corners
+/// and no outline.
+fn build_raised_tab_face(bg_fill: Color32, text_color: Color32) -> egui_dock::TabInteractionStyle {
+    egui_dock::TabInteractionStyle {
+        bg_fill,
+        text_color,
+        corner_radius: raised_tab_corners(),
+        outline_color: Color32::TRANSPARENT,
+    }
+}
+
+/// One flat `egui_dock` tab face: no fill and square corners, so the text
+/// colour alone separates the states.
+fn build_flat_tab_face(bg_fill: Color32, text_color: Color32) -> egui_dock::TabInteractionStyle {
     egui_dock::TabInteractionStyle {
         bg_fill,
         text_color,
@@ -1375,21 +1413,71 @@ mod tests {
         let dock = dock_style(&egui::Style::default(), &palette);
         assert_eq!(dock.tab_bar.bg_fill, palette.frame);
         assert_eq!(dock.tab_bar.hline_color, palette.line);
+        assert_eq!(dock.tab_bar.height, 30.0);
+        assert_eq!(
+            dock.tab_bar.inner_margin.top, 0,
+            "a tab fills the strip's height, so the active block meets its body"
+        );
+        assert_eq!(dock.tab_bar.inner_margin.bottom, 0);
         assert!(
             !dock.tab_bar.show_scroll_bar_on_overflow,
             "the tab bar hides its scroll bar; the wheel still scrolls the tabs"
         );
         assert!(
             !dock.tab.hline_below_active_tab_name,
-            "the shell paints the active tab's accent underline itself"
+            "the shell paints the active tab's accent line itself"
         );
         assert_eq!(dock.tab.active.bg_fill, palette.panel);
         assert_eq!(dock.tab.active.text_color, palette.text_strong);
+        assert_eq!(dock.tab.focused.bg_fill, palette.panel);
+        assert_eq!(dock.tab.inactive.bg_fill, Color32::TRANSPARENT);
         assert_eq!(dock.tab.inactive.text_color, palette.text_muted);
         assert_eq!(dock.tab.hovered.bg_fill, palette.panel_raised);
         assert_eq!(dock.tab.tab_body.bg_fill, palette.panel);
         assert_eq!(dock.separator.color_idle, palette.line);
         assert_ne!(dock.separator.color_hovered, palette.line);
+    }
+
+    #[test]
+    fn the_tab_underline_width_reads_the_theme_shape() {
+        let _record_guard = record_guard();
+        let _context = themed_context();
+        assert_eq!(
+            tab_underline_width(),
+            default_theme().shape.tab_underline_width
+        );
+    }
+
+    #[test]
+    fn a_raised_dock_tab_rounds_only_its_top_corners() {
+        let palette = Palette::from_theme(&default_theme());
+        fn build_styled_dock(palette: &Palette) -> egui_dock::Style {
+            dock_style(&egui::Style::default(), palette)
+        }
+        let dock = build_styled_dock(&palette);
+        let raised = raised_tab_corners();
+        assert_eq!(raised.nw, DOCK_TAB_CORNER_RADIUS);
+        assert_eq!(raised.ne, DOCK_TAB_CORNER_RADIUS);
+        assert_eq!(raised.sw, 0);
+        assert_eq!(raised.se, 0);
+        for face in [
+            &dock.tab.active,
+            &dock.tab.focused,
+            &dock.tab.active_with_kb_focus,
+            &dock.tab.hovered,
+            &dock.tab.focused_with_kb_focus,
+        ] {
+            assert_eq!(face.corner_radius, raised);
+            assert_eq!(
+                face.outline_color,
+                Color32::TRANSPARENT,
+                "the block's fill alone separates the tab from the strip"
+            );
+        }
+        assert_eq!(
+            dock.tab.spacing, 8.0,
+            "inactive tabs have no fill or border, so the gap separates them"
+        );
     }
 
     #[test]

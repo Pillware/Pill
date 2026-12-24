@@ -21,15 +21,17 @@
 //! 3. a tab menu's pop-out runs after those passes, so a tab that asked to
 //!    leave is drawn in the dock for the rest of this pass.
 //! 4. a re-dock runs after the pop-out, because both edit the dock tree.
-//! 5. a new scene view is docked after both, and the executable activates it
+//! 5. a tab a menu's Close row or a middle click closed leaves the dock tree
+//!    after the re-dock, because the dock was borrowed while the tab drew.
+//! 6. a new scene view is docked after both, and the executable activates it
 //!    through its own path, so the new tab is at the front of its group the
 //!    moment it appears.
-//! 6. a panel window's answer is cleared only after a pass that read it.
-//! 7. the scripted window request is cleared only when the panel it named
+//! 7. a panel window's answer is cleared only after a pass that read it.
+//! 8. the scripted window request is cleared only when the panel it named
 //!    drew.
-//! 8. a panel that went over its frame budget gets its toast after every pass
+//! 9. a panel that went over its frame budget gets its toast after every pass
 //!    that timed a panel, because the budget is only complete then.
-//! 9. the asks the pass raised for the executable - a Problems row, undo/redo
+//! 10. the asks the pass raised for the executable - a Problems row, undo/redo
 //!    and a dock tab - move onto the frame in one take, beside the drag path
 //!    and the menu's quit.
 //!
@@ -52,12 +54,12 @@ use pill_editor_shell::shell::*;
 /// The requests one shell pass could not act on, because the dock and its
 /// tabs were borrowed while it drew.
 ///
-/// Each field holds one request: a tab that asked to pop out or come back, a
-/// menu item that asked for one more scene view or a quit, a tile drag that
-/// left the windows. The tabs and menus write the value where they raise the
-/// request, through `EditorPanelViewer::deferred`, and this stage reads it back
-/// from there. So a request has one home, and nothing is copied between the
-/// pass and the stage that applies it.
+/// Each field holds one request: a tab that asked to pop out, come back or
+/// close, a menu item that asked for one more scene view or a quit, a tile
+/// drag that left the windows. The tabs and menus write the value where they
+/// raise the request, through `EditorPanelViewer::deferred`, and this stage
+/// reads it back from there. So a request has one home, and nothing is copied
+/// between the pass and the stage that applies it.
 #[derive(Default)]
 pub struct FrameRequests {
     /// The asset path a tile drag handed over. The shell cannot start an OLE
@@ -69,6 +71,8 @@ pub struct FrameRequests {
     /// The floating surface whose tabs a tab menu asked to bring back into
     /// the dock.
     pub panel_redock: Option<SurfaceIndex>,
+    /// The tab a tab menu's Close row or a middle click asked to close.
+    pub panel_close: Option<EditorPanel>,
     /// Whether the Window menu asked for one more scene view.
     pub new_scene_view: bool,
     /// Whether a menu asked the editor to quit. The executable saves the dock
@@ -126,7 +130,19 @@ pub fn settle_pass(
     if let Some(surface) = viewer.deferred.panel_redock {
         pill_editor_shell::shell::apply_panel_redock(dock.state_mut(), surface);
     }
-    // Step 5: the Window menu's "New Scene View". It waits for the same
+    // Step 5: the tab a tab menu's Close row or a middle click asked to
+    // close. The dock was borrowed while the tab drew, so the removal waits
+    // until now.
+    if let Some(tab) = viewer.deferred.panel_close {
+        if dock.close_tab(tab) {
+            pill_core::info!(
+                target: telemetry_target::EDITOR,
+                panel = tab.name().as_str(),
+                "panel closed"
+            );
+        }
+    }
+    // Step 6: the Window menu's "New Scene View". It waits for the same
     // reason, and the executable activates the tab through its own path.
     if viewer.deferred.new_scene_view {
         let tab = dock.next_scene_view();
@@ -151,18 +167,18 @@ pub fn settle_pass(
             );
         }
     }
-    // Step 6: the pass was offered the modal's answer, so the next pass must
+    // Step 7: the pass was offered the modal's answer, so the next pass must
     // not act on it again. The copy lives on the viewer, which is what read
     // it, so no second flag has to agree with it.
     if viewer.panel_answer.is_some() {
         windows.answer = None;
     }
-    // Step 7: the panel a scripted window request named drew this pass, so
+    // Step 8: the panel a scripted window request named drew this pass, so
     // the request is spent.
     if viewer.pending_panel_window_used {
         *window_ping = None;
     }
-    // Step 8: a panel the budget marked as too slow gets one toast, named
+    // Step 9: a panel the budget marked as too slow gets one toast, named
     // after its tab so the person can tell which panel it is. The budget is
     // complete only after the passes that timed the panels, and `toasted`
     // keeps the line to one.
@@ -179,7 +195,7 @@ pub fn settle_pass(
         );
         toasts.push_local(NoticeLevel::Warning, text, frame_index);
     }
-    // Step 9: the asks this pass raised for the executable leave on the
+    // Step 10: the asks this pass raised for the executable leave on the
     // frame. One take moves the whole value, so no request is left behind by
     // a caller that answered one and forgot another.
     shell_frame.requests = std::mem::take(viewer.requests);
