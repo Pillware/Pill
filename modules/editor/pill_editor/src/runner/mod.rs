@@ -3969,14 +3969,30 @@ impl EditorWindow {
         // mutably, and the ring is a shared handle rather than the window's.
         let log_buffer = self.log_buffer.clone();
         let world = self.host.host_mut().engine_mut().world_mut();
-        // The tab's filters live in the shell session; applying them here means
-        // this frame's snapshot already shows what the person just chose.
-        let filters = world
-            .get_resource::<EditorShellState>()
-            .map(|state| state.console_filters.clone());
-        if let (Some(filters), Some(state)) = (filters, world.get_resource_mut::<ConsoleState>()) {
-            if state.settings() != filters {
-                state.apply(&filters);
+        // The tab's filters and its clear request live in the shell session;
+        // applying them here means this frame's snapshot already shows what the
+        // person just chose.
+        let (filters, clear_requested) = match world.get_resource::<EditorShellState>() {
+            Some(shell_state) => (
+                Some(shell_state.console_filters.clone()),
+                shell_state.console_session.clear_requested,
+            ),
+            None => (None, false),
+        };
+        if let Some(filters) = filters {
+            if let Some(state) = world.get_resource_mut::<ConsoleState>() {
+                if state.settings() != filters {
+                    state.apply(&filters);
+                }
+                if clear_requested {
+                    state.clear_lines();
+                }
+            }
+        }
+        if clear_requested {
+            if let Some(shell_state) = world.get_resource_mut::<EditorShellState>() {
+                shell_state.console_session.clear_requested = false;
+                shell_state.console_session.selection.clear();
             }
         }
         let Some(state) = world.get_resource_mut::<ConsoleState>() else {
@@ -3989,7 +4005,9 @@ impl EditorWindow {
                 seq: line.seq,
                 level: line.level,
                 target: line.target,
+                time: line.time,
                 message: line.message,
+                fields: line.fields,
                 channel,
             });
         }

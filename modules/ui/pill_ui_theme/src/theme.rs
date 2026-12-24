@@ -519,10 +519,19 @@ pub struct Palette {
     pub log_info: Rgba,
     /// A log line at `debug`.
     pub log_debug: Rgba,
+    /// A log line at `trace`.
+    pub log_trace: Rgba,
     /// A log line at `warn`.
     pub log_warn: Rgba,
     /// A log line at `error`.
     pub log_error: Rgba,
+    /// A log line's target.
+    pub log_target: Rgba,
+    /// A log line's dimmed parts: its timestamp, its separator and its field
+    /// names.
+    pub log_dim: Rgba,
+    /// The background of every other console row.
+    pub log_stripe: Rgba,
 }
 
 impl Default for Palette {
@@ -547,10 +556,14 @@ impl Default for Palette {
             selection_bar: Rgba::rgb(79, 139, 255),
             overlay: Rgba::with_alpha(18, 18, 18, 230),
             overlay_border: Rgba::rgb(68, 68, 68),
-            log_info: Rgba::rgb(90, 160, 220),
-            log_debug: Rgba::rgb(138, 138, 138),
+            log_info: Rgba::rgb(122, 194, 82),
+            log_debug: Rgba::rgb(90, 160, 220),
+            log_trace: Rgba::rgb(190, 130, 214),
             log_warn: Rgba::rgb(218, 170, 56),
             log_error: Rgba::rgb(217, 72, 62),
+            log_target: Rgba::rgb(86, 182, 194),
+            log_dim: Rgba::rgb(138, 138, 138),
+            log_stripe: Rgba::rgb(38, 38, 38),
         }
     }
 }
@@ -578,10 +591,14 @@ impl Palette {
             selection_bar: Rgba::rgb(255, 72, 140),
             overlay: Rgba::with_alpha(21, 22, 24, 226),
             overlay_border: Rgba::rgb(66, 68, 72),
-            log_info: Rgba::rgb(90, 160, 220),
-            log_debug: Rgba::rgb(130, 122, 126),
+            log_info: Rgba::rgb(122, 194, 82),
+            log_debug: Rgba::rgb(90, 160, 220),
+            log_trace: Rgba::rgb(210, 140, 230),
             log_warn: Rgba::rgb(255, 196, 80),
             log_error: Rgba::rgb(255, 70, 70),
+            log_target: Rgba::rgb(90, 190, 205),
+            log_dim: Rgba::rgb(130, 122, 126),
+            log_stripe: Rgba::rgb(27, 23, 25),
         }
     }
 }
@@ -854,8 +871,12 @@ fn merge_palette(palette: &mut Palette, overrides: &PaletteOverrides) -> Result<
         overlay_border => "palette.overlay_border",
         log_info => "palette.log_info",
         log_debug => "palette.log_debug",
+        log_trace => "palette.log_trace",
         log_warn => "palette.log_warn",
         log_error => "palette.log_error",
+        log_target => "palette.log_target",
+        log_dim => "palette.log_dim",
+        log_stripe => "palette.log_stripe",
         caption_accent => "palette.caption_accent",
     );
     Ok(())
@@ -1300,6 +1321,37 @@ mod tests {
             Theme::fallback().palette.caption_accent,
             Rgba::rgb(79, 139, 255),
             "the code default is the blue the line shows while a session runs"
+        );
+    }
+
+    #[test]
+    fn a_document_sets_the_console_log_colours_and_they_default_like_the_terminal() {
+        let fallback = Theme::fallback();
+        assert_eq!(
+            fallback.palette.log_debug,
+            Rgba::rgb(90, 160, 220),
+            "debug is the terminal's blue"
+        );
+        assert_eq!(
+            fallback.palette.log_info,
+            Rgba::rgb(122, 194, 82),
+            "info is the terminal's green"
+        );
+        assert_eq!(fallback.palette.log_warn, Rgba::rgb(218, 170, 56));
+        assert_eq!(fallback.palette.log_error, Rgba::rgb(217, 72, 62));
+
+        let document = ThemeOverrides::from_yaml_str(
+            "palette:\n  log_trace: \"#be82d6\"\n  log_target: \"#56b6c2\"\n  log_dim: \"#787882\"\n  log_stripe: \"#1f1f23\"\n",
+        )
+        .unwrap();
+        let merged = fallback.merged_with(&document).unwrap();
+        assert_eq!(merged.palette.log_trace, Rgba::rgb(0xbe, 0x82, 0xd6));
+        assert_eq!(merged.palette.log_target, Rgba::rgb(0x56, 0xb6, 0xc2));
+        assert_eq!(merged.palette.log_dim, Rgba::rgb(0x78, 0x78, 0x82));
+        assert_eq!(merged.palette.log_stripe, Rgba::rgb(0x1f, 0x1f, 0x23));
+        assert_eq!(
+            merged.palette.log_info, fallback.palette.log_info,
+            "the other roles keep the base"
         );
     }
 

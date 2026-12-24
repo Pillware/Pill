@@ -450,6 +450,7 @@ mod tests {
             active_panels: &[],
             deferred: &mut deferred,
             console_filters: &mut console_filters,
+            console_session: &mut ConsoleSession::default(),
             requests: &mut requests,
             stats: &mut stats,
             panels: &PanelRegistry::default(),

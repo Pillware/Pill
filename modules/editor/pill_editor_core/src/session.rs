@@ -33,9 +33,9 @@
 //!   writes them around each pass; the Statistics tab and the log read them.
 //! - **requests** - `requests` (a pass's asks for the executable, drained onto
 //!   the frame) and `pending_panel_window` (the scripted channel's ask for a
-//!   panel window, cleared only when that panel draws). `console_filters` is
-//!   the one shared field: the Console tab and the executable both read and
-//!   write it.
+//!   panel window, cleared only when that panel draws). `console_filters` and
+//!   `console_session` are the shared fields: the Console tab and the
+//!   executable both read and write them.
 //!
 //! The type lives in this shared `dylib`, not in the reloadable shell
 //! module, so its identity is stable across shell reloads: the reloaded shell
@@ -203,6 +203,9 @@ pub struct EditorShellState {
     /// The Console tab's filters. The tab edits them, and the executable copies
     /// them into the Console history before the next snapshot.
     pub console_filters: crate::console::ConsoleFilterSettings,
+    /// The Console tab's session state: row wrapping, the line selection and
+    /// a pending clear.
+    pub console_session: crate::console::ConsoleSession,
     /// The asks this pass raised for the executable: a Problems row, an undo
     /// or redo, a dock tab. `settle_pass` moves the value onto
     /// [`crate::boundary::EditorShellFrame`], and the executable answers it at
@@ -1182,6 +1185,7 @@ impl EditorShellState {
             toasts: ToastSession::default(),
             palette: PaletteState::default(),
             console_filters: crate::console::ConsoleFilterSettings::default(),
+            console_session: crate::console::ConsoleSession::default(),
             requests: ShellRequests::default(),
             stats: StatisticsSession::default(),
             panel_budget: PanelBudget::default(),

@@ -134,10 +134,18 @@ pub struct PaletteOverrides {
     pub log_info: Option<String>,
     /// See [`Palette::log_debug`](crate::theme::Palette::log_debug).
     pub log_debug: Option<String>,
+    /// See [`Palette::log_trace`](crate::theme::Palette::log_trace).
+    pub log_trace: Option<String>,
     /// See [`Palette::log_warn`](crate::theme::Palette::log_warn).
     pub log_warn: Option<String>,
     /// See [`Palette::log_error`](crate::theme::Palette::log_error).
     pub log_error: Option<String>,
+    /// See [`Palette::log_target`](crate::theme::Palette::log_target).
+    pub log_target: Option<String>,
+    /// See [`Palette::log_dim`](crate::theme::Palette::log_dim).
+    pub log_dim: Option<String>,
+    /// See [`Palette::log_stripe`](crate::theme::Palette::log_stripe).
+    pub log_stripe: Option<String>,
 }
 
 // =============================================================================

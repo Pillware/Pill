@@ -186,6 +186,9 @@ pub struct EditorPanelViewer<'a> {
     /// The Console tab's filters; the executable applies them
     /// to the history on its next frame.
     pub console_filters: &'a mut ConsoleFilterSettings,
+    /// The Console tab's session state: row wrapping, the line selection and
+    /// a pending clear.
+    pub console_session: &'a mut ConsoleSession,
     /// The requests this pass raises for the executable: the Problems row a
     /// click asked to open, the menu's undo and redo steps, and the dock tab it
     /// asked to show. `settle_pass` moves the value onto the frame the
@@ -480,6 +483,7 @@ pub fn run_frame(
         toasts,
         palette,
         console_filters,
+        console_session,
         requests: shell_requests,
         stats,
         panel_budget,
@@ -534,6 +538,7 @@ pub fn run_frame(
         frames_per_second: shell_input.frames_per_second,
         active_panels: &active_panels,
         console_filters,
+        console_session,
         requests: shell_requests,
         stats,
         panels,
@@ -1012,7 +1017,14 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
         EditorPanel::EditorUiDebugger => {
             draw_editor_ui_debugger_panel(ui, viewer.ui_debugger, viewer.requests)
         }
-        EditorPanel::Console => console_panel(ui, viewer.snapshot, viewer.console_filters),
+        EditorPanel::Console => console_panel(
+            ui,
+            viewer.snapshot,
+            viewer.console_filters,
+            viewer.console_session,
+            viewer.clipboard,
+            &mut viewer.overlay_regions,
+        ),
         EditorPanel::Problems => {
             problems_panel(ui, viewer.snapshot, &mut viewer.requests.problem_open)
         }

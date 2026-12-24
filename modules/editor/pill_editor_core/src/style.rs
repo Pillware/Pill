@@ -108,10 +108,19 @@ pub struct Palette {
     pub log_info: Color32,
     /// A log line at `debug`.
     pub log_debug: Color32,
+    /// A log line at `trace`.
+    pub log_trace: Color32,
     /// A log line at `warn`.
     pub log_warn: Color32,
     /// A log line at `error`.
     pub log_error: Color32,
+    /// A log line's target.
+    pub log_target: Color32,
+    /// A log line's dimmed parts: its timestamp, its separator and its field
+    /// names.
+    pub log_dim: Color32,
+    /// The background of every other console row.
+    pub log_stripe: Color32,
 }
 
 impl Palette {
@@ -141,8 +150,12 @@ impl Palette {
             shadow: to_egui_color(theme.shape.window_shadow.color),
             log_info: to_egui_color(palette.log_info),
             log_debug: to_egui_color(palette.log_debug),
+            log_trace: to_egui_color(palette.log_trace),
             log_warn: to_egui_color(palette.log_warn),
             log_error: to_egui_color(palette.log_error),
+            log_target: to_egui_color(palette.log_target),
+            log_dim: to_egui_color(palette.log_dim),
+            log_stripe: to_egui_color(palette.log_stripe),
         }
     }
 }
@@ -340,6 +353,11 @@ pub fn log_debug() -> Color32 {
     palette().log_debug
 }
 
+/// A log line at `trace`.
+pub fn log_trace() -> Color32 {
+    palette().log_trace
+}
+
 /// A log line at `warn`.
 pub fn log_warn() -> Color32 {
     palette().log_warn
@@ -348,6 +366,22 @@ pub fn log_warn() -> Color32 {
 /// A log line at `error`.
 pub fn log_error() -> Color32 {
     palette().log_error
+}
+
+/// A log line's target.
+pub fn log_target() -> Color32 {
+    palette().log_target
+}
+
+/// A log line's dimmed parts: its timestamp, its separator and its field
+/// names.
+pub fn log_dim() -> Color32 {
+    palette().log_dim
+}
+
+/// The background of every other console row.
+pub fn log_stripe() -> Color32 {
+    palette().log_stripe
 }
 
 /// A colour a module published for its own command's dots.
@@ -458,10 +492,16 @@ pub fn default_theme() -> Theme {
     theme.palette.selection_bar = Rgba::rgb(200, 53, 63);
     theme.palette.overlay = Rgba::with_alpha(26, 26, 30, 236);
     theme.palette.overlay_border = Rgba::rgb(52, 52, 58);
-    theme.palette.log_info = Rgba::rgb(106, 168, 224);
-    theme.palette.log_debug = Rgba::rgb(138, 138, 147);
+    // The console's log colours follow the terminal's: debug blue, info green,
+    // warn yellow, error red, trace magenta.
+    theme.palette.log_info = Rgba::rgb(111, 191, 115);
+    theme.palette.log_debug = Rgba::rgb(106, 168, 224);
+    theme.palette.log_trace = Rgba::rgb(190, 130, 214);
     theme.palette.log_warn = Rgba::rgb(224, 176, 64);
     theme.palette.log_error = Rgba::rgb(229, 72, 77);
+    theme.palette.log_target = Rgba::rgb(86, 182, 194);
+    theme.palette.log_dim = Rgba::rgb(120, 120, 130);
+    theme.palette.log_stripe = Rgba::rgb(31, 31, 35);
 
     theme.shape.corner_radius = 3;
     theme.shape.window_corner_radius = 5;
@@ -1195,6 +1235,13 @@ mod tests {
         assert_eq!(overlay(), to_egui_color(theme.palette.overlay));
         assert_eq!(shadow(), to_egui_color(theme.shape.window_shadow.color));
         assert_eq!(log_warn(), to_egui_color(theme.palette.log_warn));
+        assert_eq!(log_info(), to_egui_color(theme.palette.log_info));
+        assert_eq!(log_debug(), to_egui_color(theme.palette.log_debug));
+        assert_eq!(log_trace(), to_egui_color(theme.palette.log_trace));
+        assert_eq!(log_error(), to_egui_color(theme.palette.log_error));
+        assert_eq!(log_target(), to_egui_color(theme.palette.log_target));
+        assert_eq!(log_dim(), to_egui_color(theme.palette.log_dim));
+        assert_eq!(log_stripe(), to_egui_color(theme.palette.log_stripe));
     }
 
     /// The preference's value: a file path (absolute or relative to the state

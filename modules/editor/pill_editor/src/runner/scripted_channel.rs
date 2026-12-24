@@ -249,16 +249,31 @@ impl EditorWindow {
             .first()
             .map(|line| format!("{} {}: {}", line.level_name(), line.target, line.message))
             .unwrap_or_default();
+        let (selected_line_count, wrap) = world
+            .get_resource::<EditorShellState>()
+            .map(|shell_state| {
+                (
+                    shell_state.console_session.selection.selected_count(),
+                    shell_state.console_session.wrap,
+                )
+            })
+            .unwrap_or((0, true));
+        let level_list = console_view.levels.list();
+        let channel_list = console_view.channels.list();
         info!(
             target: telemetry_target::EDITOR,
-            level = pill_editor_core::console::level_name(console_view.minimum_level),
-            channel = console_view.channel.map_or("both", ConsoleChannel::name),
+            level = console_view.levels.summary(),
+            channel = console_view.channels.summary(),
             search = console_view.search.as_str(),
             total = console_view.total,
             visible = console_view.visible,
             engine = engine_line_count,
             game = game_line_count,
             first = first_line_text.as_str(),
+            levels = level_list.as_str(),
+            channels = channel_list.as_str(),
+            selected = selected_line_count,
+            wrap = wrap,
             "[test] console"
         );
     }
@@ -1394,6 +1409,9 @@ impl EditorWindow {
             ScriptedCommand::ActivatePanel(tab) => self.activate_panel(tab),
             ScriptedCommand::Palette(request) => self.scripted_palette(request),
             ScriptedCommand::ConsoleFilter(level) => self.scripted_console_filter(&level),
+            ScriptedCommand::ConsoleLevels(list) => self.scripted_console_levels(&list),
+            ScriptedCommand::ConsoleChannels(list) => self.scripted_console_channels(&list),
+            ScriptedCommand::ConsoleClear => self.scripted_console_clear(),
             ScriptedCommand::ConsoleSearch(text) => self.scripted_console_search(text),
             ScriptedCommand::ProblemOpen(index) => self.scripted_problem_open(index),
             ScriptedCommand::SafeModeRetry => self.retry_shell_module(),
@@ -1833,10 +1851,11 @@ impl EditorWindow {
         Ok(())
     }
 
-    /// Runs `console filter <level>`, which sets the lowest level the Console
-    /// tab shows. The next frame applies it to the history.
+    /// Runs `console filter <level>`, which sets the Console tab's level
+    /// toggles to that level and every level above it. The next frame applies
+    /// the set to the history.
     pub(super) fn scripted_console_filter(&mut self, level: &str) {
-        let Some(minimum_level) = pill_editor_core::console::level_from_name(level) else {
+        let Some(level_value) = pill_editor_core::console::level_from_name(level) else {
             debug!(
                 target: telemetry_target::EDITOR,
                 level,
@@ -1846,13 +1865,69 @@ impl EditorWindow {
         };
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(state) = world.get_resource_mut::<EditorShellState>() {
-            state.console_filters.minimum_level = minimum_level;
+            state.console_filters.levels =
+                pill_editor_core::console::ConsoleLevels::keep_above(level_value);
         }
         info!(
             target: telemetry_target::EDITOR,
             level,
             "console filter"
         );
+    }
+
+    /// Runs `console levels <list>`, which sets the Console tab's level
+    /// toggles to the comma-separated list.
+    pub(super) fn scripted_console_levels(&mut self, list: &str) {
+        let Some(levels) = pill_editor_core::console::ConsoleLevels::parse(list) else {
+            debug!(
+                target: telemetry_target::EDITOR,
+                levels = list,
+                "console levels ignored"
+            );
+            return;
+        };
+        let world = self.host.host_mut().engine_mut().world_mut();
+        if let Some(state) = world.get_resource_mut::<EditorShellState>() {
+            state.console_filters.levels = levels;
+        }
+        info!(
+            target: telemetry_target::EDITOR,
+            levels = list,
+            "console levels"
+        );
+    }
+
+    /// Runs `console channels <list>`, which sets the Console tab's channel
+    /// toggles to the comma-separated list.
+    pub(super) fn scripted_console_channels(&mut self, list: &str) {
+        let Some(channels) = pill_editor_core::console::ConsoleChannels::parse(list) else {
+            debug!(
+                target: telemetry_target::EDITOR,
+                channels = list,
+                "console channels ignored"
+            );
+            return;
+        };
+        let world = self.host.host_mut().engine_mut().world_mut();
+        if let Some(state) = world.get_resource_mut::<EditorShellState>() {
+            state.console_filters.channels = channels;
+        }
+        info!(
+            target: telemetry_target::EDITOR,
+            channels = list,
+            "console channels"
+        );
+    }
+
+    /// Runs `console clear`, which asks for the console's history to be
+    /// emptied and drops the line selection. The next frame empties it.
+    pub(super) fn scripted_console_clear(&mut self) {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        if let Some(state) = world.get_resource_mut::<EditorShellState>() {
+            state.console_session.clear_requested = true;
+            state.console_session.selection.clear();
+        }
+        info!(target: telemetry_target::EDITOR, "console clear");
     }
 
     /// Runs `console search <text>`, which sets the Console tab's substring

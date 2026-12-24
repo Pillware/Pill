@@ -10,8 +10,11 @@ from core import log_layout
 from core.editor_log_tokens import (
     BADGE_STATE_TOKEN,
     COMMAND_NO_ACTION_TOKEN,
+    CONSOLE_CHANNELS_TOKEN,
+    CONSOLE_CLEAR_TOKEN,
     CONSOLE_DUMP_TOKEN,
     CONSOLE_FILTER_TOKEN,
+    CONSOLE_LEVELS_TOKEN,
     CONSOLE_SEARCH_TOKEN,
     EDITOR_KEYBINDINGS_APPLIED_TOKEN,
     EDITOR_KEYBINDING_CONFLICT_TOKEN,
@@ -973,7 +976,95 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     session.send('console search ""')
     session.send("console filter info")
     session.wait(re.escape(CONSOLE_FILTER_TOKEN), 30, "the console filter reset", begin)
-    print_ok("the console listed, searched and filtered the log")
+    # The level toggles: `console levels error,warn` turns the other toggles
+    # off, which the dump reads as the custom set beside the list.
+    begin = session.length()
+    session.send("console levels error,warn")
+    session.wait(
+        re.escape(CONSOLE_LEVELS_TOKEN), 30, "the console levels applied", begin
+    )
+    wait_for_frame_advance(session, "a frame applied the level toggles")
+    begin = session.length()
+    session.send("dump console")
+    session.wait(
+        re.escape(CONSOLE_DUMP_TOKEN), 30, "the toggled console dump", begin
+    )
+    toggled = console_dump(session, begin)
+    assert toggled, "the toggled console dump did not parse"
+    assert toggled.group("levels") == "error,warn", (
+        "the level toggles did not reach the console: " + toggled.group(0)
+    )
+    assert toggled.group("level") == "warn", (
+        "error and warn is the shorthand for warn and above: " + toggled.group(0)
+    )
+    # Every toggle back on, so the reset dump reads the wide-open set.
+    begin = session.length()
+    session.send("console levels error,warn,info,debug")
+    session.wait(
+        re.escape(CONSOLE_LEVELS_TOKEN), 30, "the console levels reset", begin
+    )
+    wait_for_frame_advance(session, "a frame applied all four levels")
+    # The channel toggles: `console channels game` keeps the project's lines,
+    # and the dump names the game channel both as its word and as its list.
+    begin = session.length()
+    session.send("console channels game")
+    session.wait(
+        re.escape(CONSOLE_CHANNELS_TOKEN), 30, "the console channels applied", begin
+    )
+    wait_for_frame_advance(session, "a frame applied the channel toggles")
+    begin = session.length()
+    session.send("dump console")
+    session.wait(
+        re.escape(CONSOLE_DUMP_TOKEN), 30, "the channelled console dump", begin
+    )
+    channelled = console_dump(session, begin)
+    assert channelled, "the channelled console dump did not parse"
+    assert channelled.group("channels") == "game", (
+        "the channel toggle did not reach the console: " + channelled.group(0)
+    )
+    assert channelled.group("channel") == "game", (
+        "the channel word names the game channel: " + channelled.group(0)
+    )
+    assert channelled.group("levels") == "error,warn,info,debug", (
+        "the reset turned every level toggle on: " + channelled.group(0)
+    )
+    assert int(channelled.group("selected")) == 0, (
+        "nothing is selected yet: " + channelled.group(0)
+    )
+    assert channelled.group("wrap") == "true", (
+        "the rows wrap until the wrap button is pressed: " + channelled.group(0)
+    )
+    begin = session.length()
+    session.send("console channels engine,game")
+    session.wait(
+        re.escape(CONSOLE_CHANNELS_TOKEN), 30, "the console channels reset", begin
+    )
+    wait_for_frame_advance(session, "a frame applied both channels")
+    # Clearing empties the history. The lines the editor logs after the
+    # request still arrive, so the dump reads a history that starts again
+    # rather than staying empty.
+    begin = session.length()
+    session.send("console clear")
+    session.wait(re.escape(CONSOLE_CLEAR_TOKEN), 30, "the console clear applied", begin)
+    wait_for_frame_advance(session, "a frame applied the clear")
+    begin = session.length()
+    session.send("dump console")
+    session.wait(
+        re.escape(CONSOLE_DUMP_TOKEN), 30, "the cleared console dump", begin
+    )
+    cleared = console_dump(session, begin)
+    assert cleared, "the cleared console dump did not parse"
+    assert int(cleared.group("total")) < int(channelled.group("total")), (
+        "the clear dropped the history the dump before it held: "
+        + cleared.group(0)
+    )
+    assert "console clear" in cleared.group("first"), (
+        "the cleared history starts at the clear line: " + cleared.group(0)
+    )
+    assert int(cleared.group("visible")) >= 1, (
+        "the feed kept delivering after the clear: " + cleared.group(0)
+    )
+    print_ok("the console listed, searched, filtered, toggled and cleared its log")
 
     state.applied_before = applied_before
     state.begin = begin

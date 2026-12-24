@@ -28,7 +28,8 @@ use tracing_log::NormalizeEvent;
 use tracing_subscriber::layer::{Context, Layer};
 
 // Current crate
-use super::StyledFieldVisitor;
+use super::{format_timestamp, timestamp_format, StyledFieldVisitor};
+use crate::platform::clock;
 
 // =============================================================================
 // Constants
@@ -41,6 +42,15 @@ pub const DEFAULT_CAPTURE_CAPACITY: usize = 4096;
 // Types
 // =============================================================================
 
+/// One structured field of a captured log line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogField {
+    /// The field's name, as the logging call declared it.
+    pub name: String,
+    /// The field's value in the plain `Debug` text the line shows.
+    pub rendered_value: String,
+}
+
 /// One captured log line, with its own copy of every string.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogLine {
@@ -52,9 +62,15 @@ pub struct LogLine {
     pub level: u8,
     /// The tracing target the line came from (the crate or module path).
     pub target: String,
+    /// The bracketed wall-clock time of the line, in the configured
+    /// [`TimestampFormat`](super::TimestampFormat) - the same text the terminal
+    /// formatter prints before the level.
+    pub time: String,
     /// The message text, with the event's structured fields appended after
     /// the engine's ` | ` separator as `name=value`.
     pub message: String,
+    /// The structured fields in the order the logging call recorded them.
+    pub fields: Vec<LogField>,
 }
 
 /// The ring's contents, guarded by the mutex inside the shared handle.
@@ -103,7 +119,14 @@ impl LogBuffer {
     }
 
     /// Appends one line and drops the oldest line once the ring is full.
-    pub fn push(&self, level: u8, target: &str, message: String) {
+    pub fn push(
+        &self,
+        level: u8,
+        target: &str,
+        time: &str,
+        message: String,
+        fields: Vec<LogField>,
+    ) {
         let mut ring = self.lock_ring();
         let seq = ring.next_sequence_number;
         ring.next_sequence_number += 1;
@@ -111,7 +134,9 @@ impl LogBuffer {
             seq,
             level,
             target: target.to_string(),
+            time: time.to_string(),
             message,
+            fields,
         });
         while ring.lines.len() > ring.capacity {
             ring.lines.pop_front();
@@ -187,8 +212,10 @@ impl<S: Subscriber> Layer<S> for CaptureLayer {
         }
         let mut field_visitor = StyledFieldVisitor::plain(event.is_log());
         event.record(&mut field_visitor);
+        let (message, fields) = field_visitor.into_line_and_fields();
+        let time = format_timestamp(timestamp_format(), clock::wall_clock());
         self.buffer
-            .push(level, metadata.target(), field_visitor.into_line());
+            .push(level, metadata.target(), &time, message, fields);
     }
 }
 
@@ -244,6 +271,84 @@ mod tests {
             lines[0].message, "texture created | module=\"pill_spline\"",
             "a string field keeps its `Debug` form, as the terminal lane shows it"
         );
+        assert_eq!(
+            lines[0].fields,
+            vec![LogField {
+                name: "module".to_string(),
+                rendered_value: "\"pill_spline\"".to_string(),
+            }],
+            "the field is also kept as a name/value pair"
+        );
+        assert!(
+            lines[0].time.starts_with('[') && lines[0].time.ends_with(']'),
+            "the line carries a bracketed timestamp: {:?}",
+            lines[0].time
+        );
+    }
+
+    /// The capture layer and the terminal formatter write the same timestamp
+    /// text for one event, because both take it from the one helper.
+    #[test]
+    fn a_captured_line_and_the_formatter_print_the_same_timestamp() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct SharedWriter(Arc<Mutex<String>>);
+        impl std::io::Write for SharedWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(bytes));
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedWriter {
+            type Writer = SharedWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                SharedWriter(Arc::clone(&self.0))
+            }
+        }
+
+        let buffer = LogBuffer::with_capacity(8);
+        let terminal_output = Arc::new(Mutex::new(String::new()));
+        let subscriber = tracing_subscriber::registry()
+            .with(CaptureLayer::new(buffer.clone(), Level::INFO))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(SharedWriter(Arc::clone(&terminal_output)))
+                    .with_ansi(false)
+                    .event_format(crate::telemetry::EngineTerminalFormatter::new()),
+            );
+        let before = clock::wall_clock();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: telemetry_target::ENGINE, "tick");
+        });
+        let after = clock::wall_clock();
+
+        let lines = buffer.since(0);
+        assert_eq!(lines.len(), 1);
+        let terminal_line = terminal_output.lock().unwrap().clone();
+        let terminal_time = &terminal_line[..=terminal_line.find(']').expect("a timestamp")];
+
+        let earliest = format_timestamp(timestamp_format(), before);
+        let latest = format_timestamp(timestamp_format(), after);
+        for printed in [lines[0].time.as_str(), terminal_time] {
+            assert!(
+                printed >= earliest.as_str() && printed <= latest.as_str(),
+                "{printed:?} must be the helper's text between {earliest:?} and {latest:?}"
+            );
+        }
+        assert_eq!(
+            lines[0].time.len(),
+            terminal_time.len(),
+            "both times are the same format: {:?} and {:?}",
+            lines[0].time,
+            terminal_time
+        );
     }
 
     /// A block's fields belong on its heading line, as the terminal formatter
@@ -270,6 +375,14 @@ mod tests {
             lines[0].message, "Modules to build: | total=2\n1. pill_spline\n2. project",
             "the console line must put the fields where the log file does"
         );
+        assert_eq!(
+            lines[0].fields,
+            vec![LogField {
+                name: "total".to_string(),
+                rendered_value: "2".to_string(),
+            }],
+            "the block's field is a pair beside the message, not part of it"
+        );
     }
 
     /// A poisoned ring still returns the lines written before the panic.
@@ -279,7 +392,7 @@ mod tests {
     #[test]
     fn a_poisoned_ring_still_returns_its_lines() {
         let buffer = LogBuffer::with_capacity(8);
-        buffer.push(3, "test", "before the panic".to_string());
+        buffer.push(3, "test", "", "before the panic".to_string(), Vec::new());
 
         // Poison the ring: the spawned thread panics while it holds the lock.
         let poisoning_buffer = buffer.clone();
@@ -296,7 +409,7 @@ mod tests {
         assert_eq!(buffer.len(), 1);
         assert_eq!(buffer.latest_seq(), 1);
         assert_eq!(buffer.since(0).len(), 1);
-        buffer.push(3, "test", "after the panic".to_string());
+        buffer.push(3, "test", "", "after the panic".to_string(), Vec::new());
         assert_eq!(buffer.since(1).len(), 1, "capture continues after a poison");
     }
 
@@ -304,7 +417,7 @@ mod tests {
     fn the_ring_drops_oldest_and_tracks_sequence() {
         let buffer = LogBuffer::with_capacity(3);
         for index in 0..5u32 {
-            buffer.push(3, "test", format!("line {index}"));
+            buffer.push(3, "test", "", format!("line {index}"), Vec::new());
         }
         assert_eq!(buffer.len(), 3);
         let lines = buffer.since(0);
@@ -321,9 +434,9 @@ mod tests {
     #[test]
     fn since_returns_only_newer_lines() {
         let buffer = LogBuffer::with_capacity(8);
-        buffer.push(4, "engine::ecs", "first".to_string());
+        buffer.push(4, "engine::ecs", "", "first".to_string(), Vec::new());
         let latest_sequence_number = buffer.latest_seq();
-        buffer.push(5, "project", "second".to_string());
+        buffer.push(5, "project", "", "second".to_string(), Vec::new());
         let newer_lines = buffer.since(latest_sequence_number);
         assert_eq!(newer_lines.len(), 1);
         assert_eq!(newer_lines[0].target, "project");

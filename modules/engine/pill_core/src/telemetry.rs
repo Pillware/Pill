@@ -297,6 +297,18 @@ impl TimestampFormat {
     }
 }
 
+/// The bracketed timestamp a log line starts with: `[hh:mm:ss:mmm]`, or
+/// `[dd.mm.yyyy hh:mm:ss:mmm]` for the date-and-time format.
+///
+/// The terminal formatter and the capture layer both take their time from
+/// here, so the editor console shows the same text as the terminal does.
+pub fn format_timestamp(
+    format: TimestampFormat,
+    moment: chrono::DateTime<chrono::FixedOffset>,
+) -> String {
+    format!("[{}]", moment.format(format.chrono_pattern()))
+}
+
 // =============================================================================
 // Terminal Formatter
 // =============================================================================
@@ -370,8 +382,7 @@ where
         // rather than whether a terminal happens to be attached.
         let accepts_ansi = writer.has_ansi_escapes();
         if self.timestamps_enabled {
-            let chrono_pattern = timestamp_format().chrono_pattern();
-            let timestamp = format!("[{}]", clock::wall_clock().format(chrono_pattern));
+            let timestamp = format_timestamp(timestamp_format(), clock::wall_clock());
             write!(
                 writer,
                 "{} ",
@@ -389,7 +400,7 @@ where
             accepts_ansi,
             skip_log_fields: event.is_log(),
             message: String::new(),
-            fields: String::new(),
+            field_pairs: Vec::new(),
         };
         event.record(&mut visitor);
         // A message may carry color codes (see `log_block_colored`). They reach
@@ -410,11 +421,12 @@ where
         if !heading.is_empty() {
             write!(writer, "  {heading}")?;
         }
-        if !visitor.fields.is_empty() {
+        let fields = visitor.rendered_fields();
+        if !fields.is_empty() {
             if heading.is_empty() {
-                write!(writer, "  {}", visitor.fields)?;
+                write!(writer, "  {fields}")?;
             } else {
-                write!(writer, "{FIELD_SEPARATOR}{}", visitor.fields)?;
+                write!(writer, "{FIELD_SEPARATOR}{fields}")?;
             }
         }
 
@@ -454,7 +466,9 @@ pub(crate) struct StyledFieldVisitor {
     /// normalized metadata already carries what they hold.
     skip_log_fields: bool,
     message: String,
-    fields: String,
+    /// The structured fields in the order the logging call recorded them: the
+    /// name, and the value in its `Debug` text.
+    field_pairs: Vec<(String, String)>,
 }
 
 impl StyledFieldVisitor {
@@ -465,35 +479,76 @@ impl StyledFieldVisitor {
             accepts_ansi: false,
             skip_log_fields,
             message: String::new(),
-            fields: String::new(),
+            field_pairs: Vec::new(),
         }
     }
 
-    /// Returns the line a reader sees: the message, then its fields after
-    /// [`FIELD_SEPARATOR`], with a block's fields on its heading line, the way
-    /// the terminal formatter puts them.
-    pub(crate) fn into_line(self) -> String {
-        if self.fields.is_empty() {
-            return self.message;
-        }
-        if self.message.is_empty() {
-            return self.fields;
-        }
-        let (heading, body) = match self.message.split_once('\n') {
-            Some((heading, body)) => (heading, body.trim_end_matches(['\n', '\r'])),
-            None => (self.message.as_str(), ""),
-        };
-        let mut line = if heading.is_empty() {
-            self.fields
-        } else {
-            format!("{heading}{FIELD_SEPARATOR}{}", self.fields)
-        };
-        if !body.is_empty() {
-            line.push('\n');
-            line.push_str(body);
-        }
-        line
+    /// The captured form of the event: the line text a reader sees - the
+    /// message, then its fields after [`FIELD_SEPARATOR`], with a block's
+    /// fields on its heading line, the way the terminal formatter puts them -
+    /// and the fields as ordered name/value pairs in the plain text the line
+    /// carries.
+    pub(crate) fn into_line_and_fields(self) -> (String, Vec<capture::LogField>) {
+        let line = join_line(&self.message, &self.rendered_fields());
+        let field_pairs = self
+            .field_pairs
+            .into_iter()
+            .map(|(name, rendered_value)| capture::LogField {
+                name,
+                rendered_value,
+            })
+            .collect();
+        (line, field_pairs)
     }
+
+    /// The structured fields as the `name=value` text a line carries, each name
+    /// in the timestamp's colour and each module-naming value highlighted.
+    fn rendered_fields(&self) -> String {
+        use fmt::Write as _;
+        let mut fields = String::new();
+        for (name, plain_value) in &self.field_pairs {
+            if !fields.is_empty() {
+                fields.push(' ');
+            }
+            let painted_value = if MODULE_FIELD_NAMES.contains(&name.as_str()) {
+                paint(self.accepts_ansi, plain_value, |text| text.cyan().bold())
+            } else {
+                plain_value.clone()
+            };
+            let _ = write!(
+                fields,
+                "{}={painted_value}",
+                paint(self.accepts_ansi, name, |text| text.dimmed())
+            );
+        }
+        fields
+    }
+}
+
+/// Joins an event's message and its rendered fields into one line: the fields
+/// follow the message after [`FIELD_SEPARATOR`], and a block's fields belong
+/// on its heading line.
+fn join_line(message: &str, fields: &str) -> String {
+    if fields.is_empty() {
+        return message.to_string();
+    }
+    if message.is_empty() {
+        return fields.to_string();
+    }
+    let (heading, body) = match message.split_once('\n') {
+        Some((heading, body)) => (heading, body.trim_end_matches(['\n', '\r'])),
+        None => (message, ""),
+    };
+    let mut line = if heading.is_empty() {
+        fields.to_string()
+    } else {
+        format!("{heading}{FIELD_SEPARATOR}{fields}")
+    };
+    if !body.is_empty() {
+        line.push('\n');
+        line.push_str(body);
+    }
+    line
 }
 
 impl Visit for StyledFieldVisitor {
@@ -511,19 +566,10 @@ impl Visit for StyledFieldVisitor {
         if self.skip_log_fields && field.name().starts_with("log.") {
             return;
         }
-        if !self.fields.is_empty() {
-            self.fields.push(' ');
-        }
         // Values keep their `Debug` form, with strings quoted and options shown
         // as `Some(..)`. The end-to-end tests match on that exact text.
-        let field_name = paint(self.accepts_ansi, field.name(), |text| text.dimmed());
-        let debug_text = format!("{value:?}");
-        let rendered_value = if MODULE_FIELD_NAMES.contains(&field.name()) {
-            paint(self.accepts_ansi, &debug_text, |text| text.cyan().bold())
-        } else {
-            debug_text
-        };
-        let _ = write!(self.fields, "{field_name}={rendered_value}");
+        self.field_pairs
+            .push((field.name().to_string(), format!("{value:?}")));
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
@@ -1155,6 +1201,18 @@ mod tests {
         let render = |format: TimestampFormat| moment.format(format.chrono_pattern()).to_string();
         assert_eq!(render(TimestampFormat::DateTime), "03.10.2026 09:05:07:042");
         assert_eq!(render(TimestampFormat::Time), "09:05:07:042");
+
+        // The line timestamp is that text in brackets, from the one helper the
+        // formatter and the capture layer share.
+        let offset_moment = moment.and_utc().fixed_offset();
+        assert_eq!(
+            format_timestamp(TimestampFormat::DateTime, offset_moment),
+            "[03.10.2026 09:05:07:042]"
+        );
+        assert_eq!(
+            format_timestamp(TimestampFormat::Time, offset_moment),
+            "[09:05:07:042]"
+        );
 
         // A byte no variant wrote is not a format, and the reader falls back to
         // the default rather than guessing.

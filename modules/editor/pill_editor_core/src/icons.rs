@@ -58,6 +58,9 @@ const ICON_TEXT_RATIO: f32 = 1.15;
 /// The gap between an icon and its label, in points.
 const ICON_LABEL_GAP: f32 = 6.0;
 
+/// The gap between a button's label and its count, in points.
+const ICON_COUNT_GAP: f32 = 4.0;
+
 /// How much the hovered fill of a row floating over a scene brightens.
 const HOVER_BRIGHTEN_AMOUNT: u8 = 14;
 
@@ -174,11 +177,22 @@ pub enum Icon {
     X,
     /// An eye: the read access of a system.
     Eye,
+    /// A warning triangle: the Console's warning-level toggle.
+    Warning,
+    /// A circled `i`: the Console's info-level toggle.
+    InfoCircle,
+    /// A bug: the Console's debug-level toggle.
+    Bug,
+    /// Two arrows pointing out of two horizontal lines: the Console's wrap
+    /// toggle.
+    ArrowsOutLineHorizontal,
+    /// A broom: the Console's clear button.
+    Broom,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 46] = [
+    pub const ALL: [Icon; 51] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -225,6 +239,11 @@ impl Icon {
         Icon::FileMagnifyingGlass,
         Icon::X,
         Icon::Eye,
+        Icon::Warning,
+        Icon::InfoCircle,
+        Icon::Bug,
+        Icon::ArrowsOutLineHorizontal,
+        Icon::Broom,
     ];
 
     /// The icon's codepoint in the vendored fonts: the regular font draws
@@ -277,6 +296,11 @@ impl Icon {
             Icon::FileMagnifyingGlass => 0xe238,
             Icon::X => 0xe4f6,
             Icon::Eye => 0xe220,
+            Icon::Warning => 0xe4e0,
+            Icon::InfoCircle => 0xe2ce,
+            Icon::Bug => 0xe5f4,
+            Icon::ArrowsOutLineHorizontal => 0xe534,
+            Icon::Broom => 0xec54,
         }
     }
 
@@ -329,6 +353,11 @@ impl Icon {
             Icon::FileMagnifyingGlass => "file-magnifying-glass",
             Icon::X => "x",
             Icon::Eye => "eye",
+            Icon::Warning => "warning",
+            Icon::InfoCircle => "info",
+            Icon::Bug => "bug",
+            Icon::ArrowsOutLineHorizontal => "arrows-out-line-horizontal",
+            Icon::Broom => "broom",
         }
     }
 
@@ -373,6 +402,7 @@ pub struct IconButton<'a> {
     fill_override: Option<Color32>,
     fixed_size: Option<Vec2>,
     small_framed: bool,
+    count: Option<usize>,
 }
 
 impl<'a> IconButton<'a> {
@@ -386,6 +416,7 @@ impl<'a> IconButton<'a> {
             fill_override: None,
             fixed_size: None,
             small_framed: false,
+            count: None,
         }
     }
 
@@ -393,6 +424,13 @@ impl<'a> IconButton<'a> {
     /// that is on.
     pub fn active(mut self, active: bool) -> Self {
         self.active = active;
+        self
+    }
+
+    /// Shows `count` after the label in the muted colour, as a filter's tally.
+    /// A zero count is shown too: "none match" is a count a reader wants.
+    pub fn count(mut self, count: usize) -> Self {
+        self.count = Some(count);
         self
     }
 
@@ -433,15 +471,23 @@ impl Widget for IconButton<'_> {
         let icon_size = font.size * ICON_TEXT_RATIO;
         let label_galley = ui
             .painter()
-            .layout_no_wrap(self.label.to_owned(), font, color);
+            .layout_no_wrap(self.label.to_owned(), font.clone(), color);
+        let label_width = label_galley.size().x;
+        let count_galley = self
+            .count
+            .map(|count| ui.painter().layout_no_wrap(count.to_string(), font, color));
+        let count_width = count_galley
+            .as_ref()
+            .map_or(0.0, |galley| ICON_COUNT_GAP + galley.size().x);
         let gap = if self.label.is_empty() {
             0.0
         } else {
             ICON_LABEL_GAP
         };
-        // Step 2: Measure the icon and label and work out the button's size.
+        // Step 2: Measure the icon, label and count and work out the button's
+        // size.
         let content_size = Vec2::new(
-            icon_size + gap + label_galley.size().x,
+            icon_size + gap + label_width + count_width,
             label_galley.size().y.max(icon_size),
         );
         let button_padding = if self.small_framed {
@@ -485,14 +531,22 @@ impl Widget for IconButton<'_> {
                 Vec2::splat(icon_size),
             );
             paint_duotone(ui.painter(), icon_rect, self.icon, visuals.fg_stroke.color);
+            let text_left = icon_rect.right() + gap;
             if !self.label.is_empty() {
                 ui.painter().galley(
-                    egui::pos2(
-                        icon_rect.right() + gap,
-                        rect.center().y - label_galley.size().y * 0.5,
-                    ),
+                    egui::pos2(text_left, rect.center().y - label_galley.size().y * 0.5),
                     label_galley,
                     visuals.fg_stroke.color,
+                );
+            }
+            if let Some(count_galley) = count_galley {
+                ui.painter().galley(
+                    egui::pos2(
+                        text_left + label_width + ICON_COUNT_GAP,
+                        rect.center().y - count_galley.size().y * 0.5,
+                    ),
+                    count_galley,
+                    crate::style::text_muted(),
                 );
             }
         }
@@ -660,6 +714,27 @@ mod tests {
         assert_eq!(Icon::Eye.name(), "eye");
         assert_eq!(Icon::Eye.codepoint(), 0xe220);
         assert_eq!(Icon::Eye.duotone(), ('\u{e220}', '\u{e221}'));
+    }
+
+    /// The Console's five icons, pinned to the numbers and names the Phosphor
+    /// stylesheet gives them; `every_icon_is_in_the_vendored_fonts` proves both
+    /// faces carry the pairs.
+    #[test]
+    fn the_console_icons_are_the_packages_icons() {
+        for (icon, name, codepoint) in [
+            (Icon::Warning, "warning", 0xe4e0),
+            (Icon::InfoCircle, "info", 0xe2ce),
+            (Icon::Bug, "bug", 0xe5f4),
+            (
+                Icon::ArrowsOutLineHorizontal,
+                "arrows-out-line-horizontal",
+                0xe534,
+            ),
+            (Icon::Broom, "broom", 0xec54),
+        ] {
+            assert_eq!(icon.name(), name);
+            assert_eq!(icon.codepoint(), codepoint);
+        }
     }
 
     /// Checks that both vendored fonts map every icon's codepoint and that the

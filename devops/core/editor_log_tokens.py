@@ -274,15 +274,24 @@ WINDOW_ROW_TOKEN = "[test] window"
 SAFE_MODE_TOKEN = "safe mode"
 SAFE_MODE_RETRY_TOKEN = "safe mode retry requested"
 CONSOLE_FILTER_TOKEN = "console filter"
+CONSOLE_LEVELS_TOKEN = "console levels"
+CONSOLE_CHANNELS_TOKEN = "console channels"
+CONSOLE_CLEAR_TOKEN = "console clear"
 CONSOLE_SEARCH_TOKEN = "console search"
 
 # One console dump: the filters in force, the counts and the first row the
-# filters left.
+# filters left - then the filter sets as lists, the size of the line selection
+# and whether the rows wrap.
 CONSOLE_DUMP_PATTERN = (
     log_layout.message_then_fields_pattern(re.escape(CONSOLE_DUMP_TOKEN), r'\s+level="(?P<level>\w+)"\s+channel="(?P<channel>\w+)"')
     + r'\s+search="(?P<search>(?:[^"\\]|\\.)*)"'
     + r"\s+total=(?P<total>\d+)\s+visible=(?P<visible>\d+)"
     + r"\s+engine=(?P<engine>\d+)\s+game=(?P<game>\d+)"
+    + r'\s+first="(?P<first>(?:[^"\\]|\\.)*)"'
+    + r'\s+levels="(?P<levels>[^"]*)"'
+    + r'\s+channels="(?P<channels>[^"]*)"'
+    + r"\s+selected=(?P<selected>\d+)"
+    + r"\s+wrap=(?P<wrap>true|false)"
 )
 QUIT_REQUESTED_TOKEN = "quit requested"
 SCENE_NEW_TOKEN = "scene new"

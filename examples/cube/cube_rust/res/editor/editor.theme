@@ -30,8 +30,12 @@ asset:
     selection_bar: '#c8353f'   # the bar at a selected row's left edge
     overlay: '#1a1a1eec'       # floating panels over the viewports
     overlay_border: '#34343a'
-    log_info: '#6aa8e0'
-    log_debug: '#8a8a93'
+    log_trace: '#be82d6'       # the console's trace lines
+    log_target: '#56b6c2'      # a console line's target
+    log_dim: '#787882'         # a console line's timestamp and field names
+    log_stripe: '#1f1f23'      # every other console row's background
+    log_info: '#6fbf73'
+    log_debug: '#6aa8e0'
     log_warn: '#e0b040'
     log_error: '#e5484d'
 

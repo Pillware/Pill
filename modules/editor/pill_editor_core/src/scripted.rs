@@ -64,8 +64,17 @@ pub enum ScriptedCommand {
     /// `palette [<query>]`, `palette run`, `palette close` - open the command
     /// palette, run its selected row, or close it.
     Palette(PaletteRequest),
-    /// `console filter <level>` - the lowest level the Console tab shows.
+    /// `console filter <level>` - the Console tab's level toggles set to that
+    /// level and every level above it.
     ConsoleFilter(String),
+    /// `console levels <list>` - the Console tab's level toggles, one per name
+    /// in the comma-separated list.
+    ConsoleLevels(String),
+    /// `console channels <list>` - the Console tab's channel toggles, one per
+    /// name in the comma-separated list.
+    ConsoleChannels(String),
+    /// `console clear` - ask for the console's history to be emptied.
+    ConsoleClear,
     /// `console search <text>` - the Console tab's substring filter.
     ConsoleSearch(String),
     /// `problem open <index>` - open a Problems row, as a click would.
@@ -898,8 +907,10 @@ impl ScriptedCommand {
                 _ => Err(ParseError::new("element needs `menu <item>`")),
             },
             "gizmo" => gizmo(&mut cursor),
-            // `console filter <level>` and `console search <text>` set the
-            // Console tab's filters. The executable applies them next frame.
+            // `console filter <level>`, `console levels <list>`,
+            // `console channels <list>`, `console search <text>` and
+            // `console clear` set the Console tab's filters or ask for its
+            // history to be emptied. The executable applies them next frame.
             "console" => match cursor.word() {
                 Some("filter") => {
                     let level = cursor
@@ -908,12 +919,30 @@ impl ScriptedCommand {
                     cursor.finish("console filter")?;
                     Ok(ScriptedCommand::ConsoleFilter(level.to_string()))
                 }
+                Some("levels") => {
+                    let levels_list = cursor
+                        .word()
+                        .ok_or_else(|| ParseError::new("console levels needs a list"))?;
+                    cursor.finish("console levels")?;
+                    Ok(ScriptedCommand::ConsoleLevels(levels_list.to_string()))
+                }
+                Some("channels") => {
+                    let channels_list = cursor
+                        .word()
+                        .ok_or_else(|| ParseError::new("console channels needs a list"))?;
+                    cursor.finish("console channels")?;
+                    Ok(ScriptedCommand::ConsoleChannels(channels_list.to_string()))
+                }
+                Some("clear") => {
+                    cursor.finish("console clear")?;
+                    Ok(ScriptedCommand::ConsoleClear)
+                }
                 Some("search") => {
                     let text = cursor.text("console search needs text")?;
                     Ok(ScriptedCommand::ConsoleSearch(text))
                 }
                 _ => Err(ParseError::new(
-                    "console needs `filter <level>` or `search <text>`",
+                    "console needs `filter <level>`, `levels <list>`, `channels <list>`, `search <text>` or `clear`",
                 )),
             },
             // `problem open <index>` opens a Problems row the way a click
@@ -2401,6 +2430,18 @@ mod tests {
             Accept {
                 line: "console filter warn",
                 command: ScriptedCommand::ConsoleFilter("warn".to_string()),
+            },
+            Accept {
+                line: "console levels error,warn",
+                command: ScriptedCommand::ConsoleLevels("error,warn".to_string()),
+            },
+            Accept {
+                line: "console channels engine,game",
+                command: ScriptedCommand::ConsoleChannels("engine,game".to_string()),
+            },
+            Accept {
+                line: "console clear",
+                command: ScriptedCommand::ConsoleClear,
             },
             Accept {
                 line: "console search frame heartbeat",

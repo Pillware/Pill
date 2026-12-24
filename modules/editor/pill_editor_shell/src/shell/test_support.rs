@@ -6,6 +6,7 @@
 //!   fixed screen with events, clearing the texture deltas epaint would drop.
 //! - [`collect_painted_text_rects`] and [`collect_painted_texts`]: the text
 //!   shapes a pass painted and their rectangles.
+//! - [`collect_painted_fills`]: the rectangles a pass filled, with each fill.
 //! - [`collect_painted_stroke_rects`]: the rectangles a pass outlined, with
 //!   the width of each outline.
 //! - [`draw_inspector_in_tab`]: the Inspector panel drawn in a fixed-size panel.
@@ -117,6 +118,34 @@ pub fn collect_painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Stri
         collect_nested(std::slice::from_ref(&clipped.shape), &mut painted_texts);
     }
     painted_texts
+}
+
+/// The rectangles a pass filled, with the fill colour of each, at every
+/// nesting depth. A test reads from these where a stripe or a selection fill
+/// landed.
+#[cfg(test)]
+pub fn collect_painted_fills(
+    shapes: &[egui::epaint::ClippedShape],
+) -> Vec<(egui::Rect, egui::Color32)> {
+    fn collect_nested(
+        nested_shapes: &[egui::Shape],
+        collected_fills: &mut Vec<(egui::Rect, egui::Color32)>,
+    ) {
+        for shape in nested_shapes {
+            match shape {
+                egui::Shape::Rect(rect) if rect.fill.a() > 0 => {
+                    collected_fills.push((rect.rect, rect.fill));
+                }
+                egui::Shape::Vec(children) => collect_nested(children, collected_fills),
+                _ => {}
+            }
+        }
+    }
+    let mut painted_fills = Vec::new();
+    for clipped in shapes {
+        collect_nested(std::slice::from_ref(&clipped.shape), &mut painted_fills);
+    }
+    painted_fills
 }
 
 /// The rectangles a pass outlined, with the width of each outline, at every
