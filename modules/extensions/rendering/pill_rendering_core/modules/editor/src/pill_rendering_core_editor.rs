@@ -178,7 +178,7 @@ pub fn draw_light_figure(
     }
 }
 
-/// Returns two unit axes that span the plane whose normal is `direction`.
+/// Returns two unit axes lying in the plane whose normal is `direction`.
 ///
 /// The world up gives a stable basis unless the light points along it, where the
 /// world right is used instead.

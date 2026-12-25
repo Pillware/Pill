@@ -126,7 +126,7 @@ fn declared_systems_are_registered_by_the_entry_point() {
         .into_iter()
         .map(|snapshot| snapshot.name)
         .collect();
-    // The list spans the phases. The pre-project declaration comes first, then
+    // The list covers the phases. The pre-project declaration comes first, then
     // the project systems in (order, name) order, then the post-project one
     // whatever its order number is.
     assert_eq!(

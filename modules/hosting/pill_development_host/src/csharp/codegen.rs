@@ -679,15 +679,21 @@ fn emit_typed_struct(
             } else {
                 struct_field_type_path
             };
-            emit_nested_struct(
-                nested_type_name,
-                element_size,
-                element_align,
-                struct_emit_context.value_types,
-                struct_emit_context.emitted_structs,
-                struct_emit_context.mirrored_methods,
-                struct_emit_context.scope,
-            )?
+            if let Some(enum_type) =
+                declared_enum_field_type(struct_emit_context.scope, nested_type_name)
+            {
+                enum_type
+            } else {
+                emit_nested_struct(
+                    nested_type_name,
+                    element_size,
+                    element_align,
+                    struct_emit_context.value_types,
+                    struct_emit_context.emitted_structs,
+                    struct_emit_context.mirrored_methods,
+                    struct_emit_context.scope,
+                )?
+            }
         } else {
             return Err(format!(
                 "unsupported type tag `{}` for field `{}` of `{csharp_type_name}`",
@@ -801,6 +807,20 @@ fn emit_typed_struct(
     }
     struct_text.push_str("}\n");
     Ok(struct_text)
+}
+
+/// The C# type a `struct:<path>` field takes when that path names an enum the
+/// module declares through a type row.
+///
+/// An enum is written from the declared-type list, so a field naming it takes
+/// that declaration. Treating it as an opaque nested type would write a second
+/// type beside the enum under the same C# name.
+fn declared_enum_field_type(
+    scope: &mirror_codegen::MirrorScope,
+    nested_type_name: &str,
+) -> Option<String> {
+    let resolved = scope.resolve(&last_path_segment(nested_type_name)).ok()?;
+    (resolved.kind == mirror_codegen::MirrorKind::Enum).then(|| resolved.csharp_name.clone())
 }
 
 /// Writes the typed C# struct for a `struct:<path>` field tag, once.
@@ -2281,6 +2301,54 @@ mod tests {
         assert!(content.contains("public partial struct Vec3"));
         assert!(content.contains("Size = 12"));
         assert!(content.contains("[FieldOffset(0)] public Vec3 Foreign;"));
+    }
+
+    /// A component field whose Rust type is a `#[derive(PillMirror)]` enum uses
+    /// that declared enum; the field must not also write an opaque struct beside
+    /// the enum under the same C# name.
+    #[test]
+    fn typed_mirror_uses_declared_enum_type_for_a_field() {
+        let workspace = temp_workspace("declared_enum", "pill_rendering");
+        let component = exposed_typed(
+            "pill_rendering.Fog",
+            1,
+            1,
+            vec![field("color_source", "struct:FogColorSource", 0, 1, 1)],
+        );
+        let mut enum_row = mirrored_method(
+            "pill_rendering::FogColorSource",
+            pill_engine::component_registry::MIRROR_TYPE_ROW,
+            "u8",
+            &["0", "1"],
+            &["Sky", "Fixed"],
+        );
+        enum_row.owner_kind = "enum".to_string();
+
+        generate_module_components_csharp(
+            &workspace,
+            "pill_rendering",
+            &[component],
+            &[],
+            &[enum_row],
+            &[],
+        )
+        .unwrap();
+
+        let content = read_generated(&workspace, "pill_rendering");
+        assert!(
+            content.contains("public enum FogColorSource : byte"),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                "[FieldOffset(0)] public global::pill_rendering.FogColorSource ColorSource;"
+            ),
+            "{content}"
+        );
+        assert!(
+            !content.contains("public partial struct FogColorSource"),
+            "{content}"
+        );
     }
 
     /// An array of nested structs resolves each element through the registered

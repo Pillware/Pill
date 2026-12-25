@@ -292,7 +292,7 @@ pub fn fixed_width_field(
     }
 }
 
-/// Adds a drag value that spans the whole width left in the row, the way every
+/// Adds a drag value that covers the whole width left in the row, the way every
 /// value field in the Inspector runs to the panel's right edge.
 ///
 /// egui centres a drag value in a larger slot rather than stretching it; its

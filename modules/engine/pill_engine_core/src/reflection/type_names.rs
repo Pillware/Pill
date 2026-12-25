@@ -117,9 +117,10 @@ pub fn crate_qualified_name(type_name: &str) -> Cow<'_, str> {
 /// The answer is yes when the two names are equal, and also when one of them
 /// was written before names dropped their module path
 /// (`pill_physics::components::RigidBodyComponent` against
-/// `pill_physics::RigidBodyComponent`). Two current names therefore compare as
-/// plain text, and a file's name and a type's name may be passed in either
-/// order.
+/// `pill_physics::RigidBodyComponent`). Files written outside this checkout
+/// may still carry the module-path form, so it stays readable. Two current
+/// names therefore compare as plain text, and a file's name and a type's name
+/// may be passed in either order.
 pub fn names_same_type(stored: &str, current: &str) -> bool {
     stored == current
         || crate_qualified_name(stored) == current

@@ -45,7 +45,7 @@ from . import (
     window_capture,
 )
 from .processes import TimedLine
-from .startup_timeline import module_spans
+from .startup_timeline import capture_startup_metrics, module_timings
 
 
 def _metric(identifier: str, samples: List[float], better: str = "lower", unit: str = "ms") -> dict:
@@ -84,6 +84,7 @@ def check_summary() -> None:
     assert summary is not None
     assert summary["median"] == 3.0 and summary["minimum"] == 1.0 and summary["maximum"] == 5.0
     assert summary["quartile_low"] == 2.0 and summary["quartile_high"] == 4.0
+    assert summary["percentile_95"] == 4.8 and summary["percentile_99"] == 4.96, summary
     assert summary["confidence_low"] <= 3.0 <= summary["confidence_high"]
     assert statistics.summarize([]) is None
 
@@ -130,15 +131,15 @@ def check_verdicts() -> None:
     off = {"benchmark": "x", "parameters": {"scope_profiling": "off"}, "metrics": []}
     assert comparison.compare_documents(standard, off)["level_warning"]
     assert comparison.compare_documents(standard, dict(standard))["level_warning"] is None
+    # A comparison across two timing sources warns; one within a source does not.
+    log_run = {"benchmark": "x", "parameters": {"timing_source": "log"}, "metrics": []}
+    capture_run = {"benchmark": "x", "parameters": {"timing_source": "capture"}, "metrics": []}
+    assert comparison.compare_documents(capture_run, log_run)["timing_source_warning"]
+    assert comparison.compare_documents(capture_run, dict(capture_run))["timing_source_warning"] is None
 
 
 def check_parsers() -> None:
     """The host lines the parsers were written against."""
-    assert host_logs.parse_heartbeat("[23:53:40:290] INFO  engine::engine  Heartbeat | fps=17.4 entity_count=200001") == (
-        17.4,
-        200001,
-    )
-    assert host_logs.parse_heartbeat("Heartbeat | fps=60 entity_count=3") == (60.0, 3)
     reload = host_logs.parse_hot_reload_finished(
         "Hot reload finished | duration=(build=1040ms, stage=1.0ms, load=1.3ms, init=0.2ms, migrate=0.1ms)"
         " | size=4.0MB | module=pill_spline | kind=extension | number=1"
@@ -167,16 +168,6 @@ def check_parsers() -> None:
         "│ total                      1.88s  9.7ms  1390.5ms  953.8ms  8.4MB",
         "[23:53:37:119] INFO  engine::engine  Entering project loop.",
     ]
-    gpu_lines = [
-        "[01:40:00:000] INFO  engine::rendering  GPU timestamps",
-        "│ shadow                  :  0.412 ms",
-        "│ geometry                : 12.050 ms",
-        "[01:40:00:001] INFO  engine::rendering  something else : 3.0 ms",
-        "[01:40:04:000] INFO  engine::rendering  GPU timestamps",
-        "│ shadow                  :  0.398 ms",
-    ]
-    reports = host_logs.parse_gpu_timestamp_blocks(gpu_lines)
-    assert reports == [{"shadow": 0.412, "geometry": 12.05}, {"shadow": 0.398}], reports
     assert host_logs.parse_surface_size(
         "INFO  engine::rendering  attaching the engine renderer to the window surface | width=1280 height=720"
     ) == (1280, 720)
@@ -188,7 +179,39 @@ def check_parsers() -> None:
     assert analytics["modules"][2]["load_ms"] == 1389.4
 
 
-def check_module_spans() -> None:
+def check_capture_startup_metrics() -> None:
+    """The host's startup metrics are read from a capture export by name and label."""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    records = [
+        {"kind": "header", "format": "pill-capture", "version": 3, "pid": 1, "source": "export"},
+        {"kind": "metric", "id": 0, "name": "host.startup.phase_ms", "type": "histogram", "unit": "ms", "label": "phase"},
+        {"kind": "metric", "id": 1, "name": "host.module.prepare_ms", "type": "histogram", "unit": "ms", "label": "module"},
+        {"kind": "metric", "id": 2, "name": "host.module.register_ms", "type": "histogram", "unit": "ms", "label": "module"},
+        {"kind": "metric", "id": 3, "name": "host.memory.rss_mb", "type": "gauge", "unit": "none"},
+        {
+            "kind": "frame",
+            "n": 0,
+            "t_ns": 1,
+            "values": [[0, "engine_welcome", 1.5], [0, "startup_build", 2.0], [1, "proj", 10.0], [2, "proj", 3.0]],
+            "scope_totals": [],
+        },
+        {"kind": "frame", "n": 1, "t_ns": 2, "values": [[3, 85.5]], "scope_totals": []},
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "capture.jsonl"
+        path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+        capture = capture_startup_metrics(path)
+    assert capture is not None
+    assert capture["phases"] == {"engine_welcome": 1.5, "startup_build": 2.0}, capture["phases"]
+    assert capture["modules"]["proj"]["prepare"] == 10.0, capture["modules"]
+    assert capture["modules"]["proj"]["register"] == 3.0, capture["modules"]
+    assert capture["rss_mb"] == 85.5, capture["rss_mb"]
+
+
+def check_module_timings() -> None:
     """A two-module startup splits into prepare, register and settle."""
     texts: List[Tuple[float, str]] = [
         (100.0, 'module build started | step=1 steps=2 module="pill_rendering"'),
@@ -201,9 +224,9 @@ def check_module_spans() -> None:
         (3010.0, "Entering project loop. Edit ..."),
     ]
     lines = [TimedLine(index, seconds / 1000.0, text) for index, (seconds, text) in enumerate(texts)]
-    spans = module_spans(lines)
-    assert [span.module for span in spans] == ["pill_rendering", "ecs_performance_rust"]
-    first, second = spans
+    timings = module_timings(lines)
+    assert [timing.module for timing in timings] == ["pill_rendering", "ecs_performance_rust"]
+    first, second = timings
     assert math.isclose(first.ended - first.started, 330.0) and math.isclose(first.registered, 390.0)
     assert math.isclose(second.registered, 3000.0) and math.isclose(second.ended, 3010.0)
 
@@ -275,53 +298,107 @@ def check_metrics_export_reader() -> None:
     import tempfile
     from pathlib import Path
 
-    from .metrics_export import MetricsExportReader
+    from .metrics_export import (
+        FRAME_CAPTURE_CHANNELS,
+        RENDER_GRAPH_DETAIL_CHANNEL,
+        MetricsExportReader,
+        add_render_graph_detail_channel,
+    )
+    from .processes import BenchmarkFailure
+
+    with_graph = add_render_graph_detail_channel(FRAME_CAPTURE_CHANNELS)
+    assert with_graph.count(RENDER_GRAPH_DETAIL_CHANNEL) == 1, with_graph
+    assert add_render_graph_detail_channel(with_graph) == with_graph, with_graph
+    assert "gpu_render_graph" in with_graph.split(","), with_graph
 
     with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "metrics.jsonl"
+        path = Path(directory) / "capture.jsonl"
         path.write_text(
-            '{"format":"pill-metrics","version":1,"pid":1,"flush_interval_ms":250}\n'
-            '{"t":0.25,"metric":"engine.frame_time_ms","kind":"histogram","values":[16.5,17.0]}\n'
-            '{"t":0.25,"metric":"ecs.entities","kind":"gauge","value":3}\n'
-            '{"t":0.5,"metric":"engine.frame_time_ms","kind":"hist',
+            '{"kind":"header","format":"pill-capture","version":3,"pid":1,"source":"export"}\n'
+            '{"kind":"channel","name":"frame_time","state":"gathered"}\n'
+            '{"kind":"metric","id":6,"name":"engine.frame_time_ms","type":"histogram","unit":"ms",'
+            '"description":"Frontend frame time","channel":"frame_time"}\n'
+            '{"kind":"metric","id":1,"name":"ecs.entities","type":"gauge","unit":"count",'
+            '"description":"Entities in the world","channel":"entity_count"}\n'
+            '{"kind":"metric","id":5,"name":"renderer.gpu_pass_ms","type":"histogram","unit":"ms",'
+            '"description":"GPU time per pass","label":"pass","channel":"gpu_pass_times"}\n'
+            '{"kind":"frame","n":10,"t_ns":250000,"values":[[6,16.5],[1,3],[5,"opaque",0.35]],'
+            '"scope_totals":[]}\n'
+            '{"kind":"frame","n":11,"t_ns":250',
             encoding="utf-8",
         )
         reader = MetricsExportReader(path)
         first = reader.read_new()
-        assert first.histogram("engine.frame_time_ms") == [16.5, 17.0], first.records
+        assert first.histogram("engine.frame_time_ms") == [16.5], first.records
         assert first.gauge("ecs.entities") == 3.0
-        # The half-written line waits until its newline arrives.
+        assert first.gauge_by_frame("ecs.entities") == {10: 3.0}
+        assert first.histogram_by_frame("renderer.gpu_pass_ms{pass=opaque}") == {10: 0.35}
+        assert "ecs.entities" in first.metric_names()
+        # The half-written frame waits until its newline arrives.
         with path.open("a", encoding="utf-8") as handle:
-            handle.write('ogram","values":[18.0,null]}\n')
+            handle.write(
+                '500,"values":[[6,17.0],[5,"opaque",0.5]],'
+                '"scope_totals":[[1,2.0,1.0,1],[2,0.5,0.5,2]]}\n'
+                '{"kind":"late_values","n":10,"values":[[5,"shadow",0.42]]}\n'
+                '{"kind":"call_site","id":2,"name":"frame","function":"run","file":"src/lib.rs",'
+                '"line":20,"lane":"coarse"}\n'
+                '{"kind":"thread","id":0,"name":"main","root":"frame"}\n'
+                '{"kind":"scope_node","node":1,"parent":0,"call_site":2}\n'
+                '{"kind":"scope_node","node":2,"parent":1,"call_site":2}\n'
+                '{"kind":"scope_batch","n":11,"th":0,"t0":100,"s":[1,2],"node":[1,2],"p":[0,1],"b":[0,100],"e":[800,500]}\n'
+            )
         second = reader.read_new()
-        assert second.histogram("engine.frame_time_ms") == [18.0], second.records
+        assert second.histogram("engine.frame_time_ms") == [17.0], second.records
+        assert second.histogram_by_frame("engine.frame_time_ms") == {11: 17.0}
+        # A late value merges into the frame it names, even one from the
+        # previous window, and a labelled metric carries its label key.
+        assert second.histogram_by_frame("renderer.gpu_pass_ms{pass=shadow}") == {10: 0.42}
+        assert second.scope_samples(1) == [(2.0, 1.0, 1)], second.scope_samples(1)
+        nodes = {node["node"]: node for node in second.scope_nodes()}
+        assert nodes[1]["name"] == "frame" and nodes[1]["root"] == "frame", nodes
+        assert nodes[2]["parent"] == 1 and nodes[2]["name"] == "frame", nodes
         assert reader.read_new().records == []
-        # A scope node described in a warm-up window stays known to later
-        # windows, which carry only its per-frame samples.
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(
-                '{"t":0.25,"kind":"scope_node","node":1,"parent":0,"name":"frame",'
-                '"function":"f","file":"x.rs","line":1,"lane":"standard","root":"frame"}\n'
-            )
-        warmup = reader.read_new()
-        assert [node["node"] for node in warmup.scope_nodes()] == [1], warmup.scope_nodes()
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(
-                '{"t":0.5,"kind":"scope","node":1,"inclusive_ms":[2.0,3.0],'
-                '"self_ms":[1.0,1.5],"calls":[1,2]}\n'
-            )
-        window = reader.read_new()
-        assert window.scope_nodes(), "the node table survives a later read"
-        assert window.scope_samples(1) == [(2.0, 1.0, 1), (3.0, 1.5, 2)], window.scope_samples(1)
-        # A histogram line names the frame of its first value, so a reader can
-        # place every sample by frame instead of by its position.
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(
-                '{"t":0.75,"metric":"engine.frame_time_ms","kind":"histogram",'
-                '"frame":10,"values":[9.0,8.0]}\n'
-            )
-        stamped = reader.read_new()
-        assert stamped.histogram_by_frame("engine.frame_time_ms") == {10: 9.0, 11: 8.0}, stamped.records
+        # Older capture formats are refused rather than misread, naming the version.
+        old_path = Path(directory) / "old.jsonl"
+        old_path.write_text('{"format":"pill-metrics","version":1,"pid":1}\n', encoding="utf-8")
+        try:
+            MetricsExportReader(old_path).read_new()
+        except BenchmarkFailure as error:
+            assert "version 1" in str(error), str(error)
+        else:
+            raise AssertionError("a pill-metrics export was accepted")
+        v2_path = Path(directory) / "v2.jsonl"
+        v2_path.write_text(
+            '{"kind":"header","format":"pill-capture","version":2,"pid":1,"source":"export"}\n', encoding="utf-8"
+        )
+        try:
+            MetricsExportReader(v2_path).read_new()
+        except BenchmarkFailure as error:
+            assert "version 2" in str(error), str(error)
+        else:
+            raise AssertionError("a pill-capture version 2 export was accepted")
+
+
+def check_sample_capture() -> None:
+    """The checked-in sample capture reads through the PillMark reader."""
+    from pathlib import Path
+
+    from .metrics_export import MetricsExportReader
+
+    sample = Path(__file__).resolve().parents[1] / "sample_capture.jsonl"
+    window = MetricsExportReader(sample).read_new()
+    assert window.histogram("engine.frame_time_ms") == [16.5], window.records
+    assert window.gauge_by_frame("ecs.entities") == {12: 256.0}
+    assert window.histogram_by_frame("renderer.gpu_pass_ms{pass=opaque}") == {12: 0.35}
+    assert window.histogram_by_frame("renderer.gpu_pass_ms{pass=shadow}") == {10: 0.42}
+    assert window.scope_samples(1) == [(0.8, 0.4, 1)], window.scope_samples(1)
+    assert window.dropped_by_frame() == {12: 4}, window.dropped_by_frame()
+    nodes = {node["node"]: node for node in window.scope_nodes()}
+    assert nodes[1]["name"] == "frame" and nodes[1]["root"] == "frame", nodes
+    assert nodes[2]["name"] == "physics" and nodes[2]["parent"] == 1, nodes
+    assert nodes[2]["color"] == 16711680, nodes
+    assert window.scope_texts() == {(12, 0, 2): "bodies=64"}, window.scope_texts()
+    assert "ecs.entities" in window.metric_names()
 
 
 def check_scope_tree_breakdowns() -> None:
@@ -648,7 +725,7 @@ def check_viewer_static_files() -> None:
         if not path.is_file():
             raise AssertionError(f"viewer file {name} is missing")
         text = path.read_text(encoding="utf-8")
-        if name.endswith(".js"):
+        if name.endswith(".js") or name.endswith(".mjs"):
             referenced.update(re.findall(r"""from\s+['"]\./([^'"]+)['"]""", text))
         elif name.endswith(".html"):
             for source in re.findall(r"""src=['"]([^'"]+\.js)['"]""", text):
@@ -669,7 +746,7 @@ def check_viewer_server() -> None:
     from pathlib import Path
     from urllib.parse import quote
 
-    from . import viewer_jobs, viewer_server
+    from . import viewer_api, viewer_jobs, viewer_server
 
     previous_jobs = viewer_server.ViewerRequestHandler.jobs
     viewer_server.ViewerRequestHandler.jobs = viewer_jobs.JobRegistry()
@@ -692,6 +769,12 @@ def check_viewer_server() -> None:
         assert status == 200 and b"PillMark" in body, (status, body[:80])
         status, _, body = request("GET", "/api/catalog")
         assert status == 200 and "benchmarks" in json.loads(body), (status, body[:80])
+        status, _, body = request("GET", "/render-graph")
+        assert status == 200 and b"render-graph-popout.js" in body, (status, body[:80])
+        status, _, body = request("GET", "/api/viewer-version")
+        versions = json.loads(body)["files"]
+        for name in ("render-graph.js", "render-graph.html", "render-graph-popout.js"):
+            assert name in versions, (name, versions)
 
         # Security: text/plain POST and a foreign Origin or Host are refused.
         status, _, _ = request("POST", "/api/jobs", b'{"benchmark":"x"}', {"Content-Type": "text/plain"})
@@ -768,7 +851,7 @@ def check_viewer_server() -> None:
             before = set(threading.enumerate())
             connection = socket.create_connection(("127.0.0.1", port), timeout=3)
             connection.sendall(
-                f"GET /api/live?source=file&file={quote(str(capture))}&spans=1 HTTP/1.1\r\n"
+                f"GET /api/live?source=file&file={quote(str(capture))}&scopes=1 HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
             )
             stream = connection.makefile("rb")
@@ -790,6 +873,9 @@ def check_viewer_server() -> None:
                     break
                 time.sleep(0.02)
             assert not lingering, f"file relay kept {len(lingering)} thread(s) after the page closed"
+            opened = viewer_api.opened_capture_files()
+            assert any(entry["name"] == "capture.jsonl" for entry in opened), opened
+            viewer_api.clear_opened_capture_files()
 
         # The output buffer keeps offsets and trims old text incrementally.
         original_cap = viewer_jobs.MAXIMUM_JOB_OUTPUT_CHARACTERS
@@ -820,8 +906,240 @@ def check_viewer_server() -> None:
         viewer_server.ViewerRequestHandler.jobs = previous_jobs
 
 
+def check_capture_ingest() -> None:
+    """The WebSocket ingest: handshake, masked frames, ping/close, file and list."""
+    import base64
+    import hashlib
+    import http.client
+    import json
+    import os
+    import socket
+    import struct
+    import tempfile
+    import threading
+    import time
+    from pathlib import Path
+    from urllib.parse import quote
+
+    from . import locations, viewer_api, viewer_ingest, viewer_jobs, viewer_server
+
+    previous_jobs = viewer_server.ViewerRequestHandler.jobs
+    viewer_server.ViewerRequestHandler.jobs = viewer_jobs.JobRegistry()
+    original_projects_root = viewer_api.BENCHMARK_PROJECTS_ROOT
+    temp_root = tempfile.TemporaryDirectory()
+    root = Path(temp_root.name).resolve()
+    locations.use_measurements_root(str(root))
+    viewer_api.BENCHMARK_PROJECTS_ROOT = root / "projects"
+    viewer_api._CAPTURE_CACHE.clear()
+    ingest_directory = viewer_ingest.ingest_directory()
+    before_files = set(ingest_directory.glob("*.jsonl")) if ingest_directory.is_dir() else set()
+    before_threads = set(threading.enumerate())
+    server = viewer_server.ViewerHTTPServer(("127.0.0.1", 0), viewer_server.ViewerRequestHandler)
+    port = server.server_address[1]
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    created_path = None
+
+    def make_frame(opcode: int, payload: bytes, *, fin: bool = True, masked: bool = True) -> bytes:
+        header = bytearray([(0x80 if fin else 0) | opcode])
+        length = len(payload)
+        mask_bit = 0x80 if masked else 0
+        if length < 126:
+            header.append(mask_bit | length)
+        elif length < 65536:
+            header.append(mask_bit | 126)
+            header += struct.pack(">H", length)
+        else:
+            header.append(mask_bit | 127)
+            header += struct.pack(">Q", length)
+        if masked:
+            key = os.urandom(4)
+            header += key
+            payload = bytes(byte ^ key[index % 4] for index, byte in enumerate(payload))
+        return bytes(header) + payload
+
+    def read_http_head(connection: socket.socket) -> bytes:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = connection.recv(1)
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    def read_frame(connection: socket.socket) -> Tuple[int, bytes]:
+        def read_exactly(count: int) -> bytes:
+            data = b""
+            while len(data) < count:
+                chunk = connection.recv(count - len(data))
+                if not chunk:
+                    raise AssertionError("the server closed the WebSocket")
+                data += chunk
+            return data
+
+        first, second = read_exactly(2)
+        length = second & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", read_exactly(2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", read_exactly(8))[0]
+        return first & 0x0F, read_exactly(length)
+
+    def connect_ingest(origin, version="13"):
+        connection = socket.create_connection(("127.0.0.1", port), timeout=3)
+        key = base64.b64encode(os.urandom(16)).decode()
+        headers = [
+            "GET /api/ingest HTTP/1.1",
+            f"Host: 127.0.0.1:{port}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            f"Sec-WebSocket-Version: {version}",
+        ]
+        if origin is not None:
+            headers.append(f"Origin: {origin}")
+        connection.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii"))
+        return connection, read_http_head(connection), key
+
+    try:
+        for origin in (None, "https://evil.example"):
+            connection, head, _ = connect_ingest(origin)
+            try:
+                assert b" 403 " in head, head
+            finally:
+                connection.close()
+
+        connection, head, _ = connect_ingest("http://127.0.0.1:8000", version="12")
+        try:
+            assert b" 400 " in head, head
+        finally:
+            connection.close()
+
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request(
+                "GET", "/api/ingest", headers={"Origin": "http://127.0.0.1:8000"}
+            )
+            response = connection.getresponse()
+            assert response.status == 400, response.status
+            response.read()
+        finally:
+            connection.close()
+
+        connection, head, _ = connect_ingest("http://127.0.0.1:8000")
+        try:
+            assert b" 101 " in head, head
+            connection.sendall(make_frame(0x1, b"unmasked", masked=False))
+            opcode, payload = read_frame(connection)
+            assert opcode == 0x8 and struct.unpack(">H", payload[:2])[0] == 1002, (opcode, payload)
+        finally:
+            connection.close()
+
+        connection, head, key = connect_ingest("http://127.0.0.1:8000")
+        try:
+            assert b" 101 " in head, head
+            expected = base64.b64encode(
+                hashlib.sha1((key + viewer_ingest.WEBSOCKET_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            assert f"Sec-WebSocket-Accept: {expected}".encode("ascii") in head, head
+            connection.sendall(
+                make_frame(
+                    0x1,
+                    b'{"kind":"header","format":"pill-capture","version":3}\n'
+                    b'{"kind":"frame","n":0}\n',
+                    fin=False,
+                )
+            )
+            connection.sendall(make_frame(0x0, b'{"kind":"frame","n":1}\n'))
+            connection.sendall(make_frame(0x9, b"ping"))
+            opcode, payload = read_frame(connection)
+            assert opcode == 0xA and payload == b"ping", (opcode, payload)
+            connection.sendall(make_frame(0x8, struct.pack(">H", 1000)))
+            opcode, _ = read_frame(connection)
+            assert opcode == 0x8, opcode
+        finally:
+            connection.close()
+
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            created = sorted(set(ingest_directory.glob("*.jsonl")) - before_files)
+            for candidate in created:
+                if '"kind":"frame","n":1' in candidate.read_text(encoding="utf-8"):
+                    created_path = candidate
+                    break
+            if created_path is not None:
+                break
+            time.sleep(0.02)
+        assert created_path is not None, "no ingest capture file was created"
+        lines = created_path.read_text(encoding="utf-8").splitlines()
+        assert lines == [
+            '{"kind":"header","format":"pill-capture","version":3}',
+            '{"kind":"frame","n":0}',
+            '{"kind":"frame","n":1}',
+        ], lines
+
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request("GET", "/api/captures")
+            response = connection.getresponse()
+            payload = json.loads(response.read())
+            assert response.status == 200, response.status
+            listed = [
+                entry
+                for entry in payload["files"]
+                if entry.get("name") == created_path.name and entry.get("source") == "opened"
+            ]
+            assert listed, payload["files"]
+        finally:
+            connection.close()
+
+        relay_socket = socket.create_connection(("127.0.0.1", port), timeout=3)
+        try:
+            relay_socket.sendall(
+                f"GET /api/live?source=file&file={quote(str(created_path))}&scopes=0 HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n\r\n".encode("ascii")
+            )
+            relay_stream = relay_socket.makefile("rb")
+            seen = b""
+            deadline = time.time() + 3
+            while time.time() < deadline and b'"kind":"frame","n":1' not in seen:
+                line = relay_stream.readline()
+                if not line:
+                    break
+                seen += line
+            assert b'"kind":"frame","n":1' in seen, seen[-200:]
+            relay_stream.close()
+        finally:
+            relay_socket.close()
+
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            lingering = [
+                thread
+                for thread in threading.enumerate()
+                if thread not in before_threads and thread is not server_thread and thread.is_alive()
+            ]
+            if not lingering:
+                break
+            time.sleep(0.02)
+        assert not lingering, f"ingest kept {len(lingering)} thread(s)"
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+        if ingest_directory.is_dir():
+            for path in set(ingest_directory.glob("*.jsonl")) - before_files:
+                path.unlink(missing_ok=True)
+        viewer_api.clear_opened_capture_files()
+        viewer_api.BENCHMARK_PROJECTS_ROOT = original_projects_root
+        locations.use_measurements_root(None)
+        viewer_api._CAPTURE_CACHE.clear()
+        temp_root.cleanup()
+        viewer_server.ViewerRequestHandler.jobs = previous_jobs
+
+
 def check_viewer_api() -> None:
-    """The viewer API: options, captures, history, caching and former names."""
+    """The viewer API: options, captures, history and caching."""
     import http.client
     import json
     import sys
@@ -829,10 +1147,13 @@ def check_viewer_api() -> None:
     import threading
     import time
     from pathlib import Path
+    from urllib.parse import quote
 
     from . import locations, measurement, storage, viewer_api, viewer_jobs, viewer_server
 
     original_cap = viewer_jobs.MAXIMUM_JOB_HISTORY
+    original_projects_root = viewer_api.BENCHMARK_PROJECTS_ROOT
+    original_whole_file_budget = viewer_api.MAXIMUM_WHOLE_FILE_BYTES
     previous_jobs = viewer_server.ViewerRequestHandler.jobs
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -840,18 +1161,19 @@ def check_viewer_api() -> None:
         viewer_api._CATALOG_CACHE.clear()
         viewer_api._TREND_CACHE.clear()
         viewer_api._CAPTURE_CACHE.clear()
+        viewer_api.clear_opened_capture_files()
         try:
             recorder = measurement.MeasurementRecorder()
             recorder.add_sample("frame_time", 1.0, label="frame time", unit="ms")
-            old_run = "camera_flythrough_2026-01-01_00-00-00"
+            run_id = "flythrough_2026-01-01_00-00-00"
             document = {
                 "format": measurement.FORMAT_NAME,
                 "schema_version": measurement.SCHEMA_VERSION,
-                "benchmark": "camera_flythrough",
-                "run_id": old_run,
+                "benchmark": "flythrough",
+                "run_id": run_id,
                 "timestamp": "2026-01-01T00:00:00+00:00",
-                "title": "Camera flythrough",
-                "label": "old",
+                "title": "Flythrough",
+                "label": "baseline",
                 "metrics": recorder.metrics_document(),
                 "attachments": {"capture": {"files": ["ride_1.metrics.jsonl"]}},
             }
@@ -862,18 +1184,81 @@ def check_viewer_api() -> None:
 
             payload = viewer_api.catalog()
             flythrough = next(item for item in payload["benchmarks"] if item["name"] == "flythrough")
-            assert all(item["name"] != "camera_flythrough" for item in payload["benchmarks"]), payload["benchmarks"]
-            assert [run["run_id"] for run in flythrough["runs"]] == [old_run], flythrough["runs"]
-            assert flythrough["runs"][0]["storage_benchmark"] == "camera_flythrough"
+            assert [run["run_id"] for run in flythrough["runs"]] == [run_id], flythrough["runs"]
+            assert flythrough["runs"][0]["storage_benchmark"] == "flythrough"
             options = {option["name"]: option for option in flythrough["options"]}
             assert "--ride-seconds" in options and options["--ride-seconds"]["kind"] == "number", options
-            assert viewer_api._load_measurement("flythrough", old_run)["run_id"] == old_run
-            assert viewer_api.trend("flythrough")["run_ids"] == [old_run]
+            assert viewer_api._load_measurement("flythrough", run_id)["run_id"] == run_id
+            assert viewer_api.trend("flythrough")["run_ids"] == [run_id]
 
             captures = viewer_api.capture_files("flythrough")
             assert captures["captures"], captures
             listed = captures["captures"][0]["files"]
             assert listed and listed[0]["path"].endswith("ride_1.metrics.jsonl"), listed
+            run_files = [entry for entry in captures["files"] if entry["source"] == "run"]
+            assert any(entry["path"].endswith("ride_1.metrics.jsonl") for entry in run_files), run_files
+
+            # A string under attachments.capture is a broken capture record and
+            # is reported as a problem, never skipped quietly.
+            legacy_document = dict(document)
+            legacy_document["run_id"] = "legacy_2026-01-01_00-00-01"
+            legacy_document["attachments"] = {"capture": "capture.png"}
+            legacy_path = storage.write_measurement(legacy_document)
+            legacy_folder = legacy_path.parent / legacy_path.stem
+            legacy_folder.mkdir(parents=True, exist_ok=True)
+            (legacy_folder / "capture.png").write_text("image", encoding="utf-8")
+            viewer_api._CAPTURE_CACHE.clear()
+            legacy_captures = viewer_api.capture_files("flythrough")
+            assert all(
+                capture["run_id"] != legacy_document["run_id"]
+                for capture in legacy_captures["captures"]
+            ), legacy_captures
+            assert any(
+                problem["reason"] == "attachments.capture is not a capture record"
+                and "legacy_2026-01-01_00-00-01" in problem["file"]
+                for problem in legacy_captures["problems"]
+            ), legacy_captures["problems"]
+            viewer_api._CAPTURE_CACHE.clear()
+            viewer_api.catalog()
+
+            # Project .jsonl traces join the flat list; target/build trees are skipped.
+            project_root = root / "projects"
+            project_capture = project_root / "open_world" / "open_world_trace.jsonl"
+            project_capture.parent.mkdir(parents=True)
+            project_capture.write_text('{"kind":"header","format":"pill-capture","version":3}\n', encoding="utf-8")
+            ignored_capture = project_root / "open_world" / "target" / "ignored.jsonl"
+            ignored_capture.parent.mkdir(parents=True)
+            ignored_capture.write_text('{"kind":"frame","n":0}\n', encoding="utf-8")
+            viewer_api.BENCHMARK_PROJECTS_ROOT = project_root
+            viewer_api._CAPTURE_CACHE.clear()
+            project_payload = viewer_api.capture_files("flythrough")
+            project_paths = [entry["path"] for entry in project_payload["files"]]
+            assert any(entry["source"] == "project" and entry["name"] == "open_world_trace.jsonl" for entry in project_payload["files"])
+            assert not any("ignored.jsonl" in path for path in project_paths), project_paths
+
+            # Whole-file reads return the text, record the path and refuse a missing or oversized file.
+            whole_capture = root / "whole_capture.jsonl"
+            whole_text = '{"kind":"frame","n":1}\n'
+            whole_capture.write_text(whole_text, encoding="utf-8")
+            whole = viewer_api.read_capture_file(whole_capture)
+            assert whole["text"] == whole_text and whole["size"] == whole_capture.stat().st_size, whole
+            opened_payload = viewer_api.capture_files("flythrough")
+            opened_entries = [entry for entry in opened_payload["files"] if entry.get("source") == "opened"]
+            assert any(entry["path"] == viewer_api.repository_relative(whole_capture) for entry in opened_entries), opened_entries
+            try:
+                viewer_api.read_capture_file(root / "missing_capture.jsonl")
+                raise AssertionError("a missing capture was read")
+            except viewer_api.CaptureFileNotFound:
+                pass
+            viewer_api.MAXIMUM_WHOLE_FILE_BYTES = 4
+            try:
+                viewer_api.read_capture_file(whole_capture)
+                raise AssertionError("an oversized capture was read")
+            except viewer_api.CaptureFileTooLarge as error:
+                assert "4 bytes" in str(error), str(error)
+            finally:
+                viewer_api.MAXIMUM_WHOLE_FILE_BYTES = original_whole_file_budget
+            assert viewer_api.WHOLE_FILE_BUDGET_LABEL == "64 MiB"
 
             # Catalog is cached until the store changes.
             original_builder = viewer_api._build_catalog
@@ -921,6 +1306,27 @@ def check_viewer_api() -> None:
                     response = connection.getresponse()
                     captured = json.loads(response.read())
                     assert response.status == 200 and captured["captures"], captured
+                    connection.request("GET", f"/api/capture?file={quote(str(whole_capture), safe='')}")
+                    response = connection.getresponse()
+                    body = response.read()
+                    assert response.status == 200 and body == whole_text.encode("utf-8"), (response.status, body[:80])
+                    assert response.getheader("X-Capture-Size") == str(whole_capture.stat().st_size)
+                    connection.request("GET", "/api/captures?benchmark=flythrough")
+                    response = connection.getresponse()
+                    opened_after = json.loads(response.read())
+                    assert any(entry.get("source") == "opened" for entry in opened_after["files"]), opened_after
+                    connection.request("GET", f"/api/capture?file={quote(str(root / 'missing_capture.jsonl'), safe='')}")
+                    response = connection.getresponse()
+                    missing_payload = json.loads(response.read())
+                    assert response.status == 404 and "error" in missing_payload, (response.status, missing_payload)
+                    viewer_api.MAXIMUM_WHOLE_FILE_BYTES = 4
+                    try:
+                        connection.request("GET", f"/api/capture?file={quote(str(whole_capture), safe='')}")
+                        response = connection.getresponse()
+                        too_large = json.loads(response.read())
+                        assert response.status == 413 and "4 bytes" in too_large["error"], (response.status, too_large)
+                    finally:
+                        viewer_api.MAXIMUM_WHOLE_FILE_BYTES = original_whole_file_budget
                     connection.request("GET", "/api/catalog")
                     response = connection.getresponse()
                     catalog_payload = json.loads(response.read())
@@ -939,11 +1345,406 @@ def check_viewer_api() -> None:
                 server_thread.join(timeout=2)
         finally:
             viewer_jobs.MAXIMUM_JOB_HISTORY = original_cap
+            viewer_api.BENCHMARK_PROJECTS_ROOT = original_projects_root
+            viewer_api.MAXIMUM_WHOLE_FILE_BYTES = original_whole_file_budget
+            viewer_api.clear_opened_capture_files()
             viewer_server.ViewerRequestHandler.jobs = previous_jobs
             locations.use_measurements_root(None)
             viewer_api._CATALOG_CACHE.clear()
             viewer_api._TREND_CACHE.clear()
             viewer_api._CAPTURE_CACHE.clear()
+
+
+def check_capture_import() -> None:
+    """Importing captures: metrics, gauges, channels, scopes, attachments and history."""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    from . import capture_import, comparison, locations, measurement, storage, viewer_api
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        locations.use_measurements_root(str(root))
+        viewer_api._CATALOG_CACHE.clear()
+        viewer_api._CAPTURE_CACHE.clear()
+        try:
+            capture = root / "synthetic_trace.jsonl"
+            lines = [
+                json.dumps({"kind": "header", "format": "pill-capture", "version": 3, "source": "trace", "trace": "synthetic_trace"}),
+                json.dumps({"kind": "channel", "name": "frame_time", "state": "gathered"}),
+                json.dumps({"kind": "channel", "name": "scopes", "state": "gathered"}),
+                json.dumps({"kind": "metric", "id": 1, "name": "engine.frame_time_ms", "type": "histogram", "unit": "ms", "description": "Frame time", "channel": "frame_time"}),
+                json.dumps({"kind": "metric", "id": 2, "name": "ecs.entities", "type": "gauge", "unit": "count", "description": "Entities", "channel": "entity_count"}),
+                json.dumps({"kind": "call_site", "id": 2, "name": "frame", "function": "run", "file": "src/lib.rs", "line": 20, "lane": "coarse"}),
+                json.dumps({"kind": "call_site", "id": 3, "name": "physics", "function": "step", "file": "src/physics.rs", "line": 42, "lane": "coarse"}),
+                json.dumps({"kind": "scope_node", "node": 1, "parent": 0, "call_site": 2}),
+                json.dumps({"kind": "scope_node", "node": 2, "parent": 1, "call_site": 3}),
+                json.dumps({"kind": "thread", "id": 0, "name": "main", "root": "frame"}),
+                json.dumps({"kind": "scope_batch", "n": 9, "th": 0, "t0": 0, "s": [1, 2], "node": [1, 2], "p": [0, 1], "b": [0, 100], "e": [400, 300]}),
+            ]
+            for frame in range(10):
+                values = [[1, 1.0 + frame]]
+                if frame in (0, 5):
+                    values.append([2, 5 if frame == 0 else 8])
+                scopes = [[1, 1.2, 0.8, 1], [2, 0.4, 0.4, 1]] if frame == 9 else []
+                lines.append(json.dumps({"kind": "frame", "n": frame, "t_ns": frame * 1000000, "values": values, "scope_totals": scopes}))
+            graph_surface = {
+                "surface_id": 0,
+                "budget_bytes_per_pixel": 4,
+                "bytes_per_pixel": 1.5,
+                "within_budget": True,
+                "captured": True,
+                "frame_context": {"frame_sequence": 5, "surface_id": 0},
+                "nodes": [
+                    {"name": "frame", "state": "ran", "execution_order": 0, "reason": None},
+                    {"name": "overlay", "state": "dropped", "execution_order": None, "reason": "not needed"},
+                ],
+                "resources": [],
+                "edges": [],
+                "once_per_frame": [],
+                "passes": [],
+            }
+            graph_document = {
+                "schema_version": 1,
+                "timings": {"frame_sequence": None},
+                "surfaces": [graph_surface],
+            }
+            lines.append(json.dumps({"kind": "render_graph", "n": 5, "surface": 0, "graph": graph_document}))
+            lines.append(json.dumps({"kind": "end", "frames": 10}))
+            capture.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            first = capture_import.import_capture(capture, label="first", notes=["synthetic import"])
+            document = first["document"]
+            assert measurement.validate_document(document) == [], document
+            assert document["benchmark"] == "synthetic_trace", document["benchmark"]
+            assert document["label"] == "first" and "synthetic import" in document["notes"]
+            metrics = {metric["id"]: metric for metric in document["metrics"]}
+            frame_time = metrics["engine.frame_time_ms"]
+            assert frame_time["unit"] == "ms" and frame_time["better"] == "lower", frame_time
+            for key in ("mean", "median", "percentile_95", "percentile_99", "maximum"):
+                assert key in frame_time["summary"], (key, frame_time["summary"])
+            assert len(frame_time["samples"]) == 10 and frame_time["samples"][-1] == 10.0, frame_time["samples"]
+            entities = metrics["ecs.entities"]
+            assert entities["unit"] == "count" and entities["better"] is None, entities
+            assert entities["samples"] == [5.0] * 5 + [8.0] * 5, entities["samples"]
+            breakdown_ids = {breakdown["id"] for breakdown in document["breakdowns"]}
+            assert "channel_frame_time" in breakdown_ids, breakdown_ids
+            assert any("physics" in identifier and identifier.endswith(".inclusive") for identifier in metrics), metrics
+            assert any("physics" in identifier and identifier.endswith(".calls") for identifier in metrics), metrics
+            attachment_path = root / "synthetic_trace" / first["run_id"] / capture.name
+            assert attachment_path.is_file(), attachment_path
+            assert attachment_path.read_text(encoding="utf-8") == capture.read_text(encoding="utf-8")
+            assert document["attachments"]["capture"]["files"] == [capture.name], document["attachments"]
+
+            second = capture_import.import_capture(capture, label="second")
+            assert second["run_id"] != first["run_id"], (first["run_id"], second["run_id"])
+            compared = comparison.compare_documents(second["document"], first["document"])
+            assert compared["metrics"] and all(row["verdict"] != "regressed" for row in compared["metrics"]), compared
+
+            runs, problems = storage.list_runs("synthetic_trace")
+            assert not problems and len(runs.get("synthetic_trace", [])) == 2, (runs, problems)
+            viewer_api._CATALOG_CACHE.clear()
+            catalog = viewer_api.catalog()
+            imported_benchmark = next(
+                item for item in catalog["benchmarks"] if item["name"] == "synthetic_trace"
+            )
+            assert len(imported_benchmark["runs"]) == 2, imported_benchmark
+            viewer_api._CAPTURE_CACHE.clear()
+            listed = viewer_api.capture_files("synthetic_trace")
+            source_paths = [entry["path"] for entry in listed["files"] if entry["source"] == "run"]
+            assert any(path.endswith(capture.name) for path in source_paths), source_paths
+
+            sample = Path(__file__).resolve().parent.parent / "sample_capture.jsonl"
+            imported_sample = capture_import.import_capture(sample, label="sample")
+            sample_doc = imported_sample["document"]
+            assert measurement.validate_document(sample_doc) == [], sample_doc
+            sample_ids = {metric["id"] for metric in sample_doc["metrics"]}
+            assert "engine.frame_time_ms" in sample_ids and "ecs.entities" in sample_ids, sample_ids
+            assert any("gpu_pass_ms" in identifier for identifier in sample_ids), sample_ids
+            assert any("physics" in identifier and identifier.endswith(".self") for identifier in sample_ids), sample_ids
+            sample_summary = next(
+                metric["summary"] for metric in sample_doc["metrics"] if metric["id"] == "engine.frame_time_ms"
+            )
+            for key in ("mean", "median", "percentile_95", "percentile_99", "maximum"):
+                assert key in sample_summary, (key, sample_summary)
+
+            broken = root / "not_a_capture.txt"
+            broken.write_text("this is not a capture\n", encoding="utf-8")
+            try:
+                capture_import.import_capture(broken)
+                raise AssertionError("a non-capture file was imported")
+            except capture_import.CaptureImportError as error:
+                assert "pill-capture" in str(error), str(error)
+        finally:
+            locations.use_measurements_root(None)
+            viewer_api._CATALOG_CACHE.clear()
+            viewer_api._CAPTURE_CACHE.clear()
+
+
+def check_live_page_model() -> None:
+    """The live page's JS capture model: whole files, gauges, channels and frames."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    assert node, "Node.js is required for the live page model checks"
+    script = Path(__file__).with_name("live_page_checks.mjs")
+    result = subprocess.run(
+        [node, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def _load_browser_devtools():
+    """The shared DevTools client under `devops/core`."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[3] / "core" / "browser_devtools.py"
+    spec = importlib.util.spec_from_file_location("pillmark_browser_devtools", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _wait_for_page(devtools, expression: str, description: str, timeout: float = 60.0) -> None:
+    """Waits until a page expression is truthy and names what timed out."""
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if devtools.evaluate(expression):
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {description}")
+
+
+def _percentile(values: List[float], fraction: float) -> float:
+    """The nearest-rank percentile of a non-empty sample."""
+    import math
+
+    ordered = sorted(values)
+    index = max(0, math.ceil(fraction * len(ordered)) - 1)
+    return ordered[index]
+
+
+def _drive_timeline_interactions(devtools, seconds: float = 2.0) -> dict:
+    """Runs wheel zoom, right-drag pan and hover while timing drawn frames."""
+    import time
+
+    devtools.evaluate("window.pillPerf.start()")
+    deadline = time.monotonic() + seconds
+    index = 0
+    while time.monotonic() < deadline:
+        x = 340 + (index % 8) * 80
+        y = 235 + (index % 5) * 30
+        devtools.command(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0},
+        )
+        if index % 30 == 0:
+            devtools.command(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseWheel", "x": 700, "y": 300, "deltaX": 0, "deltaY": -120},
+            )
+        if index % 45 == 15:
+            devtools.command(
+                "Input.dispatchMouseEvent",
+                {
+                    "type": "mousePressed",
+                    "x": 700,
+                    "y": 300,
+                    "button": "right",
+                    "buttons": 2,
+                    "clickCount": 1,
+                },
+            )
+            devtools.command(
+                "Input.dispatchMouseEvent",
+                {
+                    "type": "mouseMoved",
+                    "x": 760,
+                    "y": 310,
+                    "button": "right",
+                    "buttons": 2,
+                },
+            )
+            devtools.command(
+                "Input.dispatchMouseEvent",
+                {
+                    "type": "mouseReleased",
+                    "x": 760,
+                    "y": 310,
+                    "button": "right",
+                    "buttons": 0,
+                },
+            )
+        index += 1
+        time.sleep(0.015)
+    times = devtools.evaluate("window.pillPerf.stop()") or []
+    assert len(times) >= 10, f"the page drew only {len(times)} timed frames"
+    return {
+        "count": len(times),
+        "p50": _percentile(times, 0.50),
+        "p95": _percentile(times, 0.95),
+        "maximum": max(times),
+    }
+
+
+def check_live_timeline_performance() -> None:
+    """The timeline draws a measured capture and a growing stream under 16.7 ms p95."""
+    import shutil
+    import threading
+    import time
+    from pathlib import Path
+    from urllib.parse import quote
+
+    from . import capture_generator, viewer_jobs, viewer_server
+
+    devtools_module = _load_browser_devtools()
+    browser = devtools_module.find_browser()
+    if not browser:
+        print(
+            "  [SKIP] live timeline performance: no Chrome or Edge found; "
+            f"set PILL_WEB_BROWSER or install one of {devtools_module.BROWSER_CANDIDATES}"
+        )
+        return
+
+    repository_root = Path(__file__).resolve().parents[4]
+    perf_directory = repository_root / "local" / "pill-mark" / "perf"
+    shutil.rmtree(perf_directory, ignore_errors=True)
+    perf_directory.mkdir(parents=True, exist_ok=True)
+    standard_path = perf_directory / "standard.jsonl"
+    whole_path = perf_directory / "whole-file.jsonl"
+    live_path = perf_directory / "live.jsonl"
+
+    previous_jobs = viewer_server.ViewerRequestHandler.jobs
+    viewer_server.ViewerRequestHandler.jobs = viewer_jobs.JobRegistry()
+    server = viewer_server.ViewerHTTPServer(("127.0.0.1", 0), viewer_server.ViewerRequestHandler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    live_thread = None
+    live_info: dict = {}
+    try:
+        standard_info = capture_generator.write_capture(standard_path, "standard")
+        assert standard_info["frames"] == capture_generator.STANDARD_FRAMES, standard_info
+        assert standard_info["scopes"] == (
+            standard_info["frames"] * capture_generator.TOTAL_SCOPES_PER_FRAME
+        ), standard_info
+        assert standard_info["bytes"] <= capture_generator.WHOLE_FILE_BYTES, standard_info
+        whole_info = capture_generator.write_capture(whole_path, "whole-file")
+        assert whole_info["bytes"] <= capture_generator.WHOLE_FILE_BYTES, whole_info
+        assert whole_info["bytes"] > capture_generator.WHOLE_FILE_BYTES - 64 * 1024, whole_info
+
+        with devtools_module.BrowserSession(browser) as session:
+            devtools = session.devtools
+
+            def load_whole_capture(path: Path, info: dict, label: str) -> dict:
+                url = (
+                    f"http://127.0.0.1:{port}/live?perf=1&file="
+                    f"{quote(str(path), safe='')}"
+                )
+                devtools.command("Page.navigate", {"url": url})
+                _wait_for_page(
+                    devtools,
+                    "window.pillCaptureModel && window.pillTimelineView && "
+                    f"window.pillCaptureModel.frames.length >= {info['frames']} && "
+                    "window.pillTimelineView.glRenderer !== null && "
+                    "window.pillTimelineView.geometry !== null && "
+                    "!window.pillTimelineView.dirty && "
+                    "window.pillTimelineView.instanceCount > 0",
+                    f"{label} capture to load",
+                    timeout=90.0,
+                )
+                devtools.errors.clear()
+                result = _drive_timeline_interactions(devtools)
+                assert result["p95"] <= 16.7, f"{label} p95 {result['p95']:.2f} ms: {result}"
+                print(
+                    f"    {label} whole file: {info['bytes']:,} bytes, {info['frames']:,} frames, "
+                    f"{result['count']} timed draws, p50 {result['p50']:.2f} ms, "
+                    f"p95 {result['p95']:.2f} ms, max {result['maximum']:.2f} ms"
+                )
+                return result
+
+            load_whole_capture(standard_path, standard_info, "standard 60 s")
+            load_whole_capture(whole_path, whole_info, "64 MiB")
+
+            live_info = {"started": 0}
+
+            def publish_live_capture() -> None:
+                live_info.update(
+                    capture_generator.write_capture(
+                        live_path, "standard", pace_seconds=0.002
+                    )
+                )
+
+            live_thread = threading.Thread(target=publish_live_capture, daemon=True)
+            live_thread.start()
+            deadline = time.monotonic() + 10
+            while (not live_path.is_file() or live_path.stat().st_size < 1024) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert live_path.is_file(), "the generator did not create the live capture"
+
+            devtools.command(
+                "Page.navigate", {"url": f"http://127.0.0.1:{port}/live?perf=1"}
+            )
+            _wait_for_page(
+                devtools,
+                "window.pillCaptureModel && window.pillTimelineView && window.pillPerf",
+                "the live page",
+            )
+            devtools.errors.clear()
+            devtools.evaluate(
+                "(() => {"
+                "  const source = document.getElementById('source');"
+                "  source.value = 'file';"
+                "  source.dispatchEvent(new Event('change'));"
+                "  const value = document.getElementById('source-value');"
+                f"  value.value = {str(live_path)!r};"
+                "  value.dispatchEvent(new Event('input'));"
+                "  document.getElementById('connect').click();"
+                "})()"
+            )
+            _wait_for_page(
+                devtools,
+                "window.pillCaptureModel.frames.length >= 20 && "
+                "window.pillTimelineView.geometry !== null && "
+                "window.pillTimelineView.instanceCount > 0",
+                "live capture frames to arrive",
+                timeout=20.0,
+            )
+            frames_before = devtools.evaluate("window.pillCaptureModel.frames.length")
+            live_result = _drive_timeline_interactions(devtools, seconds=2.5)
+            frames_after = devtools.evaluate("window.pillCaptureModel.frames.length")
+            assert frames_after > frames_before, (
+                f"the live page did not grow while timing: {frames_before} -> {frames_after}"
+            )
+            assert live_result["p95"] <= 16.7, (
+                f"live feed p95 {live_result['p95']:.2f} ms: {live_result}"
+            )
+            live_thread.join(timeout=60)
+            assert not live_thread.is_alive(), "the live capture generator did not finish"
+            assert live_info.get("frames") == capture_generator.STANDARD_FRAMES, live_info
+            print(
+                f"    live feed: {frames_before:,} -> {frames_after:,} frames while timing, "
+                f"{live_result['count']} timed draws, p50 {live_result['p50']:.2f} ms, "
+                f"p95 {live_result['p95']:.2f} ms, max {live_result['maximum']:.2f} ms"
+            )
+            assert not devtools.errors, devtools.errors[:5]
+    finally:
+        if live_thread is not None and live_thread.is_alive():
+            live_thread.join(timeout=30)
+        server.shutdown()
+        server.server_close()
+        viewer_server.ViewerRequestHandler.jobs = previous_jobs
+        shutil.rmtree(perf_directory, ignore_errors=True)
 
 
 CHECKS: List[Tuple[str, Callable[[], None]]] = [
@@ -954,10 +1755,12 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("scope tree breakdowns", check_scope_tree_breakdowns),
     ("report tree rows", check_report_tree_rows),
     ("log parsers", check_parsers),
-    ("module spans", check_module_spans),
+    ("module timings", check_module_timings),
+    ("capture startup metrics", check_capture_startup_metrics),
     ("log tokens", check_log_tokens),
     ("measurement schema", check_measurement_schema),
-    ("metrics export reader", check_metrics_export_reader),
+    ("capture export reader", check_metrics_export_reader),
+    ("sample capture", check_sample_capture),
     ("cargo timings report", check_cargo_timings),
     ("cold build directories", check_cold_build_directories),
     ("measurements directory option", check_measurements_directory_option),
@@ -965,19 +1768,27 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("shot controls", check_shot_controls),
     ("viewer static files", check_viewer_static_files),
     ("viewer server", check_viewer_server),
+    ("capture ingest", check_capture_ingest),
     ("viewer API", check_viewer_api),
+    ("capture import", check_capture_import),
+    ("live page model", check_live_page_model),
+    ("live timeline performance", check_live_timeline_performance),
 ]
 
 
-def run() -> int:
-    """Runs every check; returns 0 when all pass."""
+def run(only: str = "") -> int:
+    """Runs every check, or the ones whose name contains `only`; returns 0 when all pass."""
+    selected = [(name, check) for name, check in CHECKS if not only or only in name]
+    if not selected:
+        print(f"  no check name contains {only!r}")
+        return 1
     failures = 0
-    for name, check in CHECKS:
+    for name, check in selected:
         try:
             check()
             print(f"  [OK]   {name}")
         except AssertionError as error:
             failures += 1
             print(f"  [FAIL] {name}: {error}")
-    print(f"\n  {len(CHECKS) - failures}/{len(CHECKS)} checks passed")
+    print(f"\n  {len(selected) - failures}/{len(selected)} checks passed")
     return 1 if failures else 0

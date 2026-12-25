@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 // External crates
+use pill_core::capture::{Channel, Metric, Unit};
 use pill_core::error::{ConfigError, EngineMessage, HostError};
 use pill_core::platform::Instant;
 use pill_core::telemetry::{log_block, telemetry_target};
@@ -44,6 +45,23 @@ const FRAME_ERROR_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long one frame-statistics window lasts, in seconds.
 const FRAME_REPORT_INTERVAL_SECONDS: f64 = 3.0;
+
+static ENGINE_FRAME_TIME: Metric = Metric::histogram("engine.frame_time_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Frontend frame time up to the end of the systems");
+static ENGINE_LOOP_PERIOD: Metric = Metric::histogram("engine.loop_period_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Time between consecutive frame starts");
+static ENGINE_FPS: Metric = Metric::gauge("engine.fps")
+    .channel(Channel::FPS)
+    .description("Frames per second in the reporting window");
+#[cfg(feature = "rendering")]
+static ENGINE_PRESENT_TIME: Metric = Metric::histogram("engine.present_time_ms")
+    .unit(Unit::Milliseconds)
+    .channel(Channel::FRAME_TIME)
+    .description("Draw and present time after the engine frame");
 
 // =============================================================================
 // FrameDriver
@@ -179,10 +197,10 @@ pub struct Runtime {
     engine_settings: crate::EngineSettings,
     /// Collapses repeated frame errors, separately for each message.
     frame_error_reporter: FrameErrorReporter,
-    /// Frames per second, measured over a reporting window.
-    frame_statistics: FrameStatistics,
+    /// The frames of the reporting window in progress, read from the capture.
+    report_window: ReportWindow,
     /// When the previous frame started, so the loop's period can be measured:
-    /// the span from one frame's start to the next. `None` until the first
+    /// the interval from one frame's start to the next. `None` until the first
     /// frame runs, because there is no period before one.
     last_frame_started_at: Option<Instant>,
 }
@@ -204,6 +222,10 @@ impl Runtime {
         // print the parallel options. What that means on each target lives in
         // one module.
         crate::startup_report::report_host_startup();
+        // The player reports its frame rate and, while `engine.frame_breakdown`
+        // is on, the console breakdown from the capture's frame records, so
+        // the capture frame window is always on.
+        pill_core::capture::set_frame_window_enabled(true);
         Self {
             engine: Box::new(Engine::new()),
             _project_guard: None,
@@ -211,7 +233,7 @@ impl Runtime {
             static_renderer: None,
             engine_settings: crate::EngineSettings::default(),
             frame_error_reporter: FrameErrorReporter::new(),
-            frame_statistics: FrameStatistics::new(),
+            report_window: ReportWindow::new(),
             last_frame_started_at: None,
         }
     }
@@ -298,24 +320,28 @@ impl Runtime {
             self.report_frame_error(&failure.to_plain_message());
         }
 
-        // Step 2: Track and report the frame rate over the reporting window.
-        let finished_window = match self.frame_statistics.count_frame(Instant::now()) {
+        // Step 2: Collect the capture frame or frames the engine just finished
+        // and report the reporting window's numbers when it closes.
+        let captured_frames = pill_core::capture::take_frame_window_frames();
+        let finished_window = match self.report_window.accept_frames(captured_frames) {
             Some(finished_window) => finished_window,
             None => {
-                // The same numbers also go through the shared capture module,
-                // which hands them to the `metrics` recorder when the build
-                // has one and keeps them for a running profiling trace in
-                // every build. The recorder keeps no copy a caller can read
-                // back, so the printed line stays the record.
+                // The numbers still go through the capture metrics, which
+                // serve a running profiling trace in every build and a
+                // connected Tracy profiler.
                 self.record_frame_metrics(
                     frame_start.elapsed().as_secs_f64() * 1000.0,
                     loop_period_ms,
-                    self.frame_statistics.last_measured_fps(),
+                    self.report_window.last_measured_fps(),
                 );
                 return;
             }
         };
-        let entity_count = self.engine.world().entity_count();
+        let entity_count = if finished_window.entity_count > 0 {
+            finished_window.entity_count
+        } else {
+            self.engine.world().entity_count()
+        };
 
         self.record_frame_metrics(
             frame_start.elapsed().as_secs_f64() * 1000.0,
@@ -323,9 +349,10 @@ impl Runtime {
             finished_window.frames_per_second,
         );
 
-        // The frame-statistics line the devops suites wait for. It is logged
-        // from here so every build reports it the same way, under the target
-        // and level the project's `host.logging` settings control.
+        // The frame-statistics line the devops suites wait for. Its numbers
+        // come from the capture's frame records, and it is logged from here so
+        // every build reports it the same way, under the target and level the
+        // project's `host.logging` settings control.
         info!(
             target: telemetry_target::ENGINE,
             fps = %format_args!("{:.1}", finished_window.frames_per_second),
@@ -336,31 +363,37 @@ impl Runtime {
         // Step 3: Where the frame's time went, when the engine records it. It
         // follows the heartbeat so a reader sees the rate and then the rows
         // that explain it, for the same window.
-        self.log_frame_breakdown(finished_window.frame_period_nanos);
+        self.log_frame_breakdown(&finished_window);
     }
 
     /// Logs the window's frame breakdown as one block, when the engine records
     /// one.
     ///
-    /// The block lists the engine's steps, every system that ran, and the
+    /// The block is built from the same captured frames the window's
+    /// heartbeat came from: the engine's steps, every system that ran, and the
     /// sections a frontend added through `record_frame_section`. Its `other`
     /// row is the part of the window's frame period the other rows do not
     /// cover. While the breakdown is off, nothing is logged and no clock is
     /// read.
-    fn log_frame_breakdown(&mut self, frame_period_nanos: u64) {
+    fn log_frame_breakdown(&mut self, finished_window: &FinishedWindow) {
         if !self.engine.frame_breakdown_enabled() {
             return;
         }
-        let frame_breakdown = self.engine.take_frame_breakdown();
+        let frame_breakdown = self
+            .engine
+            .frame_breakdown_from_capture(&finished_window.frames);
         if frame_breakdown.is_empty() {
             return;
         }
         info!(
             target: telemetry_target::ENGINE,
             frames = frame_breakdown.frame_count(),
-            frame_ms = %format_args!("{:.3}", frame_period_nanos as f64 / 1_000_000.0),
+            frame_ms = %format_args!("{:.3}", finished_window.frame_period_nanos as f64 / 1_000_000.0),
             "{}",
-            log_block("Frame breakdown", frame_breakdown.lines(frame_period_nanos)),
+            log_block(
+                "Frame breakdown",
+                frame_breakdown.lines(finished_window.frame_period_nanos),
+            ),
         );
     }
 
@@ -368,10 +401,10 @@ impl Runtime {
     ///
     /// A frontend that displays a live rate calls this - the browser's editor
     /// canvas does. The console line is logged by [`Self::run_frame_from`]
-    /// itself. While the current window has counted no frame yet, this is the
-    /// last completed window's rate.
+    /// itself. While the current window has counted fewer than two frames,
+    /// this is the last completed window's rate.
     pub fn frames_per_second(&self) -> f64 {
-        self.frame_statistics.frames_per_second(Instant::now())
+        self.report_window.frames_per_second()
     }
 
     /// Report one per-frame engine error; see [`FrameErrorReporter::report`].
@@ -381,12 +414,12 @@ impl Runtime {
         }
     }
 
-    /// Report one frame's numbers, for the `metrics` recorder and for a
-    /// running profiling trace.
+    /// Report one frame's numbers to the capture module, for a running
+    /// profiling trace and for a connected Tracy profiler.
     ///
-    /// Each histogram covers one span, so no series mixes two meanings.
+    /// Each histogram covers one interval, so no series mixes two meanings.
     ///
-    /// - `frame_time_ms` is the caller's span. It runs from the `frame_start`
+    /// - `frame_time_ms` is the caller's interval. It runs from the `frame_start`
     ///   the frontend passed in to the end of this frame's systems, so work
     ///   the frontend did before the frame is part of it.
     /// - `loop_period_ms` is the time from the previous frame's start to this
@@ -394,7 +427,7 @@ impl Runtime {
     ///   call, and the wait for the next redraw.
     /// - `fps` is the rate the reporting window measured.
     ///
-    /// The engine's own pass records its span as `ecs.frame_time_ms` from
+    /// The engine's own pass records its interval as `ecs.frame_time_ms` from
     /// inside `Engine::process_frame`, and the windowed driver reports the draw
     /// and the present as `engine.present_time_ms`; see
     /// [`Self::record_present_time`].
@@ -405,25 +438,22 @@ impl Runtime {
     /// `loop_period_ms` is `None` for the first frame, which has no previous
     /// start to measure from.
     fn record_frame_metrics(&mut self, frame_time_ms: f64, loop_period_ms: Option<f64>, fps: f64) {
-        pill_engine::record_histogram("engine.frame_time_ms", frame_time_ms);
+        ENGINE_FRAME_TIME.record(frame_time_ms);
         if let Some(loop_period_ms) = loop_period_ms {
-            pill_engine::record_histogram("engine.loop_period_ms", loop_period_ms);
+            ENGINE_LOOP_PERIOD.record(loop_period_ms);
         }
-        pill_engine::set_gauge("engine.fps", fps);
+        ENGINE_FPS.set(fps);
     }
 
     /// Record how long the draw and the present took.
     ///
     /// A driver whose present happens after [`Self::run_frame_from`] returns
-    /// calls this with the span it measured. The draw and the present are
+    /// calls this with the interval it measured. The draw and the present are
     /// outside the frame that was recorded, so no other metric accounts for
     /// that part of the loop.
     #[cfg(feature = "rendering")]
     pub fn record_present_time(&mut self, present_time: Duration) {
-        pill_engine::record_histogram(
-            "engine.present_time_ms",
-            present_time.as_secs_f64() * 1000.0,
-        );
+        ENGINE_PRESENT_TIME.record(present_time.as_secs_f64() * 1000.0);
     }
 }
 
@@ -584,26 +614,36 @@ impl FrameErrorLine {
 }
 
 // =============================================================================
-// Frame Statistics
+// Report Window
 // =============================================================================
 
-/// The frame rate, measured over the window the frame loop reports at.
+/// The reporting window, built from the capture's frame records.
 ///
-/// The live rate a frontend displays and the line the loop logs are both
-/// computed from these counters, so they measure the same thing.
-struct FrameStatistics {
-    /// Frames counted since the window opened.
-    frame_count: u64,
-    /// When the window opened.
-    window_started_at: Instant,
+/// The capture writes one frame record per engine frame, with the frame's end
+/// timestamp and the metrics recorded during it. The window keeps those
+/// frames until they cover [`FRAME_REPORT_INTERVAL_SECONDS`], then answers the
+/// frame rate, the average frame period and the entity count from them. The
+/// console frame breakdown uses the same frames, so the heartbeat and the
+/// block describe one window.
+struct ReportWindow {
+    /// The frames captured in the window so far.
+    frames: Vec<pill_core::capture::CapturedFrame>,
+    /// The first captured frame's timestamp, in nanoseconds on the capture
+    /// clock; `None` until the window has a frame.
+    first_frame_t_ns: Option<u64>,
+    /// The latest captured frame's timestamp.
+    latest_frame_t_ns: Option<u64>,
     /// The rate the last completed window measured.
     last_fps: f64,
+    /// The latest `ecs.entities` gauge the capture reported.
+    last_entity_count: Option<usize>,
+    /// Set by a test so the next captured frame closes the window without
+    /// waiting out the reporting interval.
+    #[cfg(test)]
+    close_on_next_frame: bool,
 }
 
 /// The reporting window that just closed.
-///
-/// The rate and the frame period come from the same counters, so the console
-/// line and the frame breakdown describe one window.
 struct FinishedWindow {
     /// The rate the window measured.
     frames_per_second: f64,
@@ -612,57 +652,107 @@ struct FinishedWindow {
     /// It is the window's elapsed time divided by its frame count, so a reader
     /// can compare the breakdown's rows against it.
     frame_period_nanos: u64,
+    /// The entity count the capture last reported in the window.
+    entity_count: usize,
+    /// The captured frames the window held.
+    frames: Vec<pill_core::capture::CapturedFrame>,
 }
 
-impl FrameStatistics {
-    /// Statistics whose first window opens now.
+impl ReportWindow {
+    /// A window with no frames yet.
     fn new() -> Self {
         Self {
-            frame_count: 0,
-            window_started_at: Instant::now(),
+            frames: Vec::new(),
+            first_frame_t_ns: None,
+            latest_frame_t_ns: None,
             last_fps: 0.0,
+            last_entity_count: None,
+            #[cfg(test)]
+            close_on_next_frame: false,
         }
     }
 
-    /// Count one frame; returns the finished window's numbers, and opens the
-    /// next window, once [`FRAME_REPORT_INTERVAL_SECONDS`] have passed.
-    fn count_frame(&mut self, now: Instant) -> Option<FinishedWindow> {
-        self.frame_count += 1;
-        let elapsed = now.duration_since(self.window_started_at);
-        let elapsed_seconds = elapsed.as_secs_f64();
+    /// Adds the captured frames of one engine frame; returns the finished
+    /// window's numbers once its frames cover the reporting interval.
+    fn accept_frames(
+        &mut self,
+        new_frames: Vec<pill_core::capture::CapturedFrame>,
+    ) -> Option<FinishedWindow> {
+        for frame in new_frames {
+            if self.first_frame_t_ns.is_none() {
+                self.first_frame_t_ns = Some(frame.t_ns);
+            }
+            self.latest_frame_t_ns = Some(frame.t_ns);
+            if let Some(entity_count) = captured_entity_count(&frame) {
+                self.last_entity_count = Some(entity_count);
+            }
+            self.frames.push(frame);
+        }
+        let first_frame_t_ns = self.first_frame_t_ns?;
+        let latest_frame_t_ns = self.latest_frame_t_ns?;
+        let elapsed_ns = latest_frame_t_ns.saturating_sub(first_frame_t_ns);
+        let elapsed_seconds = elapsed_ns as f64 / 1_000_000_000.0;
+        #[cfg(test)]
+        let (elapsed_ns, elapsed_seconds) = if std::mem::take(&mut self.close_on_next_frame) {
+            let seconds = elapsed_seconds.max(FRAME_REPORT_INTERVAL_SECONDS);
+            ((seconds * 1_000_000_000.0) as u64, seconds)
+        } else {
+            (elapsed_ns, elapsed_seconds)
+        };
         if elapsed_seconds < FRAME_REPORT_INTERVAL_SECONDS {
             return None;
         }
-        let frames_per_second = self.frame_count as f64 / elapsed_seconds;
+        let frame_count = self.frames.len().max(1) as u64;
+        let frames_per_second = frame_count as f64 / elapsed_seconds.max(f64::EPSILON);
         self.last_fps = frames_per_second;
-        let frame_period_nanos =
-            u64::try_from(elapsed.as_nanos() / u128::from(self.frame_count)).unwrap_or(u64::MAX);
-        self.frame_count = 0;
-        self.window_started_at = now;
+        let frame_period_nanos = elapsed_ns / frame_count;
+        let frames = std::mem::take(&mut self.frames);
+        self.first_frame_t_ns = None;
+        self.latest_frame_t_ns = None;
         Some(FinishedWindow {
             frames_per_second,
             frame_period_nanos,
+            entity_count: self.last_entity_count.unwrap_or(0),
+            frames,
         })
     }
 
     /// The rate the current window measures so far, or the last completed rate
-    /// while it has counted no frame yet.
-    fn frames_per_second(&self, now: Instant) -> f64 {
-        let elapsed_seconds = now.duration_since(self.window_started_at).as_secs_f64();
-        if self.frame_count == 0 || elapsed_seconds <= f64::EPSILON {
+    /// while it has counted fewer than two frames.
+    fn frames_per_second(&self) -> f64 {
+        let (Some(first_frame_t_ns), Some(latest_frame_t_ns)) =
+            (self.first_frame_t_ns, self.latest_frame_t_ns)
+        else {
+            return self.last_fps;
+        };
+        let elapsed_ns = latest_frame_t_ns.saturating_sub(first_frame_t_ns);
+        if self.frames.len() < 2 || elapsed_ns == 0 {
             return self.last_fps;
         }
-        self.frame_count as f64 / elapsed_seconds
+        self.frames.len() as f64 / (elapsed_ns as f64 / 1_000_000_000.0)
     }
 
     /// The rate the last completed window measured.
-    ///
-    /// A frame that has not finished a window reports it: the console line
-    /// reports the rate of the window that just finished, which the caller
-    /// already holds.
     fn last_measured_fps(&self) -> f64 {
         self.last_fps
     }
+}
+
+/// The entity count a capture frame's `ecs.entities` gauge reported.
+///
+/// A gauge is written only on the frame its value changes, so a frame that
+/// carries none answers `None` and the caller keeps the last one it saw.
+fn captured_entity_count(frame: &pill_core::capture::CapturedFrame) -> Option<usize> {
+    let mut entity_count = None;
+    for value in &frame.values {
+        let Some(definition) = pill_core::capture::metric_definition(value.metric_id) else {
+            continue;
+        };
+        if definition.name == "ecs.entities" && value.label.is_none() {
+            entity_count = Some(value.value.max(0.0).round() as usize);
+        }
+    }
+    entity_count
 }
 
 // =============================================================================
@@ -936,166 +1026,31 @@ mod tests {
 
     use super::*;
 
-    #[cfg(feature = "metrics")]
     use std::collections::HashMap;
-    #[cfg(feature = "metrics")]
-    use std::sync::Arc;
 
     /// Held by every test that runs a frame.
     ///
-    /// The metrics recorder is process-wide, so a test that counts what one
-    /// frame records must be the only test running a frame while it counts.
+    /// The capture recording switch is process-wide, so a test that counts
+    /// what one frame records must be the only test running a frame while it
+    /// counts.
     static FRAME_LOCK: Mutex<()> = Mutex::new(());
 
-    /// How often each metric was updated, keyed by its name.
-    #[cfg(feature = "metrics")]
-    type MetricSampleCounts = Arc<Mutex<HashMap<String, usize>>>;
-
-    /// A `metrics` recorder that counts updates per name.
-    ///
-    /// The engine's recorder keeps nothing, so a test that asks how many
-    /// samples one frame records - and under which names - has to install a
-    /// recorder of its own. `metrics` allows one per process, which is why it
-    /// is installed once behind a `OnceLock` and shared by this binary.
-    #[cfg(feature = "metrics")]
-    struct CountingRecorder {
-        sample_counts: MetricSampleCounts,
-    }
-
-    /// A handle for one metric name. Every update is counted in the shared
-    /// map.
-    #[cfg(feature = "metrics")]
-    struct CountingHandle {
-        name: String,
-        sample_counts: MetricSampleCounts,
-    }
-
-    #[cfg(feature = "metrics")]
-    impl CountingHandle {
-        fn count(&self) {
-            *self
-                .sample_counts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(self.name.clone())
-                .or_insert(0) += 1;
+    /// Counts the capture values recorded under each metric name across
+    /// captured frames.
+    fn sample_counts_by_name(
+        frames: &[pill_core::capture::CapturedFrame],
+    ) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        for frame in frames {
+            for value in &frame.values {
+                let Some(definition) = pill_core::capture::metric_definition(value.metric_id)
+                else {
+                    continue;
+                };
+                *counts.entry(definition.name).or_insert(0) += 1;
+            }
         }
-    }
-
-    #[cfg(feature = "metrics")]
-    impl metrics::CounterFn for CountingHandle {
-        fn increment(&self, _value: u64) {
-            self.count();
-        }
-
-        fn absolute(&self, _value: u64) {
-            self.count();
-        }
-    }
-
-    #[cfg(feature = "metrics")]
-    impl metrics::GaugeFn for CountingHandle {
-        fn increment(&self, _value: f64) {
-            self.count();
-        }
-
-        fn decrement(&self, _value: f64) {
-            self.count();
-        }
-
-        fn set(&self, _value: f64) {
-            self.count();
-        }
-    }
-
-    #[cfg(feature = "metrics")]
-    impl metrics::HistogramFn for CountingHandle {
-        fn record(&self, _value: f64) {
-            self.count();
-        }
-
-        fn record_many(&self, _value: f64, _count: usize) {
-            self.count();
-        }
-    }
-
-    #[cfg(feature = "metrics")]
-    impl metrics::Recorder for CountingRecorder {
-        fn describe_counter(
-            &self,
-            _key: metrics::KeyName,
-            _unit: Option<metrics::Unit>,
-            _description: metrics::SharedString,
-        ) {
-        }
-
-        fn describe_gauge(
-            &self,
-            _key: metrics::KeyName,
-            _unit: Option<metrics::Unit>,
-            _description: metrics::SharedString,
-        ) {
-        }
-
-        fn describe_histogram(
-            &self,
-            _key: metrics::KeyName,
-            _unit: Option<metrics::Unit>,
-            _description: metrics::SharedString,
-        ) {
-        }
-
-        fn register_counter(
-            &self,
-            key: &metrics::Key,
-            _metadata: &metrics::Metadata<'_>,
-        ) -> metrics::Counter {
-            metrics::Counter::from_arc(Arc::new(CountingHandle {
-                name: key.name().to_owned(),
-                sample_counts: self.sample_counts.clone(),
-            }))
-        }
-
-        fn register_gauge(
-            &self,
-            key: &metrics::Key,
-            _metadata: &metrics::Metadata<'_>,
-        ) -> metrics::Gauge {
-            metrics::Gauge::from_arc(Arc::new(CountingHandle {
-                name: key.name().to_owned(),
-                sample_counts: self.sample_counts.clone(),
-            }))
-        }
-
-        fn register_histogram(
-            &self,
-            key: &metrics::Key,
-            _metadata: &metrics::Metadata<'_>,
-        ) -> metrics::Histogram {
-            metrics::Histogram::from_arc(Arc::new(CountingHandle {
-                name: key.name().to_owned(),
-                sample_counts: self.sample_counts.clone(),
-            }))
-        }
-    }
-
-    /// The counting recorder's map, installed on first use.
-    #[cfg(feature = "metrics")]
-    fn metric_sample_counts() -> MetricSampleCounts {
-        static SAMPLE_COUNTS: OnceLock<MetricSampleCounts> = OnceLock::new();
-        SAMPLE_COUNTS
-            .get_or_init(|| {
-                let sample_counts: MetricSampleCounts = Arc::new(Mutex::new(HashMap::new()));
-                let installed = metrics::set_global_recorder(CountingRecorder {
-                    sample_counts: sample_counts.clone(),
-                });
-                assert!(
-                    installed.is_ok(),
-                    "a recorder was installed before this binary's first metrics test"
-                );
-                sample_counts
-            })
-            .clone()
+        counts
     }
 
     /// A project that registers nothing.
@@ -1170,13 +1125,6 @@ mod tests {
     fn capture_ring() -> pill_core::telemetry::capture::LogBuffer {
         CAPTURE
             .get_or_init(|| {
-                // The stack installs the engine's metrics recorder, and a
-                // process keeps only the recorder installed first. The metrics
-                // tests need the counting one, so it goes first here - whichever
-                // test asks for the stack installs it - and the engine's install
-                // then yields to it by design.
-                #[cfg(feature = "metrics")]
-                let _ = metric_sample_counts();
                 let buffer = pill_core::telemetry::capture::LogBuffer::with_capacity(1024);
                 crate::telemetry::init_telemetry_with_capture(None, Some(buffer.clone()))
                     .expect("the engine's default filter builds");
@@ -1185,10 +1133,10 @@ mod tests {
             .clone()
     }
 
-    /// Closes the runtime's reporting window now, so the next frame reports
-    /// instead of waiting [`FRAME_REPORT_INTERVAL_SECONDS`].
+    /// Makes the next captured frame close the reporting window, so a test
+    /// need not wait out [`FRAME_REPORT_INTERVAL_SECONDS`].
     fn close_reporting_window(runtime: &mut Runtime) {
-        runtime.frame_statistics.window_started_at = Instant::now() - Duration::from_secs(4);
+        runtime.report_window.close_on_next_frame = true;
     }
 
     /// With the breakdown on, a window logs the block after the heartbeat;
@@ -1284,9 +1232,9 @@ mod tests {
     }
 
     /// One frame records one sample per metric, each under a name that says
-    /// which span it measured.
+    /// which interval it measured.
     ///
-    /// The spans are not the same number. In order:
+    /// The intervals are not the same number. In order:
     ///
     /// - the engine's own pass, measured inside `Engine::process_frame`;
     /// - the caller's frame, from the start it passed in to the end of the
@@ -1295,54 +1243,94 @@ mod tests {
     /// - the draw and the present, which a windowed driver reports afterwards.
     ///
     /// One histogram carrying two of them mixes two meanings into one series.
-    #[cfg(feature = "metrics")]
     #[test]
     fn a_frame_records_one_sample_per_metric() {
         let _frame_guard = FRAME_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let sample_counts = metric_sample_counts();
-        sample_counts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
 
         let mut runtime = Runtime::new();
+        // Earlier runtime tests share the process-wide capture buffers and can
+        // leave their last frame's player metrics pending. Starting a trace
+        // resets the capture session, so this test measures only its own
+        // frames.
+        runtime
+            .engine_mut()
+            .world_mut()
+            .get_resource_mut::<pill_engine::ProfilingManager>()
+            .expect("the engine inserts the profiling manager")
+            .start_trace()
+            .trace_name("capture session reset")
+            .frame_duration(1)
+            .start()
+            .expect("a trace without a file cannot fail to start");
+        runtime
+            .engine_mut()
+            .world_mut()
+            .get_resource_mut::<pill_engine::ProfilingManager>()
+            .expect("the engine inserts the profiling manager")
+            .end_trace();
+        // Each run finishes one captured frame; the player records its own
+        // metrics after the engine's pass, so they arrive in the next frame's
+        // capture record.
         runtime.run_frame_from(Instant::now());
+        let first_frame = sample_counts_by_name(&std::mem::take(&mut runtime.report_window.frames));
         // The second frame is the first with a previous start to measure from.
         runtime.run_frame_from(Instant::now());
         #[cfg(feature = "rendering")]
         runtime.record_present_time(Duration::from_millis(4));
+        let second_frame =
+            sample_counts_by_name(&std::mem::take(&mut runtime.report_window.frames));
+        runtime.run_frame_from(Instant::now());
+        let third_frame = sample_counts_by_name(&std::mem::take(&mut runtime.report_window.frames));
 
-        let counts = sample_counts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
         assert_eq!(
-            counts.get("engine.frame_time_ms").copied().unwrap_or(0),
-            2,
-            "the frontend's frame is recorded once per frame: {counts:?}"
-        );
-        assert_eq!(
-            counts.get("ecs.frame_time_ms").copied().unwrap_or(0),
-            2,
-            "the engine's pass is recorded once, under its own name: {counts:?}"
-        );
-        assert_eq!(
-            counts.get("ecs.entities").copied().unwrap_or(0),
-            2,
-            "the entity count is reported once per frame: {counts:?}"
-        );
-        assert_eq!(
-            counts.get("engine.loop_period_ms").copied().unwrap_or(0),
+            first_frame.get("ecs.frame_time_ms").copied().unwrap_or(0),
             1,
-            "the loop's period starts on the second frame, the first with a previous start: {counts:?}"
+            "the engine's pass is recorded once, under its own name: {first_frame:?}"
+        );
+        assert_eq!(
+            first_frame.get("ecs.entities").copied().unwrap_or(0),
+            1,
+            "the entity count is reported once per frame: {first_frame:?}"
+        );
+        assert_eq!(
+            first_frame
+                .get("engine.frame_time_ms")
+                .copied()
+                .unwrap_or(0),
+            0,
+            "the frontend's frame from the previous run is drained with the next frame: {first_frame:?}"
+        );
+        assert_eq!(
+            second_frame
+                .get("engine.frame_time_ms")
+                .copied()
+                .unwrap_or(0),
+            1,
+            "the frontend's frame is recorded once per frame: {second_frame:?}"
+        );
+        assert_eq!(
+            second_frame.get("ecs.frame_time_ms").copied().unwrap_or(0),
+            1,
+            "the engine's pass is recorded once, under its own name: {second_frame:?}"
+        );
+        assert_eq!(
+            third_frame
+                .get("engine.loop_period_ms")
+                .copied()
+                .unwrap_or(0),
+            1,
+            "the loop's period is recorded once the previous start exists: {third_frame:?}"
         );
         #[cfg(feature = "rendering")]
         assert_eq!(
-            counts.get("engine.present_time_ms").copied().unwrap_or(0),
+            third_frame
+                .get("engine.present_time_ms")
+                .copied()
+                .unwrap_or(0),
             1,
-            "the draw and the present are recorded once per windowed frame: {counts:?}"
+            "the draw and the present are recorded once per windowed frame: {third_frame:?}"
         );
     }
 
@@ -1393,6 +1381,56 @@ mod tests {
             sample_names.contains(&"ecs.entities"),
             "the engine's entity count reaches the trace: {sample_names:?}"
         );
+    }
+
+    /// A player trace reports each requested channel's state in its stream.
+    #[test]
+    fn a_player_trace_reports_channel_states() {
+        let _frame_guard = FRAME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = std::env::temp_dir().join(format!(
+            "pill_player_channel_states_{}.jsonl",
+            std::process::id()
+        ));
+        let mut runtime = Runtime::new();
+        runtime
+            .engine_mut()
+            .world_mut()
+            .get_resource_mut::<pill_engine::ProfilingManager>()
+            .expect("the engine inserts the profiling manager")
+            .start_trace()
+            .trace_name("player channels")
+            .frame_duration(60_000)
+            .gather([
+                pill_engine::ProfilingChannel::FrameTime,
+                pill_engine::ProfilingChannel::GpuPassTimes,
+            ])
+            .stream_to_file(&path, 0, 1)
+            .start()
+            .expect("a trace stream starts");
+
+        runtime.run_frame_from(Instant::now());
+        let text = std::fs::read_to_string(&path).expect("the trace stream is readable");
+        assert!(
+            text.contains("\"kind\":\"channel\",\"name\":\"frame_time\",\"state\":\"gathered\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"kind\":\"channel\",\"name\":\"gpu_pass_times\",\"state\":\"missing\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("no renderer in this build"),
+            "the missing reason names the absent source: {text}"
+        );
+        runtime
+            .engine_mut()
+            .world_mut()
+            .get_resource_mut::<pill_engine::ProfilingManager>()
+            .expect("the engine inserts the profiling manager")
+            .end_trace();
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Two failing systems alternate their messages. Each prints once per

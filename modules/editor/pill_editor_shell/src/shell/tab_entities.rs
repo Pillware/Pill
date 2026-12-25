@@ -262,7 +262,7 @@ pub fn entities_tab(
             if row_interaction.clicked() {
                 let selection_click = ui.input(|input| click_from_modifiers(&input.modifiers));
                 // The list's own order, which a Shift-click reads to select a
-                // range. Built only on a click, since it spans every row.
+                // range. Built only on a click, since it covers every row.
                 let row_entities: Vec<Entity> =
                     snapshot.entities.iter().map(|entry| entry.entity).collect();
                 select_entity_click(selection, entity, selection_click, &row_entities);

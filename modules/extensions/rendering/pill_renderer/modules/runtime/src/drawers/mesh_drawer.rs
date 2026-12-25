@@ -651,8 +651,7 @@ impl MeshDrawer {
         render_queue: &[QueuedDraw],
         draw_ranges: &[crate::rendering_chain::DrawRange],
         viewport: RenderViewport,
-        // Counts the pass's shader invocations and the samples it made visible,
-        // when GPU profiling is on.
+        // Counts the pass's shader invocations, when GPU profiling is on.
         profiler: Option<&GpuProfiler>,
     ) {
         // Step 1: Open the pass and set the state every draw in it shares.
@@ -661,7 +660,7 @@ impl MeshDrawer {
             color_attachments,
             depth_stencil_attachment: Some(depth_stencil_attachment),
             timestamp_writes: None,
-            occlusion_query_set: profiler.and_then(|profiler| profiler.occlusion_query_set()),
+            occlusion_query_set: None,
             multiview_mask: None,
         });
 
@@ -676,10 +675,9 @@ impl MeshDrawer {
         render_pass.set_scissor_rect(viewport.x, viewport.y, viewport.width, viewport.height);
         render_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
         let statistics_query_begun = profiler
-            .and_then(|profiler| profiler.begin_pipeline_statistics_query(&mut render_pass))
-            .is_some();
-        let occlusion_query_begun = profiler
-            .and_then(|profiler| profiler.begin_occlusion_query(&mut render_pass))
+            .and_then(|profiler| {
+                profiler.begin_pipeline_statistics_query(&mut render_pass, render_pass_label)
+            })
             .is_some();
 
         // Step 2: Record the draws of every range.
@@ -766,9 +764,6 @@ impl MeshDrawer {
         // Step 3: End the profiling queries and close the pass.
         if let (true, Some(profiler)) = (statistics_query_begun, profiler) {
             profiler.end_pipeline_statistics_query(&mut render_pass);
-        }
-        if let (true, Some(profiler)) = (occlusion_query_begun, profiler) {
-            profiler.end_occlusion_query(&mut render_pass);
         }
 
         // End the pass here: the borrow of the encoder must finish before the

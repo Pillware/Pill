@@ -158,10 +158,10 @@ pub struct RenderMetrics {
     /// Triangles the rasterizer drew in the frame, or `0` for a renderer that
     /// does not count them.
     pub triangles: u32,
-    /// Pixels the rasterizer's pixel loop looked at. That is each row's span of
+    /// Pixels the rasterizer's pixel loop looked at. That is each row's run of
     /// a triangle, clipped to the viewport.
     pub pixels_visited: u32,
-    /// Pixels the pixel loop found inside a triangle. A loop whose spans are
+    /// Pixels the pixel loop found inside a triangle. A loop whose runs are
     /// exact reports the visited count here; a looser one shows its waste as
     /// the difference.
     pub pixels_covered: u32,
@@ -351,8 +351,9 @@ pub trait PillRenderer {
     /// this renderer builds one.
     ///
     /// The default is `None`, for renderers with no render graph. A renderer
-    /// that implements it returns the schema-versioned JSON document its
-    /// resolved per-surface graphs produced in the last drawn frame.
+    /// that implements it returns the schema-1 document defined by
+    /// [`crate::render_graph`] that its resolved per-surface graphs produced
+    /// in the last drawn frame.
     fn render_graph_json(&self) -> Option<String> {
         None
     }
@@ -360,14 +361,31 @@ pub trait PillRenderer {
     /// Requests a full render graph capture for the next `frames` drawn frames.
     ///
     /// The default does nothing, for renderers with no render graph. A
-    /// renderer that implements capture keeps no capture data on the frame
-    /// path until this is called.
+    /// renderer that implements capture returns the document defined by
+    /// [`crate::render_graph`], with `captured: true` on each captured
+    /// surface, and keeps no capture data on the frame path until this is
+    /// called.
     fn request_render_graph_capture(&mut self, _frames: u32) {}
 
     /// Returns the captured render graph JSON when the most recent drawn frame
     /// was a requested capture.
+    ///
+    /// The document follows [`crate::render_graph`] and carries `captured:
+    /// true` on the surfaces the frame captured.
     fn render_graph_capture_json(&self) -> Option<String> {
         None
+    }
+
+    /// Takes every surface graph document that changed in the most recent drawn
+    /// frame.
+    ///
+    /// The default returns no changes, for renderers without a render graph.
+    /// Each document follows [`crate::render_graph`]: `captured: false` for a
+    /// structure summary, or `captured: true` when a full capture was taken.
+    /// A change carries its own frame when it belongs to an earlier capture
+    /// frame than the one it is attached to.
+    fn take_render_graph_changes(&mut self) -> Vec<crate::render_graph::RenderGraphChange> {
+        Vec::new()
     }
 
     /// Tells the renderer that surface `id` now measures `width` by `height`

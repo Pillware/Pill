@@ -3,8 +3,8 @@
 //! # Responsibilities
 //!
 //! - Prove nesting, self time and call counts; that an out-of-order end closes
-//!   the zones above it; that a worker's root is tagged as another thread;
-//!   that nothing records while the switch is off; and that a zone left open
+//!   the scopes above it; that a worker's root is tagged as another thread;
+//!   that nothing records while the switch is off; and that a scope left open
 //!   at the frame boundary carries over.
 
 // Current crate
@@ -12,6 +12,25 @@ use super::*;
 use crate::profiling::call_site::{CallSite, Lane};
 use crate::profiling::guard::ScopeGuard;
 use crate::profiling::level::{self, ScopeLevel, ScopeProfilingConfiguration};
+
+static FINE_SITE: CallSite = CallSite::new(
+    "recorder test fine",
+    "tests",
+    "tests.rs",
+    13,
+    1,
+    0,
+    Lane::Fine,
+);
+
+static FINE_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn collect_fine_line(line: &str) {
+    FINE_LINES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(line.to_owned());
+}
 
 static OUTER: CallSite = CallSite::new(
     "recorder test outer",
@@ -111,7 +130,7 @@ fn nesting_sets_self_time_and_calls() {
     end_frame();
 
     let frame = took_frame().expect("one frame was recorded");
-    assert!(frame.zones >= 2, "both zones closed");
+    assert!(frame.scopes >= 2, "both scopes closed");
     let inner_node = frame
         .nodes
         .iter()
@@ -131,15 +150,15 @@ fn nesting_sets_self_time_and_calls() {
             .inclusive_ns
             .saturating_sub(inner_node.inclusive_ns)
     );
-    assert!(inner_node.parent != 0, "the inner zone has a parent");
+    assert!(inner_node.parent != 0, "the inner scope has a parent");
 }
 
 #[test]
-fn an_out_of_order_end_closes_the_zones_above_it() {
+fn an_out_of_order_end_closes_the_scopes_above_it() {
     let _lock = begin(RecordingLevel::Standard);
     let outer = enter(&OUTER, name("recorder test order outer"), Lane::Coarse).expect("outer");
     let _inner = enter(&INNER, name("recorder test order inner"), Lane::Coarse).expect("inner");
-    // The managed path can end an earlier zone first; both must close.
+    // The managed path can end an earlier scope first; both must close.
     exit(outer);
     end_frame();
 
@@ -188,7 +207,7 @@ fn nothing_records_while_the_switch_is_off() {
 }
 
 #[test]
-fn a_zone_still_open_at_the_boundary_carries_over() {
+fn a_scope_still_open_at_the_boundary_carries_over() {
     let _lock = begin(RecordingLevel::Standard);
     let token = enter(&OUTER, name("recorder test carried"), Lane::Coarse).expect("open");
     end_frame();
@@ -239,7 +258,7 @@ fn a_call_site_set_to_off_records_nothing_while_another_records() {
     drop(silenced);
     drop(recorded);
     end_frame();
-    let frame = took_frame().expect("the recorded zone hands a frame over");
+    let frame = took_frame().expect("the recorded scope hands a frame over");
     level::clear();
 
     assert!(
@@ -256,17 +275,17 @@ fn a_call_site_set_to_off_records_nothing_while_another_records() {
     );
 }
 
-/// A zone opened from an interned handle carries the name it was interned
+/// A scope opened from an interned handle carries the name it was interned
 /// under, which is what a managed runtime that kept the id relies on.
 #[test]
-fn a_named_dynamic_zone_carries_its_interned_name() {
+fn a_named_dynamic_scope_carries_its_interned_name() {
     let _lock = begin(RecordingLevel::Standard);
     let interned = name("recorder test managed name");
-    let zone = ScopeGuard::new_dynamic_named(interned);
-    drop(zone);
+    let scope = ScopeGuard::new_dynamic_named(interned);
+    drop(scope);
     end_frame();
 
-    let frame = took_frame().expect("the zone hands a frame over");
+    let frame = took_frame().expect("the scope hands a frame over");
     let node = frame
         .nodes
         .iter()
@@ -276,5 +295,106 @@ fn a_named_dynamic_zone_carries_its_interned_name() {
     assert_eq!(
         crate::profiling::scope_name::text_by_id(node.name),
         "recorder test managed name"
+    );
+}
+
+#[test]
+fn fine_scopes_past_the_budget_are_dropped_and_counted() {
+    let _capture_lock = crate::capture::capture_test_lock();
+    crate::capture::reset_direct_sink_for_test();
+    FINE_LINES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    assert!(crate::capture::install_direct_sink(
+        crate::capture::ChannelSelection::from_names(["scopes"]),
+        collect_fine_line
+    ));
+    let _lock = begin(RecordingLevel::Detailed);
+    let total = FINE_SCOPE_BUDGET + 5;
+    let fine_name = name("recorder test fine name");
+    for _ in 0..total {
+        let token = enter(&FINE_SITE, fine_name, Lane::Fine).expect("a fine scope records");
+        exit(token);
+    }
+    end_frame();
+    crate::capture::reset_direct_sink_for_test();
+    let lines: Vec<String> = FINE_LINES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let mut recorded = 0u64;
+    let mut dropped = 0u64;
+    for line in &lines {
+        let record: serde_json::Value = serde_json::from_str(line).expect("a sink line is JSON");
+        if record["kind"] == "scope_batch" {
+            recorded += record["s"].as_array().map_or(0, |ids| ids.len() as u64);
+        } else if record["kind"] == "dropped" {
+            dropped += record["count"].as_u64().unwrap_or(0);
+        }
+    }
+    assert_eq!(recorded, FINE_SCOPE_BUDGET, "scopes recorded in the batch");
+    assert_eq!(dropped, total - FINE_SCOPE_BUDGET, "dropped scopes");
+    assert_eq!(recorded + dropped, total, "every fine scope accounted for");
+}
+
+#[test]
+fn a_runtime_named_colored_scope_sends_its_name_color_and_text() {
+    let _capture_lock = crate::capture::capture_test_lock();
+    crate::capture::reset_direct_sink_for_test();
+    FINE_LINES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    assert!(crate::capture::install_direct_sink(
+        crate::capture::ChannelSelection::from_names(["scopes"]),
+        collect_fine_line
+    ));
+    let _lock = begin(RecordingLevel::Standard);
+    let runtime_name = name("recorder test runtime name");
+    let colored = ScopeGuard::enter_named_colored(&OUTER, runtime_name, 0x33_66_99);
+    colored.text(format_args!("bodies={}", 64));
+    drop(colored);
+    let long_text = "x".repeat(300);
+    let truncated = ScopeGuard::enter(&INNER);
+    truncated.text(format_args!("{long_text}"));
+    drop(truncated);
+    end_frame();
+    crate::capture::reset_direct_sink_for_test();
+    let lines: Vec<String> = FINE_LINES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let records: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("a sink line is JSON"))
+        .collect();
+    let named_node = records
+        .iter()
+        .find(|record| {
+            record["kind"] == "scope_node" && record["name"] == "recorder test runtime name"
+        })
+        .expect("the runtime-named node is sent with its name");
+    assert_eq!(named_node["color"], 0x33_66_99, "{named_node}");
+    let batch = records
+        .iter()
+        .find(|record| record["kind"] == "scope_batch")
+        .expect("the scopes are sent in a batch");
+    let texts = batch["text"]
+        .as_array()
+        .expect("the batch has a text column");
+    assert!(
+        texts.iter().any(|entry| entry[1] == "bodies=64"),
+        "{texts:?}"
+    );
+    let cut = texts
+        .iter()
+        .map(|entry| entry[1].as_str().expect("text entries are strings"))
+        .find(|text| text.ends_with('…'))
+        .expect("the long text is cut with an ellipsis");
+    assert_eq!(
+        cut.len(),
+        256,
+        "cut text keeps 256 bytes including the ellipsis"
     );
 }

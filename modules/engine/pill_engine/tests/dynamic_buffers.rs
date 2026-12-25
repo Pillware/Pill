@@ -187,7 +187,7 @@ fn accessor_trampolines_resize_the_engine_owned_buffer() {
 
 /// A structural change copies the handle and never the block, so the address an
 /// element view was taken from stays valid across an archetype move. Generated
-/// C# spans depend on that property.
+/// C# `Span<T>` types depend on that property.
 #[test]
 fn archetype_move_copies_the_handle_not_the_block() {
     let _accounting_lock = lock_accounting();

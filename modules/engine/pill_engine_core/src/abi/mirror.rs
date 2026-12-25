@@ -205,7 +205,7 @@ pub unsafe fn read_pointer(address: *const u8) -> *mut u8 {
 /// # Safety
 ///
 /// `address` must reference twelve readable bytes.
-pub unsafe fn read_span(address: *const u8) -> (*const u8, usize) {
+pub unsafe fn read_slice(address: *const u8) -> (*const u8, usize) {
     // SAFETY: the caller's contract.
     unsafe {
         (
@@ -266,7 +266,7 @@ pub unsafe fn read_mut<'a, T>(address: *const u8, value_label: &str) -> MirrorRe
 /// The slot must describe `length` readable bytes that stay valid for `'a`.
 pub unsafe fn read_str<'a>(address: *const u8) -> MirrorResult<&'a str> {
     // SAFETY: the caller's contract.
-    let (pointer, length) = unsafe { read_span(address) };
+    let (pointer, length) = unsafe { read_slice(address) };
     if length == 0 {
         return Ok("");
     }
@@ -293,7 +293,7 @@ pub unsafe fn read_str<'a>(address: *const u8) -> MirrorResult<&'a str> {
 /// The slot must describe `element_count` readable, valid `T` values.
 pub unsafe fn read_plain_vec<T: Copy>(address: *const u8) -> MirrorResult<Vec<T>> {
     // SAFETY: the caller's contract.
-    let (pointer, element_count) = unsafe { read_span(address) };
+    let (pointer, element_count) = unsafe { read_slice(address) };
     if element_count == 0 {
         return Ok(Vec::new());
     }
@@ -320,7 +320,7 @@ pub unsafe fn read_plain_vec<T: Copy>(address: *const u8) -> MirrorResult<Vec<T>
 /// each describing readable bytes.
 pub unsafe fn read_string_vec(address: *const u8) -> MirrorResult<Vec<String>> {
     // SAFETY: the caller's contract.
-    let (pointer, string_count) = unsafe { read_span(address) };
+    let (pointer, string_count) = unsafe { read_slice(address) };
     if string_count == 0 {
         return Ok(Vec::new());
     }
@@ -346,7 +346,7 @@ pub unsafe fn read_string_vec(address: *const u8) -> MirrorResult<Vec<String>> {
 /// [`MirrorValue::ELEMENT_SIZE`] promises.
 pub unsafe fn read_value_vec<T: MirrorValue>(address: *const u8) -> MirrorResult<Vec<T>> {
     // SAFETY: the caller's contract.
-    let (pointer, value_count) = unsafe { read_span(address) };
+    let (pointer, value_count) = unsafe { read_slice(address) };
     if value_count == 0 {
         return Ok(Vec::new());
     }
@@ -570,7 +570,7 @@ unsafe impl MirrorValue for AssetLoader {
             0 => Ok(AssetLoader::Path(unsafe { read_str(element) }?.into())),
             1 => {
                 // SAFETY: the caller's contract.
-                let (pointer, length) = unsafe { read_span(element) };
+                let (pointer, length) = unsafe { read_slice(element) };
                 if length > 0 && pointer.is_null() {
                     return Err("an asset loader's bytes were null".to_string());
                 }

@@ -107,11 +107,12 @@ ALL_DYLIBS = ENGINE_DYLIBS + EGUI_EDITOR_DYLIBS
 # The host postures module and project builds run under: the host's own cargo
 # selection, the engine features `build_runner::host_engine_features`
 # mirrors from a game host (the engine-affecting features `pill_development_host`
-# declares: `development`, the profiling levels, `metrics`, `dev-logs`), and the
-# cargo anchor a posture appends to every spawned build
+# declares: `development`, the profiling levels `profiling`, `profiling-tracy`,
+# `profiling-fine` and `profiling-tracy-verify`, `dev-logs`), and the cargo
+# anchor a posture appends to every spawned build
 # (`build_runner::apply_cargo_host_overrides`). The editor host anchors its
 # module builds to `pill_editor` with whichever of the posture features that
-# package declares - today the profiling pair, when the running binary was
+# package declares - today the profiling levels, when the running binary was
 # built with one; an anchored build ignores the engine features.
 FRONTENDS = {
     "headless": (
@@ -132,6 +133,22 @@ FRONTENDS = {
         None,
         ALL_DYLIBS,
     ),
+    "windowed profiling-tracy-verify": (
+        [
+            "--package",
+            "pill_standalone",
+            "--features",
+            "pill_standalone/rendering,pill_standalone/profiling-tracy-verify",
+        ],
+        [
+            "pill_engine/development",
+            "pill_engine/profiling",
+            "pill_engine/profiling-tracy",
+            "pill_engine/profiling-tracy-verify",
+        ],
+        None,
+        ALL_DYLIBS,
+    ),
     "editor": (
         ["--package", "pill_editor"],
         [],
@@ -139,14 +156,56 @@ FRONTENDS = {
         # The editor loads every shared dylib, including its own parts.
         ALL_DYLIBS,
     ),
-    # The editor built with Tracy on, which is also the posture its module and
-    # project builds inherit from the anchor: every spawned build names the
-    # same feature the running binary was built with.
+    # The editor built with scope recording on, which is also the posture its
+    # module and project builds inherit from the anchor: every spawned build
+    # names the same features the running binary was built with.
     "editor profiling": (
         ["--package", "pill_editor", "--features", "pill_editor/profiling"],
         [],
         ("pill_editor", ("profiling",)),
         ALL_DYLIBS,
+    ),
+    "editor profiling-tracy": (
+        ["--package", "pill_editor", "--features", "pill_editor/profiling-tracy"],
+        [],
+        ("pill_editor", ("profiling", "profiling-tracy")),
+        ALL_DYLIBS,
+    ),
+    "editor profiling-fine": (
+        ["--package", "pill_editor", "--features", "pill_editor/profiling-fine"],
+        [],
+        ("pill_editor", ("profiling", "profiling-fine")),
+        ALL_DYLIBS,
+    ),
+    "editor profiling-tracy-verify": (
+        [
+            "--package",
+            "pill_editor",
+            "--features",
+            "pill_editor/profiling-tracy-verify",
+        ],
+        [],
+        ("pill_editor", ("profiling", "profiling-tracy", "profiling-tracy-verify")),
+        ALL_DYLIBS,
+    ),
+    # The development host built with Tracy verification on: this measures the
+    # explicit feature path forwarding `pill_engine/profiling-tracy-verify`
+    # against the engine libraries the host itself loads.
+    "development host profiling-tracy-verify": (
+        [
+            "--package",
+            "pill_development_host",
+            "--features",
+            "pill_development_host/profiling-tracy-verify",
+        ],
+        [
+            "pill_engine/development",
+            "pill_engine/profiling",
+            "pill_engine/profiling-tracy",
+            "pill_engine/profiling-tracy-verify",
+        ],
+        None,
+        ("pill_core", "pill_engine_core"),
     ),
 }
 

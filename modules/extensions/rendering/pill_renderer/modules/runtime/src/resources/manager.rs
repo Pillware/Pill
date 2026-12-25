@@ -274,7 +274,7 @@ impl RenderingResourcesManager {
         frame: &RenderFrame,
         state: &SharedGpuState,
     ) -> Vec<QueuedDraw> {
-        let resolve_zone = pill_core::profile_scope!("build queue: resolve instances");
+        let resolve_scope = pill_core::profile_scope!("build queue: resolve instances");
         let mut queue = Vec::with_capacity(frame.instances.len());
         // An instance drawn by any pass that culls no faces must not be culled
         // by the traced primary rays either, so the instance's acceleration
@@ -324,8 +324,8 @@ impl RenderingResourcesManager {
                 cull_disabled,
             });
         }
-        drop(resolve_zone);
-        let _sort_zone = pill_core::profile_scope!("build queue: sort");
+        drop(resolve_scope);
+        let _sort_scope = pill_core::profile_scope!("build queue: sort");
         queue.sort_unstable();
         queue
     }

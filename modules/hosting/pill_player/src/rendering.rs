@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 // External crates
+use pill_core::capture::{Channel, ChannelState, Metric, Unit};
 use pill_core::info;
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
@@ -49,6 +50,23 @@ use crate::{FrameDriver, RenderingError, Runtime, StaticProject, WindowedFrameDr
 /// not the feature, because the code that reports it is only compiled when
 /// that feature is on.
 const NO_LINKED_RENDERER: &str = "this build links no renderer: the project selects no `renderer:`, or its shipping bundle was generated without the rendering feature";
+
+static RENDERER_PASSES: Metric = Metric::gauge("renderer.passes")
+    .unit(Unit::Count)
+    .channel(Channel::GPU_DRAW_CALLS)
+    .description("Passes the renderer ran");
+static RENDERER_PASSES_WITH_DRAWS: Metric = Metric::gauge("renderer.passes_with_draws")
+    .unit(Unit::Count)
+    .channel(Channel::GPU_DRAW_CALLS)
+    .description("Passes that drew geometry");
+static RENDERER_TRIANGLES: Metric = Metric::gauge("renderer.triangles")
+    .unit(Unit::Count)
+    .channel(Channel::GPU_DRAW_CALLS)
+    .description("Triangles the renderer drew");
+static RENDERER_INSTANCE_BYTES: Metric = Metric::gauge("renderer.instance_bytes")
+    .unit(Unit::Bytes)
+    .channel(Channel::GPU_DRAW_CALLS)
+    .description("Bytes of render instances uploaded");
 
 // =============================================================================
 // SurfaceRecord
@@ -566,7 +584,7 @@ impl AttachedRenderer {
         };
         let outcome = self.renderer.render(frame, assets)?;
         let metrics = self.renderer.metrics();
-        // Step 1b: Report what a drawn frame drew to the shared metrics
+        // Step 1b: Report what a drawn frame drew to the shared capture
         // recorder, so a profiling trace gathering the renderer's channels
         // sees it. The renderer has no recorder of its own; the host that
         // draws through it is the one that reports its numbers. A frame that
@@ -631,23 +649,17 @@ impl AttachedRenderer {
     ///
     /// Returns what [`Self::render`] returns.
     pub fn present(&mut self, world: &mut World) -> Result<(), RendererError> {
-        // Step 0: When a profiling trace gathers the render graph, ask the
-        // renderer to capture the frame about to be drawn.
-        let capture_render_graph = world
-            .get_resource::<pill_engine::ProfilingManager>()
-            .is_some_and(pill_engine::ProfilingManager::gathers_render_graph);
-        if capture_render_graph {
-            self.renderer.request_render_graph_capture(1);
-        }
         // Step 1: Draw the frame the `rendering` system left in the world.
         self.render(world)?;
-        // Step 1b: Hand the captured render graph to the trace, which puts it
-        // on the next frame it gathers.
-        if capture_render_graph {
-            if let Some(render_graph_json) = self.renderer.render_graph_capture_json() {
-                if let Some(manager) = world.get_resource_mut::<pill_engine::ProfilingManager>() {
-                    manager.attach_render_graph(render_graph_json);
-                }
+        // Step 1b: Hand every graph that changed to the capture. The renderer
+        // keeps graph changes only when a sink asks for a graph channel.
+        if pill_core::capture::any_sink_selects_render_graph() {
+            for change in self.renderer.take_render_graph_changes() {
+                pill_core::capture::attach_render_graph_at(
+                    change.frame,
+                    change.surface,
+                    change.graph_json,
+                );
             }
         }
         // Step 2: Show the pixels a processor renderer drew, when it drew them
@@ -754,7 +766,7 @@ impl RenderingRuntime {
         self.runtime.run_frame_from(Instant::now());
         // Step 2: Draw what the frame left, and hand back the answers the GPU
         // finished. The draw and the present run after the frame
-        // `run_frame_from` measured, so they are timed here: the span goes out
+        // `run_frame_from` measured, so they are timed here: the timing goes out
         // as `engine.present_time_ms`, which a profiling trace gathers in
         // every build, and the frame breakdown counts it as one section.
         let breakdown_enabled = self.runtime.engine().frame_breakdown_enabled();
@@ -830,23 +842,18 @@ impl WindowedFrameDriver for RenderingRuntime {
 // Free Functions
 // =============================================================================
 
-/// Reports what the renderer drew this frame, for the `metrics` recorder and
-/// for a running profiling trace.
+/// Reports what the renderer drew this frame to the capture module, for a
+/// running profiling trace and for a connected Tracy profiler.
 ///
 /// A profiling trace gathering [`pill_engine::ProfilingChannel::GpuDrawCalls`]
-/// reads these values in every build; with the `metrics` feature the recorder
-/// receives them too.
+/// reads these values in every build; a `profiling-tracy` build also sends
+/// them to Tracy plots while a profiler is connected.
 fn record_renderer_metrics(render_metrics: pill_renderer_api::RenderMetrics) {
-    pill_engine::set_gauge("renderer.passes", render_metrics.passes as f64);
-    pill_engine::set_gauge(
-        "renderer.passes_with_draws",
-        render_metrics.passes_with_draws as f64,
-    );
-    pill_engine::set_gauge("renderer.triangles", render_metrics.triangles as f64);
-    pill_engine::set_gauge(
-        "renderer.instance_bytes",
-        render_metrics.instance_bytes as f64,
-    );
+    pill_core::capture::report_channel_state("gpu_draw_calls", ChannelState::Gathered);
+    RENDERER_PASSES.set(render_metrics.passes as f64);
+    RENDERER_PASSES_WITH_DRAWS.set(render_metrics.passes_with_draws as f64);
+    RENDERER_TRIANGLES.set(render_metrics.triangles as f64);
+    RENDERER_INSTANCE_BYTES.set(render_metrics.instance_bytes as f64);
 }
 
 /// Register the linked renderer and attach it to `window`.

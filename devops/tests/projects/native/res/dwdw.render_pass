@@ -12,6 +12,6 @@ asset:
   target: Surface
   target_scale: 1
   textures: {}
-asset_type: pill_master_renderer::RenderPass
+asset_type: pill_rendering::RenderPass
 format_version: 1
 guid: 934c3ab57068b9afe5adc2c69beac3c8

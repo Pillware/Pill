@@ -2564,12 +2564,12 @@ fn the_drag_zones_are_the_gaps_between_the_menus_and_the_play_controls() {
         egui::Rect::from_min_max(egui::pos2(360.0, 4.0), egui::pos2(440.0, 26.0)),
     );
     let zones = drag_zones(&menubar_session, strip, buttons_left);
-    let spans: Vec<(f32, f32)> = zones
+    let regions: Vec<(f32, f32)> = zones
         .iter()
         .map(|zone| (zone.left(), zone.right()))
         .collect();
     assert_eq!(
-        spans,
+        regions,
         vec![(0.0, 36.0), (300.0, 360.0), (440.0, buttons_left)],
         "the strip's left end, the gap after the titles, and the gap after the controls"
     );

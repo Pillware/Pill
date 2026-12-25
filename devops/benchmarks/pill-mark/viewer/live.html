@@ -9,15 +9,37 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>PillMark - Live capture</title>
-    <link rel="icon" href="pill_mark.svg" type="image/svg+xml" />
+    <link rel="icon" href="pill-mark.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="styles.css" />
     <style>
+      html {
+        scrollbar-gutter: stable;
+      }
       body.live-page {
         margin: 0;
         min-height: 100vh;
         background: var(--surface);
         color: var(--text-primary);
         font-family: var(--font-sans);
+      }
+      body.live-page.live-dragging {
+        outline: 2px dashed var(--brand-500);
+        outline-offset: -6px;
+      }
+      .live-error {
+        color: #ff8a8a;
+      }
+      .live-drop-hint {
+        position: fixed;
+        right: 20px;
+        bottom: 20px;
+        padding: 10px 14px;
+        border: 1px solid var(--brand-500);
+        border-radius: 8px;
+        background: var(--surface-elevated);
+        color: var(--text-primary);
+        font-size: 13px;
+        pointer-events: none;
       }
       .live-bar {
         display: flex;
@@ -131,25 +153,32 @@
         gap: 16px;
         min-width: 0;
       }
-      .live-chart-panel {
+      .live-timeline-panel {
         border: 1px solid var(--border);
         border-radius: 10px;
         background: var(--surface-elevated);
         padding: 12px;
         min-height: 380px;
       }
-      .live-chart-panel canvas {
+      .live-timeline-panel canvas {
         width: 100%;
         height: 300px;
         display: block;
         touch-action: none;
       }
-      .live-chart-panel #overview {
-        height: 110px;
-        margin-bottom: 10px;
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        background: var(--surface);
+      .live-timeline-stage {
+        position: relative;
+        width: 100%;
+        min-height: 240px;
+      }
+      .live-timeline-stage canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+      .live-timeline-stage #timeline-overlay {
+        cursor: crosshair;
       }
       .live-panel-head {
         display: flex;
@@ -167,48 +196,9 @@
         text-transform: uppercase;
         color: var(--text-muted);
       }
-      .live-chart-controls {
-        display: flex;
-        align-items: center;
-        gap: 6px 14px;
-        flex-wrap: wrap;
-      }
-      .live-chart-controls label {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        color: var(--text-muted);
-        font-size: 12px;
-      }
-      .live-chart-controls select {
-        background: var(--surface);
-        color: var(--text-primary);
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        padding: 4px 6px;
-        font: inherit;
-        font-size: 12px;
-        max-width: 280px;
-      }
-      .live-overview-head {
-        margin-top: 2px;
-      }
-      .live-legend {
-        display: flex;
-        gap: 12px;
-        color: var(--text-secondary);
-        font-size: 12px;
-      }
-      .live-legend span {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-      }
-      .live-legend i {
-        width: 14px;
-        height: 3px;
-        border-radius: 2px;
-        display: inline-block;
+      .live-small-button.active {
+        background: var(--brand-500);
+        color: #fff;
       }
       .live-note {
         color: var(--text-muted);
@@ -285,7 +275,8 @@
         <span>source</span>
         <select id="source">
           <option value="stream">running app</option>
-          <option value="file">capture file</option>
+          <option value="file">capture file (growing)</option>
+          <option value="whole">whole capture file</option>
         </select>
       </label>
       <label class="live-field" id="capture-file-field" for="capture-file" hidden>
@@ -300,48 +291,60 @@
       </label>
       <button id="connect" type="button">Connect</button>
       <button id="pause" type="button" disabled>Pause</button>
-      <label class="live-check" for="spans"><input id="spans" type="checkbox" checked /> <span>zones</span></label>
+      <label class="live-check" for="scopes-toggle"><input id="scopes-toggle" type="checkbox" checked /> <span>scopes</span></label>
       <span id="status" class="live-status" role="status">idle</span>
+      <span id="capture-error" class="live-error" role="alert"></span>
       <span id="stats" class="live-stats"></span>
     </header>
     <main class="live-main">
       <div class="live-views">
-        <section class="live-chart-panel">
-          <div class="live-panel-head">
-            <h2 id="chart-title">Capture chart</h2>
-            <div class="live-chart-controls">
-              <label for="series">y <select id="series"></select></label>
-              <label for="x-axis">x <select id="x-axis"><option value="">frame</option></select></label>
-              <div id="legend" class="live-legend"></div>
-            </div>
-          </div>
-          <div class="live-panel-head live-overview-head">
-            <h2>Capture overview</h2>
-            <span class="live-note">drag to brush · double-click to show all</span>
-          </div>
-          <canvas id="overview"></canvas>
-          <canvas id="chart"></canvas>
-        </section>
-        <section class="live-chart-panel">
+        <section class="live-timeline-panel">
           <div class="live-panel-head">
             <h2>Timeline</h2>
-            <span class="live-note">wheel zooms · drag pans · double-click follows</span>
+            <span class="live-note">wheel zooms · right-drag pans · left-drag measures · double-click follows</span>
+            <button id="follow-button" type="button" class="live-small-button" aria-pressed="false">Follow</button>
             <span id="timeline-summary" class="live-note"></span>
+            <span id="timeline-message" class="live-note"></span>
+            <button id="render-graph-toggle" type="button" class="live-small-button">render graph</button>
           </div>
-          <canvas id="timeline"></canvas>
+          <div id="timeline-stage" class="live-timeline-stage">
+            <canvas id="timeline-gl"></canvas>
+            <canvas id="timeline-overlay"></canvas>
+          </div>
+        </section>
+        <section class="render-graph-panel" id="render-graph-panel" hidden>
+          <div class="render-graph-panel-head">
+            <h2>Render graph</h2>
+            <label class="live-field" for="render-graph-surface">
+              <span>surface</span>
+              <select id="render-graph-surface"></select>
+            </label>
+            <label class="live-field" for="render-graph-version">
+              <span>version</span>
+              <select id="render-graph-version"></select>
+            </label>
+            <span class="render-graph-spacer"></span>
+            <button id="render-graph-popout" type="button">Pop out</button>
+            <button id="render-graph-close" type="button">Close</button>
+          </div>
+          <div id="render-graph-view" class="render-graph-view"></div>
         </section>
       </div>
       <aside class="live-side">
         <h2>Last frame</h2>
         <p id="frame-summary">waiting for a frame…</p>
-        <h2>Top zones (self time)</h2>
-        <ol id="zones"><li><span>no zones yet</span><span></span></li></ol>
+        <h2>Top scopes (self time)</h2>
+        <ol id="scopes"><li><span>no scopes yet</span><span></span></li></ol>
         <h2>GPU (last frame)</h2>
         <ol id="gpu"><li><span>no GPU timings</span><span></span></li></ol>
+        <h2>Channels</h2>
+        <ol id="channels"><li><span>no channel records yet</span><span></span></li></ol>
         <h2>Capture</h2>
         <p id="capture-summary">nothing received yet</p>
+        <p id="capture-note" class="live-note"></p>
       </aside>
     </main>
-    <script src="live.js"></script>
+    <div id="drop-hint" class="live-drop-hint" hidden>Drop a capture file to load it whole</div>
+    <script type="module" src="live.js"></script>
   </body>
 </html>

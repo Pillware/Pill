@@ -2,27 +2,34 @@
 //!
 //! # Responsibilities
 //!
-//! - Accumulates one report window: how many frames it held, the engine's own
-//!   frame time, the time each frame step took, the sections a frontend adds
-//!   for work outside the engine frame, and from the engine each system's run
-//!   count and total time.
+//! - Builds one report window's [`FrameBreakdown`] from the captured frames it
+//!   holds: the engine's own frame time, the time each frame step took, the
+//!   sections a frontend adds for work outside the engine frame, and each
+//!   system's run count and total time.
 //! - Formats a finished window as the body of one console block: one line per
 //!   row, the time per frame in one unit, each row's share of the frame, and
 //!   the part nothing named.
 //!
 //! # Design
 //!
-//! The engine keeps a [`FrameBreakdownState`] that it fills while the frame
-//! runs and hands out as a [`FrameBreakdown`]. Formatting needs neither the
-//! engine nor a clock, so the block's text can be checked against a fixed
-//! window, and a frontend adds its own sections without knowing how the block
-//! is laid out.
+//! The engine records every number as a capture metric while the breakdown is
+//! on: `ecs.frame_time_ms`, `engine.frame_step_ms`,
+//! `engine.frame_section_ms`, `engine.frame_subsection_ms` and
+//! `ecs.system_time_ms`. [`FrameBreakdownState`] is only the switch that
+//! decides whether those clocks are read; the window itself lives in the
+//! capture, which the frontend reads and passes to [`FrameBreakdown::from_capture`].
+//! Formatting needs neither the engine nor a clock, so the block's text can be
+//! checked against a fixed window, and a frontend adds its own sections
+//! without knowing how the block is laid out.
 //!
 //! The rows are not all parts of one whole: the steps add up to the engine
 //! frame, the systems run inside those steps, and the sections cover time the
 //! frontend spent outside the engine frame. The `other` row is what the
 //! caller's frame period leaves after the engine frame and the sections, so it
 //! is the one row that closes the sum.
+
+// Standard library
+use std::collections::HashMap;
 
 // Current crate
 use crate::scheduler::RunPhase;
@@ -75,6 +82,25 @@ impl FrameStep {
             Self::SecondFlush => "second command flush",
             Self::PostProject => "post-project phase",
         }
+    }
+
+    /// The step's name as the value of the `engine.frame_step_ms` label.
+    pub const fn metric_label(self) -> &'static str {
+        match self {
+            Self::PreProject => "pre_project",
+            Self::FirstFlush => "first_flush",
+            Self::Project => "project",
+            Self::Scripts => "scripts",
+            Self::SecondFlush => "second_flush",
+            Self::PostProject => "post_project",
+        }
+    }
+
+    /// The step a metric label names, or `None` for an unknown label.
+    pub fn from_metric_label(label: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|step| step.metric_label() == label)
     }
 
     /// The step's position in [`FrameStep::ALL`].
@@ -151,6 +177,20 @@ pub struct SystemTiming {
     pub total_nanos: u64,
 }
 
+/// The engine's registration facts for one system, needed to name its row.
+///
+/// A capture sample carries only the system's name in its label, so the
+/// engine passes these beside the frames when the breakdown is built.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameSystemRegistration {
+    /// The name the system was registered under.
+    pub name: String,
+    /// What registered the system.
+    pub system_owner: String,
+    /// The phase the system runs in.
+    pub phase: RunPhase,
+}
+
 // =============================================================================
 // FrameBreakdown
 // =============================================================================
@@ -212,14 +252,116 @@ impl FrameBreakdown {
             .saturating_sub(self.systems.len())
     }
 
-    /// Adds one system's row; the engine calls this while taking a window.
-    pub(crate) fn push_system(&mut self, system_timing: SystemTiming) {
-        self.systems.push(system_timing);
-    }
+    /// Builds a window's breakdown from the captured frames it holds.
+    ///
+    /// Every number comes from the capture: `ecs.frame_time_ms` sums the
+    /// engine's own frame time, `engine.frame_step_ms` the six step rows,
+    /// `ecs.system_time_ms` the system rows, and `engine.frame_section_ms` /
+    /// `engine.frame_subsection_ms` the frontend sections and their parts.
+    /// `systems` supplies the owner and phase of each registered system, in
+    /// registration order; a captured name with no registration keeps an
+    /// `unknown` owner and the project phase instead of being dropped.
+    pub fn from_capture(
+        frames: &[pill_core::capture::CapturedFrame],
+        systems: &[FrameSystemRegistration],
+    ) -> Self {
+        let frame_count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+        let mut engine_total_nanos: u64 = 0;
+        let mut step_totals = [0u64; 6];
+        let mut sections: Vec<FrameSectionTiming> = Vec::new();
+        let mut system_totals: HashMap<String, (u32, u64)> = HashMap::new();
+        let definitions: HashMap<u32, String> = pill_core::capture::metric_definitions()
+            .into_iter()
+            .map(|definition| (definition.id, definition.name))
+            .collect();
+        let to_nanos = |milliseconds: f64| -> u64 { (milliseconds.max(0.0) * 1_000_000.0) as u64 };
+        for frame in frames {
+            for value in &frame.values {
+                let Some(name) = definitions.get(&value.metric_id) else {
+                    continue;
+                };
+                match name.as_str() {
+                    "ecs.frame_time_ms" => {
+                        engine_total_nanos =
+                            engine_total_nanos.saturating_add(to_nanos(value.value));
+                    }
+                    "engine.frame_step_ms" => {
+                        let Some(label) = value.label.as_deref() else {
+                            continue;
+                        };
+                        let Some(step) = FrameStep::from_metric_label(label) else {
+                            continue;
+                        };
+                        let total = &mut step_totals[step.index()];
+                        *total = total.saturating_add(to_nanos(value.value));
+                    }
+                    "ecs.system_time_ms" => {
+                        let Some(label) = value.label.as_ref() else {
+                            continue;
+                        };
+                        let entry = system_totals.entry(label.clone()).or_insert((0, 0));
+                        entry.0 = entry.0.saturating_add(1);
+                        entry.1 = entry.1.saturating_add(to_nanos(value.value));
+                    }
+                    "engine.frame_section_ms" => {
+                        if let Some(label) = value.label.as_deref() {
+                            add_section(&mut sections, None, label, to_nanos(value.value));
+                        }
+                    }
+                    "engine.frame_subsection_ms" => {
+                        if let Some(label) = value.label.as_deref() {
+                            if let Some((parent, name)) = label.split_once("::") {
+                                add_section(
+                                    &mut sections,
+                                    Some(parent),
+                                    name,
+                                    to_nanos(value.value),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
 
-    /// Records how many systems were registered when the window was taken.
-    pub(crate) fn set_registered_system_count(&mut self, registered_system_count: usize) {
-        self.registered_system_count = registered_system_count;
+        let steps = FrameStep::ALL.map(|step| FrameStepTiming {
+            step,
+            total_nanos: step_totals[step.index()],
+            batches_overlap: false,
+        });
+        let mut system_rows = Vec::with_capacity(system_totals.len());
+        for registration in systems {
+            if let Some((run_count, total_nanos)) = system_totals.remove(&registration.name) {
+                system_rows.push(SystemTiming {
+                    name: registration.name.clone(),
+                    system_owner: registration.system_owner.clone(),
+                    phase: registration.phase,
+                    run_count,
+                    total_nanos,
+                });
+            }
+        }
+        let mut unregistered: Vec<(String, (u32, u64))> = system_totals.into_iter().collect();
+        unregistered.sort_by(|left, right| left.0.cmp(&right.0));
+        for (name, (run_count, total_nanos)) in unregistered {
+            system_rows.push(SystemTiming {
+                name,
+                system_owner: "unknown".to_string(),
+                phase: RunPhase::Project,
+                run_count,
+                total_nanos,
+            });
+        }
+
+        Self {
+            frame_count,
+            engine_total_nanos,
+            steps,
+            sections,
+            systems: system_rows,
+            registered_system_count: systems.len(),
+        }
     }
 
     /// Marks the rows of the phase's systems as overlapping.
@@ -402,23 +544,16 @@ impl FrameBreakdown {
 // FrameBreakdownState
 // =============================================================================
 
-/// The accumulator the engine fills while the frame runs.
+/// The engine's switch for timing the breakdown's own metrics.
 ///
-/// Recording costs nothing while it is off. Every recording call returns at
-/// once, and [`Self::step_started_at`] answers `None`, so the caller reads no
-/// clock for a step it is not timing.
+/// Recording costs nothing while it is off: [`Self::step_started_at`] answers
+/// `None`, so no clock is read for a step that is not measured. The window
+/// itself is not kept here; the frame metrics travel through the capture.
 #[derive(Debug, Default)]
 pub struct FrameBreakdownState {
-    /// Whether a window is being recorded.
+    /// Whether the breakdown's per-step and section metrics are being
+    /// recorded.
     enabled: bool,
-    /// How many frames were counted in the window.
-    frame_count: u32,
-    /// The engine's own frame time summed over the window, in nanoseconds.
-    engine_total_nanos: u64,
-    /// One total per frame step, indexed by [`FrameStep::index`].
-    step_total_nanos: [u64; 6],
-    /// The frontend's sections, in the order they were first recorded.
-    sections: Vec<FrameSectionTiming>,
 }
 
 impl FrameBreakdownState {
@@ -427,112 +562,42 @@ impl FrameBreakdownState {
         Self::default()
     }
 
-    /// Whether a window is being recorded.
+    /// Whether the breakdown is recording.
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
 
     /// Turns recording on or off.
-    ///
-    /// Turning it off discards the window in progress, so a window that spans
-    /// the switch never reports half of itself as a whole.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-        if !enabled {
-            self.reset();
-        }
     }
 
     /// The instant a step began, or `None` while nothing is recorded.
     pub fn step_started_at(&self) -> Option<pill_core::platform::Instant> {
         self.enabled.then(pill_core::platform::Instant::now)
     }
+}
 
-    /// Adds one step's wall time to the window; nothing while it is off.
-    pub fn record_step(&mut self, step: FrameStep, elapsed_nanos: u64) {
-        if !self.enabled {
-            return;
-        }
-        let step_total = &mut self.step_total_nanos[step.index()];
-        *step_total = step_total.saturating_add(elapsed_nanos);
+/// Adds one section's time to the window, merging with a row of the same
+/// name and parent.
+fn add_section(
+    sections: &mut Vec<FrameSectionTiming>,
+    parent: Option<&str>,
+    name: &str,
+    elapsed_nanos: u64,
+) {
+    if let Some(section) = sections
+        .iter_mut()
+        .find(|recorded| recorded.name == name && recorded.parent.as_deref() == parent)
+    {
+        section.total_nanos = section.total_nanos.saturating_add(elapsed_nanos);
+        return;
     }
-
-    /// Counts one finished frame and adds its wall time; nothing while it is
-    /// off.
-    pub fn record_frame(&mut self, elapsed_nanos: u64) {
-        if !self.enabled {
-            return;
-        }
-        self.frame_count = self.frame_count.saturating_add(1);
-        self.engine_total_nanos = self.engine_total_nanos.saturating_add(elapsed_nanos);
-    }
-
-    /// Adds time a frontend spent outside the engine frame, under a name of
-    /// its own; nothing while it is off.
-    ///
-    /// A section recorded again under the same name adds to the first one, so
-    /// a frontend that draws several surfaces reports one row.
-    pub fn record_section(&mut self, name: &str, elapsed_nanos: u64) {
-        self.record_section_under(None, name, elapsed_nanos);
-    }
-
-    /// Adds time to a section that sits inside another one; nothing while the
-    /// breakdown is off.
-    ///
-    /// The parts of a section row are printed under it and are not counted
-    /// again in the block's named work. So splitting a section a frontend
-    /// already reported costs it nothing but the extra rows.
-    pub fn record_subsection(&mut self, parent: &str, name: &str, elapsed_nanos: u64) {
-        self.record_section_under(Some(parent), name, elapsed_nanos);
-    }
-
-    /// Adds one section's time to the window, under its own name.
-    fn record_section_under(&mut self, parent: Option<&str>, name: &str, elapsed_nanos: u64) {
-        if !self.enabled {
-            return;
-        }
-        if let Some(section) = self
-            .sections
-            .iter_mut()
-            .find(|recorded| recorded.name == name)
-        {
-            section.total_nanos = section.total_nanos.saturating_add(elapsed_nanos);
-            return;
-        }
-        self.sections.push(FrameSectionTiming {
-            name: name.to_string(),
-            total_nanos: elapsed_nanos,
-            parent: parent.map(str::to_string),
-        });
-    }
-
-    /// Hands out the window and starts an empty one.
-    ///
-    /// The engine adds the systems and the batch-overlap flags to the value it
-    /// returns, because both live in the engine's own state.
-    pub fn take(&mut self) -> FrameBreakdown {
-        let steps = FrameStep::ALL.map(|step| FrameStepTiming {
-            step,
-            total_nanos: std::mem::take(&mut self.step_total_nanos[step.index()]),
-            batches_overlap: false,
-        });
-        FrameBreakdown {
-            frame_count: std::mem::take(&mut self.frame_count),
-            engine_total_nanos: std::mem::take(&mut self.engine_total_nanos),
-            steps,
-            sections: std::mem::take(&mut self.sections),
-            systems: Vec::new(),
-            registered_system_count: 0,
-        }
-    }
-
-    /// Drops whatever the window holds.
-    fn reset(&mut self) {
-        self.frame_count = 0;
-        self.engine_total_nanos = 0;
-        self.step_total_nanos = [0; 6];
-        self.sections.clear();
-    }
+    sections.push(FrameSectionTiming {
+        name: name.to_string(),
+        total_nanos: elapsed_nanos,
+        parent: parent.map(str::to_string),
+    });
 }
 
 // =============================================================================

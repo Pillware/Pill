@@ -1,5 +1,5 @@
 format_version: 1
-asset_type: pill_master_renderer::Shader
+asset_type: pill_rendering::Shader
 guid: 6d4e90b1a3c54f2e8b7d2a5c1f9036e7
 settings:
   vertex: shaders/common_shaders/default_vertex.wgsl

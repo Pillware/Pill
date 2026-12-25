@@ -807,6 +807,8 @@ pub struct RenderingHost {
     /// Set whenever a renderer backend attaches; the next frame then reports
     /// the render data the renderer ignores, once per renderer generation.
     unsupported_data_check_pending: bool,
+    /// Whether the startup `first_frame` phase metric has been recorded.
+    startup_first_frame_recorded: bool,
 }
 
 #[cfg(feature = "rendering")]
@@ -1297,6 +1299,14 @@ impl RenderingHost {
         // two windowed drivers. Both happen after the frame the runtime
         // measured, so they are timed here and reported as
         // `engine.present_time_ms`, with one clock read per frame.
+        if !self.startup_first_frame_recorded {
+            self.startup_first_frame_recorded = true;
+            analytics::record_startup_phase("first_frame");
+            // Flush before the renderer logs the presented frame, so a
+            // benchmark that stops at that line has the phase in its export.
+            pill_core::capture::finish_frame();
+            pill_core::capture::flush_capture();
+        }
         let present_started_at = Instant::now();
         self.attached_renderer
             .present(self.host.runtime.engine_mut().world_mut())?;
@@ -1562,6 +1572,7 @@ fn optional_failure_output(error: &HostError) -> String {
 /// Returns a typed [`HostError`] naming the failing subsystem: configuration,
 /// build, library loading, watcher startup, or managed backend startup.
 pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
+    analytics::begin_startup_phases();
     // Step 1: Reject inconsistent configurations before any build or load,
     // and apply the project's log levels so the build and load below are
     // already logged at them.
@@ -1574,15 +1585,9 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     }
     // The scope-profiling table is known before the engine starts: a call site
     // resolves its level once and caches it, so the table is applied before
-    // any zone can enter.
+    // any scope can enter.
     match &host_config.scope_profiling {
         Some(scope_profiling) => {
-            if scope_profiling.legacy_environment {
-                pill_core::warn!(
-                    target: telemetry_target::ENGINE,
-                    "the project set `engine.scope_profiling:` through the older PILL__ENGINE__SCOPE_PROFILING variable; use PILL__ENGINE__SCOPE_PROFILING__LEVEL"
-                );
-            }
             pill_core::profiling::apply_scope_profiling_configuration(
                 scope_profiling.configuration.clone(),
             );
@@ -1607,6 +1612,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
         host_config.project_directory.as_deref(),
         &project_module_config,
     );
+    analytics::record_startup_phase("engine_welcome");
     print_startup_configuration(&workspace_root, &project_module_config);
     // Which watchers this run may start, read once: a hard case to debug when
     // it is silent, so every start says it out loud.
@@ -1810,6 +1816,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
         let mut slot = slot;
         slot.set_patch_session(module_patch_session);
         extensions.push(slot);
+        analytics::finish_module_settle(&extension_config.name);
     }
     // A project's shaders name their vertex stage under a renderer's
     // `res/shaders`, and the project initializes before any renderer module
@@ -1964,6 +1971,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
 
     // The project's own editor crate gets its own watcher, so an edit inside
     // it reloads that crate alone instead of waiting for the project to change.
+    crate::analytics::finish_module_settle(&project_module_config.name);
     if switches.hot_reloading {
         if let Some(configuration) = host_config.project_editor.as_ref() {
             if let Err(error) = spawn_source_watcher(
@@ -1975,6 +1983,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
             ) {
                 return Err(fail_setup(runtime, error.into()));
             }
+            crate::analytics::finish_module_settle(&configuration.name);
         }
     }
 
@@ -1998,6 +2007,11 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // the table carries the complete startup picture.
     analytics::record_host_memory();
     analytics::print_startup_report();
+    analytics::record_startup_phase("module_loads");
+    // Flush the startup frame so a benchmark that stops at the loop finds the
+    // host's metrics in its capture export.
+    pill_core::capture::finish_frame();
+    pill_core::capture::flush_capture();
 
     info!(
         target: telemetry_target::ENGINE,
@@ -2471,6 +2485,7 @@ where
         shader_watcher,
         project_shader_watcher,
         unsupported_data_check_pending: true,
+        startup_first_frame_recorded: false,
     })
 }
 
@@ -2616,7 +2631,7 @@ fn start_patch_build(
 /// build ran is a fresh edit the fast path may handle immediately.
 ///
 /// The second element is the attempt's own start, so this frame's analytics
-/// total can span the build. It is `None` when nothing was collected.
+/// total can cover the build. It is `None` when nothing was collected.
 fn advance_patch_attempt(host: &mut DevHost) -> (bool, Option<Instant>) {
     let Some(mut in_flight) = host.patch_attempt.take() else {
         return (false, None);
@@ -3324,7 +3339,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
     let (failed_attempt, collected_patch_started_at) = advance_patch_attempt(host);
     if let Some(started_at) = collected_patch_started_at {
         // The collected build ran while earlier frames kept rendering. Its
-        // transaction began when the attempt did, so the total spans the build
+        // transaction began when the attempt did, so the total covers the build
         // instead of only the milliseconds this frame spent installing it.
         if started_at < reload_started_at {
             reload_started_at = started_at;
@@ -3586,7 +3601,7 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
         );
 
         // Count the reload as caused by the watcher signal that asked for it,
-        // so the managed backend can time the whole save-to-swap span. The
+        // so the managed backend can time the whole save-to-swap interval. The
         // entry is taken here because it belongs to exactly this reload; a
         // cascade the pipeline queued itself has no source trigger and times
         // from the frame instead.

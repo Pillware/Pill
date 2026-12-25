@@ -50,6 +50,7 @@ from devops.core.paths import (  # noqa: E402
 )
 
 VIEWER_ROOT = PILL_MARK_ROOT / "viewer"
+BENCHMARK_PROJECTS_ROOT = BENCHMARKS_ROOT / "projects"
 CLI_SCRIPT = BENCHMARKS_ROOT / "pill-mark.py"
 
 # The file pattern every benchmark script matches under `scenarios/`, which is

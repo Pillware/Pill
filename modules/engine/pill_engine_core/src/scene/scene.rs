@@ -855,7 +855,8 @@ fn decode_enum_field(
 
 /// The discriminant an opaque `{ "opaque": <hex>, "tag": ... }` payload holds
 /// when its length is the enum representation's size. The bytes are
-/// native-endian, like the bytes of every component row.
+/// native-endian, like the bytes of every component row. An outside-checkout
+/// scene may still hold the opaque payload, so it stays readable.
 fn legacy_opaque_discriminant(
     enum_tag: &EnumFieldTag,
     document_value: &serde_json::Value,

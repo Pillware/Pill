@@ -3,8 +3,8 @@
 //!
 //! # Responsibilities
 //!
-//! - Defines the tunable constants for parallel iteration, entity builders,
-//!   queries and allocation profiling.
+//! - Defines the tunable constants for parallel iteration, entity builders and
+//!   queries.
 //! - Provides `default_entities_per_slice` to size parallel work slices, and
 //!   holds the slice size a project's `engine.parallel_slice_size` sets
 //!   ([`set_entities_per_slice_override`]).
@@ -34,20 +34,6 @@ use pill_core::info;
 use pill_core::rayon;
 use pill_core::telemetry::log_block;
 use pill_core::telemetry::telemetry_target;
-
-// =============================================================================
-// Profiling
-// =============================================================================
-
-/// Callstack depth recorded for each allocation by
-/// `tracy_client::ProfiledAllocator`.
-///
-/// `0` records no callstack. A non-zero value records up to that many call
-/// frames, which is how Tracy's memory view shows where an allocation came
-/// from. Deeper stacks cost more, and Windows keeps at most 62 frames. Every
-/// allocation is recorded either way. This value only decides how much of the
-/// callstack is kept.
-pub const PROFILING_MEMORY_ALLOCATIONS_SAMPLING_FREQUENCY: u16 = 10;
 
 // =============================================================================
 // ParallelProcessingConfig
@@ -225,7 +211,10 @@ pub fn set_entities_per_slice_override(entity_count: usize) {
 /// hardware report uses.
 ///
 /// A host calls it once from its start-up report, before the engine is built.
+/// It installs the process worker pool when nothing did yet, so the count it
+/// prints is the one the engine runs on.
 pub fn print_parallel_config() {
+    pill_core::worker_pool::install();
     let rayon_thread_count = rayon::current_num_threads();
     let lines = [
         format!("├─ Rayon threads: {rayon_thread_count}"),

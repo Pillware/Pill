@@ -33,7 +33,7 @@
 use indexmap::IndexMap;
 use pill_core::debug;
 use pill_core::telemetry::telemetry_target;
-use pill_core::{info, warn};
+use pill_core::warn;
 
 // Current crate
 use crate::{
@@ -317,7 +317,7 @@ impl RendererShader {
             GBufferPrepassPath::Default
         };
         if gbuffer_path != GBufferPrepassPath::Default {
-            info!(
+            debug!(
                 target: telemetry_target::RENDERING,
                 shader = name,
                 path = gbuffer_path.name(),

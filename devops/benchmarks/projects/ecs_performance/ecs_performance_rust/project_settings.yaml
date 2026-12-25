@@ -25,6 +25,9 @@ host:
   logging:
     targets:
       engine::rendering: info
+      # The startup benchmarks read the project's source-watcher line as the
+      # end of its registration, and the host logs it at debug.
+      engine::hot_reload: debug
 
 engine:
   # Shipping and web builds start with debug drawing off; this project shows its

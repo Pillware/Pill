@@ -1,4 +1,4 @@
-//! Tests of the zone-name intern table.
+//! Tests of the scope-name intern table.
 //!
 //! # Responsibilities
 //!
@@ -9,17 +9,17 @@ use super::*;
 
 #[test]
 fn interning_is_idempotent() {
-    let first = ScopeName::intern("scope name test zone");
-    let second = ScopeName::intern("scope name test zone");
+    let first = ScopeName::intern("scope name test scope");
+    let second = ScopeName::intern("scope name test scope");
     assert_eq!(first, second);
-    assert_eq!(first.text(), "scope name test zone");
+    assert_eq!(first.text(), "scope name test scope");
     assert_ne!(first.id(), 0);
 }
 
 #[test]
 fn different_text_gets_a_different_id() {
-    let first = ScopeName::intern("scope name test zone one");
-    let second = ScopeName::intern("scope name test zone two");
+    let first = ScopeName::intern("scope name test scope one");
+    let second = ScopeName::intern("scope name test scope two");
     assert_ne!(first.id(), second.id());
 }
 
@@ -41,7 +41,7 @@ fn an_empty_name_is_the_none_handle() {
     assert!(!ScopeName::intern("scope name test non-empty").is_none());
 }
 
-/// The handle an id names is the handle the name was interned under, so a zone
+/// The handle an id names is the handle the name was interned under, so a scope
 /// that arrives by id carries the text Tracy draws.
 #[test]
 fn an_interned_id_answers_the_handle_it_was_made_from() {
@@ -61,7 +61,7 @@ fn the_none_id_and_an_unknown_id_answer_no_handle() {
     );
 }
 
-#[cfg(feature = "metrics")]
+#[cfg(feature = "profiling")]
 #[test]
 fn the_recorder_text_lookup_reads_through_the_handle() {
     let interned = ScopeName::intern("scope name test recorder text");

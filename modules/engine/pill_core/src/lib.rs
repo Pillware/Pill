@@ -7,8 +7,7 @@
 //!   one definition of its message, and a renderer turns that definition into
 //!   plain or styled text.
 //! - Own the telemetry foundation: the static log targets, the developer log
-//!   macros, the terminal line formatter, the log subscriber builder and the
-//!   metrics recorder.
+//!   macros, the terminal line formatter and the log subscriber builder.
 //! - Own the platform layer ([`platform`]): clock, log output, futures and
 //!   terminal styling. This is the only code that differs between native, the
 //!   web and the embedded device target.
@@ -20,8 +19,8 @@
 //! - Provide the plain-data and helper types the DLLs share: inline strings,
 //!   native-backed buffers, slot maps, `PillStyle`, color palettes, math
 //!   aliases and small utilities.
-//! - Re-export the `tracing` and `metrics` macros, so a caller imports every
-//!   telemetry entry point from `pill_core` alone.
+//! - Re-export the `tracing` macros, so a caller imports every logging entry
+//!   point from `pill_core` alone.
 //!
 //! # Design
 //!
@@ -33,8 +32,8 @@
 //! The error system lives in [`error`]. A subsystem declares its errors with
 //! `#[engine_error]`, and they combine into [`error::HostError`] without
 //! adding text of their own. A renderer turns one message definition into
-//! plain or styled output. The telemetry system lives in [`telemetry`] and
-//! [`metrics`].
+//! plain or styled output. The telemetry system lives in [`telemetry`], and
+//! capture recording in [`capture`].
 
 // =============================================================================
 // Modules
@@ -54,9 +53,6 @@ pub mod error;
 pub mod fixed_string;
 /// Math type aliases over `glam`, plus the `Direction` enum that names axes.
 pub mod math;
-/// Metrics recording foundation, gated on the `metrics` feature.
-#[cfg(feature = "metrics")]
-pub mod metrics;
 /// Engine-owned native buffer allocation, shared by every loaded DLL.
 pub mod native_buffer;
 /// The platform layer: clock, log output, futures and terminal styling. This
@@ -77,6 +73,8 @@ pub mod system_ticks;
 pub mod telemetry;
 /// Small general-purpose helpers shared by Pill crates.
 pub mod utils;
+/// The process-wide Rayon worker pool and its thread names.
+pub mod worker_pool;
 
 // =============================================================================
 // Flat Re-exports: engine types and shared crates
@@ -106,19 +104,10 @@ pub use rayon;
 // namespaces, so both resolve.
 pub use tracing::{debug, error, info, span, trace, trace_span, warn};
 
-// Metrics macros, gated on the `metrics` feature. The leading `::` selects
-// the external `metrics` crate instead of the local `pub mod metrics`.
-#[cfg(feature = "metrics")]
-pub use ::metrics::{counter, gauge, histogram};
-
 // The `tracy_client` crate, re-exported so the `profile_*` macros can reach
 // it as `$crate::tracy_client::...` from any crate. A crate that calls those
 // macros then needs no dependency of its own.
-#[cfg(any(
-    feature = "profiling",
-    feature = "profiling-minimal",
-    feature = "tracy"
-))]
+#[cfg(feature = "profiling-tracy")]
 pub use tracy_client;
 
 // `ahash` is a feature pin, not a crate this code calls: the editor's stack

@@ -28,6 +28,8 @@ version: "0.1.0"
 description: "A cube over a ground plane whose shadows are traced on the GPU."
 
 modules:
+  pill_rendering:
+    enabled: true
   pill_renderer:
     enabled: true
     build:

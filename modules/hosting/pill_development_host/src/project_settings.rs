@@ -55,13 +55,6 @@ pub const PROJECT_SETTINGS_FILE: &str = "project_settings.yaml";
 /// never committed.
 pub const PROJECT_SETTINGS_LOCAL_FILE: &str = "project_settings.local.yaml";
 
-/// The environment variable plain text used to set the scope-profiling level.
-///
-/// It still sets the level when the table's own
-/// `PILL__ENGINE__SCOPE_PROFILING__LEVEL` is absent, and the host says which
-/// name it read. Targets are file-only, like `host.logging.targets`.
-pub const LEGACY_SCOPE_PROFILING_VARIABLE: &str = "PILL__ENGINE__SCOPE_PROFILING";
-
 // =============================================================================
 // SettingsStamp
 // =============================================================================
@@ -259,13 +252,6 @@ pub(crate) const ENGINE_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::n
         ),
         SettingSpec::new(
             "",
-            "gpu_profiling",
-            SettingDefault::Bool(false),
-            "Whether the renderer times each pass on the graphics device and reports the \
-             timings. Needs a device with timestamp queries.",
-        ),
-        SettingSpec::new(
-            "",
             "parallel_slice_size",
             SettingDefault::Integer(0),
             "How many entities one slice of a parallel query holds. 0 sizes each slice from \
@@ -276,7 +262,7 @@ pub(crate) const ENGINE_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::n
             "scope_profiling",
             "level",
             SettingDefault::Text(""),
-            "What scope profiling records for every zone: off, standard or detailed.",
+            "What scope profiling records for every scope: off, standard or detailed.",
         ),
         SettingSpec::new(
             "scope_profiling",
@@ -788,10 +774,6 @@ impl ProjectSettings {
                 .trim()
                 .to_string(),
             targets,
-            legacy_level: SettingsEnvironment::from_process()
-                .get(LEGACY_SCOPE_PROFILING_VARIABLE)
-                .map(|value| value.trim().to_string())
-                .unwrap_or_default(),
         }
     }
 
@@ -814,8 +796,6 @@ pub(crate) struct ScopeProfilingValues {
     pub(crate) level: String,
     /// One level per module path, as written.
     pub(crate) targets: BTreeMap<String, String>,
-    /// The level the older environment variable names, if it is set.
-    pub(crate) legacy_level: String,
 }
 
 /// What the host applies from the project's scope-profiling table.
@@ -823,8 +803,6 @@ pub(crate) struct ScopeProfilingValues {
 pub struct ScopeProfilingSettings {
     /// The level and the targets, ready for the profiling front.
     pub configuration: ScopeProfilingConfiguration,
-    /// Whether the level came from the older environment variable.
-    pub legacy_environment: bool,
 }
 
 impl ScopeProfilingValues {
@@ -846,13 +824,7 @@ impl ScopeProfilingValues {
         path: &Path,
     ) -> Result<Option<ScopeProfilingSettings>, ConfigError> {
         let settings_path = || path.display().to_string();
-        let legacy_environment = self.level.is_empty() && !self.legacy_level.is_empty();
-        let written = if legacy_environment {
-            self.legacy_level.as_str()
-        } else {
-            self.level.as_str()
-        };
-        let level = match written.trim() {
+        let level = match self.level.trim() {
             "" => None,
             written => Some(ScopeLevel::parse(written).ok_or_else(|| {
                 ConfigError::InvalidScopeProfilingLevel {
@@ -889,7 +861,6 @@ impl ScopeProfilingValues {
                 level.unwrap_or(ScopeLevel::Standard),
                 targets,
             ),
-            legacy_environment,
         }))
     }
 }
@@ -1600,7 +1571,6 @@ engine:
                 ("pill_renderer".to_string(), ScopeLevel::Off),
             ]
         );
-        assert!(!settings.legacy_environment);
     }
 
     #[test]
@@ -1671,40 +1641,6 @@ engine:
             text.contains("pill_renderer") && text.contains("use off, standard or detailed"),
             "the refusal names the target and the levels: {text}"
         );
-    }
-
-    #[test]
-    fn the_legacy_variable_sets_the_level_when_the_table_names_none() {
-        let values = ScopeProfilingValues {
-            level: String::new(),
-            targets: BTreeMap::new(),
-            legacy_level: "detailed".to_string(),
-        };
-        let settings = values
-            .validate(Path::new("project_settings.yaml"))
-            .expect("the legacy level validates")
-            .expect("a level through the old variable still configures scope profiling");
-        assert_eq!(settings.configuration.level(), ScopeLevel::Detailed);
-        assert!(
-            settings.legacy_environment,
-            "the host says which name it read"
-        );
-
-        let values = ScopeProfilingValues {
-            level: "off".to_string(),
-            targets: BTreeMap::new(),
-            legacy_level: "detailed".to_string(),
-        };
-        let settings = values
-            .validate(Path::new("project_settings.yaml"))
-            .expect("the table's own level validates")
-            .expect("an explicit level configures scope profiling");
-        assert_eq!(
-            settings.configuration.level(),
-            ScopeLevel::Off,
-            "the table's own level wins over the old variable"
-        );
-        assert!(!settings.legacy_environment);
     }
 
     /// The editor draws one row per declared setting, so the scope-profiling

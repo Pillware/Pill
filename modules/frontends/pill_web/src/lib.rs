@@ -11,6 +11,8 @@
 //!   focusable and focused at start, so keys reach the game without a click.
 //! - Show a processor renderer's frames on the canvas (`canvas_presenter`): the
 //!   software renderer draws into its own pixel buffer, not on a surface.
+//! - Stream the game's capture to PillMark over a WebSocket when the page query
+//!   asks for it (`profiling_stream`).
 //! - Provide the browser editor frontend (`pill_web_editor`) with the start-up
 //!   and canvas helpers it shares with this one.
 //!
@@ -35,6 +37,8 @@
 
 // Showing a processor renderer's frames on the canvas.
 mod canvas_presenter;
+// Streaming a game's capture to PillMark.
+mod capture_stream;
 
 // Standard library
 use std::cell::RefCell;
@@ -239,6 +243,7 @@ impl ApplicationHandler for WebApplication {
 /// runs on its animation frames. Every failure is reported to the browser
 /// console.
 pub fn run(project: StaticProject, canvas_id: &str) {
+    capture_stream::install_capture_stream();
     let canvas_id = canvas_id.to_owned();
     start_project(project, move |runtime| {
         // Step 1: Hand the event loop to the browser. The canvas window and
@@ -272,14 +277,17 @@ pub fn start_project<F>(project: StaticProject, launch: F)
 where
     F: FnOnce(Runtime) + 'static,
 {
-    // Step 1: Set up readable panics and console logging before anything can
+    // Step 1: Install the worker pool. The browser build has no Rayon
+    // threads, so this does nothing there.
+    pill_core::worker_pool::install();
+    // Step 2: Set up readable panics and console logging before anything can
     // fail.
     console_error_panic_hook::set_once();
     if let Err(error) = pill_player::init_telemetry(None) {
         web_sys::console::error_1(&format!("[web] telemetry failed to start: {error}").into());
     }
 
-    // Step 2: With no pack URL, `pill_player::setup` starts the project and
+    // Step 3: With no pack URL, `pill_player::setup` starts the project and
     // mounts the pack it embeds, if there is one.
     let Some(url) = project.asset_pack_url else {
         match pill_player::setup(project) {
@@ -289,7 +297,7 @@ where
         return;
     };
 
-    // Step 3: With a pack URL, download the pack, mount it, then start the
+    // Step 4: With a pack URL, download the pack, mount it, then start the
     // project. The download runs on the browser's event loop, so the page
     // keeps painting while it waits.
     pill_core::platform::futures::spawn(async move {

@@ -90,14 +90,16 @@ fn init_telemetry() -> pill_core::telemetry::capture::LogBuffer {
 ///
 /// Returns a styled report built by [`engine_report`] when the run ends with
 /// an error. The failure is logged before that, so it appears in the log next
-/// to the run's other messages and inside any span still active.
+/// to the run's other messages and inside any scope still active.
 fn main() -> miette::Result<()> {
-    // Step 1: install the miette report handler before anything can fail.
+    // Step 1: build the worker pool before any crate can start Rayon.
+    pill_core::worker_pool::install();
+    // Step 2: install the miette report handler before anything can fail.
     install_engine_report_handler();
-    // Step 2: bring up the shared telemetry stack and keep the console
+    // Step 3: bring up the shared telemetry stack and keep the console
     // panel's capture ring.
     let log_buffer = init_telemetry();
-    // Step 3: run the editor, then turn a failure into one report.
+    // Step 4: run the editor, then turn a failure into one report.
     let editor_run: Result<(), EditorError> = runner::run(log_buffer);
     editor_run.map_err(|error| {
         // The report is built from this error, so the error is logged here

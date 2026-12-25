@@ -8,7 +8,7 @@
 //!
 //! - Define the C-compatible function table copied by `csharp_runtime`.
 //! - Publish the mirror-method table and keep the replaced ones alive.
-//! - Track the C# profiling zones of an invocation and close them when it ends.
+//! - Track the C# profiling scopes of an invocation and close them when it ends.
 //! - Describe component blobs, chunks, and scheduler access for managed code.
 //!
 //! # Design
@@ -45,14 +45,14 @@ use crate::INTEROP_CONTRACT_VERSION;
 // =============================================================================
 
 thread_local! {
-    /// C# profiling zones are opened and closed on the same scheduler thread.
-    /// Keeping the guards in a thread-local avoids moving a `TracyZone` (which
-    /// is not `Send`) to another thread, and [`end_unfinished_zones`] closes
-    /// any zone a managed invocation left open when it returns.
-    static CSHARP_ZONES: RefCell<Vec<(u64, pill_core::profiling::TracyZone)>> =
+    /// C# profiling scopes are opened and closed on the same scheduler thread.
+    /// Keeping the guards in a thread-local avoids moving a `ScopeGuard` (which
+    /// is not `Send`) to another thread, and [`end_unfinished_scopes`] closes
+    /// any scope a managed invocation left open when it returns.
+    static CSHARP_SCOPES: RefCell<Vec<(u64, pill_core::profiling::ScopeGuard)>> =
         const { RefCell::new(Vec::new()) };
 }
-static NEXT_CSHARP_ZONE_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NEXT_CSHARP_SCOPE_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Host-side table of mirrored Rust methods handed to the managed runtime.
 ///
@@ -183,10 +183,10 @@ pub(super) struct CsEngineApi {
     get_resource_view: extern "C" fn(u64, u64, u8, *mut ResourceView) -> u8,
     /// Emit a managed log event through the shared tracing subscriber.
     csharp_log: extern "C" fn(u8, *const u8, u32, *const u8, u32),
-    /// Open a dynamic managed Tracy zone and return its token.
-    csharp_zone_begin: extern "C" fn(*const u8, u32) -> u64,
-    /// Close the dynamic managed Tracy zone the token names.
-    csharp_zone_end: extern "C" fn(u64),
+    /// Open a dynamic managed Tracy scope and return its token.
+    csharp_scope_begin: extern "C" fn(*const u8, u32) -> u64,
+    /// Close the dynamic managed Tracy scope the token names.
+    csharp_scope_end: extern "C" fn(u64),
     /// Whether a key, by its [`KeyCode`](pill_engine::KeyCode) discriminant,
     /// is held this frame.
     input_key_held: extern "C" fn(u8) -> u8,
@@ -222,10 +222,14 @@ pub(super) struct CsEngineApi {
     /// no managed system is scheduled, `5` the handle or an output half was
     /// null.
     entity_stable_id: extern "C" fn(*const Entity, *mut u64, *mut u64) -> u8,
-    /// Intern a managed zone name and answer its id, `0` for an empty name.
-    csharp_zone_name_intern: extern "C" fn(*const u8, u32) -> u32,
-    /// Open a managed zone from an interned name id and return its token.
-    csharp_zone_begin_named: extern "C" fn(u32) -> u64,
+    /// Intern a managed scope name and answer its id, `0` for an empty name.
+    csharp_scope_name_intern: extern "C" fn(*const u8, u32) -> u32,
+    /// Open a managed scope from an interned name id and return its token.
+    csharp_scope_begin_named: extern "C" fn(u32) -> u64,
+    /// Record a managed histogram sample, with an optional channel name.
+    csharp_record_histogram: extern "C" fn(*const u8, u32, *const u8, u32, f64),
+    /// Set a managed gauge value, with an optional channel name.
+    csharp_set_gauge: extern "C" fn(*const u8, u32, *const u8, u32, f64),
 }
 
 impl CsEngineApi {
@@ -258,8 +262,8 @@ impl CsEngineApi {
             mirror_epoch: ffi_mirror_epoch,
             get_resource_view: super::resources::ffi_get_resource_view,
             csharp_log: ffi_csharp_log,
-            csharp_zone_begin: ffi_csharp_zone_begin,
-            csharp_zone_end: ffi_csharp_zone_end,
+            csharp_scope_begin: ffi_csharp_scope_begin,
+            csharp_scope_end: ffi_csharp_scope_end,
             input_key_held: super::frame_state::ffi_input_key_held,
             input_mouse_button_held: super::frame_state::ffi_input_mouse_button_held,
             input_mouse_delta: super::frame_state::ffi_input_mouse_delta,
@@ -270,8 +274,10 @@ impl CsEngineApi {
             get_native_resource: super::mirror_calls::ffi_get_native_resource,
             asset_loader_read: super::mirror_calls::ffi_asset_loader_read,
             entity_stable_id: ffi_entity_stable_id,
-            csharp_zone_name_intern: ffi_csharp_zone_name_intern,
-            csharp_zone_begin_named: ffi_csharp_zone_begin_named,
+            csharp_scope_name_intern: ffi_csharp_scope_name_intern,
+            csharp_scope_begin_named: ffi_csharp_scope_begin_named,
+            csharp_record_histogram: ffi_csharp_record_histogram,
+            csharp_set_gauge: ffi_csharp_set_gauge,
         }
     }
 }
@@ -465,36 +471,36 @@ extern "C" fn ffi_csharp_log(
     }
 }
 
-/// Opens a dynamic managed Tracy zone and returns the token that names it.
-extern "C" fn ffi_csharp_zone_begin(name: *const u8, name_len: u32) -> u64 {
-    let token = NEXT_CSHARP_ZONE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+/// Opens a dynamic managed Tracy scope and returns the token that names it.
+extern "C" fn ffi_csharp_scope_begin(name: *const u8, name_len: u32) -> u64 {
+    let token = NEXT_CSHARP_SCOPE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Nothing records: return the token the caller expects without reading or
     // copying the managed name at all.
-    if !pill_core::profiling::coarse_zone_wanted() {
+    if !pill_core::profiling::coarse_scope_wanted() {
         return token;
     }
     let name = String::from_utf8_lossy(&copy_managed_bytes(name, name_len)).into_owned();
-    let zone = pill_core::profiling::TracyZone::new_dynamic(&name, "csharp", "managed", 0);
-    CSHARP_ZONES.with(|zones| zones.borrow_mut().push((token, zone)));
+    let scope = pill_core::profiling::ScopeGuard::new_dynamic(&name, "csharp", "managed", 0);
+    CSHARP_SCOPES.with(|scopes| scopes.borrow_mut().push((token, scope)));
     token
 }
 
 /// How many managed names the process has interned, for the tests that pin
-/// that opening a zone by id sends no name again.
+/// that opening a scope by id sends no name again.
 #[cfg(test)]
-static ZONE_NAMES_INTERNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SCOPE_NAMES_INTERNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Interns a managed zone name and answers the id zones are opened with.
+/// Interns a managed scope name and answers the id scopes are opened with.
 ///
 /// The name crosses the ABI once: a runtime keeps the id and opens its later
-/// zones through [`ffi_csharp_zone_begin_named`]. An empty name answers `0`,
-/// which opens an unnamed zone.
-extern "C" fn ffi_csharp_zone_name_intern(name: *const u8, name_len: u32) -> u32 {
+/// scopes through [`ffi_csharp_scope_begin_named`]. An empty name answers `0`,
+/// which opens an unnamed scope.
+extern "C" fn ffi_csharp_scope_name_intern(name: *const u8, name_len: u32) -> u32 {
     if name_len == 0 {
         return 0;
     }
     #[cfg(test)]
-    ZONE_NAMES_INTERNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SCOPE_NAMES_INTERNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let bytes = copy_managed_bytes(name, name_len);
     let name = String::from_utf8_lossy(&bytes);
     if name.is_empty() {
@@ -503,47 +509,85 @@ extern "C" fn ffi_csharp_zone_name_intern(name: *const u8, name_len: u32) -> u32
     pill_core::profiling::ScopeName::intern(&name).id()
 }
 
-/// Opens a managed zone from an interned name id and returns its token.
+/// Opens a managed scope from an interned name id and returns its token.
 ///
-/// An id the intern table does not know opens an unnamed zone, exactly as an
-/// empty name does, so a stale id degrades to "a zone with no name".
-extern "C" fn ffi_csharp_zone_begin_named(name_id: u32) -> u64 {
-    let token = NEXT_CSHARP_ZONE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if !pill_core::profiling::coarse_zone_wanted() {
+/// An id the intern table does not know opens an unnamed scope, exactly as an
+/// empty name does, so a stale id degrades to "a scope with no name".
+extern "C" fn ffi_csharp_scope_begin_named(name_id: u32) -> u64 {
+    let token = NEXT_CSHARP_SCOPE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !pill_core::profiling::coarse_scope_wanted() {
         return token;
     }
     let name = pill_core::profiling::ScopeName::from_id(name_id)
         .unwrap_or(pill_core::profiling::ScopeName::NONE);
-    let zone = pill_core::profiling::TracyZone::new_dynamic_named(name);
-    CSHARP_ZONES.with(|zones| zones.borrow_mut().push((token, zone)));
+    let scope = pill_core::profiling::ScopeGuard::new_dynamic_named(name);
+    CSHARP_SCOPES.with(|scopes| scopes.borrow_mut().push((token, scope)));
     token
 }
 
-/// Ends the dynamic managed Tracy zone that `token` names.
-extern "C" fn ffi_csharp_zone_end(token: u64) {
-    CSHARP_ZONES.with(|zones| {
-        let mut zones = zones.borrow_mut();
-        if let Some(index) = zones.iter().position(|(candidate, _)| *candidate == token) {
-            drop(zones.remove(index));
+/// Records a managed histogram sample, copying the optional channel name.
+extern "C" fn ffi_csharp_record_histogram(
+    name: *const u8,
+    name_len: u32,
+    channel: *const u8,
+    channel_len: u32,
+    value: f64,
+) {
+    let name_bytes = copy_managed_bytes(name, name_len);
+    let name = String::from_utf8_lossy(&name_bytes);
+    let channel = if channel_len == 0 {
+        None
+    } else {
+        let channel_bytes = copy_managed_bytes(channel, channel_len);
+        Some(String::from_utf8_lossy(&channel_bytes).into_owned())
+    };
+    pill_core::capture::record_histogram_named(&name, channel.as_deref(), value);
+}
+
+/// Sets a managed gauge value, copying the optional channel name.
+extern "C" fn ffi_csharp_set_gauge(
+    name: *const u8,
+    name_len: u32,
+    channel: *const u8,
+    channel_len: u32,
+    value: f64,
+) {
+    let name_bytes = copy_managed_bytes(name, name_len);
+    let name = String::from_utf8_lossy(&name_bytes);
+    let channel = if channel_len == 0 {
+        None
+    } else {
+        let channel_bytes = copy_managed_bytes(channel, channel_len);
+        Some(String::from_utf8_lossy(&channel_bytes).into_owned())
+    };
+    pill_core::capture::set_gauge_named(&name, channel.as_deref(), value);
+}
+
+/// Ends the dynamic managed Tracy scope that `token` names.
+extern "C" fn ffi_csharp_scope_end(token: u64) {
+    CSHARP_SCOPES.with(|scopes| {
+        let mut scopes = scopes.borrow_mut();
+        if let Some(index) = scopes.iter().position(|(candidate, _)| *candidate == token) {
+            drop(scopes.remove(index));
         }
     });
 }
 
-/// Closes every zone this invocation opened and never ended.
+/// Closes every scope this invocation opened and never ended.
 ///
-/// The managed side owns a zone's lifetime through `Profiler.Zone`, but a
+/// The managed side owns a scope's lifetime through `Profiler.Scope`, but a
 /// system that forgets to dispose of one, or throws between begin and end, must
-/// not leave the guard open. A Tracy zone that outlives the invocation would be
+/// not leave the guard open. A Tracy scope that outlives the invocation would be
 /// recorded against the wrong part of the frame, and the vector that holds it
 /// would grow by one entry per frame. The invocation guard calls this while it
 /// tears down, at the point where one system's work ends and the next begins.
-pub(super) fn end_unfinished_zones() {
-    CSHARP_ZONES.with(|zones| {
-        // A panic while `ffi_csharp_zone_begin` holds the borrow would poison
-        // the cell. The zone it was inserting is already gone in that case, so
+pub(super) fn end_unfinished_scopes() {
+    CSHARP_SCOPES.with(|scopes| {
+        // A panic while `ffi_csharp_scope_begin` holds the borrow would poison
+        // the cell. The scope it was inserting is already gone in that case, so
         // the clear can be skipped.
-        if let Ok(mut zones) = zones.try_borrow_mut() {
-            zones.clear();
+        if let Ok(mut scopes) = scopes.try_borrow_mut() {
+            scopes.clear();
         }
     });
 }
@@ -652,48 +696,48 @@ pub fn publish_mirror_methods(mirror_methods: &[ResolvedMirrorMethod]) {
     MIRROR_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-/// Open a zone named `name` for a native test, returning its token.
+/// Open a scope named `name` for a native test, returning its token.
 #[cfg(test)]
-pub(super) fn begin_managed_zone_for_test(name: &str) -> u64 {
-    ffi_csharp_zone_begin(name.as_ptr(), name.len() as u32)
+pub(super) fn begin_managed_scope_for_test(name: &str) -> u64 {
+    ffi_csharp_scope_begin(name.as_ptr(), name.len() as u32)
 }
 
-/// Intern `name` for a native test, answering the id a zone opens with.
+/// Intern `name` for a native test, answering the id a scope opens with.
 #[cfg(test)]
-pub(super) fn intern_managed_zone_name_for_test(name: &str) -> u32 {
-    ffi_csharp_zone_name_intern(name.as_ptr(), name.len() as u32)
+pub(super) fn intern_managed_scope_name_for_test(name: &str) -> u32 {
+    ffi_csharp_scope_name_intern(name.as_ptr(), name.len() as u32)
 }
 
-/// Open a zone by interned id for a native test, returning its token.
+/// Open a scope by interned id for a native test, returning its token.
 #[cfg(test)]
-pub(super) fn begin_managed_zone_named_for_test(name_id: u32) -> u64 {
-    ffi_csharp_zone_begin_named(name_id)
+pub(super) fn begin_managed_scope_named_for_test(name_id: u32) -> u64 {
+    ffi_csharp_scope_begin_named(name_id)
 }
 
-/// End a managed zone by its token, for a native test.
+/// End a managed scope by its token, for a native test.
 #[cfg(test)]
-pub(super) fn end_managed_zone_for_test(token: u64) {
-    ffi_csharp_zone_end(token);
+pub(super) fn end_managed_scope_for_test(token: u64) {
+    ffi_csharp_scope_end(token);
 }
 
 /// How many managed names the process has interned, for a native test.
 #[cfg(test)]
-pub(super) fn interned_zone_names_for_test() -> u64 {
-    ZONE_NAMES_INTERNED.load(std::sync::atomic::Ordering::Relaxed)
+pub(super) fn interned_scope_names_for_test() -> u64 {
+    SCOPE_NAMES_INTERNED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Serializes the tests that read the intern counter, which is a process
 /// global: a name interned beside one of them would move the count it checks.
 #[cfg(test)]
-pub(super) fn zone_name_test_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn scope_name_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// How many zones are still open on the current thread, for a native test.
+/// How many scopes are still open on the current thread, for a native test.
 #[cfg(test)]
-pub(super) fn managed_zone_count_for_test() -> usize {
-    CSHARP_ZONES.with(|zones| zones.borrow().len())
+pub(super) fn managed_scope_count_for_test() -> usize {
+    CSHARP_SCOPES.with(|scopes| scopes.borrow().len())
 }
 
 /// How many tables the graveyard currently holds.

@@ -631,7 +631,7 @@ pub struct HostConfig {
     pub renderer_data: Option<String>,
 
     /// The settings' `engine.scope_profiling:` table: the level scope
-    /// profiling records for every zone, and the per-module targets applied
+    /// profiling records for every scope, and the per-module targets applied
     /// after it. `None` leaves the recorder off and Tracy's own gate alone.
     pub scope_profiling: Option<ScopeProfilingSettings>,
 

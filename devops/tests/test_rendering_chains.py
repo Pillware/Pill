@@ -66,6 +66,16 @@ from core.suite_common import (  # noqa: E402
 
 PROJECT_ROOT = NATIVE_PROJECT_ROOT
 
+# The renderer's G-buffer prepass line is logged at debug; a local settings
+# override raises only that target for this run and is removed afterwards.
+LOCAL_SETTINGS_PATH = PROJECT_ROOT / "project_settings.local.yaml"
+LOCAL_SETTINGS = """\
+host:
+  logging:
+    targets:
+      engine::rendering: debug
+"""
+
 # The pass the committed chain names, as the artist named the file. The
 # renderer labels a pass with its asset name, which is the path it was
 # imported under.
@@ -240,32 +250,42 @@ def main() -> int:
     if not prepare_host(HOST_DEV_RENDERING, arguments):
         return 1
 
-    environment = dict(os.environ, PROJECT_PATH=NATIVE_PROJECT_PATH)
-    process, monitor = launch_process(
-        host_command(HOST_DEV_RENDERING), MODULES_ROOT, environment
+    local_settings_original = (
+        LOCAL_SETTINGS_PATH.read_bytes() if LOCAL_SETTINGS_PATH.exists() else None
     )
-    failures = 0
+    LOCAL_SETTINGS_PATH.write_text(LOCAL_SETTINGS, encoding="utf-8")
     try:
-        if not monitor.wait_for(RENDERING_CHAIN_TOKEN, RENDERING_CHAIN_TIMEOUT_SECONDS * scale):
-            print("  [FAIL] the renderer logged no rendering chain; the last output was:")
-            print(monitor.output_since(0)[-1500:])
-            return 1
-        # The rendering chain line is printed once per change and a later
-        # reload can log it again; give the frame loop a moment to settle
-        # before reading.
-        monitor.wait_for(PASS_LABEL, 30 * scale)
+        environment = dict(os.environ, PROJECT_PATH=NATIVE_PROJECT_PATH)
+        process, monitor = launch_process(
+            host_command(HOST_DEV_RENDERING), MODULES_ROOT, environment
+        )
+        failures = 0
+        try:
+            if not monitor.wait_for(RENDERING_CHAIN_TOKEN, RENDERING_CHAIN_TIMEOUT_SECONDS * scale):
+                print("  [FAIL] the renderer logged no rendering chain; the last output was:")
+                print(monitor.output_since(0)[-1500:])
+                return 1
+            # The rendering chain line is printed once per change and a later
+            # reload can log it again; give the frame loop a moment to settle
+            # before reading.
+            monitor.wait_for(PASS_LABEL, 30 * scale)
 
-        for ok, description in check(monitor.output_since(0)):
-            print("  [{}] {}".format("OK" if ok else "FAIL", description))
-            if not ok:
-                failures += 1
-        if failures:
-            print("\n  Rendering chain lines seen:")
-            for line in rendering_chain_lines(monitor.output_since(0)):
-                print("    " + line.strip())
+            for ok, description in check(monitor.output_since(0)):
+                print("  [{}] {}".format("OK" if ok else "FAIL", description))
+                if not ok:
+                    failures += 1
+            if failures:
+                print("\n  Rendering chain lines seen:")
+                for line in rendering_chain_lines(monitor.output_since(0)):
+                    print("    " + line.strip())
+        finally:
+            print("\n  [CLEANUP] Stopping the windowed host...")
+            terminate_process(process, monitor)
     finally:
-        print("\n  [CLEANUP] Stopping the windowed host...")
-        terminate_process(process, monitor)
+        if local_settings_original is None:
+            LOCAL_SETTINGS_PATH.unlink(missing_ok=True)
+        else:
+            LOCAL_SETTINGS_PATH.write_bytes(local_settings_original)
 
     if failures:
         print("\n  [FAIL] {} check(s) failed".format(failures))

@@ -81,7 +81,7 @@ PROBE_UPDATE_TIMEOUT = 60
 REVISION_BUMP_TIMEOUT = 60
 
 # The probe's baseline midpoint at t = 0.5 (one decimal): the project's
-# reference spline spans the ball spawn points, and the middle spawn point
+# reference spline covers the ball spawn points, and the middle spawn point
 # sits at (390, 120). The vertical position moves with the module's sample
 # offset; the horizontal one does not.
 BASE_PROBE_MIDPOINT_X = 390.0

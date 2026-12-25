@@ -3,14 +3,14 @@
 //! # Responsibilities
 //!
 //! - Prove that one call site interns once, keeps its id when its line moves,
-//!   keeps its id across lanes, and keeps its own id beside a zone with the
+//!   keeps its id across lanes, and keeps its own id beside a scope with the
 //!   same text in the same function.
 
 use super::call_site::record;
 use super::*;
 
 static FIRST: CallSite = CallSite::new(
-    "call site test zone",
+    "call site test scope",
     "tests",
     "tests.rs",
     40,
@@ -19,7 +19,7 @@ static FIRST: CallSite = CallSite::new(
     Lane::Coarse,
 );
 static SECOND: CallSite = CallSite::new(
-    "call site test zone",
+    "call site test scope",
     "tests",
     "tests.rs",
     90,
@@ -28,7 +28,7 @@ static SECOND: CallSite = CallSite::new(
     Lane::Coarse,
 );
 static OTHER_LANE: CallSite = CallSite::new(
-    "call site test zone",
+    "call site test scope",
     "tests",
     "tests.rs",
     40,
@@ -37,7 +37,7 @@ static OTHER_LANE: CallSite = CallSite::new(
     Lane::Fine,
 );
 static SAME_LINE_ELSEWHERE: CallSite = CallSite::new(
-    "call site test zone",
+    "call site test scope",
     "tests",
     "tests.rs",
     40,
@@ -77,8 +77,8 @@ fn the_lane_does_not_split_a_call_site() {
 }
 
 #[test]
-fn a_second_zone_in_one_function_keeps_its_own_id() {
-    // Two zones with one text in the same function and file are different
+fn a_second_scope_in_one_function_keeps_its_own_id() {
+    // Two scopes with one text in the same function and file are different
     // places; the column tells them apart even when a patch moves their line.
     let first = FIRST.resolve();
     let elsewhere = SAME_LINE_ELSEWHERE.resolve();
@@ -92,7 +92,7 @@ fn a_call_site_resolves_its_decision_once_per_generation() {
     let _lock = crate::profiling::level::test_lock();
     crate::profiling::level::clear();
 
-    let before = SECOND.zone_decision();
+    let before = SECOND.scope_decision();
     assert_eq!(before, crate::profiling::level::ScopeDecision::Unset);
     let resolved_generation = SECOND.cached_decision_generation();
     assert_eq!(
@@ -101,7 +101,7 @@ fn a_call_site_resolves_its_decision_once_per_generation() {
         "the decision is tagged with the generation it was resolved under"
     );
     assert_eq!(
-        SECOND.zone_decision(),
+        SECOND.scope_decision(),
         before,
         "the second entry answers from the cache"
     );
@@ -121,7 +121,7 @@ fn a_call_site_resolves_its_decision_once_per_generation() {
         "a new configuration leaves the cached decision stale"
     );
     assert_eq!(
-        SECOND.zone_decision(),
+        SECOND.scope_decision(),
         crate::profiling::level::ScopeDecision::Standard,
         "the next entry resolves against the new configuration"
     );

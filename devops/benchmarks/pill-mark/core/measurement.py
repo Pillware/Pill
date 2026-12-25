@@ -62,8 +62,6 @@ from typing import Any, Dict, List, Optional, Sequence
 from . import statistics
 
 FORMAT_NAME = "pill-mark-measurement"
-# Format names earlier runs were stored with; they still pass validation.
-LEGACY_FORMAT_NAMES = ("pill-lab-measurement",)
 SCHEMA_VERSION = 1
 
 # The units a metric may carry. The viewer formats each one; an unknown unit
@@ -152,7 +150,7 @@ class MeasurementRecorder:
 
         A report nests the breakdown's phases under `parent_metric_identifier`,
         or under the total when there is one: a breakdown of one total's phases
-        needs no parent, while a breakdown that re-splits a phase's span from
+        needs no parent, while a breakdown that re-splits a phase's timing from
         the outside (`module loads` into its modules) names that phase.
         """
         existing = self._breakdowns.get(identifier)
@@ -226,7 +224,7 @@ def validate_document(document: Any) -> List[str]:
     problems: List[str] = []
     if not isinstance(document, dict):
         return ["the file is not a JSON object"]
-    if document.get("format") != FORMAT_NAME and document.get("format") not in LEGACY_FORMAT_NAMES:
+    if document.get("format") != FORMAT_NAME:
         problems.append(f"format is {document.get('format')!r}, not {FORMAT_NAME!r}")
     version = document.get("schema_version")
     if not isinstance(version, int) or version > SCHEMA_VERSION:

@@ -198,6 +198,23 @@ def _level_warning(current: Dict[str, Any], baseline: Dict[str, Any]) -> Optiona
     )
 
 
+def _timing_source_warning(current: Dict[str, Any], baseline: Dict[str, Any]) -> Optional[str]:
+    """A warning when the two runs read a startup metric from different sources.
+
+    One run timed a phase from log lines and the other from the host's own
+    capture metrics; the ids stayed the same, so the difference is the source.
+    """
+    current_source = current.get("timing_source")
+    baseline_source = baseline.get("timing_source")
+    if current_source == baseline_source:
+        return None
+    return (
+        f"timing_source differs ({baseline_source!r} -> {current_source!r}): "
+        "startup metrics that switched from log-line timing to capture timing cross "
+        "measurement sources, so read those verdicts as a source change, not a code change."
+    )
+
+
 def _differences(current: Dict[str, Any], baseline: Dict[str, Any], keys: List[str]) -> List[Dict[str, Any]]:
     """The `keys` whose values differ between the two mappings."""
     differences = []
@@ -261,6 +278,9 @@ def compare_documents(
         },
         "parameter_differences": _differences(current_parameters, baseline_parameters, parameter_names),
         "level_warning": _level_warning(current_parameters, baseline_parameters),
+        "timing_source_warning": _timing_source_warning(
+            current_parameters, baseline_parameters
+        ),
         "environment_differences": _differences(
             current.get("environment") or {},
             baseline.get("environment") or {},

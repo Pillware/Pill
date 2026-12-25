@@ -1879,7 +1879,7 @@ impl Archetype {
     ) -> Self {
         // Step 1: Pre-size the storage maps for the component count.
         let component_count = component_types.len();
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "archetype new",
             [("Component types in this archetype: {}", component_count)]
         );

@@ -133,8 +133,8 @@ export function niceTicks(minimum, maximum, count = 5) {
 
 /** A linear scale from a domain onto a pixel range. */
 function linearScale(domainLow, domainHigh, rangeLow, rangeHigh) {
-  const span = domainHigh - domainLow || 1;
-  return (value) => rangeLow + ((value - domainLow) / span) * (rangeHigh - rangeLow);
+  const width = domainHigh - domainLow || 1;
+  return (value) => rangeLow + ((value - domainLow) / width) * (rangeHigh - rangeLow);
 }
 
 /** A quantile of already sorted values, linearly interpolated. */
@@ -296,8 +296,8 @@ export function histogramChart({ current, format, unitLabel, valueTitle }) {
   const binCount = Math.max(5, Math.ceil(Math.log2(current.length) + 1));
   const minimum = Math.min(...current);
   const maximum = Math.max(...current);
-  const span = maximum - minimum || 1;
-  const binWidth = span / binCount;
+  const range = maximum - minimum || 1;
+  const binWidth = range / binCount;
   const bins = new Array(binCount).fill(0);
   for (const value of current) {
     bins[Math.min(Math.floor((value - minimum) / binWidth), binCount - 1)] += 1;
@@ -493,11 +493,11 @@ export function sparkline(values, width = 80, height = 20) {
   if (finite.length < 2) return null;
   const minimum = Math.min(...finite);
   const maximum = Math.max(...finite);
-  const span = maximum - minimum || 1;
+  const range = maximum - minimum || 1;
   const step = finite.length > 200 ? Math.floor(finite.length / 200) : 1;
   const thinned = finite.filter((_, index) => index % step === 0);
   const xScale = (width - 2) / (thinned.length - 1);
-  const yScale = (height - 2) / span;
+  const yScale = (height - 2) / range;
   const points = thinned.map((value, index) => `${(1 + index * xScale).toFixed(1)},${(height - 1 - (value - minimum) * yScale).toFixed(1)}`).join(' ');
   const svg = svgElement('svg', { width, height, viewBox: `0 0 ${width} ${height}`, class: 'sparkline-svg', 'aria-hidden': 'true' });
   svg.appendChild(

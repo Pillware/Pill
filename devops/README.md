@@ -161,10 +161,11 @@ Nothing under `devops/` reads that file itself: `modules/hosting/pill_settings`
 is the one resolver, and `core/build.py`, the bundle generator and the
 capability check ask it - `resolve` for a build's values and identity, `list`
 for every key the file accepts (`tools/pill.py settings` prints the same
-list). The rule behind it is in `AGENTS.md`, "Settings".
+list). The rule behind it is in `.claude/rules/engine-and-hosting.md`, "Logging and
+module settings".
 
 `res/editor/` is editor-only content: game packs never carry it. The pipeline
-is described in `AGENTS.md` ("The theme pipeline"), and
+is described in `.claude/rules/ui-and-theme.md` ("The theme pipeline"), and
 `tests/test_ui_theme.py` proves the game half end to end while
 `tests/test_editor_egui.py` proves the editor half. That suite's play-mode area
 (`tests/editor_steps_play_mode.py`) drives a whole session through the scripted

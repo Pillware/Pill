@@ -41,7 +41,7 @@ DESCRIPTION
       startup phases            spawn, engine start, startup batch, module
                                 loads, renderer, GPU and surface, window, first
                                 frame - the editor startup benchmark's phases
-      module spans              each module's build step, registration and
+      module timings            each module's build step, registration and
                                 watchers, from the host's lines
       shader cook               the host cooking the project's shader sources
       host analytics            the host's own per-module table
@@ -74,7 +74,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pill-mark"))
@@ -110,12 +110,20 @@ from core.host_runs import (  # noqa: E402
     run_cargo,
 )
 from core.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
+from core.metrics_export import (  # noqa: E402
+    PROFILING_CHANNELS_ENVIRONMENT_VARIABLE,
+    PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE,
+    HOST_METRICS_CAPTURE_CHANNELS,
+)
 from core.processes import BenchmarkFailure, TimedLine, TimedProcess  # noqa: E402
 from core.startup_timeline import (  # noqa: E402
+    capture_startup_metrics,
     milestone_times,
-    module_spans,
+    module_timings,
+    record_capture_module_timings,
+    record_capture_startup_analytics,
     record_milestones,
-    record_module_spans,
+    record_module_timings,
     record_startup_analytics,
     startup_log_tokens,
 )
@@ -197,7 +205,7 @@ def _host_build_identifier(report: TimingsReport, position: int, used: Dict[str,
     return identifier, label
 
 
-def _record_launch_lines(recorder, lines: List[TimedLine]) -> None:
+def _record_launch_lines(recorder, lines: List[TimedLine], capture: Optional[Dict[str, Any]] = None) -> None:
     """The shader cook, the startup batch's size and the host's analytics table."""
     for line in lines:
         cook = SHADER_COOK_PATTERN.search(line.text)
@@ -222,7 +230,10 @@ def _record_launch_lines(recorder, lines: List[TimedLine]) -> None:
                 group="Other startup work",
                 description="How many modules, project and editor crates the startup batch compiled.",
             )
-    record_startup_analytics(recorder, lines)
+    if capture:
+        record_capture_startup_analytics(recorder, capture, lines)
+    else:
+        record_startup_analytics(recorder, lines)
 
 
 def _launch(
@@ -230,10 +241,16 @@ def _launch(
     binary: Path,
     project: Path,
     scratch: Path,
-) -> List[TimedLine]:
-    """Opens the frontend once on the cold module tree; returns its lines up to ready."""
+) -> Tuple[List[TimedLine], Optional[Dict[str, Any]]]:
+    """Opens the frontend once on the cold module tree; returns its lines and capture metrics."""
     arguments = context.arguments
-    extra_environment = {CARGO_TIMINGS_VARIABLE: "1"}
+    capture_path = scratch / "capture.jsonl"
+    capture_path.unlink(missing_ok=True)
+    extra_environment = {
+        CARGO_TIMINGS_VARIABLE: "1",
+        PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(capture_path),
+        PROFILING_CHANNELS_ENVIRONMENT_VARIABLE: HOST_METRICS_CAPTURE_CHANNELS,
+    }
     if arguments.frontend == "editor":
         # A fresh sandbox per repetition: every launch is a first start.
         sandbox, commands_path = reset_editor_sandbox(scratch)
@@ -265,7 +282,7 @@ def _launch(
             "# PillMark clean build\n",
             shutdown_timeout_seconds=SHUTDOWN_TIMEOUT_SECONDS,
         )
-        return launch.lines
+        return launch.lines, capture_startup_metrics(capture_path)
     environment = host_environment(project, extra=extra_environment)
 
     with TimedProcess([str(binary)], MODULES_ROOT, environment, echo=context.verbose) as process:
@@ -279,7 +296,8 @@ def _launch(
                 start_index=loop_line.index,
                 description="the first presented frame",
             )
-        return process.lines()
+        lines = process.lines()
+    return lines, capture_startup_metrics(capture_path)
 
 
 def run(context: runner.BenchmarkContext) -> None:
@@ -297,6 +315,7 @@ def run(context: runner.BenchmarkContext) -> None:
     milestones = EDITOR_MILESTONES if is_editor else HOST_MILESTONES
     ready_label = "first frame" if is_editor or arguments.windowed else "project loop"
 
+    captured_launches: List[bool] = []
     recorder.parameter("project", repository_relative(project))
     recorder.parameter("frontend", arguments.frontend)
     recorder.parameter("package", package)
@@ -354,7 +373,8 @@ def run(context: runner.BenchmarkContext) -> None:
 
             context.step(f"opening the project with a cold module build tree ({ready_label})")
             launch_started_epoch = time.time()
-            lines = _launch(context, binary, project, scratch)
+            lines, capture = _launch(context, binary, project, scratch)
+            captured_launches.append(capture is not None)
 
             # The launch's phases, then everything around them.
             times = milestone_times(lines, milestones)
@@ -367,6 +387,7 @@ def run(context: runner.BenchmarkContext) -> None:
                 breakdown_label="First launch phases",
                 total_identifier="spawn_to_ready",
                 total_label=f"spawn to {ready_label}",
+                phase_values=capture["phases"] if capture else None,
             )
             if not times:
                 raise BenchmarkFailure("the launch printed none of the startup milestones")
@@ -388,9 +409,12 @@ def run(context: runner.BenchmarkContext) -> None:
                 report = read_report(report_path)
                 identifier, label = _host_build_identifier(report, position, used_identifiers)
                 record_and_describe(context.recorder, report, identifier, label, catalogue, report_directory, log=context.log)
-            record_module_spans(recorder, module_spans(lines))
-            _record_launch_lines(recorder, lines)
-            # The lines this launch's phases and spans are read from. A headless
+            if capture:
+                record_capture_module_timings(recorder, capture["modules"])
+            else:
+                record_module_timings(recorder, module_timings(lines))
+            _record_launch_lines(recorder, lines, capture)
+            # The lines this launch's phases and timings are read from. A headless
             # host presents no frame, so its first-frame line is only expected
             # of a posture that asks for one.
             expects_first_frame = is_editor or arguments.windowed
@@ -405,6 +429,7 @@ def run(context: runner.BenchmarkContext) -> None:
                 f"build {build_milliseconds / 1000.0:.1f} s + launch to {ready_label} "
                 f"{ready_milliseconds / 1000.0:.1f} s = {(build_milliseconds + ready_milliseconds) / 1000.0:.1f} s",
             )
+    recorder.parameter("timing_source", "capture" if any(captured_launches) else "log")
 
 
 DEFINITION = runner.BenchmarkDefinition(

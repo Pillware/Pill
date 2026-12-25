@@ -16,6 +16,7 @@
 // - Queries and rows live in their own files (QueryTerms.cs, QueryRows.cs);
 //   this file holds only what a call into the engine needs.
 
+using System;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
@@ -145,35 +146,59 @@ public static unsafe class Engine
                 messagePointer, (uint)messageBytes.Length);
     }
 
-    internal static ulong BeginZone(string name)
+    internal static ulong BeginScope(string name)
     {
-        if (_api.CSharpZoneBegin == null)
+        if (_api.CSharpScopeBegin == null)
             return 0;
         byte[] bytes = Encoding.UTF8.GetBytes(name);
         fixed (byte* pointer = bytes)
-            return _api.CSharpZoneBegin(pointer, (uint)bytes.Length);
+            return _api.CSharpScopeBegin(pointer, (uint)bytes.Length);
     }
 
-    internal static uint InternZoneName(string name)
+    internal static uint InternScopeName(string name)
     {
-        if (_api.CSharpZoneNameIntern == null)
+        if (_api.CSharpScopeNameIntern == null)
             return 0;
         byte[] bytes = Encoding.UTF8.GetBytes(name);
         fixed (byte* pointer = bytes)
-            return _api.CSharpZoneNameIntern(pointer, (uint)bytes.Length);
+            return _api.CSharpScopeNameIntern(pointer, (uint)bytes.Length);
     }
 
-    internal static ulong BeginZoneNamed(uint nameId)
+    internal static ulong BeginScopeNamed(uint nameId)
     {
-        if (_api.CSharpZoneBeginNamed == null)
+        if (_api.CSharpScopeBeginNamed == null)
             return 0;
-        return _api.CSharpZoneBeginNamed(nameId);
+        return _api.CSharpScopeBeginNamed(nameId);
     }
 
-    internal static void EndZone(ulong token)
+    internal static void EndScope(ulong token)
     {
-        if (token != 0 && _api.CSharpZoneEnd != null)
-            _api.CSharpZoneEnd(token);
+        if (token != 0 && _api.CSharpScopeEnd != null)
+            _api.CSharpScopeEnd(token);
+    }
+
+    internal static void RecordHistogram(string name, string? channel, double value)
+    {
+        if (_api.CSharpRecordHistogram == null)
+            return;
+        byte[] nameBytes = Encoding.UTF8.GetBytes(name);
+        byte[] channelBytes = channel == null ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(channel);
+        fixed (byte* namePointer = nameBytes)
+        fixed (byte* channelPointer = channelBytes)
+            _api.CSharpRecordHistogram(namePointer, (uint)nameBytes.Length,
+                channelPointer, (uint)channelBytes.Length, value);
+    }
+
+    internal static void SetGauge(string name, string? channel, double value)
+    {
+        if (_api.CSharpSetGauge == null)
+            return;
+        byte[] nameBytes = Encoding.UTF8.GetBytes(name);
+        byte[] channelBytes = channel == null ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(channel);
+        fixed (byte* namePointer = nameBytes)
+        fixed (byte* channelPointer = channelBytes)
+            _api.CSharpSetGauge(namePointer, (uint)nameBytes.Length,
+                channelPointer, (uint)channelBytes.Length, value);
     }
 
     /// <summary>

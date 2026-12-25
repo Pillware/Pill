@@ -419,7 +419,7 @@ impl SystemScheduler {
         // Step 1: Read the systems and their phases once, so every phase sees
         // the same list.
         let accesses: Vec<(&SystemAccess, RunPhase)> = accesses.collect();
-        let _zone = crate::profile_scope!(
+        let _scope = crate::profile_scope!(
             "build execution graph",
             [("Number of systems to schedule: {}", accesses.len())]
         );

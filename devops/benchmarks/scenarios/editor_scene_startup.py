@@ -23,7 +23,7 @@ DESCRIPTION
     module, the renderer module, the GPU adapter, the surface, the splash
     hiding, the game surface, the scene surface, the window, the shell's first
     UI session, and the scene viewport's first frame. Beside the per-module
-    spans it records the same spans summed by phase (build/stage/load,
+    timings it records the same timings summed by phase (build/stage/load,
     registration, watchers), and the shutdown split the same way (the quit
     being noticed, the modules unloading, the exit).
 
@@ -54,7 +54,7 @@ import argparse
 import re
 import sys
 from pathlib import Path
-from typing import Callable, Sequence, Tuple
+from typing import Callable, List, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pill-mark"))
@@ -76,6 +76,11 @@ from core.host_runs import (  # noqa: E402
 from core.locations import SCRATCH_ROOT, repository_relative  # noqa: E402
 from core.log_tokens import LogToken  # noqa: E402
 from core.measurement import MeasurementRecorder  # noqa: E402
+from core.metrics_export import (  # noqa: E402
+    PROFILING_CHANNELS_ENVIRONMENT_VARIABLE,
+    PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE,
+    HOST_METRICS_CAPTURE_CHANNELS,
+)
 from core.processes import BenchmarkFailure, TimedLine, TimedProcess  # noqa: E402
 from core.startup_timeline import (  # noqa: E402
     FIRST_OUTPUT,
@@ -83,11 +88,15 @@ from core.startup_timeline import (  # noqa: E402
     MODULE_LOADS_PHASE_IDENTIFIER,
     STARTUP_BUILD,
     Milestone,
-    ModuleSpan,
+    ModuleTiming,
+    capture_startup_metrics,
     milestone_times,
-    module_spans,
+    module_timings,
+    record_capture_module_phase_totals,
+    record_capture_module_timings,
+    record_capture_startup_analytics,
     record_milestones,
-    record_module_spans,
+    record_module_timings,
     record_startup_analytics,
     startup_log_tokens,
 )
@@ -112,7 +121,7 @@ def scene_milestones(surface_id: int) -> Sequence[Milestone]:
     The phases keep the shared startup milestones' ids where they mean the same
     thing, so a phase is comparable across runs of this benchmark. The ones
     this benchmark narrows - the engine's start, the GPU setup, the window and
-    the last frame - carry the description of the span they now measure.
+    the last frame - carry the description of the timing they now measure.
     """
     return [
         FIRST_OUTPUT,
@@ -195,7 +204,7 @@ def scene_milestones(surface_id: int) -> Sequence[Milestone]:
 
 def record_module_phase_totals(
     recorder: MeasurementRecorder,
-    spans: Sequence[ModuleSpan],
+    timings: Sequence[ModuleTiming],
     parent_metric_identifier: str,
 ) -> None:
     """Records what the modules' shared phases cost in total, summed across the modules.
@@ -204,15 +213,15 @@ def record_module_phase_totals(
     module loads phase; the per-module breakdown shows the same data split by
     module instead.
     """
-    if not spans:
+    if not timings:
         return
-    prepare = [span.dll_loaded - span.started for span in spans if span.dll_loaded is not None]
+    prepare = [timing.dll_loaded - timing.started for timing in timings if timing.dll_loaded is not None]
     register = [
-        span.registered - span.dll_loaded
-        for span in spans
-        if span.dll_loaded is not None and span.registered is not None
+        timing.registered - timing.dll_loaded
+        for timing in timings
+        if timing.dll_loaded is not None and timing.registered is not None
     ]
-    settle = [span.ended - span.registered for span in spans if span.registered is not None]
+    settle = [timing.ended - timing.registered for timing in timings if timing.registered is not None]
     phases = [
         (
             "module_phase.prepare",
@@ -398,10 +407,22 @@ def run(context: runner.BenchmarkContext) -> None:
             build_step="building the editor",
             skip_build_hint=" does not exist; build it once or pass --build",
         )
-        environment = editor_environment(project, sandbox, commands_path)
+        capture_path = SCRATCH_ROOT / "editor_scene_startup" / "capture.jsonl"
+        capture_path.parent.mkdir(parents=True, exist_ok=True)
+        environment = editor_environment(
+            project,
+            sandbox,
+            commands_path,
+            extra={
+                PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(capture_path),
+                PROFILING_CHANNELS_ENVIRONMENT_VARIABLE: HOST_METRICS_CAPTURE_CHANNELS,
+            },
+        )
+        captured_launches: List[bool] = []
 
         # Each launch: open to the scene viewport's first frame, settle, quit, wait for the exit.
         for _launch_index, is_warmup, repetition in runner.warmup_launches(context, not arguments.no_warmup):
+            capture_path.unlink(missing_ok=True)
             launch = launch_editor(
                 context,
                 binary,
@@ -424,6 +445,7 @@ def run(context: runner.BenchmarkContext) -> None:
                 )
                 continue
 
+            capture = capture_startup_metrics(capture_path)
             milestones = scene_milestones(scene_surface_id)
             times = milestone_times(lines, milestones)
             record_milestones(
@@ -435,6 +457,7 @@ def run(context: runner.BenchmarkContext) -> None:
                 breakdown_label="Startup phases",
                 total_identifier="spawn_to_scene_first_frame",
                 total_label="spawn to scene viewport first frame",
+                phase_values=capture["phases"] if capture else None,
             )
             any_first_frame = next((line for line in lines if FIRST_FRAME_PATTERN.search(line.text)), None)
             if any_first_frame is not None:
@@ -447,9 +470,17 @@ def run(context: runner.BenchmarkContext) -> None:
                     group="Totals",
                     description="From the spawn to the first frame any surface presented.",
                 )
-            spans = module_spans(lines)
-            record_module_phase_totals(recorder, spans, MODULE_LOADS_PHASE_IDENTIFIER)
-            record_module_spans(recorder, spans)
+            if capture:
+                captured_launches.append(True)
+                record_capture_module_phase_totals(
+                    recorder, capture["modules"], MODULE_LOADS_PHASE_IDENTIFIER
+                )
+                record_capture_module_timings(recorder, capture["modules"])
+            else:
+                captured_launches.append(False)
+                timings = module_timings(lines)
+                record_module_phase_totals(recorder, timings, MODULE_LOADS_PHASE_IDENTIFIER)
+                record_module_timings(recorder, timings)
             # The lines this launch's timeline and shutdown split are read from.
             context.check_log_tokens(
                 lines + final_lines,
@@ -464,7 +495,10 @@ def run(context: runner.BenchmarkContext) -> None:
                 ],
             )
             record_quit_phases(recorder, final_lines, launch.quit_requested, launch.exited)
-            record_startup_analytics(recorder, lines)
+            if capture:
+                record_capture_startup_analytics(recorder, capture, lines)
+            else:
+                record_startup_analytics(recorder, lines)
             context.progress(
                 repetition,
                 "spawn to scene viewport first frame {:.0f} ms (module loads {:.0f} ms, window to scene frame {:.0f} ms), "
@@ -475,6 +509,7 @@ def run(context: runner.BenchmarkContext) -> None:
                     shutdown_milliseconds,
                 ),
             )
+        recorder.parameter("timing_source", "capture" if any(captured_launches) else "log")
 
 
 DEFINITION = runner.BenchmarkDefinition(

@@ -1,26 +1,23 @@
 //! The `engine` settings a frontend applies itself, because no module owns
-//! them: how the window presents, the size a processor renderer draws at,
-//! whether the renderer times its passes, and the slice size of a parallel
-//! query.
+//! them: how the window presents, the size a processor renderer draws at, and
+//! the slice size of a parallel query.
 //!
 //! # Responsibilities
 //!
-//! - Read the four values from a project's resolved settings
+//! - Read the three values from a project's resolved settings
 //!   ([`EngineSettings::from_resolved`]), and warn about one that does not
 //!   read.
-//! - Apply the two that hold for the whole process, before a renderer attaches
-//!   or a frame runs ([`EngineSettings::apply_process_wide`]).
+//! - Apply the one that holds for the whole process, before a frame runs
+//!   ([`EngineSettings::apply_process_wide`]).
 //!
 //! # Design
 //!
 //! A renderer module may register no data of its own, so the present mode and
 //! the display size reach it through the renderer contract, which
 //! [`crate::AttachedRenderer`] repeats to a backend that replaces this one.
-//! GPU profiling decides which features the renderer asks its device for, so
-//! it has to be known before the attach: it is a process-wide switch in
-//! `pill_core`. The slice size belongs to the engine core, which holds it the
-//! same way. The development host reads the values from its own resolution,
-//! and a shipped build from the one it baked, so both go through this reader.
+//! The slice size belongs to the engine core, which holds it as a process-wide
+//! value. The development host reads the values from its own resolution, and
+//! a shipped build from the one it baked, so both go through this reader.
 
 // External crates
 use pill_core::telemetry::telemetry_target;
@@ -40,9 +37,6 @@ pub struct EngineSettings {
     /// The width and height a processor renderer draws at when a window shows
     /// its frames: `engine.display_size`. `None` keeps the renderer's own.
     pub display_frame_size: Option<(u32, u32)>,
-    /// Whether the renderer times each pass on the graphics device:
-    /// `engine.gpu_profiling`.
-    pub gpu_profiling: bool,
     /// How many entities one parallel slice holds: `engine.parallel_slice_size`.
     /// `0` sizes each slice from the query's components.
     pub parallel_slice_size: usize,
@@ -58,18 +52,16 @@ impl EngineSettings {
             display_frame_size: display_frame_size(
                 resolved_settings.list("engine", "display_size"),
             ),
-            gpu_profiling: resolved_settings.boolean("engine", "gpu_profiling", false),
             parallel_slice_size: usize::try_from(parallel_slice_size).unwrap_or(0),
         }
     }
 
-    /// Applies the values that hold for the whole process: the parallel slice
-    /// size, and whether a renderer built from now on times its passes.
+    /// Applies the value that holds for the whole process: the parallel slice
+    /// size.
     ///
-    /// A frontend calls it once, before its renderer attaches.
+    /// A frontend calls it once, before a frame runs.
     pub fn apply_process_wide(&self) {
         pill_engine::config::set_entities_per_slice_override(self.parallel_slice_size);
-        pill_core::profiling::set_gpu_profiling_requested(self.gpu_profiling);
     }
 }
 

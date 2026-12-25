@@ -231,7 +231,7 @@ const GIZMO_HEARTBEAT_FRAMES: u64 = 210;
 /// How far the axis constraint guide reaches on both sides of the gizmo, as
 /// a fraction of the handle length. It is long enough to run past the edge of
 /// any view.
-const GIZMO_GUIDE_SPAN: f32 = 200.0;
+const GIZMO_GUIDE_LENGTH: f32 = 200.0;
 
 /// The default radius around a handle that the hover test uses, as a fraction
 /// of the handle length. It is about as wide as the line the overlay draws.
@@ -3214,17 +3214,6 @@ impl EditorWindow {
             selection != self.theme_watch.selection || user_stamp != self.theme_watch.user_stamp;
         self.theme_watch.selection = selection.clone();
         self.theme_watch.user_stamp = user_stamp;
-        // A name an earlier build understood names no file now. There is
-        // nothing to do about it beyond warning once per value.
-        if let UserThemeSelection::Legacy(name) = &selection {
-            if self.theme_watch.legacy_logged.as_deref() != Some(name.as_str()) {
-                self.theme_watch.legacy_logged = Some(name.clone());
-                warn!(
-                    target: telemetry_target::EDITOR,
-                    "theme name '{name}' is not a file; no user layer"
-                );
-            }
-        }
         // Step 2: the project layer's settings file. The project root is the
         // parent of the asset directory the host resolved.
         let project_directory = self
@@ -5470,7 +5459,7 @@ fn gizmo_drag_mode(kind: HandleKind) -> GizmoMode {
     }
 }
 
-/// The display name of a plane handle, as the axis pair it spans.
+/// The display name of a plane handle, as the axis pair it covers.
 fn gizmo_plane_name(first_axis: usize, second_axis: usize) -> &'static str {
     match (first_axis, second_axis) {
         (0, 1) => "xy",
@@ -5507,8 +5496,8 @@ fn draw_gizmo_guides(
         ..DebugStyle::default()
     };
     if let Some((_, axis)) = kind.axis() {
-        let span = reference * GIZMO_GUIDE_SPAN;
-        let (from, to) = gizmo::axis_guide(current_pivot, basis[axis], span);
+        let length = reference * GIZMO_GUIDE_LENGTH;
+        let (from, to) = gizmo::axis_guide(current_pivot, basis[axis], length);
         let mut color = gizmo::AXIS_COLORS[axis];
         color[3] = 0.9;
         debug.line(from, to, style(color));

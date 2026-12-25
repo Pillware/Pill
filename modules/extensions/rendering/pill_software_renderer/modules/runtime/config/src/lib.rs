@@ -1799,10 +1799,7 @@ mod tests {
 
         let clean = CapabilityReport::for_target("desktop", &permissive_config());
         assert!(!clean.is_refused());
-        assert_eq!(
-            clean.to_string(),
-            "target desktop (software renderer config permissive)\n"
-        );
+        assert_eq!(clean.to_string(), "target desktop (config permissive)\n");
     }
 
     /// A shading method above the software renderer config's limit is capped, and the plan draws at the

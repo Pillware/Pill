@@ -48,21 +48,22 @@ default = []
 # A windowed host: loads the renderer module and attaches it to the frontend's
 # window. Nothing is forwarded to `pill_engine` or `pill_core`.
 rendering = ["dep:renderer_dependency_graph", "pill_player/rendering"]
-# Tracy profiling zones.
-profiling = [
-    "pill_engine/profiling",
-    "pill_core/tracy",
-    "pill_player/profiling",
+# The scope recorder, the scope tree and scopes for captures.
+profiling = ["pill_engine/profiling", "pill_player/profiling"]
+# Adds the Tracy backend: scopes, plots, frame marks and log lines.
+profiling-tracy = [
+    "profiling",
+    "pill_engine/profiling-tracy",
+    "pill_core/profiling-tracy",
+    "pill_player/profiling-tracy",
 ]
-# Fine-grained profiling zones.
+# Adds the fine-grained per-entity lane.
 profiling-fine = [
     "profiling",
     "pill_engine/profiling-fine",
     "pill_player/profiling-fine",
 ]
-# Profiling plus instrumentation checks.
-profiling-verify = ["profiling", "pill_engine/profiling-verify"]
-# Measurements through the shared metrics recorder.
-metrics = ["pill_engine/metrics", "pill_player/metrics"]
+# Adds Tracy's verification instrumentation checks.
+profiling-tracy-verify = ["profiling-tracy", "pill_engine/profiling-tracy-verify"]
 # Compile the simple developer log macros (`log!`, `warn!`, `error!`).
 dev-logs = ["pill_core/dev-logs"]

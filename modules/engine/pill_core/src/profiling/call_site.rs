@@ -1,4 +1,4 @@
-//! The static call sites profiling zones come from.
+//! The static call sites profiling scopes come from.
 //!
 //! # Responsibilities
 //!
@@ -7,7 +7,7 @@
 //! - Intern each call site once, by content, into memory this crate owns, and
 //!   hand every later entry the same id with one atomic load.
 //! - Keep the latest line a call site was seen at, so a hot patch that moves a
-//!   zone is still the same call site.
+//!   scope is still the same call site.
 //!
 //! # Design
 //!
@@ -34,16 +34,16 @@ use crate::profiling::level::{self, ScopeDecision};
 // Lane
 // =============================================================================
 
-/// Which profiling lane a zone belongs to.
+/// Which profiling lane a scope belongs to.
 ///
-/// The coarse lane holds zones that run a bounded number of times per frame.
-/// The fine lane holds investigative zones, such as one per component access,
+/// The coarse lane holds scopes that run a bounded number of times per frame.
+/// The fine lane holds investigative scopes, such as one per component access,
 /// which change the timing they measure and stay off unless asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lane {
-    /// Zones that run a bounded number of times per frame.
+    /// Scopes that run a bounded number of times per frame.
     Coarse,
-    /// Investigative, per-call or per-entity zones.
+    /// Investigative, per-call or per-entity scopes.
     Fine,
 }
 
@@ -75,7 +75,7 @@ pub struct CallSite {
     color: u32,
     lane: Lane,
     id: AtomicU32,
-    zone: AtomicU32,
+    scope: AtomicU32,
 }
 
 impl CallSite {
@@ -98,11 +98,11 @@ impl CallSite {
             color,
             lane,
             id: AtomicU32::new(0),
-            zone: AtomicU32::new(0),
+            scope: AtomicU32::new(0),
         }
     }
 
-    /// The zone name this expansion wrote, or the source-site text a
+    /// The scope name this expansion wrote, or the source-site text a
     /// `name =` form carries in its place.
     pub fn name(&self) -> &'static str {
         self.name
@@ -120,7 +120,7 @@ impl CallSite {
 
     /// The column the expansion starts at.
     ///
-    /// Two zones with the same text in one function are told apart by it, and
+    /// Two scopes with the same text in one function are told apart by it, and
     /// it does not move when an edit shifts their lines.
     pub fn column(&self) -> u32 {
         self.column
@@ -131,12 +131,12 @@ impl CallSite {
         self.line.load(Ordering::Relaxed)
     }
 
-    /// The colour the zone is drawn in, or `0` for the viewer's own choice.
+    /// The colour the scope is drawn in, or `0` for the viewer's own choice.
     pub fn color(&self) -> u32 {
         self.color
     }
 
-    /// The lane the zone belongs to.
+    /// The lane the scope belongs to.
     pub fn lane(&self) -> Lane {
         self.lane
     }
@@ -146,7 +146,7 @@ impl CallSite {
         self.id.load(Ordering::Acquire)
     }
 
-    /// What this zone asks of the backends, resolved once per configuration.
+    /// What this scope asks of the backends, resolved once per configuration.
     ///
     /// The cached answer is tagged with the configuration generation it was
     /// resolved under, so an entry costs one relaxed load and a replaced
@@ -154,26 +154,26 @@ impl CallSite {
     /// this crate, behind a lock only on a miss.
     #[allow(dead_code)]
     #[inline]
-    pub(crate) fn zone_decision(&'static self) -> ScopeDecision {
-        let cached = self.zone.load(Ordering::Relaxed);
+    pub(crate) fn scope_decision(&'static self) -> ScopeDecision {
+        let cached = self.scope.load(Ordering::Relaxed);
         if cached >> 2 == level::generation() {
             return ScopeDecision::from_bits(cached);
         }
-        self.resolve_zone_decision()
+        self.resolve_scope_decision()
     }
 
     /// The generation the cached decision was resolved under, for the tests
     /// that prove a call site resolves once.
     #[cfg(test)]
     pub(crate) fn cached_decision_generation(&self) -> u32 {
-        self.zone.load(Ordering::Relaxed) >> 2
+        self.scope.load(Ordering::Relaxed) >> 2
     }
 
     #[allow(dead_code)]
     #[inline(never)]
-    fn resolve_zone_decision(&'static self) -> ScopeDecision {
+    fn resolve_scope_decision(&'static self) -> ScopeDecision {
         let decision = level::resolve(self.function);
-        self.zone.store(
+        self.scope.store(
             level::generation() << 2 | decision.bits(),
             Ordering::Release,
         );
@@ -183,8 +183,8 @@ impl CallSite {
     /// Returns the interned id, interning the call site on first use.
     ///
     /// A call site is interned by its name, function, file and column, not by
-    /// its line, so moving the zone - by an edit or a hot patch - keeps the
-    /// id. The column is what tells two zones with one text in one function
+    /// its line, so moving the scope - by an edit or a hot patch - keeps the
+    /// id. The column is what tells two scopes with one text in one function
     /// apart. The latest line is stored beside the id.
     ///
     /// Only a backend asks for the id, so a build with no backend compiles
@@ -243,9 +243,9 @@ pub(crate) struct CallSiteRecord {
     pub(crate) file: &'static str,
     /// The latest line the call site was seen at.
     pub(crate) line: AtomicU32,
-    /// The colour the zone is drawn in.
+    /// The colour the scope is drawn in.
     pub(crate) color: u32,
-    /// The lane the zone belongs to.
+    /// The lane the scope belongs to.
     pub(crate) lane: Lane,
 }
 

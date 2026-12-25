@@ -110,7 +110,7 @@ def _tree(document: Dict[str, Any]) -> List[Tuple[int, Optional[Dict[str, Any]],
     """A run as the sequence it is: `(depth, breakdown, metric)` in report order.
 
     A breakdown nests under the total it breaks down, or under the
-    `parent_metric_id` a benchmark gave it when it splits a phase's span from
+    `parent_metric_id` a benchmark gave it when it splits a phase's timing from
     the outside; before such a breakdown's phases, a section row carries its
     label. A metric no breakdown lists is a root, in declaration order.
     """
@@ -312,6 +312,9 @@ def render_comparison(comparison: Dict[str, Any], top: Optional[int] = None, mar
     level_warning = comparison.get("level_warning")
     if level_warning:
         lines.append(f"  [WARNING] {level_warning}")
+    timing_source_warning = comparison.get("timing_source_warning")
+    if timing_source_warning:
+        lines.append(f"  [WARNING] {timing_source_warning}")
 
     counts = comparison["counts"]
     summary = ", ".join(

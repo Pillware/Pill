@@ -404,7 +404,7 @@ impl CommandQueue {
         // Step 1: Record the pending count for diagnostics and open the profiling scope.
         let pending_command_count = self.commands.len();
         world.commands_executed_this_frame = pending_command_count;
-        let zone = crate::profile_scope!(
+        let scope = crate::profile_scope!(
             "execute commands",
             [("Deferred commands to execute: {}", pending_command_count)]
         );
@@ -484,7 +484,7 @@ impl CommandQueue {
         }
 
         // Step 3: Report success/failure totals to the profiler.
-        zone.text(format_args!(
+        scope.text(format_args!(
             "{} succeeded, {} errors",
             succeeded_command_count,
             errors.len(),

@@ -43,16 +43,8 @@ use crate::world::World;
 /// The shared name [`TransformComponent`] registers under.
 ///
 /// Every renderer and every project reads the transform, so the name belongs
-/// to the engine rather than to one renderer family. The renderer family's
-/// name is declared below as a former name, so a scene written under it still
-/// finds this component. A further rename makes the same trade, because a new
-/// name registers a different component and only a declared former name keeps
-/// older files readable.
+/// to the engine rather than to one renderer family.
 pub const TRANSFORM_SHARED_NAME: &str = "pill_engine::TransformComponent";
-
-/// The names [`TransformComponent`] was stored under before
-/// [`TRANSFORM_SHARED_NAME`], newest first.
-pub const TRANSFORM_FORMER_SHARED_NAMES: &[&str] = &["pill_master_renderer::TransformComponent"];
 
 /// Placement of an entity in the scene: position, orientation and scale.
 ///
@@ -76,10 +68,6 @@ pub struct TransformComponent {
 impl Component for TransformComponent {
     fn shared_name() -> Option<&'static str> {
         Some(TRANSFORM_SHARED_NAME)
-    }
-
-    fn former_shared_names() -> &'static [&'static str] {
-        TRANSFORM_FORMER_SHARED_NAMES
     }
 
     fn shared_identity() -> Option<u128> {
@@ -192,9 +180,7 @@ mod tests {
     }
 
     /// The pinned string is the transform's identity across binaries, so the
-    /// test holds the name in place. It also pins the renderer family's name as
-    /// a declared former name, which is what keeps a scene written under it
-    /// readable.
+    /// test holds the name in place.
     #[test]
     fn the_transform_keeps_its_pinned_shared_name() {
         assert_eq!(
@@ -206,10 +192,6 @@ mod tests {
             Some(crate::component::shared_component_identity(
                 "pill_engine::TransformComponent"
             ))
-        );
-        assert_eq!(
-            TransformComponent::former_shared_names(),
-            ["pill_master_renderer::TransformComponent"]
         );
     }
 

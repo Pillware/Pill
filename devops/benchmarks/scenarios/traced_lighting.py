@@ -14,11 +14,12 @@ DESCRIPTION
     single-sided quad and an orbiting box, lit by three directional lights.
 
     The timing half is the `pills_windowed` shape: the shipping binary is built
-    with `rendering,metrics` in a release profile, an uncapped present mode and
-    the renderer's GPU profiling baked into the build. From the engine's
-    metrics export one sample per repetition is one `--window-seconds` window
-    of frames: the loop's period (one frame's start to the next: the rate the
-    shot runs at), the engine frame and its percentiles.
+    with `rendering` in a release profile, an uncapped present mode and the
+    renderer's GPU profiling baked into the build; capture export needs no
+    profiling feature, and the run records that as `profiling_feature=off`. From
+    the engine's capture export one sample per repetition is one
+    `--window-seconds` window of frames: the loop's period (one frame's start to
+    the next: the rate the shot runs at), the engine frame and its percentiles.
 
     The picture half reads a window back with `PrintWindow`
     (`pill-mark/core/window_capture.py`). In every mode it does so on the
@@ -49,6 +50,8 @@ DESCRIPTION
     One PNG of the first capture is written beside the run's JSON, and the run
     refuses to record a black capture (a minimised window) or a burst whose
     frames never differ (a frozen picture) instead of measuring a stale image.
+    `--render-graph` adds the render graph detail channel to the timing capture
+    and keeps that capture in the run folder, attaching it beside the picture.
 
     `--capture-only` skips the shipping build and the timing windows and runs
     only the capture on the development host: the inner loop of a renderer
@@ -58,10 +61,11 @@ USAGE
   python devops/benchmarks/scenarios/traced_lighting.py [shared options]
       [--project DIR] [--profile release|release-fast] [--window-seconds S]
       [--warmup-windows N] [--captures N] [--capture-interval S]
-      [--capture-only] [--skip-build]
+      [--render-graph] [--capture-only] [--skip-build]
 
 EXAMPLE USAGE
   python devops/benchmarks/scenarios/traced_lighting.py
+  python devops/benchmarks/scenarios/traced_lighting.py --render-graph --repetitions 2
   python devops/benchmarks/scenarios/traced_lighting.py --capture-only --label "after temporal"
   python devops/benchmarks/scenarios/traced_lighting.py --capture-only --setting sun_angular_radius_degrees=0
   python devops/benchmarks/scenarios/traced_lighting.py --capture-only --slow-pan --label "reflection pan"
@@ -106,8 +110,11 @@ from core.locations import (  # noqa: E402
     repository_relative,
 )
 from core.metrics_export import (  # noqa: E402
-    EXPORT_ENVIRONMENT_VARIABLE,
+    PROFILING_CHANNELS_ENVIRONMENT_VARIABLE,
+    PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE,
+    FRAME_CAPTURE_CHANNELS,
     MetricsExportReader,
+    add_render_graph_detail_channel,
 )
 from core.processes import BenchmarkFailure, TimedProcess  # noqa: E402
 
@@ -127,6 +134,8 @@ PILL_SCRIPT = REPOSITORY_ROOT / "devops" / "tools" / "pill.py"
 TRACED_READY_TOKEN = "ray tracing | state="
 FIRST_FRAME_TOKEN = "First frame presented"
 CAPTURE_SETTLE_SECONDS = 2.0
+# The timing capture's file name when it is kept in the run folder.
+TIMING_CAPTURE_FILE_NAME = "metrics.jsonl"
 
 # The named regions of the fixed shot, as `(left, top, right, bottom)` fractions
 # of the client area. Every one lies on untextured material, so `noise` reads
@@ -180,6 +189,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--capture-only",
         action="store_true",
         help="skip the shipping build and the timing windows; capture the development host (`pill.py run`) instead",
+    )
+    parser.add_argument(
+        "--render-graph",
+        action="store_true",
+        help="capture render graph detail records in the timing capture and keep it in the run folder",
     )
     parser.add_argument(
         "--setting",
@@ -260,7 +274,23 @@ def _record_capture_burst(context: runner.BenchmarkContext, image_path: Path, wr
         )
     if write_image:
         window_capture.write_png(str(image_path), first)
-        context.recorder.attach("capture", repository_relative(image_path))
+        image_relative = repository_relative(image_path)
+        if arguments.render_graph:
+            context.recorder.attach(
+                "capture",
+                {
+                    "files": [TIMING_CAPTURE_FILE_NAME],
+                    "image": image_relative,
+                    "render_graph": True,
+                    "profiling_channels": add_render_graph_detail_channel(FRAME_CAPTURE_CHANNELS),
+                    "reads": (
+                        "One pill-capture version 3 file in this run's folder with render graph structure "
+                        "and full detail records, plus the picture PNG of the first captured frame."
+                    ),
+                },
+            )
+        else:
+            context.recorder.attach("capture", image_relative)
 
     planes = [window_capture.luma_plane(frame) for frame in frames]
     residual = window_capture.high_pass_plane(first, planes[0])
@@ -416,14 +446,25 @@ def _run_shipping(
     recorder.parameter("profile", arguments.profile)
     recorder.parameter("window_seconds", arguments.window_seconds)
     recorder.parameter("warmup_windows", arguments.warmup_windows)
+    recorder.parameter("profiling_feature", "off")
     recorder.note("The shipping binary links the project and its renderer in: no development host, no reload machinery.")
 
     scratch_directory = SCRATCH_ROOT / "traced_lighting"
-    export_path = scratch_directory / "metrics.jsonl"
+    capture_directory = context.output_directory() if arguments.render_graph else scratch_directory
+    export_path = capture_directory / TIMING_CAPTURE_FILE_NAME
+    export_path.parent.mkdir(parents=True, exist_ok=True)
     export_path.unlink(missing_ok=True)
     artifacts_directory = scratch_directory / "artifacts"
     artifacts_directory.mkdir(parents=True, exist_ok=True)
-    environment = shipping_environment({EXPORT_ENVIRONMENT_VARIABLE: str(export_path)})
+    capture_channels = FRAME_CAPTURE_CHANNELS
+    if arguments.render_graph:
+        capture_channels = add_render_graph_detail_channel(capture_channels)
+    environment = shipping_environment(
+        {
+            PROFILING_OUTPUT_FILE_ENVIRONMENT_VARIABLE: str(export_path),
+            PROFILING_CHANNELS_ENVIRONMENT_VARIABLE: capture_channels,
+        }
+    )
 
     with _patched_shot_controls(project, overrides, slow_pan_speed):
         with exclusive_host():
@@ -436,10 +477,10 @@ def _run_shipping(
                             "and no cargo output to fall back on"
                         )
                 else:
-                    context.step("building the shipping binary with the metrics feature")
+                    context.step("building the shipping binary")
                     binary = build_shipping_binary(
                         project,
-                        ("--features", "rendering,metrics"),
+                        ("--features", "rendering"),
                         arguments.profile,
                         artifacts_directory,
                         echo=context.verbose,
@@ -544,9 +585,12 @@ def run(context: runner.BenchmarkContext) -> None:
     except ValueError as error:
         raise BenchmarkFailure(str(error)) from error
     slow_pan_speed = arguments.slow_pan_speed if arguments.slow_pan else None
+    if arguments.render_graph and arguments.capture_only:
+        raise BenchmarkFailure("--render-graph needs the timed shipping run; it cannot be combined with --capture-only")
     context.recorder.parameter("project", repository_relative(project))
     context.recorder.parameter("captures", arguments.captures)
     context.recorder.parameter("capture_interval_seconds", arguments.capture_interval)
+    context.recorder.parameter("render_graph", arguments.render_graph)
     if overrides:
         context.recorder.parameter(
             "settings_overrides", ", ".join(f"{name}={value}" for name, value in sorted(overrides.items()))
@@ -562,6 +606,7 @@ def run(context: runner.BenchmarkContext) -> None:
     )
     if arguments.capture_only:
         context.recorder.parameter("posture", "development host")
+        context.recorder.parameter("profiling_feature", "off")
         context.recorder.note(
             "--capture-only: the development host runs the project and only the picture metrics are recorded."
         )

@@ -1272,12 +1272,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_project_cube_rust"
+name = "host_project_scene"
 version = "0.1.0"
 dependencies = [
  "glam 0.33.7",
  "pill_engine",
+ "pill_project_ui",
+ "pill_renderer_api",
  "pill_rendering",
+ "serde",
 ]
 
 [[package]]
@@ -1640,16 +1643,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1219ed1b7f229ee7104d281dd01d6802fe28bb6e95d292942c4daacdeb798c0"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "metrics"
-version = "0.24.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
-dependencies = [
- "portable-atomic",
- "rapidhash",
 ]
 
 [[package]]
@@ -2513,7 +2506,6 @@ dependencies = [
  "libm",
  "log",
  "memchr",
- "metrics",
  "miette",
  "num-traits",
  "pill_core_macros",
@@ -2684,7 +2676,6 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "hashbrown 0.17.1",
- "metrics",
  "miette",
  "pill_asset_format",
  "pill_core",
@@ -2752,7 +2743,6 @@ dependencies = [
 name = "pill_player"
 version = "0.1.0"
 dependencies = [
- "metrics",
  "miette",
  "pill_core",
  "pill_core_macros",
@@ -3247,15 +3237,6 @@ name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
-
-[[package]]
-name = "rapidhash"
-version = "4.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
-dependencies = [
- "rustversion",
-]
 
 [[package]]
 name = "rapier3d"

@@ -29,11 +29,7 @@ use pill_engine::{component, World};
 /// sets one to light the scene, and the editor edits its fields live. A scene
 /// with no directional light is lit only by its ambient light, and a scene with
 /// neither adds no light to a surface.
-#[component(
-    shared = "pill_rendering::DirectionalLightComponent",
-    former = "pill_master_renderer::DirectionalLightComponent",
-    persistable
-)]
+#[component(shared = "pill_rendering::DirectionalLightComponent", persistable)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DirectionalLightComponent {

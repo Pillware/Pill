@@ -644,10 +644,6 @@ pub enum UserThemeSelection {
     /// The preference is absent or blank: no user layer.
     #[default]
     None,
-    /// A bare theme name such as `dark` or `light`, left over from a preference
-    /// that named a theme instead of a file. The executable warns about it and
-    /// adds no layer.
-    Legacy(String),
     /// A theme file, absolute or relative to the editor's state directory.
     File(std::path::PathBuf),
 }
@@ -655,10 +651,9 @@ pub enum UserThemeSelection {
 impl UserThemeSelection {
     /// Reads the value of the `theme` preference.
     ///
-    /// A value ending in `.theme`, `.yaml` or `.yml` names a file. Anything
-    /// else is a bare theme name, which adds no layer. A relative path is
-    /// joined to `state_directory`, the folder that holds the preferences
-    /// file. A missing or blank value selects [`UserThemeSelection::None`].
+    /// Any non-blank value names a file; a relative path is joined to
+    /// `state_directory`, the folder that holds the preferences file. A
+    /// missing or blank value selects [`UserThemeSelection::None`].
     pub fn from_preference(
         preference_text: Option<&str>,
         state_directory: &std::path::Path,
@@ -669,18 +664,12 @@ impl UserThemeSelection {
         else {
             return Self::None;
         };
-        if preference_text.ends_with(".theme")
-            || preference_text.ends_with(".yaml")
-            || preference_text.ends_with(".yml")
-        {
-            let path = std::path::Path::new(preference_text);
-            return Self::File(if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                state_directory.join(path)
-            });
-        }
-        Self::Legacy(preference_text.to_string())
+        let path = std::path::Path::new(preference_text);
+        Self::File(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            state_directory.join(path)
+        })
     }
 }
 
@@ -1194,7 +1183,7 @@ mod tests {
     }
 
     /// The preference's value: a file path (absolute or relative to the state
-    /// directory), a bare theme name, or nothing.
+    /// directory), or nothing.
     #[test]
     fn the_user_layer_reads_a_preference_value() {
         let directory = std::path::Path::new("C:/state");
@@ -1208,7 +1197,7 @@ mod tests {
         );
         assert_eq!(
             UserThemeSelection::from_preference(Some("dark"), directory),
-            UserThemeSelection::Legacy("dark".to_string())
+            UserThemeSelection::File(directory.join("dark"))
         );
         assert_eq!(
             UserThemeSelection::from_preference(Some("theme.yaml"), directory),

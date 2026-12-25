@@ -360,7 +360,7 @@ def unique_snippet(source: str, literal_start: int, literal: str) -> Optional[st
         if start < 0:
             break
         snippet = source[start:literal_end]
-        # A snippet spanning a newline would still be anchored correctly, but
+        # A snippet covering a newline would still be anchored correctly, but
         # keeping it on one line makes the reported edit readable.
         if "\n" in snippet:
             break

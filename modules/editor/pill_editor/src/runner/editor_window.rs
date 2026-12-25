@@ -386,8 +386,6 @@ pub(super) struct ThemeWatch {
     pub(super) selection: UserThemeSelection,
     /// The user file's metadata when it was last read.
     pub(super) user_stamp: FileStamp,
-    /// The legacy name already reported, so one value logs once.
-    pub(super) legacy_logged: Option<String>,
     /// `project_settings.yaml`'s metadata when it was last read.
     pub(super) settings_stamp: FileStamp,
     /// `project_settings.local.yaml`'s metadata when it was last read.

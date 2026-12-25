@@ -128,7 +128,7 @@ where
 ///
 /// # Design
 ///
-/// No engine error carries a source span or a label, so the graphical layout,
+/// No engine error carries a source location or a label, so the graphical layout,
 /// which exists to draw those, is not needed. What a reader does need is kept:
 /// the stable code, the message, the help line an error may define, and every
 /// cause down the chain.

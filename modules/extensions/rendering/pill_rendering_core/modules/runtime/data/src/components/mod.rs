@@ -236,44 +236,4 @@ mod tests {
             Some("pill_rendering::FogComponent")
         );
     }
-
-    /// Each component also declares the name it was stored under before the
-    /// rename. That is what lets an older scene still load, because a scene names
-    /// its components by these strings.
-    #[test]
-    fn the_components_declare_the_names_they_were_stored_under() {
-        assert_eq!(
-            TransformComponent::former_shared_names(),
-            ["pill_master_renderer::TransformComponent"]
-        );
-        assert_eq!(
-            CameraComponent::former_shared_names(),
-            ["pill_master_renderer::CameraComponent"]
-        );
-        assert_eq!(
-            MeshRendererComponent::former_shared_names(),
-            ["pill_master_renderer::MeshRendererComponent"]
-        );
-        assert_eq!(
-            DirectionalLightComponent::former_shared_names(),
-            ["pill_master_renderer::DirectionalLightComponent"]
-        );
-        assert_eq!(
-            AmbientLightComponent::former_shared_names(),
-            ["pill_master_renderer::AmbientLightComponent"]
-        );
-        assert_eq!(
-            SkyComponent::former_shared_names(),
-            [
-                "pill_master_renderer::SkyComponent",
-                "pill_rendering::SkyboxComponent",
-                "pill_master_renderer::SkyboxComponent",
-            ],
-            "a scene saved under either old name still loads"
-        );
-        // Fog is new under this name: no stored scene names it anything else.
-        assert!(FogComponent::former_shared_names().is_empty());
-        // The post-processing component is new too.
-        assert!(PostProcessingComponent::former_shared_names().is_empty());
-    }
 }

@@ -83,6 +83,9 @@ pub mod raw_window;
 /// The knobs the ray-traced lighting passes read.
 pub mod ray_tracing_settings;
 
+/// The schema-1 render graph document contract a renderer returns.
+pub mod render_graph;
+
 /// Whether the game asks for the frame's reflections to be traced with
 /// hardware ray tracing.
 pub mod reflections;
@@ -131,6 +134,7 @@ pub use providers::{
 pub use raw_window::{RawWindowData, RawWindowKind};
 pub use ray_tracing_settings::RayTracingSettings;
 pub use reflections::RayTracedReflections;
+pub use render_graph::{RenderGraphChange, RENDER_GRAPH_SCHEMA_VERSION};
 pub use shadows::RayTracedShadows;
 pub use surface::{
     resolve_camera_binding, CameraBinding, PresentPreference, SurfaceCameras, SurfaceId,
@@ -158,10 +162,6 @@ mod tests {
         assert_eq!(
             RenderFrame::shared_name(),
             Some("pill_rendering::RenderFrame")
-        );
-        assert_eq!(
-            RenderFrame::former_shared_names(),
-            ["pill_master_renderer::RenderFrame"]
         );
         assert_eq!(
             SurfaceCameras::shared_name(),

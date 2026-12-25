@@ -33,7 +33,6 @@ use std::thread;
 use std::time::Duration;
 
 // External crates
-use pill_core::telemetry::telemetry_target;
 use pill_embedded::Sdk;
 
 // =============================================================================
@@ -79,21 +78,12 @@ struct EspIdf;
 
 impl Sdk for EspIdf {
     fn prepare_runtime() {
-        // One worker with an explicit stack size. Rayon's default pool would take
-        // its worker count from a CPU count the target reports as zero, and its
-        // stack size from a desktop default. Building the pool here, before
-        // anything uses Rayon, stops the default one from being created.
-        if let Err(error) = pill_core::rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .stack_size(RAYON_WORKER_STACK_BYTES)
-            .build_global()
-        {
-            pill_core::warn!(
-                target: telemetry_target::SYSTEM,
-                error = %error,
-                "[embedded_device] the worker pool was not installed; frames run on an existing pool"
-            );
-        }
+        // One worker with an explicit stack size. Rayon's default pool would
+        // take its worker count from a CPU count the target reports as zero,
+        // and its stack size from a desktop default. Installing the shared pool
+        // here, before anything uses Rayon, stops the default one from being
+        // created and keeps the shared worker thread name.
+        pill_core::worker_pool::install_with_worker_stack(1, RAYON_WORKER_STACK_BYTES);
     }
 
     fn pace_frame(frame_duration: Duration) {

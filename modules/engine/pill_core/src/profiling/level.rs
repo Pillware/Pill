@@ -1,9 +1,9 @@
-//! The scope-profiling level a zone resolves to, and the configuration that
+//! The scope-profiling level a scope resolves to, and the configuration that
 //! answers it.
 //!
 //! # Responsibilities
 //!
-//! - Declare [`ScopeLevel`]: how much scope profiling records for one zone.
+//! - Declare [`ScopeLevel`]: how much scope profiling records for one scope.
 //! - Hold the applied configuration - a default level plus module-path
 //!   targets - and a generation that moves whenever it is replaced.
 //! - Resolve a module path to a level: the longest matching target wins, and
@@ -12,7 +12,7 @@
 //!
 //! # Design
 //!
-//! A zone entry must cost one atomic load. Each call site caches the
+//! A scope entry must cost one atomic load. Each call site caches the
 //! resolution it got, tagged with the generation it was resolved under
 //! ([`crate::profiling::CallSite`]), so an unchanged configuration never
 //! resolves twice and a replaced one is picked up on the next entry. The
@@ -37,10 +37,10 @@ use crate::profiling::call_site::Lane;
 pub enum ScopeLevel {
     /// Nothing records.
     Off,
-    /// The coarse lane records: zones that run a bounded number of times per
+    /// The coarse lane records: scopes that run a bounded number of times per
     /// frame.
     Standard,
-    /// Both lanes record, including the per-entity fine zones.
+    /// Both lanes record, including the per-entity fine scopes.
     Detailed,
 }
 
@@ -70,7 +70,7 @@ impl ScopeLevel {
     /// Every level, lowest first.
     pub const ALL: [Self; 3] = [Self::Off, Self::Standard, Self::Detailed];
 
-    /// Whether zones on `lane` are recorded at this level.
+    /// Whether scopes on `lane` are recorded at this level.
     pub const fn allows(self, lane: Lane) -> bool {
         match lane {
             Lane::Coarse => !matches!(self, Self::Off),
@@ -83,7 +83,7 @@ impl ScopeLevel {
 // Decision
 // =============================================================================
 
-/// What a call site's zone asks of the backends.
+/// What a call site's scope asks of the backends.
 ///
 /// [`Self::Unset`] is the answer for a process where no configuration was
 /// applied: it leaves each backend's own gate exactly as it was before scope
@@ -92,11 +92,11 @@ impl ScopeLevel {
 pub enum ScopeDecision {
     /// Nothing is configured; each backend decides by its own gate.
     Unset,
-    /// The zone is not recorded by any backend.
+    /// The scope is not recorded by any backend.
     Off,
-    /// The zone is recorded when it runs a bounded number of times per frame.
+    /// The scope is recorded when it runs a bounded number of times per frame.
     Standard,
-    /// The zone is recorded whatever lane it is on.
+    /// The scope is recorded whatever lane it is on.
     Detailed,
 }
 
@@ -131,9 +131,9 @@ impl ScopeDecision {
         }
     }
 
-    /// Whether the decision lets a zone on `lane` through.
+    /// Whether the decision lets a scope on `lane` through.
     ///
-    /// `Unset` lets every zone through, because the backends' own gates decide
+    /// `Unset` lets every scope through, because the backends' own gates decide
     /// in that case.
     pub const fn allows(self, lane: Lane) -> bool {
         match self.level() {
@@ -260,7 +260,7 @@ pub fn configuration() -> Option<ScopeProfilingConfiguration> {
 /// The default level in effect, or `None` when nothing was applied.
 ///
 /// A caller with no call site of its own - the C# bridge asking whether a
-/// managed zone is wanted - asks this.
+/// managed scope is wanted - asks this.
 pub fn default_decision() -> Option<ScopeLevel> {
     configuration_slot()
         .as_ref()
