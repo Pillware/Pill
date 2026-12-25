@@ -15,6 +15,7 @@ from core import log_layout
 from core.editor_log_tokens import (
     CONSOLE_DUMP_PATTERN,
     EDITOR_THEME_DUMP_TOKEN,
+    EDITOR_WINDOW_CREATED_TOKEN,
     EGUI_ROWS_TOKEN,
     ENGINE_COMMANDS_APPLIED_TOKEN,
     ENTITIES_DUMP_TOKEN,
@@ -36,6 +37,13 @@ from core.editor_log_tokens import (
     VIEWPORT_DUMP_TOKEN,
 )
 from core.editor_session import EditorSession, print_step_ok
+
+
+# How long a wait on the shell's rows heartbeat may take. The line logs when its
+# values change and otherwise every 212 frames, and a software renderer such as
+# WARP draws under two frames a second, so a cadence line can be over two
+# minutes away.
+ROWS_HEARTBEAT_TIMEOUT_SECONDS = 240
 
 
 def print_ok(label: str) -> None:
@@ -145,6 +153,14 @@ def toolbox_row(session: EditorSession, view: int, item: str) -> tuple:
     )
 
 
+def window_scale_factor(session: EditorSession) -> float:
+    """Physical pixels per logical point of the session's editor window."""
+    pattern = log_layout.message_then_fields_pattern(
+        re.escape(EDITOR_WINDOW_CREATED_TOKEN), r".*\sscale_factor=([\d.]+)"
+    )
+    return float(session.find(pattern).group(1))
+
+
 def toolbox_click(session: EditorSession, view: int, item: str, label: str) -> None:
     """Clicks one toolbox row at its logged center and waits for its token.
 
@@ -153,8 +169,11 @@ def toolbox_click(session: EditorSession, view: int, item: str, label: str) -> N
     miss is retried once with the row's rectangle read again.
     """
     pattern = log_layout.message_then_fields_pattern(re.escape(TOOLBOX_CLICK_TOKEN), rf'\s+view={view}\s+item="{item}"')
+    # The row is logged in points and a click takes pixels. macOS has no switch
+    # that pins the scale to 1, so a Retina display needs the conversion.
+    scale_factor = window_scale_factor(session)
     for attempt in (1, 2):
-        x, y = rect_center(toolbox_row(session, view, item))
+        x, y = (value * scale_factor for value in rect_center(toolbox_row(session, view, item)))
         begin = session.length()
         session.send(f"click {x:.0f} {y:.0f}")
         try:
@@ -469,6 +488,33 @@ def inspector_section_rect(session: EditorSession, component: str) -> tuple:
     )
 
 
+def inspector_section_toggled_at(session: EditorSession, toggle_pattern: str, start: int) -> int:
+    """The log offset just past the first section-toggle line matching
+    `toggle_pattern` from `start` on, for `wait_inspector_relayout`.
+
+    Taken from the line itself rather than from `session.length()`: the
+    relaid-out rectangles can already be in the same read as the toggle
+    line, and an anchor past them would wait for a frame that never logs.
+    """
+    toggle = re.search(toggle_pattern, session.read_since(start))
+    assert toggle, "no section toggle matching {} in the log".format(toggle_pattern)
+    return start + toggle.end()
+
+
+def wait_inspector_relayout(session: EditorSession, toggled_at: int, label: str) -> None:
+    """Waits for the Inspector frame that lays out a section toggle.
+
+    The shell toggles a section in one frame and moves the headers below
+    it in the next, and logs a header's rectangle only when it moves. Until
+    that frame lands, every rectangle in the log is the old layout, and a
+    click aimed by one lands where a header used to be: at a software
+    renderer's frame rate that gap is most of a second. `toggled_at` comes
+    from `inspector_section_toggled_at`; a header below the toggled section
+    must exist, since the rectangle that proves the frame is one that moved.
+    """
+    session.wait(INSPECTOR_SECTION_RECT_PATTERN, 30, label, toggled_at)
+
+
 def inspector_add_rect(session: EditorSession) -> tuple:
     """The Add Component button's last logged rectangle."""
     last = newest_log_match(
@@ -569,6 +615,63 @@ def latest_detail_components(session: EditorSession) -> int:
     return int(counts[-1])
 
 
+# One rows heartbeat line: the selected detail entity ("-" for none) and its
+# component count.
+ROWS_DETAIL_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(EGUI_ROWS_TOKEN), r'[^\n]*detail="([^"]+)"\s+detail_components=(\d+)'
+)
+
+
+def settle_frames(session: EditorSession, count: int = 2) -> None:
+    """Waits for `count` scripted round trips, each answered on a later frame.
+
+    A line the editor logs on change (the rows heartbeat, the gizmo anchor)
+    is written after that frame's commands are answered, so two round trips
+    after a command guarantee any change it made has been logged.
+    """
+    for _ in range(count):
+        settle = session.length()
+        session.send("dump viewport")
+        session.wait(re.escape(VIEWPORT_DUMP_TOKEN), 30, "a settling frame", settle)
+
+
+def wait_for_newest_match(session: EditorSession, pattern: str, accept, timeout: float, label: str):
+    """Settles, then waits until the newest `pattern` match satisfies `accept`.
+
+    For a line logged whenever its values change, the newest match is the
+    current state once the frames that could still change it have run, so
+    an unchanged value needs no fresh line. A heartbeat line still arrives on
+    its cadence if nothing matches, so `timeout` bounds the wait.
+    """
+    settle_frames(session)
+    expression = re.compile(pattern)
+
+    def probe(text: str):
+        matches = list(expression.finditer(text))
+        if matches and accept(matches[-1]):
+            return matches[-1]
+        return None
+
+    return session.wait_until(
+        probe,
+        timeout,
+        "{}: the newest {} never matched\n".format(label, pattern),
+        label=label,
+        poll=0.3,
+    )
+
+
+def wait_for_current_rows(session: EditorSession, accept, label: str):
+    """Waits until the newest rows heartbeat satisfies `accept`; returns its match.
+
+    `accept` takes the match: group 1 is the detail entity ("-" for none) and
+    group 2 its component count.
+    """
+    return wait_for_newest_match(
+        session, ROWS_DETAIL_PATTERN, accept, ROWS_HEARTBEAT_TIMEOUT_SECONDS, label
+    )
+
+
 def wait_for_detail_components(session: EditorSession, target: int, label: str) -> None:
     """Waits until the newest rows heartbeat reports `target` component count."""
 
@@ -578,7 +681,7 @@ def wait_for_detail_components(session: EditorSession, target: int, label: str) 
 
     session.wait_until(
         probe,
-        60,
+        ROWS_HEARTBEAT_TIMEOUT_SECONDS,
         "{}: the heartbeats never reported detail_components={}\n".format(label, target),
         label=label,
         # The rows heartbeat prints on its own cadence, so a short poll reads

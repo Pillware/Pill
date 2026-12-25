@@ -16,7 +16,6 @@ from core.editor_log_tokens import (
     EDITOR_KEYBINDINGS_APPLIED_TOKEN,
     EDITOR_KEYBINDING_CONFLICT_TOKEN,
     EDITOR_SHORTCUT_RAN_TOKEN,
-    EGUI_ROWS_TOKEN,
     ENGINE_COMMANDS_APPLIED_TOKEN,
     ENTITIES_DUMP_TOKEN,
     ENTITY_ROW_TOKEN,
@@ -38,6 +37,7 @@ from core.editor_log_tokens import (
     PALETTE_QUERY_TOKEN,
     PICK_ENTITY_PATTERN,
     PICK_NOTHING_PATTERN,
+    POINTER_DRAG_TOKEN,
     PREVIEW_DREW_TOKEN,
     PREVIEW_READY_TOKEN,
     PREVIEW_REQUESTED_TOKEN,
@@ -63,6 +63,7 @@ from editor_step_support import (
     occurrence_count,
     visible_scene_rect,
     wait_applied,
+    wait_for_current_rows,
     wait_for_frame_advance,
     write_preview_material,
 )
@@ -77,12 +78,14 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     """The steps through: the console listed, searched and filtered the log."""
     session = state.session
 
+    drag_begin = session.length()
     session.send(f"drag {state.splitter_x:.0f} {state.splitter_y:.0f} {state.splitter_x:.0f} {state.splitter_y + 24:.0f}")
     # The release lands on the next frame and the dock lays out after it; ask
     # the shell's own counter for that frame rather than sleep through it. The
     # dump below is the new rect's occurrence: it must differ from the one the
     # drag started on, so a drag that missed the band fails with its own
     # message instead of a log wait that would only time out.
+    session.wait(re.escape(POINTER_DRAG_TOKEN), 30, "the splitter drag released", drag_begin)
     wait_for_frame_advance(session, "the frame after the splitter drag")
     scenes = session.request(
         "dump scenes", SCENE_RECT_PATTERN, 30, "the scene rects after the splitter drag"
@@ -431,18 +434,18 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
 
     # The Inspector's data follows the selection: the rows heartbeat
     # reports the detail tier (the selected entity and its component
-    # count), which is what the Inspector tab draws.
-    detail_pattern = (
-        log_layout.message_then_fields_pattern(re.escape(EGUI_ROWS_TOKEN), rf'\s+frames=\d+[^\n]*detail="{re.escape(state.picked_entity)}"')
-        + r"\s+detail_components=(\d+)"
+    # count), which is what the Inspector tab draws. The pick was logged
+    # long before this point, so the newest heartbeat is read, not one
+    # logged after it.
+    match = wait_for_current_rows(
+        session,
+        lambda rows: rows.group(1) == state.picked_entity,
+        "the inspector reported the detail",
     )
-    begin = session.length()
-    session.wait(detail_pattern, 60, "the inspector reported the detail", begin)
-    match = session.find(detail_pattern, begin)
-    assert int(match.group(1)) >= 1, (
+    assert int(match.group(2)) >= 1, (
         "the inspector saw no components: {}".format(match.group(0))
     )
-    print_ok(f"inspector detail {state.picked_entity} components={match.group(1)}")
+    print_ok(f"inspector detail {state.picked_entity} components={match.group(2)}")
 
     # The Inspector's top row is its subject: a circle icon at the heading's
     # size beside the entity's name, which is drawn larger than a body row.

@@ -33,6 +33,7 @@ from editor_step_support import (
     StepState,
     asset_row_pattern,
     inspector_section_rect,
+    inspector_section_toggled_at,
     last_log_match,
     logged_rect_bounds,
     logged_rect_centre,
@@ -40,6 +41,7 @@ from editor_step_support import (
     rect_center,
     wait_applied,
     wait_for_frame_advance,
+    wait_inspector_relayout,
 )
 
 
@@ -110,8 +112,15 @@ def run_material_and_entity_references_steps(state: StepState) -> None:
     )
     visible_from = session.length()
     collapsed_sections = []
+    toggled_at = None
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
+        # After a collapse, the rectangles below it are stale until the next
+        # frame logs them moved: wait for that frame before reading any.
+        if toggled_at is not None:
+            wait_inspector_relayout(
+                session, toggled_at, "the Inspector laid out the collapse"
+            )
         if re.search(row_rect_pattern, session.read_since(visible_from)):
             break
         headers = {}
@@ -140,15 +149,19 @@ def run_material_and_entity_references_steps(state: StepState) -> None:
         begin = session.length()
         x, y, width, height = inspector_section_rect(session, component)
         session.send("click {:.0f} {:.0f}".format(x + 12.0, y + 6.0))
-        session.wait(
+        collapse_pattern = (
             re.escape(INSPECTOR_SECTION_TOKEN)
             + r'(?=[^\n]*component="'
             + re.escape(component)
-            + r'")[^\n]*collapsed=true',
+            + r'")[^\n]*collapsed=true'
+        )
+        session.wait(
+            collapse_pattern,
             30,
             "the {} section collapsed".format(component.rsplit("::", 1)[-1]),
             begin,
         )
+        toggled_at = inspector_section_toggled_at(session, collapse_pattern, begin)
         collapsed_sections.append(component)
     session.wait(row_rect_pattern, 30, "the material row's rectangle", visible_from)
     row_rect = logged_rect_bounds(
@@ -356,10 +369,17 @@ def run_material_and_entity_references_steps(state: StepState) -> None:
     # row kept drawing since the holder was first selected, so a rectangle
     # it already logged counts.
     collapsed_for_reference = []
+    toggled_at = None
     begin = session.length()
     session.send("select entity {}".format(holder))
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
+        # After a collapse, the rectangles below it are stale until the next
+        # frame logs them moved: wait for that frame before reading any.
+        if toggled_at is not None:
+            wait_inspector_relayout(
+                session, toggled_at, "the Inspector laid out the collapse"
+            )
         if re.search(reference_row_rect_pattern, session.text()):
             break
         headers = {}
@@ -385,14 +405,20 @@ def run_material_and_entity_references_steps(state: StepState) -> None:
         section_begin = session.length()
         x, y, width, height = inspector_section_rect(session, component)
         session.send("click {:.0f} {:.0f}".format(x + 12.0, y + 6.0))
-        session.wait(
+        collapse_pattern = (
             re.escape(INSPECTOR_SECTION_TOKEN)
             + r'(?=[^\n]*component="'
             + re.escape(component)
-            + r'")[^\n]*collapsed=true',
+            + r'")[^\n]*collapsed=true'
+        )
+        session.wait(
+            collapse_pattern,
             30,
             "the {} section collapsed".format(component.rsplit("::", 1)[-1]),
             section_begin,
+        )
+        toggled_at = inspector_section_toggled_at(
+            session, collapse_pattern, section_begin
         )
         collapsed_for_reference.append(component)
     session.wait(

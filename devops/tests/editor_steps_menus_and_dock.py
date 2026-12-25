@@ -8,7 +8,6 @@ import re
 
 from core import log_layout
 from core.editor_log_tokens import (
-    EGUI_ROWS_TOKEN,
     GIZMO_PREFERENCES_WRITTEN_TOKEN,
     HISTORY_PUSH_TOKEN,
     HISTORY_UNDO_TOKEN,
@@ -41,6 +40,7 @@ from editor_step_support import (
     toolbox_click,
     visible_scene_rect,
     wait_for_detail_components,
+    wait_for_current_rows,
     wait_for_entity_count,
 )
 
@@ -292,14 +292,14 @@ def run_menus_and_dock_steps(state: StepState) -> None:
         for match in re.finditer(INSPECTOR_ADD_ENTRY_PATTERN, session.read_since(begin))
     ]
     assert entries, "the add list was empty"
-    # The detail counts below come from the rows heartbeat, so wait for a
-    # heartbeat that carries a selected detail - a bare frame advance can
-    # land before the shell reports the new one.
-    session.wait(
-        log_layout.message_then_fields_pattern(re.escape(EGUI_ROWS_TOKEN), r'[^\n]*detail="(?!-)[^"]+"'),
-        60,
+    # The detail counts below come from the rows heartbeat, so the newest
+    # one must carry a selected detail once the click's frames have run: a
+    # pick the click landed is logged then, and an unchanged selection was
+    # logged already.
+    wait_for_current_rows(
+        session,
+        lambda rows: rows.group(1) != "-",
         "a heartbeat after the add list opened",
-        begin,
     )
     components_before = latest_detail_components(session)
     detail_entity = latest_detail_entity(session)

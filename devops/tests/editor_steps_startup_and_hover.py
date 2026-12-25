@@ -42,7 +42,7 @@ def run_startup_and_hover_steps(state: StepState) -> None:
     session = state.session
 
     # Step 1: startup, all the way to both tabs reporting rows.
-    session.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "startup")
+    session.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 450, "startup")
     # The splash: the window is dark while the host builds and loads the
     # project, so the editor draws the splash from inside that wait and takes
     # it down when the project is up - both before the window is announced.
@@ -75,7 +75,23 @@ def run_startup_and_hover_steps(state: StepState) -> None:
         "second scene surface",
     )
     session.wait_for_match(re.escape(EDITOR_SHELL_LOADED_TOKEN), 180, "shell load")
-    rows = session.wait_for_match(ROWS_PATTERN, 180, "rows heartbeat")
+    # The heartbeat also logs on the shell's first frame, which can come before
+    # the project's entities reach the snapshot, so the wait is for the newest
+    # line that lists some: one logs on the frame they arrive.
+    def rows_with_entities(text: str):
+        listed = [
+            match
+            for match in re.finditer(ROWS_PATTERN, text)
+            if int(match.group(2)) > 0
+        ]
+        return listed[-1].group(0) if listed else None
+
+    rows = session.wait_until(
+        rows_with_entities,
+        180,
+        "rows heartbeat: no heartbeat listed an entity\n",
+        label="rows heartbeat",
+    )
     match = re.search(r"entities=(\d+)\s+systems=(\d+)", rows)
     assert match and int(match.group(1)) > 0, f"no entities in the rows: {rows}"
     print_ok(f"shell loaded, {rows}")

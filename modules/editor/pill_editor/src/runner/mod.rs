@@ -247,10 +247,13 @@ const GIZMO_DASH: f32 = 0.05;
 /// the listing at once instead of waiting for this cadence.
 const ASSET_REFRESH_FRAMES: u64 = 120;
 
-/// Frames between checks of whether the recovery document's key changed, so
-/// the document is written at most once in that many frames instead of every
-/// frame.
-const RECOVERY_AUTOSAVE_FRAMES: u64 = 120;
+/// Time between checks of whether the recovery document's key changed, so the
+/// document is written at most once in that span instead of every frame.
+///
+/// It is measured in time, not frames: 120 frames is two seconds at 60 FPS but
+/// over a minute on a software renderer, and a change must reach the file
+/// within the same span on either.
+const RECOVERY_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Frames between unconditional re-reads of the editor's state files - the
 /// theme's layers poll on it, and the watchers in
@@ -1772,13 +1775,17 @@ impl EditorWindow {
 
     /// Write the recovery document when the key built from the arrangement and
     /// the selection changed. The key is compared on a slow cadence, so a
-    /// change reaches the file within [`RECOVERY_AUTOSAVE_FRAMES`] frames.
+    /// change reaches the file within [`RECOVERY_AUTOSAVE_INTERVAL`].
     fn autosave_recovery(&mut self) {
-        if !(self.frame_index.is_multiple_of(RECOVERY_AUTOSAVE_FRAMES)
-            || self.last_recovery_key.is_none())
-        {
+        // The first check runs at once, so the document exists from the first
+        // frames; later ones wait out the interval since the previous check.
+        let check_is_due = self
+            .last_recovery_check
+            .is_none_or(|checked_at| checked_at.elapsed() >= RECOVERY_AUTOSAVE_INTERVAL);
+        if !(check_is_due || self.last_recovery_key.is_none()) {
             return;
         }
+        self.last_recovery_check = Some(Instant::now());
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(session) = world.get_resource::<EditorShellState>() else {
             return;
@@ -2727,7 +2734,18 @@ impl EditorWindow {
                     self.apply_camera_gesture(view, CameraNavigation::Orbit, delta_x, delta_y)
                 }
                 SceneCameraRequest::Pan { delta_x, delta_y } => {
-                    self.apply_camera_gesture(view, CameraNavigation::Pan, delta_x, delta_y)
+                    self.apply_camera_gesture(view, CameraNavigation::Pan, delta_x, delta_y);
+                    // The request is queued one frame before it lands here, so
+                    // this line is what says the pivot has moved.
+                    let pivot = self.cameras[view].pivot;
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        view,
+                        pivot_x = pivot[0],
+                        pivot_y = pivot[1],
+                        pivot_z = pivot[2],
+                        "navigation pan"
+                    );
                 }
                 SceneCameraRequest::Zoom { lines } => {
                     self.cameras[view].zoom(lines);

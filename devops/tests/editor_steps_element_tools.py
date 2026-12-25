@@ -102,13 +102,16 @@ def run_element_tools_steps(state: StepState) -> None:
         "the entity selected for the tool",
         begin,
     )
-    begin = session.length()
+    # The handles are published in the activation's own frame and logged once,
+    # so Step 2 waits for them from this anchor, taken before the command: one
+    # taken after the activation wait can already be past them.
+    tool_begin = session.length()
     session.send("tool fixture")
     session.wait(
         message_pattern(TOOL_ACTIVATED_TOKEN, r'\s+tool="fixture"'),
         30,
         "the fixture tool activated",
-        begin,
+        tool_begin,
     )
     print_ok("the fixture tool reports elements for the selected entity")
 
@@ -121,8 +124,7 @@ def run_element_tools_steps(state: StepState) -> None:
     print_ok("a component tool that names no component draws no toolbox row")
 
     # Step 2: the handles land in the active view, five of them of two kinds.
-    begin = session.length()
-    session.wait(HANDLES_PATTERN, 30, "the element handles published", begin)
+    session.wait(HANDLES_PATTERN, 30, "the element handles published", tool_begin)
     handles = read_element_handles(session)
     points = handles.get("point", {})
     tangents = handles.get("tangent", {})

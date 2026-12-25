@@ -40,6 +40,7 @@ use pill_core::warn;
 
 // Current crate
 use crate::analytics::{self, ModuleKind};
+use crate::native_library::{engine_dylib_file_name, engine_dylib_staging_can_steer_the_loader};
 use crate::{ExtensionConfig, ProjectModuleBackend, ProjectModuleConfig};
 
 // =============================================================================
@@ -70,11 +71,17 @@ fn begin_build_output(build_name: &str) {
 
 /// Adds one stderr line to the ring buffer, dropping the oldest line once the
 /// cap is reached.
+///
+/// The line is stored without its ANSI colour codes. Cargo colours its output
+/// when the host's stderr is a terminal or `CARGO_TERM_COLOR=always` is set,
+/// and the Problems panel parses this text: an escape before `error` or `-->`
+/// would leave every row without its file and line. The console copy keeps
+/// its colours.
 fn push_build_output(line: &str) {
     let mut build_output_ring = BUILD_OUTPUT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    build_output_ring.push_back(line.to_string());
+    build_output_ring.push_back(without_ansi(line));
     while build_output_ring.len() > BUILD_OUTPUT_LINES {
         build_output_ring.pop_front();
     }
@@ -2092,8 +2099,11 @@ fn stage_artifact(build_output: &Path, hot_output: &Path) -> Result<(), BuildErr
 /// matching copies. When the copies are identical (a plain CLI host), these
 /// staged files stay unused and the loader keeps the host's single instances.
 fn stage_engine_dylib(workspace_root: &Path) {
+    if !engine_dylib_staging_can_steer_the_loader() {
+        return;
+    }
     for stem in crate::native_library::ENGINE_DYLIB_STEMS {
-        let file_name = format!("{stem}.dll");
+        let file_name = engine_dylib_file_name(stem);
         let source = workspace_root
             .join(crate::config::module_build_artifact_directory())
             .join(&file_name);
@@ -2103,16 +2113,7 @@ fn stage_engine_dylib(workspace_root: &Path) {
         let destination = workspace_root
             .join(PROJECT_HOT_OUTPUT_SUBDIRECTORY)
             .join(&file_name);
-        // Copy only when the staged copy is out of date. Copying again renews
-        // the destination's timestamp, and on Windows opening a freshly written
-        // DLL pays the platform's first-access scan. The isolation check would
-        // pay that cost on every module load. The source changes only when a
-        // build produced a new engine, so the steady state is a pair of `stat`
-        // calls.
-        if staged_copy_is_current(&source, &destination) {
-            continue;
-        }
-        if let Err(error) = std::fs::copy(source, destination) {
+        if let Err(error) = stage_artifact(&source, &destination) {
             warn!(
                 target: telemetry_target::HOT_RELOAD,
                 error = %error,
@@ -2850,6 +2851,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn engine_dylibs_are_staged_only_where_the_loader_reads_them() {
+        let workspace = ScratchDirectory::new("stage_engine_dylib");
+        let file_name = engine_dylib_file_name("pill_core");
+        let build_directory = crate::config::module_build_artifact_directory();
+        workspace.write(&format!("{build_directory}/{file_name}"), b"engine");
+
+        stage_engine_dylib(&workspace);
+
+        let staged_copy = workspace
+            .join(PROJECT_HOT_OUTPUT_SUBDIRECTORY)
+            .join(&file_name);
+        assert_eq!(
+            staged_copy.is_file(),
+            engine_dylib_staging_can_steer_the_loader()
+        );
+    }
+
+    /// The hard link stands in for a process that still has the old file mapped.
+    #[test]
+    fn staging_replaces_the_old_file_instead_of_rewriting_it() {
+        let workspace = ScratchDirectory::new("stage_artifact");
+        let build_output = workspace.write("build/library.bin", b"new generation");
+        let hot_output = workspace.write("hot/library.bin", b"old");
+        let mapped_file = workspace.join("mapped.bin");
+        std::fs::hard_link(&hot_output, &mapped_file).expect("link the old file");
+
+        stage_artifact(&build_output, &hot_output).expect("the artifact stages");
+
+        let read = |path: &Path| std::fs::read(path).expect("the file reads");
+        assert_eq!(read(&hot_output), b"new generation");
+        assert_eq!(read(&mapped_file), b"old");
+    }
+
     /// The batch token: a file written after the batch invalidates it, a file
     /// written before it does not, and a missing directory counts as changed.
     #[test]
@@ -3324,6 +3359,25 @@ dependency = { path = "../dependency" }
                 "must reach the console: {line:?}"
             );
         }
+    }
+
+    /// A coloured diagnostic reaches the Problems text without its escapes.
+    ///
+    /// These are the header and span lines a CI build printed under
+    /// `CARGO_TERM_COLOR=always`; with the escapes kept, the parser found
+    /// neither the `error` header nor the `-->` location.
+    #[test]
+    fn coloured_diagnostics_lose_their_escapes() {
+        assert_eq!(
+            without_ansi(
+                "\u{1b}[1m\u{1b}[91merror\u{1b}[0m\u{1b}[1m\u{1b}[97m: egui suite deliberate failure\u{1b}[0m"
+            ),
+            "error: egui suite deliberate failure"
+        );
+        assert_eq!(
+            without_ansi("   \u{1b}[1m\u{1b}[96m--> \u{1b}[0mD:\\project\\src\\scene.rs:165:1"),
+            "   --> D:\\project\\src\\scene.rs:165:1"
+        );
     }
 
     /// The module crate's invocation is picked out of cargo's verbose stream.

@@ -58,10 +58,11 @@ pub use pill_editor_core::preferences;
 pub use pill_editor_core::project_settings;
 pub use pill_editor_core::requests::{HistoryRequest, ShellRequests, WindowControl, WindowEdge};
 pub use pill_editor_core::session::{
-    EditorShellState, InspectorSession, LoggedRects, LoggedTexts, MenubarSession, MenubarSlot,
-    NavigationSession, PaletteState, PanelBudget, PanelTiming, PanelWindowAnswer,
-    PanelWindowSession, PanelWindowState, StatisticsSession, Toast, ToastSession, ToolboxSession,
-    PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX, TOASTS_MAX, TOAST_FRAMES,
+    panel_budget_frames, EditorShellState, InspectorSession, LoggedRects, LoggedTexts,
+    MenubarSession, MenubarSlot, NavigationSession, PaletteState, PanelBudget, PanelTiming,
+    PanelWindowAnswer, PanelWindowSession, PanelWindowState, StatisticsSession, Toast,
+    ToastSession, ToolboxSession, PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX,
+    TOASTS_MAX, TOAST_FRAMES,
 };
 pub use pill_editor_core::style;
 pub use pill_editor_core::systems;
