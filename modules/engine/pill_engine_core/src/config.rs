@@ -229,6 +229,7 @@ pub fn print_parallel_config() {
     let rayon_thread_count = rayon::current_num_threads();
     let lines = [
         format!("├─ Rayon threads: {rayon_thread_count}"),
+        format!("├─ Job threads: {}", pill_core::jobs::thread_count()),
         format!(
             "├─ Target work-group duration: {} µs",
             ParallelProcessingConfig::TARGET_ITERATOR_WORK_GROUP_DURATION / 1000

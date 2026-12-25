@@ -143,7 +143,7 @@ impl RendererMesh {
         // dispatch.
         let (reflection_vertices, reflection_indices) = if traces_rays {
             let mut packed_positions_and_normals = Vec::with_capacity(mesh.vertices.len() * 2);
-            for vertex in &mesh.vertices {
+            for vertex in mesh.vertices.iter() {
                 packed_positions_and_normals.push([
                     vertex.position[0],
                     vertex.position[1],
@@ -157,7 +157,7 @@ impl RendererMesh {
                     0.0,
                 ]);
             }
-            (packed_positions_and_normals, mesh.indices.clone())
+            (packed_positions_and_normals, mesh.indices.to_vec())
         } else {
             (Vec::new(), Vec::new())
         };
@@ -195,7 +195,7 @@ impl RendererMesh {
         queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&mesh.indices));
         if !self.reflection_vertices.is_empty() {
             self.reflection_vertices.clear();
-            for vertex in &mesh.vertices {
+            for vertex in mesh.vertices.iter() {
                 self.reflection_vertices.push([
                     vertex.position[0],
                     vertex.position[1],

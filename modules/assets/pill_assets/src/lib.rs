@@ -54,6 +54,14 @@ pub mod shader_tree;
 /// Moving a source asset and its metadata file as one operation.
 pub mod asset_move;
 
+/// glTF → plain CPU meshes, RGBA8 textures and material factors (feature `gltf_scene`).
+#[cfg(feature = "gltf_scene")]
+pub mod gltf_scene;
+
+/// KTX2 (Basis Universal) → RGBA8 transcoding (feature `ktx2`).
+#[cfg(feature = "ktx2")]
+pub mod ktx2;
+
 pub use asset_move::{metadata_path_of, move_asset, MoveAssetError};
 
 pub use shader_tree::{

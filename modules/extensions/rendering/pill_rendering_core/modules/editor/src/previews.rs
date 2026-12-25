@@ -427,7 +427,7 @@ mod tests {
         let mesh = sphere_mesh();
         assert!(!mesh.vertices.is_empty() && !mesh.indices.is_empty());
         assert_eq!(mesh.indices.len() % 3, 0);
-        for vertex in &mesh.vertices {
+        for vertex in mesh.vertices.iter() {
             let length = Vector3f::from_array(vertex.position).length();
             assert!(
                 (length - 1.0).abs() < 1e-4,

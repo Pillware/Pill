@@ -35,6 +35,31 @@ use pill_renderer_api::{RenderViewport, RendererError, SurfaceOptions};
 // Current crate
 use crate::StaticProject;
 
+/// The main thread's budget per loop iteration in ms, from `PILL_MAIN_THREAD_BUDGET_MS`. `None`
+/// when unset, so ordinary runs log nothing.
+fn main_thread_budget_ms() -> Option<f64> {
+    static BUDGET: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("PILL_MAIN_THREAD_BUDGET_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    })
+}
+
+/// Logs `main thread over budget` when a span of main-thread work, or a loop
+/// iteration, took longer than the budget. `phase` names what the span was.
+pub fn report_main_thread_span(milliseconds: f64, phase: &str) {
+    if main_thread_budget_ms().is_some_and(|budget| milliseconds > budget) {
+        info!(
+            target: telemetry_target::ENGINE,
+            ms = %format_args!("{milliseconds:.1}"),
+            phase,
+            frame = pill_core::capture::frame_index(),
+            "main thread over budget"
+        );
+    }
+}
+
 // =============================================================================
 // Constants
 // =============================================================================
@@ -152,6 +177,12 @@ pub trait WindowedFrameDriver: FrameDriver {
     /// [`crate::AttachedRenderer::set_surface_ready`].
     fn set_surface_ready(&mut self, id: SurfaceId, ready: bool) {
         self.display_mut().set_surface_ready(id, ready);
+    }
+
+    /// Tell the renderer the refresh period of the display showing surface
+    /// `id`; see [`crate::AttachedRenderer::set_surface_frame_period`].
+    fn set_surface_frame_period(&mut self, id: SurfaceId, period: std::time::Duration) {
+        self.display_mut().set_surface_frame_period(id, period);
     }
 }
 
@@ -277,6 +308,9 @@ impl Runtime {
             .last_frame_started_at
             .replace(frame_start)
             .map(|previous| frame_start.duration_since(previous).as_secs_f64() * 1000.0);
+        if let Some(loop_period_ms) = loop_period_ms {
+            report_main_thread_span(loop_period_ms, "frame");
+        }
 
         // Step 1: Execute one scheduler frame and report its failures.
         if let Err(errors) = self.engine.process_frame() {
@@ -861,6 +895,8 @@ pub fn setup_with_asset_database(
     // Step 1: Create the engine with its debug and picking resources, then
     // apply the log levels the bundle was built with, before anything logs on
     // the project's behalf.
+    let engine_settings = crate::settings::baked_engine_settings(project.settings);
+    engine_settings.start_thread_pools();
     let mut runtime = Runtime::new();
     // Debug drawing is only on when something can draw it. A build with no
     // renderer linked would record every drawing call and never drain it, so a
@@ -877,7 +913,7 @@ pub fn setup_with_asset_database(
         .set_frame_breakdown(project.frame_breakdown);
     // The `engine` values no module owns: the slice size has to be set
     // before the first frame, and GPU profiling before the renderer attaches.
-    runtime.set_engine_settings(crate::settings::baked_engine_settings(project.settings));
+    runtime.set_engine_settings(engine_settings);
 
     let logging_settings_applied = project
         .logging

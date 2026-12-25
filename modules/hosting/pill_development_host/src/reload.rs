@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 
 // External crates
-use pill_core::error::BuildError;
+use pill_core::error::{BuildError, LibraryError};
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_core::{debug, error, info, warn};
@@ -1188,6 +1188,38 @@ fn clear_failed_generation(engine: &mut Engine, subject: &str, system_owner: Sys
     );
 }
 
+/// A library built and loaded off the frame: the build's output path and the
+/// load's outcome, or the build's error.
+pub(crate) type PreparedImage = Result<(PathBuf, Result<NativeLibrary, LibraryError>), BuildError>;
+
+/// Whether an image is being built and mapped off the frame. Registration walks count
+/// declarations mapped since their image's baseline, so only one image is mapped at a time.
+static IMAGE_PREPARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Claims the right to prepare an image off the frame; `false` while another
+/// is being prepared.
+pub(crate) fn begin_preparing_image() -> bool {
+    IMAGE_PREPARING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+/// Releases the claim once the prepared image is committed or dropped.
+pub(crate) fn end_preparing_image() {
+    IMAGE_PREPARING.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether an image is being prepared off the frame. A reload that would map
+/// an image waits while it is.
+pub(crate) fn image_preparing() -> bool {
+    IMAGE_PREPARING.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Builds, loads and commits one native generation, for either subject.
 ///
 /// Both subjects run the same three steps in the same order, and a failure
@@ -1215,6 +1247,7 @@ pub(crate) fn build_load_and_commit(
     validation: LoadValidation,
     before_commit: &mut dyn FnMut(),
     transaction: ReloadTransaction<'_>,
+    loaded_library: Option<Result<NativeLibrary, LibraryError>>,
 ) -> Option<ReloadCommit> {
     let subject = transaction.subject;
     let subject_kind = &transaction.kind;
@@ -1241,9 +1274,11 @@ pub(crate) fn build_load_and_commit(
         }
     };
 
-    // Step 2: Load and check the replacement without changing anything, so the
-    // active generation stays untouched until it is ready to initialize.
-    let new_library = match NativeLibrary::load_copy(&built_library_path, workspace_root, subject) {
+    // Step 2: Load and check the replacement without touching the active generation. A library
+    // loaded off the frame arrives with its build, from the same path.
+    let load_outcome = loaded_library
+        .unwrap_or_else(|| NativeLibrary::load_copy(&built_library_path, workspace_root, subject));
+    let new_library = match load_outcome {
         Ok(library) => library,
         Err(error) => {
             warn!(

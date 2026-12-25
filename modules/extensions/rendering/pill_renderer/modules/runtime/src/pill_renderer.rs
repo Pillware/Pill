@@ -63,6 +63,10 @@ mod providers;
 /// The window surface, its swapchain, and the lifecycle that keeps it live.
 mod surface;
 
+/// The renderer a window gets at once, built off the frame.
+#[cfg(not(target_arch = "wasm32"))]
+mod starting;
+
 /// The wgpu renderer: the surfaces, the GPU caches and the frame submission.
 pub mod renderer;
 
@@ -369,17 +373,19 @@ pub fn init(engine: &mut Engine) -> u32 {
 /// Starts building a renderer backend on a window, for a host that links this
 /// crate statically - the shipping posture, where there is no module to load.
 ///
-/// Returns a future because creating the device is asynchronous: a native
-/// frontend blocks on it once, and a web frontend awaits it. A host that loads
-/// this crate as a module reaches the same renderer through the blocking
-/// `pill_renderer_attach` export instead.
+/// Returns a future because creating the device is asynchronous: a web
+/// frontend awaits it. On native the device is built as a job, as for a host
+/// that loads this crate as a module, so the future is ready at once and the
+/// renderer skips frames until the build lands.
 ///
 /// # Errors
 ///
-/// The future fails with a [`RendererError`] when building the renderer fails:
-/// acquiring the surface or the adapter, creating the device, or creating an
-/// object built after them - the surface configuration, the depth buffer, the
-/// resource storage, the default material or the camera.
+/// On native the future fails only when the surface cannot be acquired; a failed
+/// build is logged and returned by later calls. On the web it fails with a
+/// [`RendererError`] when building the renderer fails: acquiring the surface or
+/// the adapter, creating the device, or creating an object built after them -
+/// the surface configuration, the depth buffer, the resource storage, the
+/// default material or the camera.
 ///
 /// # Safety
 ///
@@ -389,6 +395,13 @@ pub unsafe fn attach(
     width: u32,
     height: u32,
 ) -> pill_renderer_api::AttachFuture {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // SAFETY: forwarded from this function's own contract.
+        let started = unsafe { crate::starting::StartingRenderer::start(window, width, height) };
+        Box::pin(async move { Ok(Box::new(started?) as Box<dyn PillRenderer>) })
+    }
+    #[cfg(target_arch = "wasm32")]
     Box::pin(async move {
         // SAFETY: forwarded from this function's own contract, which covers
         // the future as much as the renderer it resolves to.
