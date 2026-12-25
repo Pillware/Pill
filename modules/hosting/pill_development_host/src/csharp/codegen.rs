@@ -826,6 +826,10 @@ fn emit_nested_struct(
     scope: &mirror_codegen::MirrorScope,
 ) -> Result<String, String> {
     let cs_name = last_path_segment(nested_type_name);
+    // A mirrored enum is written as a C# `enum` already; a blob of the same name would clash.
+    if let Some(mirrored_enum) = scope.mirrored_enum(&cs_name) {
+        return Ok(mirrored_enum);
+    }
     if let Some(existing) = emitted_structs
         .iter()
         .find(|entry| entry.qualified_type_name == nested_type_name)
@@ -2281,6 +2285,48 @@ mod tests {
         assert!(content.contains("public partial struct Vec3"));
         assert!(content.contains("Size = 12"));
         assert!(content.contains("[FieldOffset(0)] public Vec3 Foreign;"));
+    }
+
+    #[test]
+    fn typed_mirror_enum_field_uses_the_enum_not_a_blob() {
+        let workspace = temp_workspace("enum_field", "pill_spline");
+        let component = exposed_typed(
+            "pill_spline.Fog",
+            1,
+            1,
+            vec![field(
+                "source",
+                "struct:pill_spline::fog::FogSource",
+                0,
+                1,
+                1,
+            )],
+        );
+        let mut fog_source = mirrored_method(
+            "pill_spline::FogSource",
+            pill_engine::component_registry::MIRROR_TYPE_ROW,
+            "u8",
+            &["0", "1"],
+            &["Sky", "Fixed"],
+        );
+        fog_source.owner_kind = pill_engine::component_registry::OWNER_KIND_ENUM.to_string();
+        generate_module_components_csharp(
+            &workspace,
+            "pill_spline",
+            &[component],
+            &[],
+            &[fog_source],
+            &[],
+        )
+        .unwrap();
+
+        let content = read_generated(&workspace, "pill_spline");
+        assert!(
+            content.contains("public enum FogSource : byte"),
+            "{content}"
+        );
+        assert!(!content.contains("struct FogSource"), "{content}");
+        assert!(content.contains("FogSource Source;"), "{content}");
     }
 
     /// An array of nested structs resolves each element through the registered

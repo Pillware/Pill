@@ -236,6 +236,14 @@ impl MirrorScope {
             .filter(|resolved| resolved.kind == MirrorKind::Object)
             .map(|resolved| format!("global::TracyLive.Handle<{}>", resolved.csharp_name))
     }
+
+    /// The C# name of an enum this module mirrors under that simple name.
+    pub(super) fn mirrored_enum(&self, type_name: &str) -> Option<String> {
+        self.mirrored_types_by_simple_name
+            .get(type_name)
+            .filter(|resolved| resolved.kind == MirrorKind::Enum)
+            .map(|resolved| resolved.csharp_name.clone())
+    }
 }
 
 /// One function argument, translated to C#.
