@@ -238,6 +238,7 @@ def launch_host(project_path: str):
     # complete`, "crates rebuilt by cargo"). `test_hot_patch_coverage.py` is
     # where the patch route is asserted.
     environment["PILL__HOST__FUNCTION_HOT_PATCHING"] = "0"
+    environment[SCENE_CHECK_VARIABLE] = "1"
     return launch_process([str(HOST_EXE)], MODULES_ROOT, environment)
 
 # The scenario model and runner are shared: `core/scenario.py`.
@@ -946,6 +947,8 @@ def run_session(
             # The scenarios reloaded the project and both modules; the test project's
             # one-time entry point must still have run exactly once.
             if not validate_project_init_ran_once(monitor.output_since(0)):
+                session_passed = False
+            if not verify_scene_check(monitor.output_since(0)):
                 session_passed = False
 
         if session_passed:

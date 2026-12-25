@@ -802,6 +802,166 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "development")]
+    mod migrated_ticks {
+        use super::*;
+        use crate::component::{ComponentRegistry, ComponentTicks};
+
+        /// The retiring generation of `audit::Count`, whose field becomes `i32`.
+        #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+        struct RetiringCountComponent {
+            value: u32,
+        }
+        impl Component for RetiringCountComponent {
+            fn shared_name() -> Option<&'static str> {
+                Some("audit::Count")
+            }
+        }
+
+        /// The arriving generation of `audit::Count`, under the same component id.
+        #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+        struct ArrivingCountComponent {
+            value: i32,
+        }
+        impl Component for ArrivingCountComponent {
+            fn shared_name() -> Option<&'static str> {
+                Some("audit::Count")
+            }
+        }
+
+        /// The arriving generation under a new component id, so it takes the archetype move.
+        #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+        struct MovedCountComponent {
+            value: i32,
+        }
+        impl Component for MovedCountComponent {}
+
+        /// Rows of 3 and of `u32::MAX`, which no longer parses as `i32`, spawned
+        /// after tick 0 and followed by more ticks.
+        fn count_world() -> (World, Entity, Entity) {
+            let mut world = World::new();
+            world.register_persistable_component::<RetiringCountComponent>();
+            world.increment_change_tick();
+            let decoded = world
+                .create_entity()
+                .with(RetiringCountComponent { value: 3 })
+                .build()
+                .unwrap();
+            let reset = world
+                .create_entity()
+                .with(RetiringCountComponent { value: u32::MAX })
+                .build()
+                .unwrap();
+            for _ in 0..4 {
+                world.increment_change_tick();
+            }
+            (world, decoded, reset)
+        }
+
+        fn ticks_of(world: &World, entity: Entity, component_id: ComponentId) -> ComponentTicks {
+            let location = world.storage.entity_locations[&entity];
+            *world.storage.archetypes[&location.archetype_id]
+                .component_storages
+                .get(component_id)
+                .expect("the archetype owns the column")
+                .row_ticks(location.index_in_archetype)
+                .expect("the row exists")
+        }
+
+        fn migrate_count_in_place(world: &mut World) {
+            let component_id = ComponentId::of::<RetiringCountComponent>();
+            let type_name =
+                ComponentRegistry::registered_name::<RetiringCountComponent>().to_string();
+            let serialize_retiring_component = world.persist_serializers[&component_id];
+            world.register_persistable_component::<ArrivingCountComponent>();
+            let serialize_current_component = world.persist_serializers[&component_id];
+            let deserialize_current_component = world.persist_deserializers[&type_name];
+            let insert_current_component = world.persist_inserters[&component_id];
+            let migrated_entity_count = world
+                .migrate_component_column_in_place(
+                    component_id,
+                    serialize_retiring_component,
+                    serialize_current_component,
+                    deserialize_current_component,
+                    insert_current_component,
+                    None,
+                )
+                .expect("the in-place migration runs on a native column");
+            assert_eq!(migrated_entity_count, 2);
+        }
+
+        #[test]
+        fn in_place_decoded_row_keeps_its_ticks() {
+            let (mut world, decoded, _) = count_world();
+            let component_id = ComponentId::of::<RetiringCountComponent>();
+            let before = ticks_of(&world, decoded, component_id);
+
+            migrate_count_in_place(&mut world);
+
+            let after = ticks_of(&world, decoded, component_id);
+            let value = world
+                .get_component::<ArrivingCountComponent>(decoded)
+                .unwrap()
+                .value;
+            assert_eq!(value, 3);
+            assert_eq!((after.added, after.changed), (before.added, before.changed));
+        }
+
+        #[test]
+        fn in_place_reset_row_changed_at_current_tick() {
+            let (mut world, _, reset) = count_world();
+            let component_id = ComponentId::of::<RetiringCountComponent>();
+            let before = ticks_of(&world, reset, component_id);
+
+            migrate_count_in_place(&mut world);
+
+            let after = ticks_of(&world, reset, component_id);
+            let value = world
+                .get_component::<ArrivingCountComponent>(reset)
+                .unwrap()
+                .value;
+            assert_eq!(value, 0);
+            assert_eq!(after.added, before.added);
+            assert_eq!(after.changed, world.change_tick());
+        }
+
+        #[test]
+        fn across_archetypes_reset_row_changed_at_current_tick() {
+            let (mut world, decoded, reset) = count_world();
+            let retiring_component_id = ComponentId::of::<RetiringCountComponent>();
+            let decoded_before = ticks_of(&world, decoded, retiring_component_id);
+            let reset_before = ticks_of(&world, reset, retiring_component_id);
+            let serialize_retiring_component = world.persist_serializers[&retiring_component_id];
+            world.register_persistable_component::<MovedCountComponent>();
+            let current_component_id = ComponentId::of::<MovedCountComponent>();
+            let type_name = ComponentRegistry::registered_name::<MovedCountComponent>().to_string();
+            let deserialize_current_component = world.persist_deserializers[&type_name];
+            let insert_current_component = world.persist_inserters[&current_component_id];
+
+            let migrated_entity_count = world
+                .migrate_component_across_archetypes(
+                    retiring_component_id,
+                    current_component_id,
+                    serialize_retiring_component,
+                    deserialize_current_component,
+                    insert_current_component,
+                )
+                .expect("the archetype move runs");
+            assert_eq!(migrated_entity_count, 2);
+
+            let decoded_after = ticks_of(&world, decoded, current_component_id);
+            let reset_after = ticks_of(&world, reset, current_component_id);
+            let reset_value = world
+                .get_component::<MovedCountComponent>(reset)
+                .unwrap()
+                .value;
+            assert_eq!(reset_value, 0);
+            assert_eq!(decoded_after.changed, decoded_before.changed);
+            assert_eq!(reset_after.added, reset_before.added);
+            assert_eq!(reset_after.changed, world.change_tick());
+        }
+    }
+
     /// Re-registering a persistable type while its own column holds rows is
     /// the ordinary hot-reload path and must not trip the peer guard, which
     /// only looks at *other* component ids.
