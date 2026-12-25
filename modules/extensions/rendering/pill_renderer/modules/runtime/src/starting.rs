@@ -222,6 +222,14 @@ impl PillRenderer for StartingRenderer {
         self.forward(Deferred::Viewport(id, viewport));
     }
 
+    fn sync_scene(&mut self, world: &pill_engine::World, assets: &AssetManager) {
+        // Polled here too, so the first frame a new renderer draws has a scene.
+        self.poll();
+        if let Stage::Ready(renderer) = &mut self.stage {
+            renderer.sync_scene(world, assets);
+        }
+    }
+
     fn render(&mut self, frame: &RenderFrame, assets: &AssetManager) -> Result<FrameOutcome> {
         self.poll();
         match &mut self.stage {

@@ -96,10 +96,8 @@ impl<'a, T: ?Sized> Mut<'a, T> {
         self.this_run
     }
 
-    /// Returns mutable access to the component without recording a change.
-    ///
-    /// Use it for bookkeeping writes that should not count as a change: a
-    /// [`Changed`](crate::query::Changed) filter would otherwise see the row.
+    /// Returns mutable access without recording a change, for bookkeeping writes:
+    /// [`Changed`](crate::query::Changed) filters and the renderer's retained scene skip them.
     #[inline]
     pub fn bypass_change_detection(&mut self) -> &mut T {
         self.value

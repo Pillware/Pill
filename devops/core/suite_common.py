@@ -165,6 +165,10 @@ ROLLBACK_TOKEN = "rolling back"
 INTERPRETED_SHADER_TOKEN = "material shader is interpreted from its own text"
 PANIC_TOKEN = "panicked at"
 ACCESS_VIOLATION_TOKEN = "STATUS_ACCESS_VIOLATION"
+# The renderer's scene check (`scene/check.rs`), on when this variable is "1".
+SCENE_CHECK_VARIABLE = "PILL_RENDER_SCENE_CHECK"
+SCENE_CHECK_ON_TOKEN = "scene check: on"
+SCENE_CHECK_MISMATCH_TOKEN = "scene check mismatch"
 
 # =============================================================================
 # Timeouts (seconds)
@@ -643,6 +647,21 @@ def require(monitor: OutputMonitor, token: str, timeout: float, start: int, what
         return True
     print(f"  [FAIL] {what}: no {token!r} within {timeout:.0f} s")
     return False
+
+
+def verify_scene_check(output: str) -> bool:
+    """The retained scene matched a rebuild on every frame of the session."""
+    if SCENE_CHECK_ON_TOKEN not in output:
+        print(f"  [FAIL] No {SCENE_CHECK_ON_TOKEN!r} line; the scene check never ran.")
+        return False
+    mismatches = [line for line in output.splitlines() if SCENE_CHECK_MISMATCH_TOKEN in line]
+    if mismatches:
+        print(f"  [FAIL] {len(mismatches)} scene check mismatch line(s), first ones:")
+        for line in mismatches[:5]:
+            print(f"    {line}")
+        return False
+    print("  [OK] Scene check: the retained scene matched a rebuild on every frame.")
+    return True
 
 
 # =============================================================================
@@ -1304,6 +1323,9 @@ __all__ = [
     "ROLLBACK_TOKEN",
     "PANIC_TOKEN",
     "ACCESS_VIOLATION_TOKEN",
+    "SCENE_CHECK_VARIABLE",
+    "SCENE_CHECK_ON_TOKEN",
+    "SCENE_CHECK_MISMATCH_TOKEN",
     "STARTUP_TIMEOUT",
     "RELOAD_TIMEOUT",
     "PROBE_TIMEOUT",
@@ -1331,6 +1353,7 @@ __all__ = [
     "restore_paths",
     "OutputMonitor",
     "require",
+    "verify_scene_check",
     "has_crash_signals",
     "launch_process",
     "terminate_process",

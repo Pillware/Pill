@@ -13,9 +13,10 @@
 //!
 //! # Design
 //!
-//! One pass draws every instance of the frame. There is no batching and no
-//! draw-order key. The depth buffer decides what is visible, so in a pass that
-//! writes depth the order the instances arrive in changes nothing on screen.
+//! One pass draws every instance of the scene that its camera can see, bin by
+//! bin, so a material is read once for all the instances that share it. The
+//! depth buffer decides what is visible, so in a pass that writes depth the
+//! order the instances arrive in changes nothing on screen.
 //!
 //! Shading is flat, per triangle, from the triangle's own face normal. That is
 //! enough for the displays this renderer targets and costs one dot product per
@@ -60,10 +61,11 @@ use pill_core::warn;
 use pill_engine::{Asset, AssetManager, Handle};
 use pill_renderer_api::lights::LightBlock;
 use pill_renderer_api::{
-    AssetKey, CullMode, FogView, PixelByteOrder, RenderInstance, RenderViewport, RendererError,
+    AssetKey, CullMode, FogView, PixelByteOrder, RenderViewport, RendererError,
 };
-use pill_rendering::assets::{Material, Mesh};
-use pill_rendering_core::instance::model_rows;
+use pill_rendering::assets::Material;
+use pill_rendering_core::scene::visibility::ViewFrustum;
+use pill_rendering_core::scene::SceneData;
 use pill_shader_generated::GeneratedShader;
 use pill_shader_runtime::{GeneratedProjectShader, Vec2, Vec3, Vec4};
 use pill_software_renderer_config::ShadingMethod;
@@ -349,8 +351,7 @@ pub struct ScenePass<'a> {
     /// x = seconds since the frame loop started, y = this frame's duration,
     /// z = the frame's sequence number, which a project shader reads.
     pub time: [f32; 4],
-    /// One entry per mesh instance, in frame order.
-    pub instances: &'a [RenderInstance],
+    pub scene: &'a SceneData,
     /// The store the meshes and materials are read from.
     pub assets: &'a AssetManager,
     /// Which faces the pass drops. A material that draws both sides overrides
@@ -610,7 +611,7 @@ impl SceneRasterizer {
             lights,
             fog,
             time,
-            instances,
+            scene,
             assets,
             cull,
             depth_write,
@@ -627,17 +628,26 @@ impl SceneRasterizer {
         let frame_size = [framebuffer.width() as f32, framebuffer.height() as f32];
 
         let mut drew = false;
-        // One four-wide value per material slot of the instance being drawn,
-        // which is what a generated project shader reads. Cleared per instance
-        // and grown, never rebuilt, so a frame allocates nothing.
+        // One four-wide value per material slot, which a generated project shader
+        // reads. Cleared per bin, so it only allocates while it grows.
         let mut slot_values: Vec<[f32; 4]> = Vec::new();
-        for instance in instances {
-            let Some(mesh) = assets.get(handle_from_key::<Mesh>(instance.mesh)) else {
+        let frustum = ViewFrustum::from_view_projection(view_projection);
+        for bin in scene.bins() {
+            let mut visible_slots = scene
+                .bin_slots(bin)
+                .into_iter()
+                .flatten()
+                .filter(|slot| frustum.intersects(&scene.bounds()[*slot as usize]))
+                .peekable();
+            if visible_slots.peek().is_none() {
+                continue;
+            }
+            let Some(mesh) = assets.get(bin.mesh) else {
                 continue;
             };
-            let material = assets.get(handle_from_key::<Material>(instance.material));
+            let material = assets.get(bin.material);
             // A material colour is authored as sRGB, like a texture, and the
-            // shading multiplies in linear light: decode it once per instance.
+            // shading multiplies in linear light: decode it once per bin.
             let base_colour = material
                 .map(materials::base_colour)
                 .unwrap_or([1.0; 3])
@@ -653,7 +663,6 @@ impl SceneRasterizer {
             let texture_index = material
                 .and_then(materials::base_colour_texture)
                 .and_then(|handle| textures.ensure(assets, handle));
-            let model_matrix_rows = model_rows(&instance.transform);
 
             // The shader asset the material names, which carries both the text a
             // draw interprets and the slots a build-generated shader reads.
@@ -672,7 +681,7 @@ impl SceneRasterizer {
             // An edited built-in, or a project shader whose vertex stage is the
             // shared one, draws its own text. The shader's content version says
             // whether the text changed, and the program stays loaded for as long
-            // as this instance is drawn.
+            // as this bin is drawn.
             #[cfg(feature = "interpreter")]
             let interpreted = match (shading_method == ShadingMethod::Flat, material) {
                 (false, Some(material)) => self.interpreters.program(
@@ -757,179 +766,182 @@ impl SceneRasterizer {
             let per_pixel_texture = texture_index.and_then(|index| textures.entry(index));
             let per_pixel_normal = normal_index.and_then(|index| textures.entry(index));
 
-            // Step 1: Transform the instance's vertices once each, the way a
-            // GPU's vertex stage does. A mesh's triangles share vertices, so
-            // the cache turns every shared corner into one world position and
-            // one clip position instead of one pair per triangle.
-            self.world_positions.clear();
-            self.world_positions.extend(
-                mesh.vertices
-                    .iter()
-                    .map(|vertex| world_position(&model_matrix_rows, vertex.position)),
-            );
-            self.clip_positions.clear();
-            self.clip_positions.extend(
-                self.world_positions
-                    .iter()
-                    .map(|position| clip_position(view_projection, *position)),
-            );
-            self.stats.vertex_transforms += mesh.vertices.len() as u32;
+            for slot in visible_slots {
+                let model_matrix_rows = scene.matrices()[slot as usize];
+                // Step 1: Transform the instance's vertices once each, the way a
+                // GPU's vertex stage does. A mesh's triangles share vertices, so
+                // the cache turns every shared corner into one world position and
+                // one clip position instead of one pair per triangle.
+                self.world_positions.clear();
+                self.world_positions.extend(
+                    mesh.vertices
+                        .iter()
+                        .map(|vertex| world_position(&model_matrix_rows, vertex.position)),
+                );
+                self.clip_positions.clear();
+                self.clip_positions.extend(
+                    self.world_positions
+                        .iter()
+                        .map(|position| clip_position(view_projection, *position)),
+                );
+                self.stats.vertex_transforms += mesh.vertices.len() as u32;
 
-            // Step 2: Draw each triangle. A mesh's index list is one triangle
-            // per three entries; an entry past the vertex list is skipped
-            // rather than read out of bounds.
-            for triangle in mesh.indices.as_chunks::<3>().0 {
-                let [first_index, second_index, third_index] =
-                    [triangle[0], triangle[1], triangle[2]];
-                let (Some(first), Some(second), Some(third)) = (
-                    mesh.vertices.get(first_index as usize).copied(),
-                    mesh.vertices.get(second_index as usize).copied(),
-                    mesh.vertices.get(third_index as usize).copied(),
-                ) else {
-                    continue;
-                };
-                let world_corners = [first_index, second_index, third_index]
-                    .map(|index| self.world_positions[index as usize]);
-                let clip = [first_index, second_index, third_index]
-                    .map(|index| self.clip_positions[index as usize]);
-                let shade = shade_face(world_corners, camera_position, lights);
-                // A shading method finer than flat places each corner with the shader's
-                // own vertex stage and shades the triangle with its fragment
-                // stage: per corner for Gouraud, per pixel for the finest shading method,
-                // while the flat shading method shades the face once. A project shader is
-                // placed by the shared default vertex stage, which every
-                // built-in also draws with.
-                if draws_shader {
-                    let placer = shaded_shader.unwrap_or(GeneratedShader::Unlit);
-                    let texture = match per_pixel_texture {
-                        Some(texture) => texture.as_texture(),
-                        None => shaded::white_texture(),
+                // Step 2: Draw each triangle. A mesh's index list is one triangle
+                // per three entries; an entry past the vertex list is skipped
+                // rather than read out of bounds.
+                for triangle in mesh.indices.as_chunks::<3>().0 {
+                    let [first_index, second_index, third_index] =
+                        [triangle[0], triangle[1], triangle[2]];
+                    let (Some(first), Some(second), Some(third)) = (
+                        mesh.vertices.get(first_index as usize).copied(),
+                        mesh.vertices.get(second_index as usize).copied(),
+                        mesh.vertices.get(third_index as usize).copied(),
+                    ) else {
+                        continue;
                     };
-                    let normal_texture = match per_pixel_normal {
-                        Some(texture) => texture.as_data_texture(),
-                        None => shaded::neutral_normal_texture(),
-                    };
-                    let draw = shaded::Draw {
-                        camera_position: Vec3::new(
-                            camera_position[0],
-                            camera_position[1],
-                            camera_position[2],
-                        ),
-                        view_projection: shaded::view_projection(view_projection),
-                        tint: Vec4::new(base_colour[0], base_colour[1], base_colour[2], 1.0),
-                        specularity: material.map(materials::roughness).unwrap_or(0.0),
-                        material,
-                        slots,
-                        lights,
-                        texture,
-                        normal_texture,
-                        frame_size,
-                        time,
-                        fog_colour: Vec3::new(fog.color[0], fog.color[1], fog.color[2]),
-                        fog_density: fog.density,
-                    };
-                    // The shader's own text when the processor runs it, and the
-                    // generated code otherwise; an interpreted draw fills its
-                    // uniforms once here, not once per pixel.
-                    #[cfg(feature = "interpreter")]
-                    let interpreted_draw =
-                        interpreted
-                            .as_ref()
-                            .and_then(|program| match shaded_shader {
-                                Some(layout) => {
-                                    Some(shaded::InterpretedDraw::new(layout, program, &draw))
-                                }
-                                None => shaded::InterpretedDraw::project(program, &draw),
-                            });
-                    // A project shader whose blocks this renderer cannot fill
-                    // and whose build generated no code draws nothing rather
-                    // than drawing as a built-in it is not.
-                    #[cfg(feature = "interpreter")]
-                    if shaded_shader.is_none()
-                        && project_shader.is_none()
-                        && interpreted_draw.is_none()
-                    {
+                    let world_corners = [first_index, second_index, third_index]
+                        .map(|index| self.world_positions[index as usize]);
+                    let clip = [first_index, second_index, third_index]
+                        .map(|index| self.clip_positions[index as usize]);
+                    let shade = shade_face(world_corners, camera_position, lights);
+                    // A shading method finer than flat places each corner with the shader's
+                    // own vertex stage and shades the triangle with its fragment
+                    // stage: per corner for Gouraud, per pixel for the finest shading method,
+                    // while the flat shading method shades the face once. A project shader is
+                    // placed by the shared default vertex stage, which every
+                    // built-in also draws with.
+                    if draws_shader {
+                        let placer = shaded_shader.unwrap_or(GeneratedShader::Unlit);
+                        let texture = match per_pixel_texture {
+                            Some(texture) => texture.as_texture(),
+                            None => shaded::white_texture(),
+                        };
+                        let normal_texture = match per_pixel_normal {
+                            Some(texture) => texture.as_data_texture(),
+                            None => shaded::neutral_normal_texture(),
+                        };
+                        let draw = shaded::Draw {
+                            camera_position: Vec3::new(
+                                camera_position[0],
+                                camera_position[1],
+                                camera_position[2],
+                            ),
+                            view_projection: shaded::view_projection(view_projection),
+                            tint: Vec4::new(base_colour[0], base_colour[1], base_colour[2], 1.0),
+                            specularity: material.map(materials::roughness).unwrap_or(0.0),
+                            material,
+                            slots,
+                            lights,
+                            texture,
+                            normal_texture,
+                            frame_size,
+                            time,
+                            fog_colour: Vec3::new(fog.color[0], fog.color[1], fog.color[2]),
+                            fog_density: fog.density,
+                        };
+                        // The shader's own text when the processor runs it, and the
+                        // generated code otherwise; an interpreted draw fills its
+                        // uniforms once here, not once per pixel.
+                        #[cfg(feature = "interpreter")]
+                        let interpreted_draw =
+                            interpreted
+                                .as_ref()
+                                .and_then(|program| match shaded_shader {
+                                    Some(layout) => {
+                                        Some(shaded::InterpretedDraw::new(layout, program, &draw))
+                                    }
+                                    None => shaded::InterpretedDraw::project(program, &draw),
+                                });
+                        // A project shader whose blocks this renderer cannot fill
+                        // and whose build generated no code draws nothing rather
+                        // than drawing as a built-in it is not.
+                        #[cfg(feature = "interpreter")]
+                        if shaded_shader.is_none()
+                            && project_shader.is_none()
+                            && interpreted_draw.is_none()
+                        {
+                            continue;
+                        }
+                        let corners = [first, second, third].map(|vertex| {
+                            shaded::place(
+                                placer,
+                                &draw,
+                                &model_matrix_rows,
+                                &shaded::VertexIn {
+                                    position: vertex.position,
+                                    texture_coords: vertex.texture_coordinates,
+                                    normal: vertex.normal,
+                                    tangent: vertex.tangent,
+                                    bitangent: vertex.bitangent,
+                                },
+                            )
+                        });
+                        // The shader's own text when the processor runs it, the code
+                        // the build generated for it when a bundle carries one, and
+                        // the built-in's generated code otherwise.
+                        #[cfg(feature = "interpreter")]
+                        let shading = match (project_shader, &interpreted_draw) {
+                            (Some(generated), _) => shaded::Shading::GeneratedProject(generated),
+                            (None, Some(interpreted_draw)) => {
+                                shaded::Shading::Interpreted(interpreted_draw)
+                            }
+                            (None, None) => shaded::Shading::generated(placer),
+                        };
+                        #[cfg(not(feature = "interpreter"))]
+                        let shading = match project_shader {
+                            Some(generated) => shaded::Shading::GeneratedProject(generated),
+                            None => shaded::Shading::generated(placer),
+                        };
+                        drew |= shaded::draw_triangle(
+                            framebuffer,
+                            &mut self.depth,
+                            viewport,
+                            corners,
+                            cull,
+                            depth_write,
+                            shading,
+                            shading_method,
+                            &draw,
+                        ) > 0;
                         continue;
                     }
-                    let corners = [first, second, third].map(|vertex| {
-                        shaded::place(
-                            placer,
-                            &draw,
-                            &model_matrix_rows,
-                            &shaded::VertexIn {
-                                position: vertex.position,
-                                texture_coords: vertex.texture_coordinates,
-                                normal: vertex.normal,
-                                tangent: vertex.tangent,
-                                bitangent: vertex.bitangent,
-                            },
-                        )
-                    });
-                    // The shader's own text when the processor runs it, the code
-                    // the build generated for it when a bundle carries one, and
-                    // the built-in's generated code otherwise.
-                    #[cfg(feature = "interpreter")]
-                    let shading = match (project_shader, &interpreted_draw) {
-                        (Some(generated), _) => shaded::Shading::GeneratedProject(generated),
-                        (None, Some(interpreted_draw)) => {
-                            shaded::Shading::Interpreted(interpreted_draw)
-                        }
-                        (None, None) => shaded::Shading::generated(placer),
-                    };
-                    #[cfg(not(feature = "interpreter"))]
-                    let shading = match project_shader {
-                        Some(generated) => shaded::Shading::GeneratedProject(generated),
-                        None => shaded::Shading::generated(placer),
-                    };
-                    drew |= shaded::draw_triangle(
-                        framebuffer,
-                        &mut self.depth,
-                        viewport,
-                        corners,
-                        cull,
-                        depth_write,
-                        shading,
-                        shading_method,
-                        &draw,
-                    ) > 0;
-                    continue;
-                }
-                let vertices = [
-                    ClipVertex {
-                        clip: clip[0],
-                        uv: first.texture_coordinates,
-                    },
-                    ClipVertex {
-                        clip: clip[1],
-                        uv: second.texture_coordinates,
-                    },
-                    ClipVertex {
-                        clip: clip[2],
-                        uv: third.texture_coordinates,
-                    },
-                ];
+                    let vertices = [
+                        ClipVertex {
+                            clip: clip[0],
+                            uv: first.texture_coordinates,
+                        },
+                        ClipVertex {
+                            clip: clip[1],
+                            uv: second.texture_coordinates,
+                        },
+                        ClipVertex {
+                            clip: clip[2],
+                            uv: third.texture_coordinates,
+                        },
+                    ];
 
-                // Step 3: Clip the triangle at the camera's near side, then
-                // draw the resulting shape as a fan of triangles.
-                let (corner_count, clipped_corners) = clip_triangle_to_near(vertices);
-                let texture = texture_index.and_then(|index| textures.entry(index));
-                for corner in 1..corner_count.saturating_sub(1) {
-                    let screen = [
-                        clipped_corners[0],
-                        clipped_corners[corner],
-                        clipped_corners[corner + 1],
-                    ]
-                    .map(|vertex| ScreenVertex::from_clip(vertex.clip, vertex.uv, viewport));
-                    drew |= self.rasterize(
-                        framebuffer,
-                        viewport,
-                        screen,
-                        shade,
-                        base_colour,
-                        texture,
-                        cull,
-                        depth_write,
-                    );
+                    // Step 3: Clip the triangle at the camera's near side, then
+                    // draw the resulting shape as a fan of triangles.
+                    let (corner_count, clipped_corners) = clip_triangle_to_near(vertices);
+                    let texture = texture_index.and_then(|index| textures.entry(index));
+                    for corner in 1..corner_count.saturating_sub(1) {
+                        let screen = [
+                            clipped_corners[0],
+                            clipped_corners[corner],
+                            clipped_corners[corner + 1],
+                        ]
+                        .map(|vertex| ScreenVertex::from_clip(vertex.clip, vertex.uv, viewport));
+                        drew |= self.rasterize(
+                            framebuffer,
+                            viewport,
+                            screen,
+                            shade,
+                            base_colour,
+                            texture,
+                            cull,
+                            depth_write,
+                        );
+                    }
                 }
             }
         }

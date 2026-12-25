@@ -330,19 +330,16 @@ impl World {
 
             // Step 3: Decode each value with the new schema. When the bytes no
             // longer parse, an empty `{}` object is tried instead.
-            let mut migrated_components: Vec<Box<dyn Component>> =
-                Vec::with_capacity(serialized_components.len());
-
-            for bytes in &serialized_components {
-                let component = deserialize_current_component(bytes)
-                    .or_else(|| deserialize_current_component(b"{}"))
-                    .ok_or(PersistenceError::DeserializationFailed { component_id })?;
-                migrated_components.push(component);
-            }
+            let (migrated_components, reset_rows) = decode_all_migrated(
+                deserialize_current_component,
+                &serialized_components,
+                component_id,
+            )?;
 
             // Step 4: Replace the storage column. Remove the old one, build a
             // new one from the registered storage factory, and insert the
             // migrated values.
+            let current_tick = self.change_tick();
             let Some(archetype) = self.storage.archetypes.get_mut(&archetype_id) else {
                 continue;
             };
@@ -350,6 +347,11 @@ impl World {
             if !component_id.is_native_storage() {
                 return Err(PersistenceError::NativeStorageExpected { component_id });
             }
+            let old_ticks: Vec<crate::component::ComponentTicks> = archetype
+                .component_storages
+                .get(component_id)
+                .map(|column| column.ticks().to_vec())
+                .unwrap_or_default();
             // Drop the old column through the code that wrote it. The re-home
             // pass (`rehome_native_columns`) already pointed every column at
             // the arriving generation's function table, and old-layout values
@@ -382,6 +384,13 @@ impl World {
 
             for component in migrated_components {
                 insert_current_component(&mut archetype.component_storages, component);
+            }
+            if let Some(column) = archetype.component_storages.get_mut(component_id) {
+                for (row, &reset) in reset_rows.iter().enumerate() {
+                    let ticks =
+                        migrated_row_ticks(old_ticks.get(row).copied(), reset, current_tick);
+                    column.set_row_ticks(row, ticks);
+                }
             }
 
             migrated_entity_count += serialized_components.len();
@@ -477,17 +486,11 @@ impl World {
                 serialized_components.push(bytes);
             }
 
-            let mut migrated_components: Vec<Box<dyn Component>> =
-                Vec::with_capacity(serialized_components.len());
-
-            for bytes in &serialized_components {
-                let component = deserialize_current_component(bytes)
-                    .or_else(|| deserialize_current_component(b"{}"))
-                    .ok_or(PersistenceError::DeserializationFailed {
-                        component_id: retiring_component_id,
-                    })?;
-                migrated_components.push(component);
-            }
+            let (migrated_components, reset_rows) = decode_all_migrated(
+                deserialize_current_component,
+                &serialized_components,
+                retiring_component_id,
+            )?;
 
             // Step 4: Move each entity into the destination archetype, hand
             // over its unchanged components, insert the migrated one, then
@@ -549,12 +552,13 @@ impl World {
                 // from the old column, so its ticks are copied across from that
                 // column now. That keeps a migrated component from looking
                 // freshly added to every `Changed<T>` system.
-                let rewritten_ticks = source_archetype
+                let old_ticks = source_archetype
                     .component_storages
                     .get(retiring_component_id)
                     .and_then(|column| column.row_ticks(entity_index))
-                    .copied()
-                    .unwrap_or(crate::component::ComponentTicks::new(current_tick));
+                    .copied();
+                let rewritten_ticks =
+                    migrated_row_ticks(old_ticks, reset_rows[entity_index], current_tick);
                 if let Some(column) = destination_archetype
                     .component_storages
                     .get_mut(current_component_id)
@@ -579,4 +583,47 @@ impl World {
         self.storage.archetype_generation = self.storage.archetype_generation.wrapping_add(1);
         Ok(migrated_entity_count)
     }
+}
+
+/// Decodes one migrated value, or `{}` when its bytes no longer parse. The
+/// `bool` is `true` for `{}`: the row then holds defaults its old ticks do not show.
+fn decode_migrated(
+    deserialize: DeserializeComponentFn,
+    bytes: &[u8],
+) -> Option<(Box<dyn Component>, bool)> {
+    deserialize(bytes)
+        .map(|component| (component, false))
+        .or_else(|| deserialize(b"{}").map(|component| (component, true)))
+}
+
+/// The migrated values, and for each one its [`decode_migrated`] reset flag.
+type MigratedRows = (Vec<Box<dyn Component>>, Vec<bool>);
+
+/// Decodes every migrated value.
+fn decode_all_migrated(
+    deserialize: DeserializeComponentFn,
+    serialized: &[Vec<u8>],
+    component_id: ComponentId,
+) -> Result<MigratedRows, PersistenceError> {
+    serialized
+        .iter()
+        .map(|bytes| {
+            decode_migrated(deserialize, bytes)
+                .ok_or(PersistenceError::DeserializationFailed { component_id })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|rows| rows.into_iter().unzip())
+}
+
+/// A migrated row keeps its old ticks, and a row reset to defaults is changed at `now`.
+fn migrated_row_ticks(
+    old: Option<crate::component::ComponentTicks>,
+    reset: bool,
+    now: crate::component::Tick,
+) -> crate::component::ComponentTicks {
+    let mut ticks = old.unwrap_or(crate::component::ComponentTicks::new(now));
+    if reset {
+        ticks.set_changed(now);
+    }
+    ticks
 }

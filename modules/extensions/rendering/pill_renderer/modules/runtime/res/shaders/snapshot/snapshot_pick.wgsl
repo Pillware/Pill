@@ -1,5 +1,5 @@
 // The snapshot's instance-id shader: each mesh vertex carries one more than
-// its instance's queue position, so zero stays "nothing" in the pick buffer.
+// its instance's position in the request, so zero stays "nothing" in the pick buffer.
 
 // The `Camera` uniform block is prepended from `wgsl.rs`.
 

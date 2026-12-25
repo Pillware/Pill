@@ -28,7 +28,7 @@
 //! and reads the depth buffer the rendering chain's geometry passes left, so geometry in
 //! front of a depth-tested line hides it. The mask pass draws the frame's
 //! instances straight from the instance buffer the rendering chain already uploaded, so
-//! a queue position is also an instance index there.
+//! a scene slot is also an instance index there.
 //!
 //! Both drawers share one `LoadOp::Load` pass per surface - a pass per drawer
 //! would add a load/store per surface on tile-based GPUs: the editor drawer's
@@ -46,6 +46,7 @@
 
 // External crates
 use pill_renderer_api::editor::icons::IconQuad;
+use pill_rendering_core::scene::SceneData;
 use pill_ui_frame::UiTexture;
 
 // Current crate
@@ -63,7 +64,7 @@ mod editor_drawer;
 pub(crate) use debug_drawer::label_list;
 use debug_drawer::DebugDrawer;
 pub(crate) use editor_drawer::OverlayTargets;
-use editor_drawer::{outlined_queue_positions, EditorDrawInputs, EditorDrawer};
+use editor_drawer::{outlined_slots, EditorDrawInputs, EditorDrawer};
 
 // =============================================================================
 // Overlay Frame
@@ -83,8 +84,8 @@ pub(crate) struct OverlayFrame<'a> {
     pub camera: &'a RendererCamera,
     /// The render frame this surface draws its overlay from.
     pub frame: &'a RenderFrame,
-    /// The frame's queue: queue position is instance index.
     pub render_queue: &'a [QueuedDraw],
+    pub scene: &'a SceneData,
     /// The instance buffer the rendering chain drew from.
     pub instance_buffer: &'a wgpu::Buffer,
     /// The storage the queue's meshes are fetched from.
@@ -205,8 +206,8 @@ impl Overlay {
         let is_editor_view = render_frame
             .editor_views
             .contains(&pill_renderer_api::SurfaceId(overlay_frame.surface));
-        let outlined_queue_positions = if is_editor_view {
-            outlined_queue_positions(render_frame, overlay_frame.render_queue)
+        let outlined_slots = if is_editor_view {
+            outlined_slots(render_frame, overlay_frame.scene)
         } else {
             Vec::new()
         };
@@ -219,7 +220,7 @@ impl Overlay {
             None
         };
         if render_frame.debug.is_empty()
-            && outlined_queue_positions.is_empty()
+            && outlined_slots.is_empty()
             && grid_cell_size.is_none()
             && overlay_frame.icons.is_empty()
         {
@@ -236,7 +237,7 @@ impl Overlay {
             &EditorDrawInputs {
                 overlay_targets,
                 overlay_frame: &overlay_frame,
-                outlined_queue_positions: &outlined_queue_positions,
+                outlined_slots: &outlined_slots,
                 grid_cell_size,
             },
         );
