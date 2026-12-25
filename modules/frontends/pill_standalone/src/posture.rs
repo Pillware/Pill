@@ -68,6 +68,7 @@ mod compiled_posture {
 
     /// Stops the builds still running, and any that would start, because the
     /// process is exiting: a cargo build left running would outlive it.
+    #[cfg(feature = "rendering")]
     pub fn stop_builds() {
         pill_development_host::stop_builds_for_exit();
     }
@@ -135,6 +136,7 @@ mod compiled_posture {
     }
 
     /// The shipping runtime builds nothing, so there is nothing to stop.
+    #[cfg(feature = "rendering")]
     pub fn stop_builds() {}
 
     /// Registers the linked renderer and attaches it to `window`.

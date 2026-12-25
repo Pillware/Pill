@@ -160,9 +160,8 @@ fn replay(renderer: &mut Renderer, call: Deferred) {
         Deferred::Attach(id, window, width, height, options) => {
             // SAFETY: `attach_surface`'s caller keeps the window alive until it detaches the
             // surface, and a detach before this replay removed the call.
-            if let Err(error) =
-                unsafe { renderer.attach_surface(id, window, width, height, options) }
-            {
+            let attached = unsafe { renderer.attach_surface(id, window, width, height, options) };
+            if let Err(error) = attached {
                 pill_core::error!(
                     target: telemetry_target::RENDERING,
                     "surface {} could not attach: {error}",

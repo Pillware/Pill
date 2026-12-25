@@ -5,8 +5,12 @@
 //! encoded, so the result uploads on every backend, WebGPU included, with no
 //! compressed-texture feature. Mips are left to the caller.
 
+//! # Responsibilities: detect KTX2 bytes, read their size, transcode them to RGBA8.
+
 /// The first bytes of every KTX2 file.
-pub const KTX2_MAGIC: [u8; 12] = [0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, b'\r', b'\n', 0x1A, b'\n'];
+pub const KTX2_MAGIC: [u8; 12] = [
+    0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, b'\r', b'\n', 0x1A, b'\n',
+];
 
 /// True when `bytes` start with the KTX2 identifier.
 pub fn is_ktx2(bytes: &[u8]) -> bool {
@@ -33,7 +37,10 @@ pub fn ktx2_to_rgba8(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
         .map_err(|error| format!("KTX2 level 0 → RGBA8: {error:?}"))?;
     let expected = width as usize * height as usize * 4;
     if rgba.len() != expected {
-        return Err(format!("KTX2 {width}x{height}: transcoded {} bytes, expected {expected}", rgba.len()));
+        return Err(format!(
+            "KTX2 {width}x{height}: transcoded {} bytes, expected {expected}",
+            rgba.len()
+        ));
     }
     Ok((rgba, width, height))
 }

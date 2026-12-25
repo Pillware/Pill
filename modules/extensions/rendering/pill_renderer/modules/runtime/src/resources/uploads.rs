@@ -370,7 +370,7 @@ mod tests {
     }
 
     fn take_all(uploads: &mut Uploads, count: usize) -> Vec<UploadedTexture> {
-        let started = std::time::Instant::now();
+        let started = pill_core::platform::Instant::now();
         let mut results = Vec::new();
         while results.len() < count {
             assert!(
@@ -445,7 +445,7 @@ mod tests {
                     .unwrap();
             assert!(uploads.try_send_texture(key, 1, &texture));
         }
-        let started = std::time::Instant::now();
+        let started = pill_core::platform::Instant::now();
         while !uploads.jobs.is_empty() {
             assert!(
                 started.elapsed() < std::time::Duration::from_secs(30),

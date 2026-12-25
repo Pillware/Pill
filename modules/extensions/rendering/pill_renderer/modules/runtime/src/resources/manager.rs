@@ -53,9 +53,7 @@ use crate::{
     renderer::SharedGpuState,
     rendering_chain::RenderingChainContext,
     resources::{
-        uploads::{
-            MeshJob, TextureObjects, Uploaded, UploadedMesh, UploadedTexture, Uploads,
-        },
+        uploads::{MeshJob, TextureObjects, Uploaded, UploadedMesh, UploadedTexture, Uploads},
         RendererMaterial, RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
         RendererShaderHandle, RendererTexture, RendererTextureHandle, UniformGroupReads, Vertex,
     },
@@ -653,7 +651,10 @@ impl RenderingResourcesManager {
             {
                 continue;
             }
-            if !self.upload_jobs.try_send_texture(key, content_version, texture) {
+            if !self
+                .upload_jobs
+                .try_send_texture(key, content_version, texture)
+            {
                 refused = true;
                 continue;
             }

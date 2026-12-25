@@ -370,7 +370,9 @@ impl Texture {
         if texture_type.is_high_dynamic_range() {
             return Err(AssetLoadError::Decode {
                 label: name,
-                detail: format!("a {texture_type:?} keeps its texels, so it cannot be decoded at upload"),
+                detail: format!(
+                    "a {texture_type:?} keeps its texels, so it cannot be decoded at upload"
+                ),
             });
         }
         Ok(Self {

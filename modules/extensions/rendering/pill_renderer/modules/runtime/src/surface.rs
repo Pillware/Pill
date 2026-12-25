@@ -116,7 +116,11 @@ impl Surface {
 
     /// The adapter, device and surface configuration, built from `seed` on any thread. The
     /// window's thread applies the configuration later in [`Self::apply_first_configuration`].
-    pub(crate) async fn create_from(seed: SurfaceSeed, width: u32, height: u32) -> Result<CreatedSurface> {
+    pub(crate) async fn create_from(
+        seed: SurfaceSeed,
+        width: u32,
+        height: u32,
+    ) -> Result<CreatedSurface> {
         let SurfaceSeed { instance, surface } = seed;
         // Step 1: Clamp the requested size. A zero-sized window still needs a configurable
         // surface; the first resize replaces the clamped size.

@@ -1472,7 +1472,10 @@ mod tests {
         // and down. That makes the flat shading method, which shades the face, and the
         // Gouraud shading method, which shades the corners, light it differently.
         let mut bent = view_filling_quad();
-        for (index, vertex) in std::sync::Arc::make_mut(&mut bent.vertices).iter_mut().enumerate() {
+        for (index, vertex) in std::sync::Arc::make_mut(&mut bent.vertices)
+            .iter_mut()
+            .enumerate()
+        {
             vertex.normal = if index < 2 {
                 [0.0, 1.0, 0.0]
             } else {

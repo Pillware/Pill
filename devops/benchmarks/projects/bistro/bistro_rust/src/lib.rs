@@ -2,6 +2,8 @@
 //! scene read by `pill_assets`, one entity per primitive, a sun, and a camera
 //! riding a rail through the streets (see `rail.rs`).
 
+//! # Responsibilities: decode the scene, spawn its entities, lights and camera rail.
+
 // Standard library
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

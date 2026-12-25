@@ -105,6 +105,7 @@ impl TextureUploader {
 
     /// Records into `encoder` the level-0 copy of `texels` through `staging` (or a new mapped
     /// buffer), then the draws of the other levels: RGBA8 2D with `RENDER_ATTACHMENT` only.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload(
         &self,
         device: &wgpu::Device,

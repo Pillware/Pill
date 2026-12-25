@@ -399,7 +399,7 @@ pub unsafe fn attach(
     {
         // SAFETY: forwarded from this function's own contract.
         let started = unsafe { crate::starting::StartingRenderer::start(window, width, height) };
-        return Box::pin(async move { Ok(Box::new(started?) as Box<dyn PillRenderer>) });
+        Box::pin(async move { Ok(Box::new(started?) as Box<dyn PillRenderer>) })
     }
     #[cfg(target_arch = "wasm32")]
     Box::pin(async move {

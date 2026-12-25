@@ -509,8 +509,8 @@ impl GpuRenderingChain {
             .iter()
             .map(|pass| {
                 pass.textures
-                    .iter()
-                    .map(|(_, key)| rendering_chain_context.texture_handles.object_handle(key.0))
+                    .values()
+                    .map(|key| rendering_chain_context.texture_handles.object_handle(key.0))
                     .collect()
             })
             .collect();

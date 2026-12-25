@@ -138,6 +138,8 @@ ENGINE_CORE_DYLIBS = ("pill_core", "pill_engine_core")
 SHARED_CORE_CRATE = "pill_core"
 SHARED_CORE_DIRECTORY = "engine/pill_core"
 DEV_ONLY_CRATES = ("notify", "libloading", "walkdir", "filetime")
+# Whole identifiers, so `Condvar::notify_all` is not the `notify` crate.
+DEV_ONLY_CRATE_PATTERN = re.compile(rf"\b({'|'.join(DEV_ONLY_CRATES)})\b")
 
 # The crates allowed to read a shader's WGSL on the host, by crate name and
 # directory under `modules/` (rule 8). The translator emits Rust from the IR;
@@ -284,10 +286,9 @@ def shared_core_failures(root):
             stripped = line.lstrip()
             if stripped.startswith("//"):
                 continue
-            for name in DEV_ONLY_CRATES:
-                if name in stripped:
-                    relative = source.relative_to(directory).as_posix()
-                    found.append(f"{SHARED_CORE_CRATE}/{relative}:{number}: {stripped}")
+            if DEV_ONLY_CRATE_PATTERN.search(stripped):
+                relative = source.relative_to(directory).as_posix()
+                found.append(f"{SHARED_CORE_CRATE}/{relative}:{number}: {stripped}")
     return found
 
 
@@ -452,6 +453,12 @@ def self_test():
             {"pill_engine_core": [], "pill_core": []},
             {"pill_core": "use libloading::Library;\n"},
             1,
+        ),
+        (
+            "a method sharing a development-host crate's name passes",
+            {"pill_engine_core": [], "pill_core": []},
+            {"pill_core": "gate.notify_all();\n"},
+            0,
         ),
         (
             "a comment naming a development-host crate passes",

@@ -2,8 +2,14 @@
 //! # Responsibilities: pick the target's job runner; each exposes `start`, `submit` and `thread_count`.
 
 /// The target's job runner, chosen here once so neither file carries a target check.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "espidf"), path = "threads/inline.rs")]
-#[cfg_attr(not(any(target_arch = "wasm32", target_os = "espidf")), path = "threads/pool.rs")]
+#[cfg_attr(
+    any(target_arch = "wasm32", target_os = "espidf"),
+    path = "threads/inline.rs"
+)]
+#[cfg_attr(
+    not(any(target_arch = "wasm32", target_os = "espidf")),
+    path = "threads/pool.rs"
+)]
 mod runner;
 
 pub(crate) use runner::{start, submit, thread_count};

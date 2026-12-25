@@ -247,7 +247,7 @@ mod tests {
             submit_read(&device, &queue, lease);
         }
 
-        let started = std::time::Instant::now();
+        let started = pill_core::platform::Instant::now();
         let again = loop {
             pool.poll_remaps(&device);
             if let Some(lease) = pool.acquire(1024) {

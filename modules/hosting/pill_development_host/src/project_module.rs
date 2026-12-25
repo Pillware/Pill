@@ -26,7 +26,9 @@
 
 // This module covers the whole loaded-project lifecycle: build, load,
 // initialize, reload and retire.
-pub(crate) use loaded::{prepare_native_project, LoadedProject, ManagedReloadStart, PreparedProject};
+pub(crate) use loaded::{
+    prepare_native_project, LoadedProject, ManagedReloadStart, PreparedProject,
+};
 
 mod loaded {
     // Standard library
@@ -68,7 +70,8 @@ mod loaded {
         cancel_flag: (&AtomicU64, u64),
     ) -> PreparedProject {
         let path = build_project_module(workspace_root, project_module_config, Some(cancel_flag))?;
-        let loaded_library = NativeLibrary::load_copy(&path, workspace_root, &project_module_config.name);
+        let loaded_library =
+            NativeLibrary::load_copy(&path, workspace_root, &project_module_config.name);
         Ok((path, loaded_library))
     }
 

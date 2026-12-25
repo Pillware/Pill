@@ -3,6 +3,8 @@
 //! It records `open_world.rail.progress` every frame and logs
 //! `[open_world] rail complete` once at the end.
 
+//! # Responsibilities: move the camera along the rail, record its progress.
+
 // External crates
 use pill_engine::{system, Res, ResMut, Resource, SystemError, Time, World};
 use pill_rendering::{CameraComponent, TransformComponent};
