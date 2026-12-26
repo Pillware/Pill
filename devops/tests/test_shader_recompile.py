@@ -35,7 +35,9 @@ DESCRIPTION
     The edit is written only once the host announces the project's own shader
     watch. That watch starts with the renderer, which attaches after the
     project initializes, so an edit written the moment the project is alive
-    would land before anything watches the tree and would never be seen.
+    would land before anything watches the tree and would never be seen. It
+    also waits for `Uploads drained`: shaders compile as jobs, and an edit that
+    lands before the first compile is a first build, not a recompile.
 
     A second project shader is part of the startup check:
     `shaders/surface_include_probe_fragment.hlsl` includes the renderer data
@@ -114,6 +116,8 @@ COOKED_EDITED = "0.25f"
 COOKED_TOKEN = "[assets] cooked the project's shader sources"
 REIMPORTED_TOKEN = "[assets] project shader reimported"
 RECOMPILED_TOKEN = "shader recompiled"
+# Printed once every imported shader, mesh and texture has its GPU object.
+UPLOADS_DRAINED_TOKEN = "Uploads drained"
 # Printed by the test project's own system on every frame, so it only appears once
 # the project initialized and the host runs its systems.
 PROJECT_ALIVE_TOKEN = "[project]"
@@ -310,14 +314,17 @@ def main() -> int:
             check_startup_cook(monitor.output_since(0), include_cooked_text)
         )
 
-        # Step 2: Wait for the project's own shader watch before editing. The
-        # renderer attaches after the project initializes, so its watch is the
-        # last part of startup this step depends on.
+        # Step 2: Wait for the project's own shader watch, then for the
+        # renderer's first compile of every shader, before editing.
         if not monitor.wait_for(PROJECT_SHADER_WATCH_TOKEN, STARTUP_TIMEOUT_SECONDS * scale):
             print(
                 "  [FAIL] the host never watched the project's shader sources; "
                 "the last output was:"
             )
+            print(monitor.output_since(0)[-1500:])
+            return 1
+        if not monitor.wait_for(UPLOADS_DRAINED_TOKEN, STARTUP_TIMEOUT_SECONDS * scale):
+            print("  [FAIL] the renderer never drained its uploads; the last output was:")
             print(monitor.output_since(0)[-1500:])
             return 1
 
