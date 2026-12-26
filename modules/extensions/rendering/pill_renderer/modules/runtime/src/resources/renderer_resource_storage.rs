@@ -25,7 +25,8 @@ use pill_core::telemetry::telemetry_target;
 // Current crate
 use crate::{
     assets::{ShaderTextureKind, TextureType},
-    error::Result,
+    error::{try_run_gpu_work_capturing_errors, RendererError, Result},
+    gpu::texture_uploader::TextureUploader,
     resources::{
         texel_buffer::TexelBuffer, EngineParameters, RendererCamera, RendererCameraHandle,
         RendererMaterial, RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
@@ -181,9 +182,14 @@ impl RendererResourceStorage {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<()> {
+        let uploader = TextureUploader::new(device);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("stand-in texture uploads"),
+        });
         self.default_color_texture = self.textures.insert(Self::create_stand_in_texture(
             device,
-            queue,
+            &uploader,
+            &mut encoder,
             "default_color",
             Some(pill_rendering::DEFAULT_COLOR_TEXTURE_PATH),
             TextureType::Color,
@@ -191,7 +197,8 @@ impl RendererResourceStorage {
         )?);
         self.default_normal_texture = self.textures.insert(Self::create_stand_in_texture(
             device,
-            queue,
+            &uploader,
+            &mut encoder,
             "default_normal",
             Some(pill_rendering::DEFAULT_NORMAL_TEXTURE_PATH),
             TextureType::Normal,
@@ -202,7 +209,8 @@ impl RendererResourceStorage {
         // stand-in file, so these two are built here.
         self.default_equirect_texture = self.textures.insert(Self::create_stand_in_texture(
             device,
-            queue,
+            &uploader,
+            &mut encoder,
             "default_equirect",
             None,
             TextureType::Equirect,
@@ -210,13 +218,19 @@ impl RendererResourceStorage {
         )?);
         self.default_cubemap_texture = self.textures.insert(Self::create_stand_in_texture(
             device,
-            queue,
+            &uploader,
+            &mut encoder,
             "default_cubemap",
             None,
             TextureType::Cubemap,
             &[0; 48],
         )?);
-        Ok(())
+        try_run_gpu_work_capturing_errors(device, || {
+            queue.submit(std::iter::once(encoder.finish()));
+        })
+        .map_err(|detail| RendererError::Other {
+            detail: format!("the stand-in textures' upload was refused: {detail}"),
+        })
     }
 
     /// Creates one stand-in texture.
@@ -233,7 +247,8 @@ impl RendererResourceStorage {
     /// refuses the texture, the upload, or the sampler.
     fn create_stand_in_texture(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        uploader: &TextureUploader,
+        encoder: &mut wgpu::CommandEncoder,
         name: &str,
         shipped_texture_path: Option<&str>,
         texture_type: TextureType,
@@ -244,12 +259,14 @@ impl RendererResourceStorage {
                 Ok(texture) => {
                     return RendererTexture::new_texture(
                         device,
-                        queue,
+                        uploader,
+                        encoder,
                         Some(name),
                         &texture.rgba,
                         texture.width,
                         texture.height,
                         texture.texture_type,
+                        None,
                     );
                 }
                 Err(error) => pill_core::warn!(
@@ -258,6 +275,16 @@ impl RendererResourceStorage {
                 ),
             }
         }
-        RendererTexture::new_texture(device, queue, Some(name), texel_bytes, 1, 1, texture_type)
+        RendererTexture::new_texture(
+            device,
+            uploader,
+            encoder,
+            Some(name),
+            texel_bytes,
+            1,
+            1,
+            texture_type,
+            None,
+        )
     }
 }

@@ -853,10 +853,7 @@ mod tests {
         let mut cache = TextureCache::new();
         let index = cache.ensure(&assets, handle).expect("a colour texture");
 
-        assets
-            .get_mut(handle)
-            .expect("still loaded")
-            .rgba
+        std::sync::Arc::make_mut(&mut assets.get_mut(handle).expect("still loaded").rgba)
             .copy_from_slice(&[9, 9, 9, 255, 9, 9, 9, 255, 9, 9, 9, 255, 9, 9, 9, 255]);
         let changed_index = cache.ensure(&assets, handle).expect("a colour texture");
 

@@ -52,6 +52,8 @@ pub mod dynamic_buffer;
 pub mod error;
 /// Inline, fixed-capacity strings for plain-data structs.
 pub mod fixed_string;
+/// The background job pool. Modules submit off-frame work here and never start threads.
+pub mod jobs;
 /// Math type aliases over `glam`, plus the `Direction` enum that names axes.
 pub mod math;
 /// Metrics recording foundation, gated on the `metrics` feature.

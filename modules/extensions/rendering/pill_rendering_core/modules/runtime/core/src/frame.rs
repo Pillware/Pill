@@ -564,6 +564,8 @@ pub fn collect_instances(
     drawables: impl IntoIterator<Item = (Entity, TransformComponent, MeshRendererComponent)>,
     instances: &mut Vec<RenderInstance>,
 ) {
+    let meshes = assets.slots::<Mesh>();
+    let materials = assets.slots::<Material>();
     let mut last_resolved_pair: Option<(Handle<Mesh>, Handle<Material>, Option<u8>)> = None;
     for (entity, transform, mesh_renderer) in drawables {
         let rendering_order = match last_resolved_pair {
@@ -573,9 +575,9 @@ pub fn collect_instances(
                 rendering_order
             }
             _ => {
-                let rendering_order = assets
+                let rendering_order = materials
                     .get(mesh_renderer.material)
-                    .filter(|_| assets.contains(mesh_renderer.mesh))
+                    .filter(|_| meshes.contains(mesh_renderer.mesh))
                     .map(|material| material.rendering_order);
                 last_resolved_pair =
                     Some((mesh_renderer.mesh, mesh_renderer.material, rendering_order));

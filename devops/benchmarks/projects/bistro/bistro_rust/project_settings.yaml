@@ -1,0 +1,24 @@
+# Amazon Lumberyard Bistro (Exterior) for PillMark's `flythrough`: the glTF scene
+# from local/assets/bistro (fetch_bistro.py), one entity per primitive, and a camera
+# riding a rail through the streets. PILL_BISTRO_DIR overrides the asset folder,
+# PILL_BISTRO_MAX_TEXTURE caps texture edges (0 = as stored).
+
+name: "Bistro"
+build_binary_name: "BistroRust"
+version: "0.1.0"
+description: "Bistro Exterior ride for the flythrough benchmark."
+
+modules:
+  pill_rendering:
+    enabled: true
+  pill_renderer:
+    enabled: true
+
+host:
+  logging:
+    targets:
+      engine::rendering: info
+      project: info
+
+engine:
+  debug_draw: false

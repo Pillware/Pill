@@ -654,13 +654,15 @@ impl MeshDrawer {
         // Counts the pass's shader invocations and the samples it made visible,
         // when GPU profiling is on.
         profiler: Option<&GpuProfiler>,
+        // Times the pass, when GPU profiling reserved a timestamp pair for it.
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites>,
     ) {
         // Step 1: Open the pass and set the state every draw in it shares.
         let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(render_pass_label),
             color_attachments,
             depth_stencil_attachment: Some(depth_stencil_attachment),
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: profiler.and_then(|profiler| profiler.occlusion_query_set()),
             multiview_mask: None,
         });

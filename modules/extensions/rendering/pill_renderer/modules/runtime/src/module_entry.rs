@@ -41,6 +41,7 @@ use pill_core::telemetry::telemetry_target;
 use pill_renderer_api::{PillRenderer, RawWindowData};
 
 // Current crate
+#[cfg(target_arch = "wasm32")]
 use crate::renderer::Renderer;
 
 /// Builds a renderer on the window `window` describes.
@@ -73,11 +74,18 @@ pub unsafe extern "C" fn attach_to_window(
     // a valid `RawWindowData`. The value is `Copy`, so the read copies plain
     // handle numbers and allocates nothing.
     let window_data = unsafe { *window };
+    // On native targets only the surface is made here; the device and the
+    // pipelines are built on a thread, and frames are skipped until they land.
     let attach_attempt = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: the contract above has the caller keep the window alive
         // until detach, which happens after the renderer built here is
         // dropped.
-        unsafe { Renderer::new(window_data, width, height) }
+        #[cfg(not(target_arch = "wasm32"))]
+        return unsafe { crate::starting::StartingRenderer::start(window_data, width, height) };
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            Renderer::new(window_data, width, height)
+        }
     }));
     // Step 3: Hand the renderer back as an opaque pointer, or log the failure
     // and return null.

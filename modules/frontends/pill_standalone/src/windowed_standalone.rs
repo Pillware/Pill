@@ -31,14 +31,17 @@
 //! feature on its own.
 
 // Standard library
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::Duration;
 
 // External crates
 use pill_core::info;
+use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_input::gamepads::Gamepads;
 use pill_input::winit_events::{translate_device_event, translate_window_event};
-use pill_player::{report_failure, FrameDriver, WindowedFrameDriver};
+use pill_player::{report_failure, report_main_thread_span, FrameDriver, WindowedFrameDriver};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -63,6 +66,35 @@ const SECOND_VIEW_SECONDS_ENVIRONMENT_VARIABLE: &str = "PILL_SECOND_VIEW_SECONDS
 /// The second view's surface id.
 #[cfg(feature = "development")]
 const SECOND_VIEW_SURFACE: pill_player::SurfaceId = pill_player::SurfaceId(1);
+
+/// How often the event loop looks for the setup thread's result while the
+/// window waits for it.
+const SETUP_POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+/// How often a covered window with nothing to load looks for hot reloads.
+const COVERED_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The setup thread's stack: the main thread's size, which setup ran on before.
+const SETUP_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+// =============================================================================
+// PendingSetup
+// =============================================================================
+
+/// Setup running on its own thread while the window stays responsive.
+struct PendingSetup {
+    outcome: mpsc::Receiver<SetupOutcome>,
+}
+
+/// What the setup thread hands to the frame thread: the driver it built, the
+/// error setup returned, or the panic it raised.
+struct SetupOutcome(
+    std::thread::Result<Result<posture::HeadlessDriver, pill_core::error::HostError>>,
+);
+
+// SAFETY: the driver moves whole from the setup thread to the frame thread; its engine-API raw
+// pointer points into its own boxed engine, and no other thread refers to the backend guard.
+unsafe impl Send for SetupOutcome {}
 
 // =============================================================================
 // SecondView
@@ -99,9 +131,13 @@ struct WindowedApplication {
     windowed_driver: Option<posture::WindowedDriver>,
     /// The main window, once `resumed` has created it.
     window: Option<Arc<Window>>,
-    /// Whether the OS reports the main window as fully covered, so no frame is
-    /// drawn and no redraw is requested while it stays that way.
-    occluded: bool,
+    /// Setup while it runs, before the renderer is attached.
+    setup: Option<PendingSetup>,
+    /// Whether the first frame was presented and said so in the log.
+    first_frame_presented: bool,
+    covered: bool,
+    next_frame_at: Option<Instant>,
+    frame_period: Duration,
     /// The first failure recorded inside the loop; returned after it exits.
     deferred_error: Option<RunError>,
     /// The gamepads, polled before every frame.
@@ -198,34 +234,70 @@ impl WindowedApplication {
 }
 
 impl WindowedApplication {
-    /// Present one frame while the window is still hidden, then reveal it.
-    ///
-    /// The window opens already holding a rendered frame, so the white
-    /// background the OS paints at startup is never visible. `winit` offers no
-    /// way to set that background color instead. The frame is presented
-    /// directly here because a hidden window never receives redraw requests on
-    /// Windows.
-    fn present_first_frame_and_reveal(&mut self, event_loop: &ActiveEventLoop) {
-        // Step 1: Do nothing until the window and the driver are ready.
+    /// Takes the driver once the setup thread is done and attaches the renderer to the window.
+    /// Until then the loop polls, so the window stays responsive while the project builds.
+    fn finish_setup_if_ready(&mut self, event_loop: &ActiveEventLoop) {
+        // Step 1: Leave until setup has an outcome.
+        let Some(setup) = &self.setup else {
+            return;
+        };
+        let outcome = match setup.outcome.try_recv() {
+            Ok(SetupOutcome(outcome)) => outcome,
+            Err(mpsc::TryRecvError::Empty) => {
+                event_loop.set_control_flow(ControlFlow::wait_duration(SETUP_POLL_INTERVAL));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                unreachable!("the setup thread sends its outcome before it ends, a panic included")
+            }
+        };
+        self.setup = None;
+        let headless_driver = match outcome {
+            Ok(Ok(headless_driver)) => headless_driver,
+            Ok(Err(error)) => {
+                report_failure("host setup", &error);
+                self.deferred_error = Some(error.into());
+                event_loop.exit();
+                return;
+            }
+            // Setup ran on the frame thread before; its panic still ends the run.
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
         let Some(window) = self.window.clone() else {
             return;
         };
-        let Some(windowed_driver) = self.windowed_driver.as_mut() else {
-            return;
-        };
 
-        // Step 2: Draw one frame into the hidden window's surface. Reveal the
-        // window already holding it, or report the failure and leave the
-        // window hidden.
-        match windowed_driver.run_frame() {
-            Ok(_) => {
-                window.set_visible(true);
+        // Step 2: Attach the renderer to the window at its current size, then
+        // run frames as fast as the loop allows.
+        let window_size = window.inner_size();
+        let attach_started = pill_core::platform::Instant::now();
+        let attached = posture::attach_renderer(
+            headless_driver,
+            Arc::clone(&window),
+            window_size.width,
+            window_size.height,
+        );
+        report_main_thread_span(
+            attach_started.elapsed().as_secs_f64() * 1000.0,
+            "renderer attach",
+        );
+        match attached {
+            Ok(mut windowed_driver) => {
+                self.frame_period = display_frame_period(&window);
+                WindowedFrameDriver::set_surface_frame_period(
+                    &mut windowed_driver,
+                    pill_player::SurfaceId::PRIMARY,
+                    self.frame_period,
+                );
+                self.windowed_driver = Some(windowed_driver);
+                event_loop.set_control_flow(ControlFlow::Poll);
                 window.request_redraw();
-                info!(target: telemetry_target::ENGINE, "First frame presented; window shown");
+                #[cfg(feature = "development")]
+                self.open_second_view_if_requested(event_loop);
             }
-            Err(source) => {
-                report_failure("first frame render", &source);
-                self.deferred_error = Some(source.into());
+            Err(error) => {
+                report_failure("renderer attachment", &error);
+                self.deferred_error = Some(error.into());
                 event_loop.exit();
             }
         }
@@ -239,6 +311,8 @@ impl WindowedApplication {
         else {
             return;
         };
+        let frame_started_at = Instant::now();
+        self.next_frame_at = None;
 
         // Step 2: Queue the input that arrived since the last frame. Keyboard
         // and mouse already came in as window events, so only the gamepads are
@@ -256,21 +330,42 @@ impl WindowedApplication {
             close_second_view(windowed_driver, &mut self.second_view, "its time is up");
         }
 
+        // An open second view is drawn by this window's frames, so it keeps them going.
+        #[cfg(feature = "development")]
+        let hidden = self.covered && self.second_view.is_none();
+        #[cfg(not(feature = "development"))]
+        let hidden = self.covered;
+
         // Step 3: Advance simulation and rendering by one frame, then play the
-        // rumble its systems asked for.
+        // rumble its systems asked for. Loads and reloads go on in a paused frame.
+        windowed_driver.engine_mut().set_systems_paused(hidden);
         match windowed_driver.run_frame() {
             Ok(()) => {
+                // A renderer still starting skips its frames, so the first Ok
+                // is not yet a presented frame.
+                if !self.first_frame_presented && windowed_driver.display_mut().has_presented() {
+                    self.first_frame_presented = true;
+                    info!(target: telemetry_target::ENGINE, "First frame presented");
+                }
                 self.gamepads
                     .play_rumble(windowed_driver.take_rumble_requests());
 
                 // Step 4: Schedule the next redraw. The window title stays the
                 // project name, and the runtime logs the frame statistics
                 // itself, under the project's own log settings.
-                //
-                // An occluded window presents nothing, so the loop waits for
-                // `Occluded(false)` instead of spinning.
-                if !self.occluded {
-                    window.request_redraw();
+                let presented = windowed_driver.display_mut().take_presented();
+                let uploading = windowed_driver.display_mut().renderer().is_loading();
+                let world = windowed_driver.engine_mut().world();
+                let loading = if world.loads_applying() {
+                    Loading::FrameHasWork
+                } else if uploading || world.loads_in_flight() {
+                    Loading::Waiting
+                } else {
+                    Loading::Nothing
+                };
+                match next_frame_delay(hidden, presented, loading, self.frame_period) {
+                    Some(delay) => self.next_frame_at = Some(frame_started_at + delay),
+                    None => window.request_redraw(),
                 }
             }
             Err(source) => {
@@ -285,36 +380,19 @@ impl WindowedApplication {
 }
 
 impl ApplicationHandler for WindowedApplication {
-    /// Create the native window and complete setup on resume.
+    /// Create the native window and start setup behind it on resume.
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // A second resume stops here. The success path already stored the
-        // window, and a failure that never reached a window stored its error,
-        // so neither one runs setup again.
+        // A second resume stops here. The first one already created the window
+        // or stored the error that stopped it.
         if self.window.is_some() || self.deferred_error.is_some() {
             return;
         }
 
-        // Step 1: Set the project up before creating any window. The first
-        // development launch compiles the game, which takes tens of seconds,
-        // and a window created first would show a blank surface for that whole
-        // time. `winit` only allows a window while the event loop is active,
-        // so this setup cannot run before `resumed`.
-        let headless_driver = match posture::setup_driver(self.project.clone()) {
-            Ok(headless_driver) => headless_driver,
-            Err(error) => {
-                report_failure("host setup", &error);
-                self.deferred_error = Some(error.into());
-                event_loop.exit();
-                return;
-            }
-        };
-
-        // Step 2: Create the native window, hidden.
-        // `present_first_frame_and_reveal` shows it holding its first frame.
+        // Step 1: Create the native window first, shown: the first development launch compiles
+        // the game for tens of seconds, and the window answers for all of it.
         let window_attributes = Window::default_attributes()
             .with_title(self.project.name.to_owned())
-            .with_inner_size(winit::dpi::LogicalSize::new(800.0, 600.0))
-            .with_visible(false);
+            .with_inner_size(winit::dpi::LogicalSize::new(800.0, 600.0));
         let window = match event_loop.create_window(window_attributes) {
             Ok(window) => Arc::new(window),
             Err(source) => {
@@ -324,31 +402,53 @@ impl ApplicationHandler for WindowedApplication {
                 return;
             }
         };
-        let window_size = window.inner_size();
+        info!(target: telemetry_target::ENGINE, "Window shown; setup runs behind it");
+        self.window = Some(window);
 
-        // Step 3: Attach the renderer to the window. The project is already
-        // set up, so the surface opens on a live world instead of a blank one.
-        match posture::attach_renderer(
-            headless_driver,
-            Arc::clone(&window),
-            window_size.width,
-            window_size.height,
-        ) {
-            Ok(windowed_driver) => {
-                // Store the driver and window, render one frame while the
-                // window is still hidden, and then reveal it.
-                self.windowed_driver = Some(windowed_driver);
-                self.window = Some(window);
-                self.present_first_frame_and_reveal(event_loop);
-                #[cfg(feature = "development")]
-                self.open_second_view_if_requested(event_loop);
+        // Step 2: Set the project up on a thread of its own. The frame thread
+        // takes the driver when it is done (`finish_setup_if_ready`).
+        let (sender, outcome) = mpsc::channel();
+        let project = self.project.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pill-setup".to_owned())
+            .stack_size(SETUP_STACK_BYTES)
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    posture::setup_driver(project)
+                }));
+                let _ = sender.send(SetupOutcome(outcome));
+            });
+        match spawned {
+            Ok(_) => {
+                self.setup = Some(PendingSetup { outcome });
+                event_loop.set_control_flow(ControlFlow::wait_duration(SETUP_POLL_INTERVAL));
             }
-            Err(error) => {
-                report_failure("renderer attachment", &error);
-                self.deferred_error = Some(error.into());
+            Err(source) => {
+                report_failure("setup thread", &source);
+                self.deferred_error = Some(WindowedFrontendError::SetupThread { source }.into());
                 event_loop.exit();
             }
         }
+    }
+
+    /// The loop is ending (closed window or app quit) and the process exits next, so running
+    /// builds stop now; on macOS a quit exits right after this call.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        posture::stop_builds();
+    }
+
+    /// Take the setup thread's outcome once it is ready, and start the next frame once it is due.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.finish_setup_if_ready(event_loop);
+        let (Some(next_frame_at), Some(window)) = (self.next_frame_at, &self.window) else {
+            return;
+        };
+        let remaining = next_frame_at.duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.next_frame_at = None;
+            window.request_redraw();
+        }
+        event_loop.set_control_flow(ControlFlow::wait_duration(remaining));
     }
 
     /// Route lifecycle, drawing and input events to the windowed driver.
@@ -396,18 +496,26 @@ impl ApplicationHandler for WindowedApplication {
                     );
                 }
             }
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
-            WindowEvent::Occluded(occluded) => {
-                self.occluded = occluded;
-                if occluded {
-                    event_loop.set_control_flow(ControlFlow::Wait);
-                } else {
-                    event_loop.set_control_flow(ControlFlow::Poll);
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
+            // Moving to another display can change the refresh period.
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let (Some(windowed_driver), Some(window)) =
+                    (&mut self.windowed_driver, &self.window)
+                {
+                    self.frame_period = display_frame_period(window);
+                    WindowedFrameDriver::set_surface_frame_period(
+                        windowed_driver,
+                        pill_player::SurfaceId::PRIMARY,
+                        self.frame_period,
+                    );
                 }
             }
+            WindowEvent::Occluded(covered) => {
+                self.covered = covered;
+                if let (Some(_), Some(window)) = (&self.windowed_driver, &self.window) {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
             _ => {}
         }
     }
@@ -482,8 +590,12 @@ pub fn run(project: posture::ProjectSource) -> Result<(), RunError> {
     let mut windowed_application = WindowedApplication {
         project,
         window: None,
+        setup: None,
+        first_frame_presented: false,
+        covered: false,
+        next_frame_at: None,
+        frame_period: Duration::from_secs_f64(1.0 / 60.0),
         windowed_driver: None,
-        occluded: false,
         deferred_error: None,
         gamepads: Gamepads::new(),
         #[cfg(feature = "development")]
@@ -506,4 +618,80 @@ pub fn run(project: posture::ProjectSource) -> Result<(), RunError> {
     }
     event_loop_result.map_err(|source| WindowedFrontendError::EventLoopFailure { source })?;
     Ok(())
+}
+
+/// What the frame thread has to do for loads and uploads: nothing, wait for job threads or
+/// uploads, or move a slice of a ready load into the world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Loading {
+    Nothing,
+    Waiting,
+    FrameHasWork,
+}
+
+/// How long after a frame's start the next one starts, or `None` for at once. A presented frame
+/// waited for the display already; any other frame waits here, unless it has loads to move on.
+fn next_frame_delay(
+    covered: bool,
+    presented: bool,
+    loading: Loading,
+    display_period: Duration,
+) -> Option<Duration> {
+    match loading {
+        Loading::FrameHasWork => None,
+        Loading::Nothing if covered => Some(COVERED_POLL_INTERVAL),
+        _ if presented && !covered => None,
+        _ => Some(display_period),
+    }
+}
+
+/// How long one refresh of the display showing `window` lasts, or 60 Hz's
+/// when the platform does not say.
+fn display_frame_period(window: &Window) -> Duration {
+    const FALLBACK_MILLIHERTZ: u32 = 60_000;
+    let millihertz = window
+        .current_monitor()
+        .and_then(|monitor| monitor.refresh_rate_millihertz())
+        .filter(|millihertz| *millihertz > 0)
+        .unwrap_or(FALLBACK_MILLIHERTZ);
+    Duration::from_secs_f64(1000.0 / f64::from(millihertz))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PERIOD: Duration = Duration::from_millis(8);
+
+    /// The delay for a frame that presented and one that did not.
+    fn delays(covered: bool, loading: Loading) -> [Option<Duration>; 2] {
+        [true, false].map(|presented| next_frame_delay(covered, presented, loading, PERIOD))
+    }
+
+    #[test]
+    fn visible_presented_at_once_nothing_presented_one_display_period() {
+        for loading in [Loading::Nothing, Loading::Waiting] {
+            assert_eq!(delays(false, loading), [None, Some(PERIOD)]);
+        }
+    }
+
+    #[test]
+    fn covered_nothing_to_load_poll_interval() {
+        assert_eq!(
+            delays(true, Loading::Nothing),
+            [Some(COVERED_POLL_INTERVAL); 2]
+        );
+    }
+
+    #[test]
+    fn covered_jobs_loading_one_display_period() {
+        assert_eq!(delays(true, Loading::Waiting), [Some(PERIOD); 2]);
+    }
+
+    #[test]
+    fn load_to_apply_at_once() {
+        for covered in [false, true] {
+            assert_eq!(delays(covered, Loading::FrameHasWork), [None; 2]);
+        }
+    }
 }

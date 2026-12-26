@@ -347,6 +347,12 @@ pub trait PillRenderer {
         RenderMetrics::default()
     }
 
+    /// Whether the renderer is still starting or has assets on their way to the GPU, so a frame
+    /// that shows nothing still moves them on.
+    fn is_loading(&self) -> bool {
+        false
+    }
+
     /// Returns the render graph summary of the most recent frame as JSON, when
     /// this renderer builds one.
     ///
@@ -478,6 +484,12 @@ pub trait PillRenderer {
     /// its own.
     fn set_surface_present(&mut self, id: SurfaceId, present: PresentPreference) {
         let _ = (id, present);
+    }
+
+    /// The refresh period of the display showing `id`. A renderer with frames in flight waits
+    /// for an earlier frame at most this long, then skips drawing; the default ignores it.
+    fn set_surface_frame_period(&mut self, id: SurfaceId, period: std::time::Duration) {
+        let _ = (id, period);
     }
 
     /// Takes every snapshot the GPU has finished since the last call.

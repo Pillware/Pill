@@ -746,6 +746,8 @@ struct ModuleAnalytics {
     module_kind: ModuleKind,
     /// The last cargo build's wall time; `0` until a build records one.
     build_wall_ms: u64,
+    /// When the last cargo build started, until a reload event takes it.
+    build_started_at: Option<Instant>,
     /// The phase timings carry fractional milliseconds so fast operations
     /// (stage, load, init) do not round to zero.
     stage_ms: f64,
@@ -772,6 +774,7 @@ impl ModuleAnalytics {
             module_name: module_name.to_string(),
             module_kind,
             build_wall_ms: 0,
+            build_started_at: None,
             stage_ms: 0.0,
             load_ms: 0.0,
             init_ms: 0.0,
@@ -863,6 +866,9 @@ struct ReloadEvent {
     /// The module's name, or the names of the patched functions.
     subject_name: String,
     build_ms: u64,
+    /// When the build behind this event started, for a build that ran off
+    /// the frame before the reload committed.
+    build_started_at: Option<Instant>,
     stage_ms: f64,
     load_ms: f64,
     init_ms: f64,
@@ -1057,6 +1063,8 @@ pub(crate) fn record_build_command(module_name: &str, elapsed_ms: u64, cargo_pea
     with_collector(|collector| {
         let index = find_or_create_module(collector, module_name, ModuleKind::Extension);
         collector.modules[index].build_wall_ms = elapsed_ms;
+        collector.modules[index].build_started_at =
+            Instant::now().checked_sub(std::time::Duration::from_millis(elapsed_ms));
         collector.cargo_child_peak_bytes = collector.cargo_child_peak_bytes.max(cargo_peak_bytes);
         if let Some((current_bytes, peak_bytes)) = process_memory(None) {
             collector.host_current_bytes = current_bytes;
@@ -1114,12 +1122,13 @@ pub(crate) fn record_reload(module_name: &str) {
         cargo_crate_times.sort_by_key(|(_, duration_ms)| std::cmp::Reverse(*duration_ms));
         collector.pending_cargo_crates.clear();
         let event_snapshot = {
-            let module = &collector.modules[index];
+            let module = &mut collector.modules[index];
             ReloadEvent {
                 event_kind: EventKind::Reload,
                 route: None,
                 subject_name: module_name.to_string(),
                 build_ms: module.build_wall_ms,
+                build_started_at: module.build_started_at.take(),
                 stage_ms: module.stage_ms,
                 load_ms: module.load_ms,
                 init_ms: module.init_ms,
@@ -1162,6 +1171,7 @@ pub(crate) fn record_patch(
             route: Some((routes.to_vec(), copies)),
             subject_name: function.to_string(),
             build_ms,
+            build_started_at: None,
             stage_ms,
             load_ms,
             init_ms: activate_ms,
@@ -1201,6 +1211,7 @@ pub(crate) fn record_managed_reload(module_name: &str, stage_ms: f64, build_ms: 
             // A `NaN` build (no timed assembly) rounds to 0, the report's value for
             // a phase that did not run.
             build_ms: build_ms.round() as u64,
+            build_started_at: None,
             stage_ms,
             load_ms,
             init_ms: 0.0,
@@ -1791,13 +1802,15 @@ pub(crate) fn print_reload_events(reload_started_at: Instant) -> usize {
             ));
         }
     }
-    // Step 2: One total for the whole transaction (module + project for a
-    // cascade, or a single reload otherwise). The recorded phases are added
-    // up and subtracted from that total, so the rest - the wait between two
-    // reloads in a cascade, scheduling and rounding - gets its own term
-    // instead of going missing. Every value is a whole number of milliseconds,
-    // so the parts add up exactly to the total.
-    let total_ms = reload_started_at.elapsed().as_millis() as u64;
+    // Step 2: Whole-ms phases are subtracted from the transaction total; the rest (cascade waits,
+    // scheduling) gets its own term. An off-frame build started earlier and opens the transaction.
+    let transaction_started_at = events
+        .iter()
+        .filter_map(|event| event.build_started_at)
+        .fold(reload_started_at, |earliest, started_at| {
+            earliest.min(started_at)
+        });
+    let total_ms = transaction_started_at.elapsed().as_millis() as u64;
     let segment_ms: Vec<u64> = events
         .iter()
         .map(|event| {
@@ -2057,6 +2070,7 @@ const CONCURRENCY_DATA = [
             route: None,
             subject_name: "project".to_string(),
             build_ms: 100,
+            build_started_at: None,
             stage_ms: 1.0,
             load_ms: 1.0,
             init_ms: 1.0,

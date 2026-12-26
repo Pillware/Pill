@@ -15,6 +15,9 @@
 //! instead of bunching up. Each pill depends only on its own state, so the
 //! query runs in parallel.
 
+// Standard library
+use std::sync::OnceLock;
+
 // External crates
 use glam::Vec3;
 use pill_engine::{system, Query, Res, SystemError, Time};
@@ -198,6 +201,12 @@ fn step_pill(
     (position, velocity)
 }
 
+/// Whether `PILL_BENCH_STATIC=1` holds every pill still (`pills_windowed --static`).
+fn pills_static() -> bool {
+    static PILLS_STATIC: OnceLock<bool> = OnceLock::new();
+    *PILLS_STATIC.get_or_init(|| std::env::var("PILL_BENCH_STATIC").is_ok_and(|value| value == "1"))
+}
+
 /// Moves every pill one frame through the field, in parallel.
 #[system(name = "curl_noise", order = 520)]
 pub(crate) fn curl_noise_system(
@@ -205,6 +214,9 @@ pub(crate) fn curl_noise_system(
     demo_state: Res<DemoState>,
     mut pills: Query<(&mut TransformComponent, &mut CurlNoiseComponent)>,
 ) -> Result<(), SystemError> {
+    if pills_static() {
+        return Ok(());
+    }
     let (Some(time), Some(demo_state)) = (time.get(), demo_state.get()) else {
         return Ok(());
     };

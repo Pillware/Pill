@@ -223,6 +223,27 @@ fn pausing_a_session_runs_only_the_opted_in_systems() {
     assert_eq!(count(&counters.post_update_edit_mode), 3);
 }
 
+/// A window that pauses its game while it is covered still loads.
+#[test]
+fn paused_engine_load_still_lands() {
+    let mut engine = Engine::new();
+    engine.set_systems_paused(true);
+    let load = engine
+        .world_mut()
+        .spawn_load("number", |_| Ok(7_u32), |_, _| Ok(true));
+    assert!(engine.world().loads_in_flight());
+
+    let started = pill_core::platform::Instant::now();
+    while engine.world().loads_in_flight() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        engine.process_frame().expect("the frame runs");
+    }
+    assert_eq!(
+        engine.world().load_state(load),
+        Some(crate::LoadState::Ready)
+    );
+}
+
 /// One step runs everything exactly once, then the session is paused again.
 #[test]
 fn a_step_runs_every_system_exactly_once() {

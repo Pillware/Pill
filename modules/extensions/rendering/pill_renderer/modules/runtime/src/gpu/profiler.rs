@@ -28,6 +28,7 @@ use pill_core::{info, warn};
 use wgpu::{
     Buffer, BufferDescriptor, BufferUsages, CommandEncoder, Device, Features,
     PipelineStatisticsTypes, PollType, QuerySet, QuerySetDescriptor, QueryType, Queue,
+    RenderPassTimestampWrites,
 };
 
 // Current crate
@@ -51,8 +52,10 @@ use crate::gpu::readback::{MapState, ReadbackOutcome};
 // Constants
 // =============================================================================
 
-/// The device features GPU profiling needs: timestamps written between
-/// passes, and pipeline statistics queried inside a pass.
+/// The device features GPU profiling asks for. Pass times need only
+/// `TIMESTAMP_QUERY`, which every native backend has; pipeline statistics and
+/// Tracy's clock alignment (a timestamp on the encoder) are added where the
+/// adapter offers them.
 pub(crate) const GPU_PROFILING_FEATURES: Features = Features::TIMESTAMP_QUERY
     .union(Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
     .union(Features::PIPELINE_STATISTICS_QUERY);
@@ -75,6 +78,13 @@ const FRAMES_IN_FLIGHT: usize = 8;
 // GpuProfiler
 // =============================================================================
 
+/// A timestamp pair reserved for one pass by
+/// [`GpuProfiler::reserve_pass_timestamps`].
+#[derive(Clone, Copy)]
+pub struct PassTimestamps {
+    first_index: u32,
+}
+
 /// GPU profiling through wgpu query sets.
 ///
 /// Holds one query set per category (timestamps, occlusion and pipeline
@@ -82,6 +92,9 @@ const FRAMES_IN_FLIGHT: usize = 8;
 /// readback map one slot while a later frame still records into another.
 pub struct GpuProfiler {
     timestamp_query_set: Option<QuerySet>,
+    // Whether a timestamp can be written on the encoder, which aligning
+    // Tracy's GPU clock needs: an empty pass writes no timestamps on Metal.
+    can_align_gpu_clock: bool,
     // One name per timestamp recorded this frame, in query index order.
     timestamp_query_names: Vec<String>,
     pipeline_statistics_query_set: Option<QuerySet>,
@@ -162,11 +175,10 @@ impl GpuProfiler {
         max_occlusion_queries: u32, // Number of occlusion queries per frame (one per geometry pass)
     ) -> Self {
         // Step 1: Check which profiling features the device was created with.
-        // `write_timestamp` on an encoder is what this profiler calls, so the
-        // inside-encoders bit is required, not just the query feature.
+        // Passes write their own timestamps, which needs only the query feature.
         let features = device.features();
-        let has_timestamp_queries = features
-            .contains(Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        let has_timestamp_queries = features.contains(Features::TIMESTAMP_QUERY);
+        let can_align_gpu_clock = features.contains(Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let has_pipeline_statistics_queries =
             features.contains(Features::PIPELINE_STATISTICS_QUERY);
 
@@ -227,6 +239,7 @@ impl GpuProfiler {
 
         Self {
             timestamp_query_set,
+            can_align_gpu_clock,
             timestamp_query_names: Vec::new(),
             pipeline_statistics_query_set,
             pipeline_statistics_types,
@@ -294,8 +307,9 @@ impl GpuProfiler {
             self.gpu_timeline = None;
         }
         // Step 2: Create a timeline when a profiler connects and none exists.
-        let (true, None, Some(gpu_api), Some(timestamp_query_set)) = (
+        let (true, true, None, Some(gpu_api), Some(timestamp_query_set)) = (
             is_profiler_connected,
+            self.can_align_gpu_clock,
             &self.gpu_timeline,
             self.gpu_timeline_api,
             &self.timestamp_query_set,
@@ -630,62 +644,61 @@ impl GpuProfiler {
     // --- Timestamps ---
 
     /// Returns the timestamp query set, or `None` when the device was created
-    /// without the timestamp features or the cap was zero.
-    ///
-    /// For a caller that writes timestamps itself. Prefer
-    /// [`Self::write_timestamp`], which also keeps the query indices and names
-    /// that the summaries use.
+    /// without the timestamp feature or the cap was zero.
     pub fn timestamp_query_set(&self) -> Option<&QuerySet> {
         self.timestamp_query_set.as_ref()
     }
 
-    /// Writes a timestamp for the region called `name` and returns its query
-    /// index.
+    /// Reserves the timestamp pair for one pass called `region_name`, which
+    /// the pass writes at its start and end through
+    /// [`Self::pass_timestamp_writes`]. The pair's ticks are the pass's GPU
+    /// time.
     ///
-    /// Call it twice around the region to time. The pair's ticks are the
-    /// region's GPU time, and the pair is reported under the name given to the
-    /// first call.
-    pub fn write_timestamp(
-        &mut self,
-        encoder: &mut CommandEncoder,
-        region_name: &str,
-    ) -> Option<u32> {
-        if self.skipping_frame {
+    /// The pass must be opened right after, or the pair is resolved unwritten.
+    /// `None` when the frame is skipped, the device has no timestamps, or the
+    /// cap is full.
+    pub fn reserve_pass_timestamps(&mut self, region_name: &str) -> Option<PassTimestamps> {
+        if self.skipping_frame || self.timestamp_query_set.is_none() {
             return None;
         }
-        if let Some(query_set) = &self.timestamp_query_set {
-            // Refuse the timestamp once this frame's cap is reached.
-            if self.timestamp_query_count.get() >= self.max_timestamp_queries {
-                warn!(target: telemetry_target::RENDERING, "GPU profiler: timestamp queries are full for this frame");
-                return None;
-            }
-
-            let query_index = self.timestamp_query_count.get();
-            self.timestamp_query_count.set(query_index + 1);
-            encoder.write_timestamp(query_set, query_index);
-
-            // Keep the name at the same index as the timestamp.
-            self.timestamp_query_names.push(region_name.to_string());
-
-            // Timestamps come in pairs around a region. The first call opens
-            // the pair's Tracy zone here on this thread, and the second closes
-            // it.
-            let record = &mut self.frame_records[self.frame_slot_index];
-            record.gpu_timeline_generation = self.gpu_timeline_generation;
-            if query_index.is_multiple_of(2) {
-                let span = self
-                    .gpu_timeline
-                    .as_ref()
-                    .and_then(|timeline| timeline.begin_span(region_name, file!(), line!()));
-                record.spans.push(span);
-            } else if let Some(Some(span)) = record.spans.last_mut() {
-                span.end();
-            }
-
-            Some(query_index)
-        } else {
-            None
+        let first_index = self.timestamp_query_count.get();
+        if first_index + 2 > self.max_timestamp_queries {
+            warn!(target: telemetry_target::RENDERING, "GPU profiler: timestamp queries are full for this frame");
+            return None;
         }
+        self.timestamp_query_count.set(first_index + 2);
+        // Keep the names at the same indices as the timestamps.
+        self.timestamp_query_names.push(region_name.to_string());
+        self.timestamp_query_names.push(region_name.to_string());
+
+        // The pair's Tracy zone opens and closes here on this thread; its GPU
+        // times are uploaded once the pair is read back.
+        let record = &mut self.frame_records[self.frame_slot_index];
+        record.gpu_timeline_generation = self.gpu_timeline_generation;
+        let mut span = self
+            .gpu_timeline
+            .as_ref()
+            .and_then(|timeline| timeline.begin_span(region_name, file!(), line!()));
+        if let Some(span) = &mut span {
+            span.end();
+        }
+        record.spans.push(span);
+
+        Some(PassTimestamps { first_index })
+    }
+
+    /// The `timestamp_writes` of the pass that `timestamps` was reserved for.
+    pub fn pass_timestamp_writes(
+        &self,
+        timestamps: PassTimestamps,
+    ) -> Option<RenderPassTimestampWrites<'_>> {
+        self.timestamp_query_set
+            .as_ref()
+            .map(|query_set| RenderPassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: Some(timestamps.first_index),
+                end_of_pass_write_index: Some(timestamps.first_index + 1),
+            })
     }
 
     /// Resolves the timestamps recorded this frame into the current ring slot.

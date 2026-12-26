@@ -37,6 +37,9 @@ pub mod import_registry;
 /// Loading assets and scenes from game code by path.
 pub mod loading;
 
+/// Loads that run off the frame: `World::spawn_load`.
+pub mod loads;
+
 /// Metadata files beside an asset's source (`<source_file>.meta`).
 pub mod metadata;
 

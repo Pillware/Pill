@@ -31,10 +31,14 @@ DESCRIPTION
     comparison never sets a drawn frame against an undrawn one. Every option
     of `pills_iteration` except `--windowed` applies here.
 
+    `--static` holds every pill still (`PILL_BENCH_STATIC=1` at run time), so
+    a frame draws an unchanging scene; label such runs apart from moving ones.
+
 USAGE
     python devops/benchmarks/scenarios/pills_windowed.py [shared options]
         [--project DIR] [--profile release|release-fast]
         [--window-seconds S] [--warmup-windows N] [--no-metrics] [--skip-build]
+        [--static]
 
 EXAMPLE USAGE
     python devops/benchmarks/scenarios/pills_windowed.py
@@ -45,6 +49,7 @@ EXAMPLE USAGE
 """
 
 # Standard library
+import os
 import sys
 from pathlib import Path
 
@@ -58,8 +63,15 @@ from core import runner  # noqa: E402
 from pills_iteration import add_shared_arguments, run_pills  # noqa: E402
 
 
+def add_arguments(parser) -> None:
+    add_shared_arguments(parser)
+    parser.add_argument("--static", action="store_true", help="hold every pill still (PILL_BENCH_STATIC=1)")
+
+
 def run(context: runner.BenchmarkContext) -> None:
     """Runs the pills demo in its window and records frames and GPU passes."""
+    os.environ["PILL_BENCH_STATIC"] = "1" if context.arguments.static else "0"
+    context.recorder.parameter("static", context.arguments.static)
     run_pills(context, windowed=True, scratch_name="pills_windowed")
 
 
@@ -68,11 +80,12 @@ DEFINITION = runner.BenchmarkDefinition(
     title="Pills windowed",
     description="The pills demo in a window: every frame's time with the renderer drawing 100,000 pills, and each GPU pass.",
     run=run,
-    add_arguments=add_shared_arguments,
+    add_arguments=add_arguments,
     default_repetitions=10,
     example_usage=(
         "python devops/benchmarks/scenarios/pills_windowed.py",
         "python devops/benchmarks/scenarios/pills_windowed.py --profile development-optimized --repetitions 15",
+        "python devops/benchmarks/pill-mark.py run pills_windowed --label static --static",
     ),
 )
 

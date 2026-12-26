@@ -154,13 +154,14 @@ pub use abi::{api, mirror, module_abi};
 pub use assets::database::{AssetDatabase, AssetRecord, GuidConflict};
 pub use assets::import_registry::AssetIdentity;
 pub use assets::import_registry::{
-    ErasedImportError, ErasedImportOutcome, FieldDecorator, ImportRegistrationError,
-    ImportRegistry, ScanReport,
+    ErasedImportError, ErasedImportOutcome, ErasedReimportStart, FieldDecorator,
+    ImportRegistrationError, ImportRegistry, PendingErasedReimport, ScanReport,
 };
 pub use assets::loading::{import_scene_document, load_scene_asset, scene_database};
+pub use assets::loads::{LoadId, LoadState, Loads, Progress};
 pub use assets::metadata::{
     AssetImport, AssetImportError, ImportOutcome, ImportedAsset, MetadataPolicy, MetadataSource,
-    ReimportOutcome,
+    PendingReimport, ReimportOutcome, ReimportStart,
 };
 pub use assets::reference::AssetReference;
 pub use assets::standalone::{render_standalone, StandaloneAsset};

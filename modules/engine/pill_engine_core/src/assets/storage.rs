@@ -704,7 +704,58 @@ impl Resource for AssetManager {
     }
 }
 
+/// The assets of one type, with the type's storage found once; see
+/// [`AssetManager::slots`].
+pub struct AssetSlots<'a, T> {
+    metadata: Option<&'a AssetColumnMetadata>,
+    column: Option<&'a ErasedVecStorage<dyn Asset>>,
+    asset_type: PhantomData<fn() -> T>,
+}
+
+impl<'a, T> AssetSlots<'a, T>
+where
+    T: Asset + TraitAccessible<dyn Asset>,
+{
+    /// Borrows the asset that `handle` refers to, or returns `None` when the
+    /// handle is stale.
+    pub fn get(&self, handle: Handle<T>) -> Option<&'a T> {
+        let row = self.row(handle)?;
+        Some(self.column?.get::<T>(row))
+    }
+
+    /// Returns whether `handle` still refers to a live asset.
+    pub fn contains(&self, handle: Handle<T>) -> bool {
+        self.row(handle).is_some()
+    }
+
+    /// The row `handle`'s live slot occupies; the `row_slots` check is what proves the slot is
+    /// occupied (see [`AssetManager::slot_row`]).
+    fn row(&self, handle: Handle<T>) -> Option<usize> {
+        let metadata = self.metadata?;
+        let slot_index = handle.index as usize;
+        if metadata.generations.get(slot_index) != Some(&handle.generation) {
+            return None;
+        }
+        let row = *metadata.slot_rows.get(slot_index)?;
+        (metadata.row_slots.get(row as usize) == Some(&handle.index)).then_some(row as usize)
+    }
+}
+
 impl AssetManager {
+    /// The assets of type `T`, for a loop over many handles: finds the type's storage once, saving
+    /// the hash lookups [`Self::get`] repeats per handle.
+    pub fn slots<T>(&self) -> AssetSlots<'_, T>
+    where
+        T: Asset + TraitAccessible<dyn Asset>,
+    {
+        let key = self.key_of::<T>();
+        AssetSlots {
+            metadata: key.and_then(|key| self.metadata.get(&key)),
+            column: key.and_then(|key| self.columns.get_trait_storage(key)),
+            asset_type: PhantomData,
+        }
+    }
+
     /// Returns the registered name of the asset type whose Rust type path is
     /// `type_path` (`std::any::type_name`), if a type with that path registered.
     /// This is the name a `Handle<T>` field's asset type is recorded as.
@@ -979,11 +1030,7 @@ impl AssetManager {
     where
         T: Asset + TraitAccessible<dyn Asset>,
     {
-        if !self.is_live(handle) {
-            return None;
-        }
-        let row = self.slot_row::<T>(handle.index)?;
-        Some(self.column::<T>().get::<T>(row as usize))
+        self.slots::<T>().get(handle)
     }
 
     /// Mutably borrows the asset that `handle` refers to, or returns `None` when
@@ -1206,7 +1253,7 @@ impl AssetManager {
     where
         T: Asset + TraitAccessible<dyn Asset>,
     {
-        self.is_live(handle) && self.slot_row::<T>(handle.index).is_some()
+        self.slots::<T>().contains(handle)
     }
 
     /// Returns the number of live assets of type `T`.
