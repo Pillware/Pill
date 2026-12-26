@@ -1,5 +1,5 @@
 //! Builds the renderer as a job on the engine's pool, so attaching to a window does not stall the frame.
-//! # Responsibilities: skip frames until the build lands, replay the surface calls made meanwhile
+//! # Responsibilities: skip frames until the build lands, replay the surface calls and snapshots made meanwhile
 
 // External crates
 use pill_core::jobs::{self, Job};
@@ -7,8 +7,9 @@ use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_engine::AssetManager;
 use pill_renderer_api::{
-    editor::SnapshotResult, DisplayFrame, PixelByteOrder, PresentPreference, RawWindowData,
-    RenderFrame, SurfaceId, SurfaceOptions,
+    editor::{SnapshotRequest, SnapshotResult},
+    DisplayFrame, PixelByteOrder, PresentPreference, RawWindowData, RenderFrame, SurfaceId,
+    SurfaceOptions,
 };
 
 // Internal crates
@@ -38,6 +39,7 @@ enum Stage {
     Building {
         worker: Job<Result<Renderer>>,
         deferred: Vec<Deferred>,
+        snapshots: Vec<SnapshotRequest>,
     },
     Ready(Box<Renderer>),
     /// The build failed, for the reason held here; every frame returns it as
@@ -77,22 +79,26 @@ impl StartingRenderer {
             stage: Stage::Building {
                 worker,
                 deferred: Vec::new(),
+                snapshots: Vec::new(),
             },
             started_at: Instant::now(),
         })
     }
 
-    /// Takes the built renderer once its job is done: configures its
-    /// surface and replays the calls kept meanwhile.
-    fn poll(&mut self) {
+    /// Takes the built renderer once its job is done: configures its surface, replays
+    /// the calls kept meanwhile and returns the requests kept for its first frame.
+    fn poll(&mut self) -> Vec<SnapshotRequest> {
         let Stage::Building { worker, .. } = &mut self.stage else {
-            return;
+            return Vec::new();
         };
         let Some(finished) = worker.try_take() else {
-            return;
+            return Vec::new();
         };
-        let Stage::Building { deferred, .. } =
-            std::mem::replace(&mut self.stage, Stage::Failed(String::new()))
+        let Stage::Building {
+            deferred,
+            snapshots,
+            ..
+        } = std::mem::replace(&mut self.stage, Stage::Failed(String::new()))
         else {
             unreachable!("matched above");
         };
@@ -119,7 +125,7 @@ impl StartingRenderer {
                     "the renderer did not start"
                 );
                 self.stage = Stage::Failed(reason);
-                return;
+                return Vec::new();
             }
         };
         for call in deferred {
@@ -131,6 +137,7 @@ impl StartingRenderer {
             "renderer ready"
         );
         self.stage = Stage::Ready(Box::new(renderer));
+        snapshots
     }
 
     fn ready(&self) -> Option<&Renderer> {
@@ -222,10 +229,19 @@ impl PillRenderer for StartingRenderer {
     }
 
     fn render(&mut self, frame: &RenderFrame, assets: &AssetManager) -> Result<FrameOutcome> {
-        self.poll();
+        let held_snapshots = self.poll();
         match &mut self.stage {
-            Stage::Ready(renderer) => renderer.render(frame, assets),
-            Stage::Building { .. } => Ok(FrameOutcome::Skipped),
+            Stage::Ready(renderer) if held_snapshots.is_empty() => renderer.render(frame, assets),
+            Stage::Ready(renderer) => {
+                let mut frame = frame.clone();
+                frame.snapshot_requests.splice(0..0, held_snapshots);
+                renderer.render(&frame, assets)
+            }
+            Stage::Building { snapshots, .. } => {
+                // The editor waits for an answer to each request; the first ready frame answers them.
+                snapshots.extend(frame.snapshot_requests.iter().cloned());
+                Ok(FrameOutcome::Skipped)
+            }
             Stage::Failed(reason) => Err(RendererError::Backend {
                 detail: reason.clone(),
             }),
