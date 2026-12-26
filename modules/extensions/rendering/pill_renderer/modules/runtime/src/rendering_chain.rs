@@ -564,10 +564,10 @@ impl GpuRenderingChain {
             && self.source_rendering_chain.as_ref() == Some(&source_rendering_chain)
             && self.passes.len() == rendering_chain.len()
             && self.bound_textures.len() == bound_textures.len();
-        let previous_names: Vec<String> = self
+        let previous_chain: Vec<ResolvedPass> = self
             .source_rendering_chain
-            .as_ref()
-            .map(|(passes, _)| passes.iter().map(|pass| pass.name.clone()).collect())
+            .take()
+            .map(|(passes, _)| passes)
             .unwrap_or_default();
         let previous_bound_textures = std::mem::take(&mut self.bound_textures);
         let mut previous_passes: Vec<Option<PassSlot>> = std::mem::take(&mut self.passes)
@@ -599,7 +599,9 @@ impl GpuRenderingChain {
             let previous = previous_passes
                 .get_mut(pass_index)
                 .and_then(Option::take)
-                .filter(|_| previous_names.get(pass_index) == Some(&pass.name));
+                .filter(|_| {
+                    previous_chain.get(pass_index).map(|old| &old.name) == Some(&pass.name)
+                });
             let slot = match previous {
                 Some(slot)
                     if reuse_unchanged
@@ -620,12 +622,15 @@ impl GpuRenderingChain {
                     ),
                     previous,
                 ) {
-                    // The old pass keeps drawing only while the shader binds as it did: its
-                    // draws use materials built against the current shader object.
+                    // The old pass keeps drawing only while the shader binds as it did and
+                    // the pass records the same way: its pipeline fits only those attachments.
                     (
                         PassSlot::Pending,
                         Some(PassSlot::Drawable(old_pass) | PassSlot::Replacing(old_pass)),
                     ) if !targets_changed
+                        && previous_chain
+                            .get(pass_index)
+                            .is_some_and(|old| old.settings == pass.settings)
                         && current_shader(pass, &rendering_chain_context)
                             .is_some_and(|shader| old_pass.binds_like(shader)) =>
                     {

@@ -261,9 +261,10 @@ struct CompiledShader {
     object: std::result::Result<RendererShader, String>,
 }
 
-/// The textures, meshes and bytes uploaded since the sync last caught up.
+/// The shaders, textures, meshes and bytes built since the sync last caught up.
 #[derive(Default)]
 struct UploadTally {
+    shaders: u32,
     textures: u32,
     meshes: u32,
     bytes: u64,
@@ -342,6 +343,7 @@ impl RenderingResourcesManager {
                 Uploaded::Texture(texture) => uploaded_textures.push(texture),
             }
         }
+        let landed = epoch_advanced || !uploaded_meshes.is_empty() || !uploaded_textures.is_empty();
         let meshes_deferred = self.sync_meshes(assets, state, uploaded_meshes, scan);
         let scan_textures = scan || self.textures_refused;
         let textures_deferred = self.sync_textures(assets, state, uploaded_textures, scan_textures);
@@ -363,6 +365,12 @@ impl RenderingResourcesManager {
         if shaders_deferred || meshes_deferred || textures_deferred {
             return;
         }
+        // An object that landed without a scan may belong to an asset removed while its job ran;
+        // one more scan sweeps it.
+        if landed && !scan {
+            self.scanned_revision = None;
+            return;
+        }
         self.synced_revision = Some(revision);
         self.log_drained_uploads();
     }
@@ -375,7 +383,7 @@ impl RenderingResourcesManager {
     /// Logs what was uploaded since the sync last caught up, when anything was.
     fn log_drained_uploads(&mut self) {
         let uploads = std::mem::take(&mut self.uploads);
-        if uploads.textures == 0 && uploads.meshes == 0 {
+        if uploads.shaders == 0 && uploads.textures == 0 && uploads.meshes == 0 {
             return;
         }
         let milliseconds = uploads.started_at.map_or(0.0, |started_at| {
@@ -383,6 +391,7 @@ impl RenderingResourcesManager {
         });
         pill_core::info!(
             target: telemetry_target::RENDERING,
+            shaders = uploads.shaders,
             textures = uploads.textures,
             meshes = uploads.meshes,
             bytes = uploads.bytes,
@@ -761,6 +770,7 @@ impl RenderingResourcesManager {
                 .insert(compiled.key, gpu_handle, compiled.version);
             self.changed_asset_keys.insert(compiled.key);
             shader_object_changed = true;
+            self.uploads.shaders += 1;
             if shader_recompiled {
                 pill_core::info!(
                     target: telemetry_target::RENDERING,

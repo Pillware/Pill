@@ -13,6 +13,7 @@ python3 devops/benchmarks/pill-mark.py run flythrough --project devops/benchmark
 - `--max-texture <edge>` (`PILL_BISTRO_MAX_TEXTURE`) halves textures at load until their longer edge is at most `<edge>`.
 - `--swap-at-s <s>` (`PILL_BISTRO_SWAP_AT_S`) unloads every other texture `<s>` s after the scene is in and loads them back 5 s later.
 - Loading uses `pill_assets` features `gltf_scene` and `ktx2`. KTX2 (Basis UASTC) is transcoded to RGBA8 at load time.
+- What was measured while tuning the renderer's background loading: [LOADING.md](LOADING.md).
 
 ## Attribution
 

@@ -1,14 +1,14 @@
-# pill_renderer: background loading notes
+# Bistro: background loading notes
 
 What was tried to keep Bistro at 60 fps while it loads in the background, how each attempt measured, and why the current code won. Kept for revisiting.
 
 ## Kept
 
-- Frame gate: 2 frames in flight. The CPU waits on the oldest until last frame end + period − last record time, and skips the draw if it is still running (`src/renderer/frame_gate.rs`).
-- Uploads: one engine-pool job per texture or mesh decodes it, creates the GPU object and records the level-0 copy and mip draws (`src/resources/uploads.rs`).
-- Staging: texture level 0 goes through a pool of 8 × 16 MiB mapped buffers, created on the upload thread and reused after `map_async`; a larger texture gets a buffer of its own, one at a time. This caps texture uploads in flight at 8 + 1 (`src/gpu/staging_pool.rs`).
+- Frame gate: 2 frames in flight. The CPU waits on the oldest until last frame end + period − last record time, and skips the draw if it is still running (`pill_renderer/modules/runtime/src/renderer/frame_gate.rs`).
+- Uploads: one engine-pool job per texture or mesh decodes it, creates the GPU object and records the level-0 copy and mip draws (`pill_renderer/modules/runtime/src/resources/uploads.rs`).
+- Staging: texture level 0 goes through a pool of 8 × 16 MiB mapped buffers, created on the upload thread and reused after `map_async`; a larger texture gets a buffer of its own, one at a time. This caps texture uploads in flight at 8 + 1 (`pill_renderer/modules/runtime/src/gpu/staging_pool.rs`).
 - Landing: up to 64 MiB of finished uploads per frame (`SUBMIT_BYTES_PER_FRAME`).
-- Native device: built as a job, frames skipped until it lands (`src/starting.rs`).
+- Native device: built as a job, frames skipped until it lands (`pill_renderer/modules/runtime/src/starting.rs`).
 
 ## Measurement
 
