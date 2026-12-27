@@ -9,7 +9,7 @@
 // pool, and the pool itself - and this stage resolves the hit through them.
 //
 // `InstanceID()` is the instance's custom index in the top-level structure,
-// which `acceleration.rs` fills with the draw's index in the frame. `PrimitiveIndex()`
+// which `acceleration.rs` fills with the instance's scene slot. `PrimitiveIndex()`
 // is the triangle within the mesh, so the pool lookup is the instance's index
 // offset plus three times that.
 

@@ -25,7 +25,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 // External crates
-use pill_engine::AssetManager;
+use pill_engine::{AssetManager, World};
 
 // Current crate
 use crate::{
@@ -143,7 +143,7 @@ pub struct RenderMetrics {
     pub passes_with_draws: u32,
     /// Passes of the frame's rendering chain, whether or not they drew anything.
     pub passes: u32,
-    /// Bytes of instance data the frame's draw queue carried.
+    pub instances: u32,
     pub instance_bytes: u64,
     /// The parts of the draw the renderer timed, in the order it drew them, as
     /// `(label, microseconds)`. Every slot from the first unused one on is
@@ -394,6 +394,10 @@ pub trait PillRenderer {
     /// reason [`Self::resize_surface`] has none.
     fn set_surface_viewport(&mut self, id: SurfaceId, viewport: Option<RenderViewport>);
 
+    /// Updates the renderer's retained scene; hosts call it right before [`Self::render`].
+    /// No default, like [`Self::resize_surface`]: a forgotten forward would draw nothing.
+    fn sync_scene(&mut self, world: &World, assets: &AssetManager);
+
     /// Draws one frame from `assets` and presents it.
     ///
     /// Returns [`FrameOutcome::Skipped`] when there is nothing to present: a
@@ -564,6 +568,7 @@ pub struct HeadlessRenderer;
 impl PillRenderer for HeadlessRenderer {
     fn resize_surface(&mut self, _: SurfaceId, _: u32, _: u32) {}
     fn set_surface_viewport(&mut self, _: SurfaceId, _: Option<RenderViewport>) {}
+    fn sync_scene(&mut self, _: &World, _: &AssetManager) {}
     fn render(&mut self, _: &RenderFrame, _: &AssetManager) -> Result<FrameOutcome, RendererError> {
         Ok(FrameOutcome::Skipped)
     }

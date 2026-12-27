@@ -55,3 +55,6 @@ pub mod projection;
 /// Where each role sits in the camera bind group, and what a shader reads when
 /// no layer fills it.
 pub mod roles;
+
+/// The retained scene both renderers draw from: slots, bins and visibility.
+pub mod scene;

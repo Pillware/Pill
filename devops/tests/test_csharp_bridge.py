@@ -110,11 +110,15 @@ MANAGED_PROJECT_PROBE_CS = MANAGED_PROJECT_BRIDGE_PROBE_CS
 # paths no component row anchors - standalone `#[derive(PillMirror)]` value
 # types and a `#[pill_mirror_fn]` free function - inside the same session that
 # asserts `pill_spline`'s component mirror.
+#
+# `pill_renderer` draws the probe cube C# moves, so the scene check has a retained scene to compare.
 CSHARP_SETTINGS = """\
 name: "C# Bridge Test"
 build_binary_name: "CSharpBridgeTest"
 modules:
   pill_rendering:
+    enabled: true
+  pill_renderer:
     enabled: true
   pill_spline:
     enabled: true
@@ -352,9 +356,56 @@ public static class SchedulePostProjectProbe
             $"[probe] schedule post_project frame={ScheduleProbeState.PostFrames} markers={count}");
     }
 }
+
+/// <summary>Spawns one cube the renderer draws, for the scene check.</summary>
+public static class SceneCheckProbeStartup
+{
+    [Startup]
+    public static void Start(Commands commands, ResMut<AssetManager> assets)
+    {
+        Handle<global::pill_rendering.Mesh> mesh = assets
+            .Import<global::pill_rendering.Mesh>(AssetImportStartup.CubeMesh, MetadataPolicy.CreateIfMissing)
+            .Handle;
+        Handle<global::pill_rendering.Material> material = assets
+            .ImportStandalone<global::pill_rendering.Material>("materials/scene_probe.material")
+            .Handle;
+        commands.CreateEntity()
+            .With(global::pill_engine.TransformComponent.At(0.0f, 2.0f, 0.0f, 0.5f))
+            .With(global::pill_rendering.MeshRendererComponent.From(mesh, material))
+            .Build();
+    }
+}
+
+/// <summary>Moves every drawn entity each frame through a <c>Write</c> term.</summary>
+public static class SceneCheckProbeMover
+{
+    // Only this system touches the counter, and a reload restarting it is harmless.
+#pragma warning disable PILL0301
+    private static int _frame;
+#pragma warning restore PILL0301
+
+    [System]
+    public static void Run(
+        Query<Write<global::pill_engine.TransformComponent>,
+            Read<global::pill_rendering.MeshRendererComponent>> drawables)
+    {
+        _frame++;
+        float x = (_frame % 120) / 30.0f - 2.0f;
+        foreach (var row in drawables.Rows())
+        {
+            if (!row.MeshRendererComponent.Material.IsValid)
+                continue;
+            row.TransformComponent = global::pill_engine.TransformComponent.At(x, 2.0f, 0.0f, 0.5f);
+        }
+    }
+}
 '''
 
 # --- C# / bridge specific output tokens ---------------------------------------
+
+# The renderer's line for a frame whose drawn-pass count changed; a drawn probe
+# cube makes `instances` above zero.
+FRAME_DRAWS_PATTERN = re.compile(r"frame draws \|.*instances=(\d+)")
 
 # The host's collectible loader prints this after a successful assembly swap.
 CSHARP_RELOADED_TOKEN = "[csharp_runtime] reloaded managed.dll"
@@ -1289,6 +1340,7 @@ def launch_host():
     """Launches the standalone host exe with PROJECT_PATH pinned to the C# project."""
     environment = os.environ.copy()
     environment["PROJECT_PATH"] = MANAGED_PROJECT_PATH
+    environment[SCENE_CHECK_VARIABLE] = "1"
     return launch_process([str(HOST_EXE)], MODULES_ROOT, environment)
 
 
@@ -1332,6 +1384,16 @@ def verify_unload_ledger(session_output: str) -> bool:
     return True
 
 
+def verify_probe_cube_drawn(session_output: str) -> bool:
+    """The renderer drew the probe cube, so the scene check compared a drawn, moving row."""
+    drawn = [int(count) for count in FRAME_DRAWS_PATTERN.findall(session_output)]
+    if not any(count > 0 for count in drawn):
+        print(f"  [FAIL] No frame drew an instance (instances seen: {drawn}); the probe cube was not drawn.")
+        return False
+    print(f"  [OK] The probe cube was drawn ({max(drawn)} instance(s)).")
+    return True
+
+
 def csharp_runner() -> ScenarioRunner:
     """The runner settings for this suite.
 
@@ -1372,6 +1434,13 @@ def run_csharp_session() -> bool:
                 break
 
         if session_passed and not verify_unload_ledger(monitor.output_since(0)):
+            session_passed = False
+
+        # The probe cube moves through `Write<TransformComponent>`, so a C#
+        # write that skipped its change tick shows up here as a stale matrix.
+        if session_passed and not verify_probe_cube_drawn(monitor.output_since(0)):
+            session_passed = False
+        if session_passed and not verify_scene_check(monitor.output_since(0)):
             session_passed = False
 
         if session_passed:

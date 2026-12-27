@@ -4,10 +4,11 @@
 //! # Responsibilities
 //!
 //! - Define [`RenderFrame`], the per-update renderer input, and the values it
-//!   holds: [`RenderInstance`] for each drawable, [`ResolvedPass`] for each
-//!   pass of the rendering chain, [`AppendPass`] for a pass an owner added and
-//!   [`RenderingChainSource`] for what the rendering chain was built from. An asset the frame
-//!   names is an [`AssetKey`].
+//!   holds: [`ResolvedPass`] for each pass of the rendering chain,
+//!   [`AppendPass`] for a pass an owner added and [`RenderingChainSource`] for
+//!   what the rendering chain was built from. An asset the frame names is an
+//!   [`AssetKey`].
+//! - Define [`RenderInstance`], one drawable of an editor's snapshot request.
 //! - Define the vocabulary a resolved pass is written in: [`PassSettings`],
 //!   [`PassKind`], [`PassTarget`], [`PassSurfaces`], [`CullMode`] and
 //!   [`MaterialParameter`].
@@ -461,8 +462,6 @@ pub struct AppendPass {
 )]
 #[derive(Clone, Debug)]
 pub struct RenderFrame {
-    /// Every drawable collected from the world this update, in traversal order.
-    pub instances: Vec<RenderInstance>,
     /// The rendering chain to run this frame, built from the pipeline the game selected.
     /// An empty rendering chain asks for a cleared frame and nothing else, which is what
     /// a pipeline with every pass disabled means.
@@ -597,7 +596,6 @@ pub struct RenderFrame {
 impl Default for RenderFrame {
     fn default() -> Self {
         Self {
-            instances: Vec::new(),
             passes: Vec::new(),
             append_passes: Vec::new(),
             rendering_chain_source: None,

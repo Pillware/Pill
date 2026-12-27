@@ -66,7 +66,7 @@ impl GBufferPrepassPath {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct GBufferDrawParams {
-    /// The queue position, which is the traced instance index.
+    /// The instance's scene slot, which is the traced instance index.
     pub instance_id: [u32; 4],
     /// Current world-from-model matrix, column-major.
     pub current_model: [[f32; 4]; 4],

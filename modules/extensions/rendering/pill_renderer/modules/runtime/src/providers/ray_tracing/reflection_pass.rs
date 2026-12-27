@@ -14,7 +14,7 @@
 //!
 //! The shadow pass is the template; the scaffolding lives in `trace_pipeline`
 //! and this file keeps what the reflection pass declares. The frame uploads
-//! one [`TracedInstance`] per draw and a pool holding every mesh's positions
+//! one [`TracedInstance`] per scene slot and a pool holding every mesh's positions
 //! and normals, because a closest-hit has neither a vertex buffer nor a
 //! material bind group.
 
@@ -182,7 +182,7 @@ impl SkyAppearance {
 /// One instance's slice of the pools, and the material the hit shades with.
 ///
 /// The layout is the one `scene_closesthit.hlsl` declares. The instance index
-/// is the draw's index in the frame, which is the value the top-level structure
+/// is the instance's scene slot, which is the value the top-level structure
 /// puts in the record's custom index.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
