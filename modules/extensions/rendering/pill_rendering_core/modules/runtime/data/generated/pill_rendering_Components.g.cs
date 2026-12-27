@@ -120,6 +120,46 @@ namespace pill_rendering
 {
 
     [StructLayout(LayoutKind.Explicit, Size = 20)]
+    public partial struct PointLightComponent
+    {
+        [FieldOffset(0)] public float Color0;
+        [FieldOffset(4)] public float Color1;
+        [FieldOffset(8)] public float Color2;
+        [FieldOffset(12)] public float Intensity;
+        [FieldOffset(16)] public float Range;
+        /// Live ABI bytes of this component row (safe code).
+        public readonly Span<byte> Raw =>
+            MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref Unsafe.AsRef(in this), 1));
+    }
+
+
+}
+
+namespace pill_rendering
+{
+
+    [StructLayout(LayoutKind.Explicit, Size = 28)]
+    public partial struct SpotLightComponent
+    {
+        [FieldOffset(0)] public float Color0;
+        [FieldOffset(4)] public float Color1;
+        [FieldOffset(8)] public float Color2;
+        [FieldOffset(12)] public float Intensity;
+        [FieldOffset(16)] public float Range;
+        [FieldOffset(20)] public float InnerAngle;
+        [FieldOffset(24)] public float OuterAngle;
+        /// Live ABI bytes of this component row (safe code).
+        public readonly Span<byte> Raw =>
+            MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref Unsafe.AsRef(in this), 1));
+    }
+
+
+}
+
+namespace pill_rendering
+{
+
+    [StructLayout(LayoutKind.Explicit, Size = 20)]
     public partial struct MeshRendererComponent
     {
         [FieldOffset(0)] public global::TracyLive.Handle<global::pill_rendering.Mesh> Mesh;

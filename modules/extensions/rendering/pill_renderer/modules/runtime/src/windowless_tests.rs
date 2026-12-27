@@ -5,10 +5,11 @@
 use std::f32::consts::{PI, TAU};
 
 // External crates
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use pill_engine::{
     trait_type_map::TraitAccessible, Asset, AssetManager, Component, Engine, Handle, World,
 };
+use pill_renderer_api::pipeline::{set_pipeline, Pipeline};
 use pill_renderer_api::{
     CameraBinding, FrameOutcome, PillRenderer, RenderFrame, SurfaceCameras, SurfaceId,
 };
@@ -17,6 +18,7 @@ use pill_rendering::{
     MeshRendererComponent, MeshVertex, Shader, SkyComponent, Texture, TextureType,
     TransformComponent,
 };
+use pill_rendering_core::camera::CameraParameters;
 use pill_rendering_shaders::pipelines::{
     pbr_pipeline,
     sky::{sky_material, EQUIRECT_SHADER_PATH},
@@ -76,13 +78,28 @@ impl Stage {
     }
 
     /// Runs the systems once and draws a frame.
-    pub(crate) fn draw(&mut self) -> FrameOutcome {
+    /// A frame that is not drawn, as one the GPU has no time for.
+    pub(crate) fn skip(&mut self) {
         self.engine.process_frame().expect("the systems run");
+        let world = self.engine.world();
+        let assets = world.get_resource::<AssetManager>().expect("registered");
+        self.renderer.sync_scene(world, assets);
+    }
+
+    pub(crate) fn draw(&mut self) -> FrameOutcome {
+        self.skip();
         let world = self.engine.world();
         let frame = world.get_resource::<RenderFrame>().expect("inserted");
         let assets = world.get_resource::<AssetManager>().expect("registered");
-        self.renderer.sync_scene(world, assets);
         self.renderer.render(frame, assets).expect("a drawn frame")
+    }
+
+    /// The first surface as this pipeline draws it once everything is loaded, saved too.
+    pub(crate) fn picture_of(&mut self, name: &str, pipeline: Pipeline) -> Picture {
+        set_pipeline(self.world(), pipeline).expect("a valid pipeline");
+        let picture = self.settled_picture(SurfaceId::PRIMARY);
+        picture.save(name);
+        picture
     }
 
     /// Draws until every asset is on the GPU, and returns the image drawn after that.
@@ -130,6 +147,14 @@ impl Picture {
         let theirs = other.rgba.as_chunks::<4>().0;
         let pairs = self.rgba.as_chunks::<4>().0.iter().zip(theirs);
         pairs.filter(|(mine, theirs)| mine != theirs).count()
+    }
+
+    /// The most levels any channel differs by from another picture of the same size.
+    pub(crate) fn farthest_level(&self, other: &Self) -> u8 {
+        assert_eq!(self.size, other.size);
+        let pairs = self.rgba.iter().zip(&other.rgba);
+        let levels = pairs.map(|(mine, theirs)| mine.abs_diff(*theirs));
+        levels.max().unwrap_or(0)
     }
 
     fn different_colours(&self) -> usize {
@@ -280,8 +305,13 @@ pub(crate) fn show_on_second_surface(stage: &mut Stage) {
     stage.world().insert_resource(cameras);
 }
 
-fn looking_from(position: Vec3) -> TransformComponent {
-    let view = glam::camera::rh::view::look_at_mat4(position, Vec3::ZERO, Vec3::Y);
+/// A place to stand, turned toward the middle of the world.
+pub(crate) fn looking_from(position: Vec3) -> TransformComponent {
+    looking_at(position, Vec3::ZERO)
+}
+
+pub(crate) fn looking_at(position: Vec3, target: Vec3) -> TransformComponent {
+    let view = glam::camera::rh::view::look_at_mat4(position, target, Vec3::Y);
     TransformComponent {
         translation: position.to_array(),
         rotation: Quat::from_mat4(&view.inverse()).to_array(),
@@ -289,20 +319,32 @@ fn looking_from(position: Vec3) -> TransformComponent {
     }
 }
 
-fn assets(world: &mut World) -> &mut AssetManager {
+/// Where a camera at this place sees a point, in pixels of the first surface.
+pub(crate) fn pixel_of(eye: TransformComponent, point: Vec3) -> Vec2 {
+    let mut camera = CameraParameters::new();
+    let aspect_ratio = SIZE.0 as f32 / SIZE.1 as f32;
+    camera.update_from_components(&CameraComponent::default(), &eye, aspect_ratio);
+    let place = camera.view_projection_matrix.project_point3(point);
+    Vec2::new(place.x * 0.5 + 0.5, 0.5 - place.y * 0.5) * Vec2::new(SIZE.0 as f32, SIZE.1 as f32)
+}
+
+/// The World's assets.
+pub(crate) fn assets(world: &mut World) -> &mut AssetManager {
     world
         .get_resource_mut::<AssetManager>()
         .expect("registered")
 }
 
-fn add<T>(world: &mut World, asset: T) -> Handle<T>
+/// Adds an asset of any type.
+pub(crate) fn add<T>(world: &mut World, asset: T) -> Handle<T>
 where
     T: Asset + TraitAccessible<dyn Asset>,
 {
     assets(world).add(asset)
 }
 
-fn spawn(world: &mut World, transform: TransformComponent, component: impl Component) {
+/// Makes an entity of one component at a place.
+pub(crate) fn spawn(world: &mut World, transform: TransformComponent, component: impl Component) {
     world
         .create_entity()
         .with(transform)
@@ -329,7 +371,8 @@ pub(crate) fn spawn_mesh(
     spawn(world, transform, renderer);
 }
 
-fn pbr_material(
+/// A material of the PBR shader, without pictures.
+pub(crate) fn pbr_material(
     world: &mut World,
     base: [f32; 3],
     roughness: f32,
@@ -374,7 +417,8 @@ fn sphere_mesh() -> Mesh {
     Mesh::from_data("test.sphere", vertices, indices)
 }
 
-fn floor_mesh() -> Mesh {
+/// Eight by eight, facing up.
+pub(crate) fn floor_mesh() -> Mesh {
     let corners = [(-4.0, -4.0), (-4.0, 4.0), (4.0, 4.0), (4.0, -4.0)];
     let vertices = corners
         .map(|(x, z)| vertex(Vec3::new(x, 0.0, z), [x, z], Vec3::Y, Vec3::X))
@@ -382,7 +426,8 @@ fn floor_mesh() -> Mesh {
     Mesh::from_data("test.floor", vertices, vec![0, 1, 2, 0, 2, 3])
 }
 
-fn vertex(
+/// A vertex whose tangent basis is right-handed.
+pub(crate) fn vertex(
     position: Vec3,
     texture_coordinates: [f32; 2],
     normal: Vec3,
@@ -416,7 +461,8 @@ fn bump_texture() -> Texture {
     })
 }
 
-fn texture_from(
+/// A picture of 64 by 64, one texel at a time.
+pub(crate) fn texture_from(
     name: &str,
     texture_type: TextureType,
     texel: impl Fn(u32, u32) -> [u8; 4],

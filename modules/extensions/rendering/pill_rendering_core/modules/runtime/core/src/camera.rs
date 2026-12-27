@@ -30,6 +30,7 @@
 
 // External crates
 use pill_core::math::{Matrix4f, Vector3f, Vector4f};
+use pill_renderer_api::pass::View;
 use pill_rendering::components::{CameraComponent, TransformComponent};
 
 // =============================================================================
@@ -74,6 +75,14 @@ impl CameraParameters {
             view_projection_matrix: Matrix4f::IDENTITY,
             inverse_view_projection_matrix: Matrix4f::IDENTITY,
         }
+    }
+
+    /// What a surface's camera sees through its viewport.
+    pub fn of_view(view: &View) -> Self {
+        let mut camera = Self::new();
+        let aspect_ratio = view.viewport.width as f32 / view.viewport.height as f32;
+        camera.update_from_components(&view.camera, &view.transform, aspect_ratio);
+        camera
     }
 
     /// Rebuilds the uniform values from the camera and transform components.
@@ -322,6 +331,17 @@ pub fn sanitize_projection_inputs(
         far,
         (!replacement_reasons.is_empty()).then(|| replacement_reasons.join("; ")),
     )
+}
+
+/// How a shader turns a depth buffer's value into a distance from the camera's plane:
+/// `(x + y * depth) / (z + w * depth)`.
+pub fn distance_from_depth(camera_component: &CameraComponent) -> [f32; 4] {
+    let (_, near, far, _) = sanitize_projection_inputs(camera_component);
+    if camera_component.orthographic {
+        [near, far - near, 1.0, 0.0]
+    } else {
+        [near * far, 0.0, far, near - far]
+    }
 }
 
 // =============================================================================

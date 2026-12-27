@@ -157,6 +157,23 @@ fn the_figure_draws_the_ring_and_every_spoke() {
 }
 
 #[test]
+fn the_cone_figure_is_a_circle_and_four_lines_to_it() {
+    let circle_segments = {
+        let mut draw = GizmoDraw::new();
+        draw.circle([0.0; 3], FORWARD_AXIS, 1.0, [1.0; 4]);
+        draw.segment_count()
+    };
+    let mut draw = GizmoDraw::new();
+    draw_cone_figure(
+        [0.0; 3],
+        FORWARD_AXIS,
+        &SpotLightComponent::default(),
+        &mut draw,
+    );
+    assert_eq!(draw.segment_count(), circle_segments + 4);
+}
+
+#[test]
 fn the_declaration_replaces_the_types_drawing_for_the_selection_only() {
     let declaration = light_figure_override();
     assert_eq!(
@@ -188,6 +205,11 @@ fn the_declared_names_are_the_types_own_stored_names() {
         DIRECTIONAL_LIGHT_TYPE,
         DirectionalLightComponent::shared_name().unwrap()
     );
+    assert_eq!(
+        POINT_LIGHT_TYPE,
+        PointLightComponent::shared_name().unwrap()
+    );
+    assert_eq!(SPOT_LIGHT_TYPE, SpotLightComponent::shared_name().unwrap());
 }
 
 #[test]

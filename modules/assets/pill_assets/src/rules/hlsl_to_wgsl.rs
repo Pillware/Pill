@@ -164,11 +164,17 @@ impl Rule for HlslToWgsl {
             })?;
 
         // Step 2: Build the command line and run the compiler with the cook's
-        // time limit.
+        // time limit. Without `-entry`, every marked function is compiled.
+        let source = std::fs::read_to_string(input).map_err(|error| CookError::Rule {
+            rule: self.name(),
+            input: input.to_owned(),
+            detail: format!("cannot read the source: {error}"),
+        })?;
         let mut slangc_command = Command::new(&compiler_path);
-        slangc_command
-            .arg(input)
-            .args(["-target", "wgsl", "-entry", entry_point, "-stage", stage]);
+        slangc_command.arg(input).args(["-target", "wgsl"]);
+        if source.matches("[shader(").count() < 2 {
+            slangc_command.args(["-entry", entry_point, "-stage", stage]);
+        }
         for directory in &self.include_directories {
             slangc_command.arg("-I").arg(directory);
         }

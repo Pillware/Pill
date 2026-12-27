@@ -10,7 +10,7 @@ use std::sync::Arc;
 use pill_core::telemetry::telemetry_target;
 use pill_core::warn;
 use pill_renderer_api::gpu::{
-    BindGroupId, Bindings, DepthUse, GpuObject, PipelineId, RenderPipelineDescriptor,
+    BindGroupId, Bindings, DepthBias, DepthUse, GpuObject, PipelineId, RenderPipelineDescriptor,
     SamplerDescriptor, SamplerId, ShaderSource, TextureFormat, TextureId, VertexInput,
 };
 use pill_renderer_api::pass::{
@@ -399,6 +399,9 @@ impl FilePass {
                 PassKind::Geometry | PassKind::Sky => DepthUse::Test,
                 PassKind::Fullscreen => DepthUse::Ignore,
             },
+            depth_format: None,
+            depth_bias: DepthBias::default(),
+            clamp_depth: false,
             cull: if is_geometry {
                 settings.cull
             } else {

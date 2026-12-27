@@ -242,7 +242,11 @@ fn a_pass_samples_the_depth_buffer() {
     let scene = pipeline.query(SceneQuery::default());
     let (surface, depth) = (pipeline.surface(), pipeline.depth());
     pipeline.pass(OpaquePass {
-        inputs: OpaqueInputs { scene },
+        inputs: OpaqueInputs {
+            scene,
+            sun_shadow: None,
+            lamps: None,
+        },
         outputs: OpaqueOutputs {
             color: surface,
             depth,

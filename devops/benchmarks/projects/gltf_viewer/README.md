@@ -10,8 +10,8 @@ python3 devops/tools/pill.py run devops/benchmarks/projects/gltf_viewer/gltf_vie
 - `PILL_GLTF`: the `.gltf` or `.glb` to show (default `local/assets/gltf/DamagedHelmet.glb`).
 - `PILL_SKY`: the `.hdr` panorama (default `local/assets/hdri/studio_small_08_1k.hdr`).
 - `PILL_SCREENSHOT=<png>` writes drawn frame `PILL_SCREENSHOT_FRAME` (default 10) to a file. It works in every project `pill_renderer` draws.
-- Left mouse button: orbit. Wheel or two-finger swipe: zoom.
-- Not read from the glTF: occlusion maps, alpha mask and blend, two-sided materials.
+- Left mouse button: orbit. Wheel or two-finger swipe: zoom. X: FXAA.
+- Not read from the glTF: occlusion maps, alpha blend.
 
 ## Attribution
 

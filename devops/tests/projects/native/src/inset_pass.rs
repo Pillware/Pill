@@ -8,10 +8,10 @@ use pill_renderer_api::gpu::{AssetFile, BindGroupId, PipelineId, SamplerDescript
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo, Target};
 
 /// The engine's vertex stage with this project's fragment stage.
-const SHADER: ShaderFile = ShaderFile {
-    vertex: AssetFile::engine("shaders/post_processing/fullscreen_vertex.hlsl"),
-    fragment: AssetFile::game("shaders/inset_fragment.hlsl"),
-};
+const SHADER: ShaderFile = ShaderFile::new(
+    AssetFile::engine("shaders/post_processing/fullscreen_vertex.hlsl"),
+    AssetFile::game("shaders/inset_fragment.hlsl"),
+);
 
 pub struct InsetInputs {
     pub picture: Target,

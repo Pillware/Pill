@@ -5,19 +5,26 @@
 use std::sync::Arc;
 
 // External crates
-use pill_assets::gltf_scene::{SceneMaterial, SceneMesh, SceneTexture, TextureKind};
+use pill_assets::gltf_scene::{
+    AlphaMode, Scene, SceneMaterial, SceneMesh, SceneTexture, TextureKind,
+};
 use pill_engine::Handle;
 
 // Current crate
-use crate::{Material, Mesh, MeshVertex, TexelSource, Texture, TextureType};
+use crate::color_space::srgb_to_linear_table;
+use crate::{
+    Material, Mesh, MeshVertex, PointLightComponent, Shader, TexelSource, Texture, TextureType,
+    TransformComponent,
+};
 
-/// How a glTF scene becomes assets: the prefix of their names, the longest texture edge (0 = as
-/// stored), and whether normal maps hold green down the image, where glTF has it up.
+/// How a glTF scene becomes assets. A `max_texture_edge` of 0 keeps textures as stored, and without
+/// `cutout_shader` ([`crate::CUTOUT_SHADER_GUID`]) materials with holes or two sides are solid.
 #[derive(Clone, Debug, Default)]
 pub struct GltfImport {
     pub name_prefix: String,
     pub max_texture_edge: u32,
     pub normal_green_points_down: bool,
+    pub cutout_shader: Option<Handle<Shader>>,
 }
 
 impl GltfImport {
@@ -79,12 +86,23 @@ impl GltfImport {
         material: &SceneMaterial,
         texture_handle: impl Fn(usize) -> Option<Handle<Texture>>,
     ) -> Material {
-        let [red, green, blue, _] = material.base_color_factor;
+        let [red, green, blue, alpha] = material.base_color_factor;
         let mut builder = Material::builder(format!("{}{}", self.name_prefix, material.name))
             .color_parameter("pbr_base", [red, green, blue])
             .scalar_parameter("pbr_roughness", material.roughness)
             .scalar_parameter("pbr_metallic", material.metallic)
             .color_parameter("pbr_emissive", material.emissive_factor);
+        let cutoff = match material.alpha_mode {
+            AlphaMode::Mask(cutoff) => cutoff / alpha.max(f32::EPSILON),
+            AlphaMode::Opaque | AlphaMode::Blend => 0.0,
+        };
+        let needs_cutout = cutoff > 0.0 || material.double_sided;
+        if let Some(shader) = self.cutout_shader.filter(|_| needs_cutout) {
+            builder = builder
+                .shader(&shader)
+                .scalar_parameter("pbr_alpha_cutoff", cutoff)
+                .scalar_parameter("pbr_double_sided", f32::from(material.double_sided));
+        }
         for (slot, texture) in texture_slots(material) {
             if let Some(handle) = texture.and_then(&texture_handle) {
                 builder = builder.texture(slot, &handle);
@@ -102,6 +120,66 @@ pub fn texture_slots(material: &SceneMaterial) -> [(&'static str, Option<usize>)
         ("metallic_roughness", material.metallic_roughness),
         ("emissive", material.emissive),
     ]
+}
+
+/// A lamp in the middle of every mesh of `scene` that gives off light of its own, in the colour
+/// it glows in. `power` gives the intensity and range for a material's name.
+pub fn lamps(
+    scene: &Scene,
+    power: impl Fn(&str) -> (f32, f32),
+) -> Result<Vec<(TransformComponent, PointLightComponent)>, String> {
+    let colors = scene
+        .materials
+        .iter()
+        .map(|material| glow_color(material, &scene.textures))
+        .collect::<Result<Vec<_>, String>>()?;
+    let glowing = scene.meshes.iter().filter_map(|mesh| {
+        let color = colors[mesh.material]?;
+        let positions = mesh.vertices.iter();
+        let sum: glam::Vec3 = positions
+            .map(|vertex| glam::Vec3::from(vertex.position))
+            .sum();
+        let place = TransformComponent {
+            translation: (sum / mesh.vertices.len().max(1) as f32).to_array(),
+            ..Default::default()
+        };
+        let (intensity, range) = power(&scene.materials[mesh.material].name);
+        let light = PointLightComponent {
+            color,
+            intensity,
+            range,
+        };
+        Some((place, light))
+    });
+    Ok(glowing.collect())
+}
+
+/// The linear colour a material glows in, its brightest channel at 1.
+fn glow_color(
+    material: &SceneMaterial,
+    textures: &[SceneTexture],
+) -> Result<Option<[f32; 3]>, String> {
+    let factor = glam::Vec3::from(material.emissive_factor);
+    if factor.max_element() <= 0.0 {
+        return Ok(None);
+    }
+    let texture = match material.emissive {
+        Some(index) => mean_color(&textures[index].decode()?.0),
+        None => glam::Vec3::ONE,
+    };
+    let color = factor * texture;
+    let brightest = color.max_element();
+    Ok((brightest > 0.0).then(|| (color / brightest).to_array()))
+}
+
+/// The linear mean of sRGB texels.
+fn mean_color(rgba: &[u8]) -> glam::Vec3 {
+    let linear = srgb_to_linear_table::<256>().map(f64::from);
+    let texels = rgba.as_chunks::<4>().0;
+    let sum = texels.iter().fold([0.0; 3], |sum, texel| {
+        std::array::from_fn(|channel| sum[channel] + linear[usize::from(texel[channel])])
+    });
+    glam::Vec3::from(sum.map(|sum| (sum / texels.len().max(1) as f64) as f32))
 }
 
 /// A glTF image, decoded and halved to the size cap when it is uploaded.
@@ -201,6 +279,71 @@ mod tests {
         let mesh = GltfImport::default().mesh(triangle([[0.0, 1.0], [1.0, 1.0], [0.0, 0.0]]));
         assert_eq!(mesh.vertices[0].tangent, [1.0, 0.0, 0.0]);
         assert_eq!(mesh.vertices[0].bitangent, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn material_with_holes_or_two_sides_gets_the_cutout_shader() {
+        let mut assets = pill_engine::AssetManager::new();
+        let shader = Shader::new("cutout")
+            .with_wgsl("vertex", "fragment")
+            .build()
+            .expect("both stages set");
+        let import = GltfImport {
+            cutout_shader: Some(assets.add(shader)),
+            ..Default::default()
+        };
+        let mut material = SceneMaterial {
+            base_color_factor: [1.0, 1.0, 1.0, 0.5],
+            ..Default::default()
+        };
+        let solid = import.material(&material, |_| None);
+        assert_eq!(solid.shader, Handle::INVALID);
+
+        for (alpha_mode, double_sided, cutoff) in [
+            (AlphaMode::Opaque, true, 0.0),
+            (AlphaMode::Mask(0.2), false, 0.4),
+        ] {
+            material.alpha_mode = alpha_mode;
+            material.double_sided = double_sided;
+            let built = import.material(&material, |_| None);
+            assert_eq!(Some(built.shader), import.cutout_shader);
+            for (name, value) in [
+                ("pbr_alpha_cutoff", cutoff),
+                ("pbr_double_sided", f32::from(double_sided)),
+            ] {
+                let expected = crate::MaterialParameter::Scalar(value);
+                assert_eq!(built.parameters.get(name), Some(&expected), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn glowing_mesh_is_a_lamp_in_its_middle_in_its_own_colour() {
+        let glowing = SceneMaterial {
+            emissive_factor: [2.0, 1.0, 0.0],
+            ..Default::default()
+        };
+        let scene = Scene {
+            meshes: vec![
+                triangle([[0.0; 2]; 3]),
+                SceneMesh {
+                    material: 1,
+                    ..triangle([[0.0; 2]; 3])
+                },
+            ],
+            materials: vec![SceneMaterial::default(), glowing],
+            textures: Vec::new(),
+        };
+        let lamps = lamps(&scene, |_| (24.0, 12.0)).expect("no texture to decode");
+        let [(place, light)] = lamps.as_slice() else {
+            panic!("{} lamps", lamps.len());
+        };
+        assert_eq!(place.translation, [1.0 / 3.0, 1.0 / 3.0, 0.0]);
+        assert_eq!(light.color, [1.0, 0.5, 0.0]);
+        assert_eq!((light.intensity, light.range), (24.0, 12.0));
+
+        let half_red = [[255, 0, 0, 255], [0, 0, 0, 255]].concat();
+        assert_eq!(mean_color(&half_red), glam::Vec3::new(0.5, 0.0, 0.0));
     }
 
     #[test]
