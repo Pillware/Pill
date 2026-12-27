@@ -55,10 +55,11 @@ uint2 lamps_near(float4 sv_position, float3 world_position)
     return light_cells[tile.x + row * light_grid.columns];
 }
 
-Lamp lamp_at(uint place)
+// Which of the `lamps` a place in `lamp_indices` names.
+uint lamp_index_at(uint place)
 {
     uint pair = lamp_indices[place >> 1];
-    return lamps[(pair >> ((place & 1u) * 16u)) & 0xFFFFu];
+    return (pair >> ((place & 1u) * 16u)) & 0xFFFFu;
 }
 
 // How much of a lamp's light reaches a point: the inverse square of the distance, brought

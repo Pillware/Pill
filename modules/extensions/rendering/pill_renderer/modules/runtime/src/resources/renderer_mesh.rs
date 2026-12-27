@@ -9,27 +9,16 @@
 //! - Upload a decoded [`Mesh`](crate::assets::Mesh) into the vertex and index
 //!   buffers one draw needs, refusing a mesh that carries no geometry
 //!   ([`RendererMesh`]).
-//!
-//! # Design
-//!
-//! The layout is one descriptor for the interleaved
-//! [`MeshVertex`](crate::assets::MeshVertex) type, not one per mesh. Its stride
-//! is the size of that type, and its attribute offsets are listed one by one in
-//! the same order as the type's fields, so a change to `MeshVertex` has to be
-//! made in both places. A mesh pipeline pairs the descriptor with the
-//! per-instance layout ([`Instance`](crate::Instance)). The two layouts fill
-//! one set of shader locations: the mesh attributes take 0 and 4 through 7, the
-//! instance attributes take 1 through 3.
 
 // Standard library
-use std::mem;
+use std::mem::{offset_of, size_of};
 
 // External crates
 use wgpu::util::DeviceExt;
 
 // Current crate
 use crate::{
-    assets::{Mesh, MeshVertex},
+    assets::{Mesh, PackedVertex},
     error::{RendererError, Result},
 };
 
@@ -119,13 +108,16 @@ impl RendererMesh {
         // add on its own.
         let mut vertex_buffer_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
         let mut index_buffer_usage = wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST;
+        if mesh.skin.is_some() {
+            vertex_buffer_usage |= wgpu::BufferUsages::STORAGE;
+        }
         if traces_rays {
             vertex_buffer_usage |= wgpu::BufferUsages::BLAS_INPUT;
             index_buffer_usage |= wgpu::BufferUsages::BLAS_INPUT;
         }
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{:?}_vertex_buffer", name)),
-            contents: bytemuck::cast_slice(&mesh.vertices),
+            contents: bytemuck::cast_slice(&packed(mesh)),
             // `COPY_DST` lets a same-sized update be written in place.
             usage: vertex_buffer_usage,
         });
@@ -174,6 +166,11 @@ impl RendererMesh {
         Ok(renderer_mesh)
     }
 
+    fn can_be_skinned(&self) -> bool {
+        let usage = self.vertex_buffer.usage();
+        usage.contains(wgpu::BufferUsages::STORAGE)
+    }
+
     /// Writes a changed mesh into the existing buffers when it has exactly as
     /// many vertices and indices as they hold, and returns `true` when it did.
     /// A mesh of another size needs [`Self::new`].
@@ -188,10 +185,11 @@ impl RendererMesh {
         if mesh.vertices.len() as u32 != self.vertex_count
             || mesh.indices.len() as u32 != self.index_count
             || mesh.vertices.is_empty()
+            || (mesh.skin.is_some() && !self.can_be_skinned())
         {
             return false;
         }
-        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&mesh.vertices));
+        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&packed(mesh)));
         queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&mesh.indices));
         if !self.reflection_vertices.is_empty() {
             self.reflection_vertices.clear();
@@ -219,44 +217,38 @@ impl RendererMesh {
 impl Vertex for RendererMesh {
     fn vertex_buffer_layout<'a>() -> wgpu::VertexBufferLayout<'a> {
         wgpu::VertexBufferLayout {
-            array_stride: mem::size_of::<MeshVertex>() as wgpu::BufferAddress,
+            array_stride: size_of::<PackedVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    // Vertex position
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    // Vertex texture coordinates
-                    // slangc maps TEXCOORD0 → @location(4), not 1
-                    offset: mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    // Vertex normal
-                    // slangc maps NORMAL → @location(5)
-                    offset: mem::size_of::<[f32; 5]>() as wgpu::BufferAddress,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    // Vertex tangent
-                    // slangc maps TANGENT → @location(6)
-                    offset: mem::size_of::<[f32; 8]>() as wgpu::BufferAddress,
-                    shader_location: 6,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    // Vertex bitangent
-                    // slangc maps BINORMAL → @location(7)
-                    offset: mem::size_of::<[f32; 11]>() as wgpu::BufferAddress,
-                    shader_location: 7,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-            ],
+            attributes: &ATTRIBUTES,
         }
     }
+}
+
+/// `slangc` gives TEXCOORD0, NORMAL, TANGENT and BINORMAL the locations from 4 on, as TEXCOORD1 to
+/// TEXCOORD3, the instance's matrix, take 1 to 3.
+const ATTRIBUTES: [wgpu::VertexAttribute; 5] = {
+    use wgpu::VertexFormat::{Float16x2, Float32x3, Snorm16x4, Snorm8x4};
+    [
+        attribute(0, offset_of!(PackedVertex, position), Float32x3),
+        attribute(4, offset_of!(PackedVertex, texture_coordinates), Float16x2),
+        attribute(5, offset_of!(PackedVertex, normal), Snorm16x4),
+        attribute(6, offset_of!(PackedVertex, tangent), Snorm8x4),
+        attribute(7, offset_of!(PackedVertex, bitangent), Snorm8x4),
+    ]
+};
+
+const fn attribute(
+    shader_location: u32,
+    offset: usize,
+    format: wgpu::VertexFormat,
+) -> wgpu::VertexAttribute {
+    wgpu::VertexAttribute {
+        format,
+        offset: offset as u64,
+        shader_location,
+    }
+}
+
+fn packed(mesh: &Mesh) -> Vec<PackedVertex> {
+    mesh.vertices.iter().map(PackedVertex::from).collect()
 }

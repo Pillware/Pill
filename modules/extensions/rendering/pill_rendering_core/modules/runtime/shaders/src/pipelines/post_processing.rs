@@ -193,7 +193,8 @@ mod tests {
             "grade_edge1",
             "grade_mix",
             "grain_amplitude",
-            "grain_pixels_per_texel",
+            "grain_size",
+            "grain_frames_per_second",
             "grain_tile_size",
         ] {
             assert!(

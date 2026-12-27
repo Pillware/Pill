@@ -119,6 +119,7 @@ pub struct SceneData {
     matrices: Vec<ModelRows>,
     last_matrices: Option<Vec<ModelRows>>,
     syncs: u64,
+    static_changes: u64,
     bounds: Vec<Aabb>,
     slot_entities: Vec<Entity>,
     parts: [PartSpace; 2],
@@ -142,6 +143,7 @@ impl SceneData {
             matrices: Vec::new(),
             last_matrices: None,
             syncs: 0,
+            static_changes: 0,
             bounds: Vec::new(),
             slot_entities: Vec::new(),
             parts: [PartSpace::default(), PartSpace::default()],
@@ -169,6 +171,11 @@ impl SceneData {
     /// How many times the scene was synced since it was last empty.
     pub fn syncs(&self) -> u64 {
         self.syncs
+    }
+
+    /// Grows whenever a static slot is written or left.
+    pub fn static_changes(&self) -> u64 {
+        self.static_changes
     }
 
     /// Every slot's model matrix. Slots no drawable owns hold stale values.
@@ -272,6 +279,7 @@ impl SceneData {
     fn clear(&mut self) {
         let mut empty = Self::new();
         empty.last_matrices = self.last_matrices.take().map(|_| Vec::new());
+        empty.static_changes = self.static_changes + 1;
         *self = empty;
     }
 
@@ -344,6 +352,9 @@ impl SceneData {
     /// Takes a drawable out of its range; the range's last drawable fills the
     /// gap, and an emptied range gives its slots back.
     fn remove_slot(&mut self, bin: BinId, part: Part, slot: u32) {
+        if part == Part::Static {
+            self.static_changes += 1;
+        }
         let base = self.parts[part as usize].base;
         let range = &mut self.bins.get_mut(bin).ranges[part as usize];
         range.len -= 1;
@@ -404,6 +415,9 @@ impl SceneData {
         self.matrices[index] = matrix;
         self.bounds[index] = bounds;
         self.slot_entities[index] = entity;
+        if part == Part::Static {
+            self.static_changes += 1;
+        }
         if part == Part::Static && !self.static_all_dirty {
             // Past one entry per static slot, the whole part is cheaper to list.
             if self.static_dirty.len() >= self.parts[Part::Static as usize].capacity as usize {

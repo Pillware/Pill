@@ -34,7 +34,7 @@ use super::{
     attributes, create_depth_state, create_pipeline, set_viewport, OverlayFrame,
     PipelineDescription,
 };
-use crate::assets::MeshVertex;
+use crate::assets::PackedVertex;
 use crate::components::RenderViewport;
 use crate::gpu::change_log::ChangeLog;
 use crate::gpu::layout_entries::{float_texture_entry, sampler_entry, uniform_buffer_entry};
@@ -296,7 +296,7 @@ impl EditorDrawer {
         // A mesh position, from the mesh's own vertex buffer, and the
         // instance's model rows from the outlined meshes' buffer.
         let mesh_position_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<MeshVertex>() as u64,
+            array_stride: std::mem::size_of::<PackedVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: attributes![0 => Float32x3],
         };

@@ -32,6 +32,7 @@ pub(crate) mod uploads;
 // --- Use ---
 
 pub use engine_parameters::EngineParameters;
+pub(crate) use engine_parameters::FogParametersData;
 pub use renderer_camera::RendererCamera;
 pub use renderer_material::RendererMaterial;
 pub use renderer_mesh::{RendererMesh, Vertex};
@@ -42,7 +43,7 @@ pub use renderer_texture::RendererTexture;
 // The handles are keys into the renderer's own slot maps, and `check_slot_shape`
 // checks that a texture's shape matches the slot it binds to. Both are
 // `pub(crate)`: any code in this crate can reach them, nothing outside can.
-pub(crate) use renderer_camera::RendererCameraHandle;
+pub(crate) use renderer_camera::{PixelLightBindings, RendererCameraHandle};
 pub(crate) use renderer_material::RendererMaterialHandle;
 pub(crate) use renderer_mesh::RendererMeshHandle;
 pub(crate) use renderer_shader::check_slot_shape;

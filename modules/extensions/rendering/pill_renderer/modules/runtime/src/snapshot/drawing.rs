@@ -6,7 +6,7 @@ use pill_core::info;
 use pill_core::math::Matrix4f;
 use pill_core::telemetry::telemetry_target;
 use pill_renderer_api::editor::{SnapshotCamera, SnapshotContent, SnapshotOutput, SnapshotRequest};
-use pill_renderer_api::{FogView, RenderInstance};
+use pill_renderer_api::RenderInstance;
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 // Current crate
@@ -19,7 +19,7 @@ use crate::frame::RenderFrame;
 use crate::gpu::mesh_runs::{depth_attachment, draw_mesh_runs};
 use crate::renderer::SharedGpuState;
 use crate::resources::manager::RenderingResourcesManager;
-use crate::resources::{RendererCamera, RendererResourceStorage};
+use crate::resources::{FogParametersData, RendererCamera, RendererResourceStorage};
 use crate::Instance;
 
 type Drawn = std::result::Result<(), &'static str>;
@@ -154,11 +154,9 @@ fn draw_instances(
 fn write_view(state: &mut SharedGpuState, camera: &SnapshotCamera, size: u32) -> Drawn {
     let storage = &mut state.renderer_resource_storage;
     let lights = storage.engine_parameters.light_block;
-    let fog = FogView::default();
     storage.engine_parameters.update(
         &state.queue,
-        fog.density,
-        fog.color,
+        FogParametersData::new(),
         [size, size],
         [0.0; 4],
         &lights,

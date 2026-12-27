@@ -36,12 +36,17 @@ impl Aabb {
         })
     }
 
+    /// The middle of the box, which is NaN for an empty one.
+    pub fn center(&self) -> Vec3 {
+        (Vec3::from(self.min) + Vec3::from(self.max)) * 0.5
+    }
+
     /// The largest distance any point of the box has from a plane, along the plane's normal. It is
     /// NaN for an empty box.
     #[inline]
     pub fn farthest_along(&self, plane: Vec4) -> f32 {
         let (min, max) = (Vec3::from(self.min), Vec3::from(self.max));
-        let (center, extent) = ((min + max) * 0.5, (max - min) * 0.5);
+        let (center, extent) = (self.center(), (max - min) * 0.5);
         let normal = plane.truncate();
         normal.dot(center) + normal.abs().dot(extent) + plane.w
     }

@@ -41,6 +41,25 @@ const fn surface_id(index: u64) -> TextureId {
 pub(crate) const SURFACE_COLOR: TextureId = surface_id(0);
 /// The depth buffer of the surface being drawn.
 pub(crate) const SURFACE_DEPTH: TextureId = surface_id(1);
+/// Where the sky over the surface being drawn is, and how strong.
+pub(crate) const SKY_VALUES: BufferId = BufferId::from_raw(surface_id(0).raw());
+/// Reads the sky's light.
+pub(crate) const SKY_SAMPLER: SamplerId = SamplerId::from_raw(surface_id(0).raw());
+
+const SKY_DIFFUSE_INDEX: u64 = 2;
+
+/// The light of the sky over the surface being drawn, gathered around each normal. Each new sky
+/// of a surface has the next `generation`.
+pub(crate) fn sky_diffuse_id(generation: u32) -> TextureId {
+    let version = u64::from(generation) & VERSION_MASK;
+    let table = (Table::Surface as u64) << TABLE_SHIFT;
+    TextureId::from_raw(table | (version << INDEX_BITS) | SKY_DIFFUSE_INDEX)
+}
+
+pub(crate) fn is_sky_diffuse(texture: TextureId) -> bool {
+    texture.raw() >> TABLE_SHIFT == Table::Surface as u64
+        && texture.raw() & u64::from(u32::MAX) == SKY_DIFFUSE_INDEX
+}
 
 fn pack(table: Table, key: impl SlotKey) -> u64 {
     let KeyData { index, version } = key.data();
@@ -299,6 +318,11 @@ mod tests {
             (Table::AssetSecond, mesh)
         );
         assert_ne!(SURFACE_COLOR, SURFACE_DEPTH);
+        let skies = [0, 1, u32::MAX].map(sky_diffuse_id);
+        assert!(skies.into_iter().all(is_sky_diffuse) && skies[0] != skies[1]);
+        assert!(![SURFACE_COLOR, SURFACE_DEPTH]
+            .into_iter()
+            .any(is_sky_diffuse));
         assert_eq!(
             unpack::<PassTextureHandle>(SURFACE_DEPTH.raw()).0,
             Table::Surface

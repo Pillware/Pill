@@ -76,12 +76,10 @@ impl MotionValues {
             let last_from_clip: DMat4 = last_view_projection.as_dmat4() * from_clip;
             last_from_clip.as_mat4()
         };
-        let viewport = view.viewport;
-        let corners = [viewport.x, viewport.y, viewport.width, viewport.height];
         Self {
             last_from_clip,
             last_view_projection,
-            viewport: corners.map(|pixels| pixels as f32),
+            viewport: view.viewport.as_floats(),
         }
     }
 }

@@ -118,6 +118,30 @@ pub const fn game_shader(vertex: &'static str, fragment: &'static str) -> Shader
     ShaderFile::new(AssetFile::game(vertex), AssetFile::game(fragment))
 }
 
+/// One compute step: a file, and the function in it that runs. Its bind groups 0 to 3 are all the
+/// pass's own and hold what that function reads.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ComputeFile {
+    pub file: AssetFile,
+    pub entry: &'static str,
+}
+
+/// A compute step of an engine file.
+pub const fn engine_compute(path: &'static str, entry: &'static str) -> ComputeFile {
+    ComputeFile {
+        file: AssetFile::engine(path),
+        entry,
+    }
+}
+
+/// A compute step of a game file.
+pub const fn game_compute(path: &'static str, entry: &'static str) -> ComputeFile {
+    ComputeFile {
+        file: AssetFile::game(path),
+        entry,
+    }
+}
+
 /// The texel formats passes use. On a device that cannot draw into `Rg11b10Ufloat`, such a
 /// target is an `Rgba16Float` one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -185,12 +209,26 @@ pub enum Bindings {
     MaterialOf(AssetFile),
 }
 
-/// How a pipeline treats the depth buffer. A pixel passes at less or equal depth.
+/// How a pipeline treats the depth buffer. A tested pixel passes at less or equal depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DepthUse {
     Ignore,
     Test,
     TestAndWrite,
+    /// Writes every pixel, such as to clear one tile of an atlas.
+    Overwrite,
+}
+
+/// How a pipeline's colour meets what its targets hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Blend {
+    #[default]
+    Off,
+    /// The colour weighs as much as its alpha says.
+    Alpha,
+    /// Alpha only says how much of the target goes. The colour is added as it is, so an alpha of
+    /// zero adds light.
+    Premultiplied,
 }
 
 /// How far drawn depth is pushed away: in the format's smallest steps, and times the slope.
@@ -208,7 +246,7 @@ pub struct RenderPipelineDescriptor {
     pub vertex_input: VertexInput,
     pub bindings: Bindings,
     pub color_formats: Vec<TextureFormat>,
-    pub blend: bool,
+    pub blend: Blend,
     pub depth: DepthUse,
     pub depth_format: Option<TextureFormat>,
     pub depth_bias: DepthBias,
@@ -225,7 +263,7 @@ impl RenderPipelineDescriptor {
             vertex_input: VertexInput::Fullscreen,
             bindings: Bindings::Pass,
             color_formats: vec![color_format],
-            blend: false,
+            blend: Blend::Off,
             depth: DepthUse::Ignore,
             depth_format: None,
             depth_bias: DepthBias::default(),
@@ -275,6 +313,7 @@ pub enum BufferUsage {
     Vertex,
     Index,
     Uniform,
+    /// Also a vertex buffer, and the arguments of indirect draws.
     Storage,
 }
 
@@ -319,12 +358,44 @@ pub struct ClusteredLights {
     pub indices: BufferId,
 }
 
-/// Light that passes prepared for the lit shaders. What is left out changes no pixel.
+/// The shadow maps of the point and spot lights, all in one texture, and the storage buffer that
+/// says how to read each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LampShadowMaps {
+    pub values: BufferId,
+    pub atlas: TextureId,
+}
+
+/// Light that passes prepared for the lit shaders. What is left out changes no pixel. Where ray
+/// tracing makes its own, `occlusion`, `indirect` and `reflections_follow` do not count either.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PreparedLight {
     pub sun_shadow: Option<SunShadowMap>,
     pub clusters: Option<ClusteredLights>,
+    pub lamp_shadows: Option<LampShadowMaps>,
+    /// How open each pixel is to the light all around.
+    pub occlusion: Option<BufferId>,
+    /// The light all around that each pixel gathers, and the share of what it mirrors of the sky.
+    pub indirect: Option<BufferId>,
+    /// Surfaces are drawn without the light of the sky they mirror, which a later pass adds.
+    pub reflections_follow: bool,
+    /// The meshes are not those that light was worked out for pixel by pixel, such as glass in
+    /// front of them, so they get none of it, traced or not.
+    pub without_pixel_light: bool,
 }
+
+/// The sky's light as the lit shaders have it at group 1, black without a sky: the uniform buffer
+/// with its place and strength, its light gathered around each normal, and how to sample it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkyLight {
+    pub values: BufferId,
+    pub diffuse: TextureId,
+    pub sampler: SamplerId,
+}
+
+/// One pixel of [`PreparedLight::occlusion`], which reads only the last of its four half floats, or
+/// of [`PreparedLight::indirect`].
+pub const PIXEL_LIGHT_BYTES: u64 = 8;
 
 /// One entry of a bind group; its place in the list is its binding number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -393,9 +464,8 @@ pub trait Gpu: Any {
         descriptor: &RenderPipelineDescriptor,
     ) -> Result<PipelineId>;
 
-    /// A compute pipeline from one WGSL file with the entry point `cs_main`. It binds only what
-    /// that file declares, so groups 0 and 1 are the pass's own here.
-    fn create_compute_pipeline(&mut self, shader: &AssetFile) -> Result<PipelineId>;
+    /// Binds nothing of the engine's, so groups 0 and 1 are the pass's own here.
+    fn create_compute_pipeline(&mut self, shader: &ComputeFile) -> Result<PipelineId>;
 
     fn pipeline_status(&self, pipeline: PipelineId) -> PipelineStatus;
 
@@ -427,6 +497,9 @@ pub trait Gpu: Any {
 
     /// Has every later render pass of this surface read this light at bind group 1.
     fn light_meshes(&mut self, light: &PreparedLight) -> Result<()>;
+
+    /// The light of the sky over the surface that draws now. `diffuse` differs once it is another.
+    fn sky_light(&self) -> Result<SkyLight>;
 
     /// Frees an object its pass or query made. What they never free goes when they are rebuilt.
     fn release(&mut self, object: GpuObject);
@@ -521,6 +594,13 @@ pub trait RenderPass {
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>);
 
     fn draw_indexed(&mut self, indices: Range<u32>, instances: Range<u32>);
+
+    /// Draws what five `u32` at this byte of a storage buffer say: the index count, the instance
+    /// count, and the first index, vertex and instance.
+    fn draw_indexed_indirect(&mut self, arguments: BufferId, offset: u64);
+
+    /// Has clip space map onto this rectangle from here on, and changes no pixel outside it.
+    fn set_viewport(&mut self, viewport: RenderViewport);
 
     /// Binds a material's values and textures at groups 2 and 3.
     fn set_material(&mut self, material: &GpuMaterial) {

@@ -24,7 +24,9 @@ settings:
     type: Scalar
   - name: grain_amplitude
     type: Scalar
-  - name: grain_pixels_per_texel
+  - name: grain_size
+    type: Scalar
+  - name: grain_frames_per_second
     type: Scalar
   - name: grain_tile_size
     type: Scalar

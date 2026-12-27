@@ -1,43 +1,52 @@
 //! # Responsibilities
-//! - Draws what stands between one directional light and the view into that light's shadow map.
+//! - Draws the shadow maps of one directional light, and keeps the far ones between frames.
 
 // External crates
 use glam::camera::rh::{proj::directx::orthographic, view::look_to_mat4};
 use glam::{Mat4, Quat, Vec3};
 use pill_engine::common_components::rotation_or_identity;
 use pill_renderer_api::error::Result;
-use pill_renderer_api::gpu::{
-    engine_shader, BindGroupId, Bindings, BufferUsage, DepthBias, PipelineId,
-    RenderPipelineDescriptor, ShaderFile, TextureFormat,
-};
+use pill_renderer_api::gpu::{BufferUsage, DepthBias, TextureFormat, TextureId};
 use pill_renderer_api::pass::{
     FrameContext, InitContext, Pass, PassIo, PixelBuffer, QueryHandle, Target, View,
 };
 use pill_renderer_api::pipeline::Pipeline;
-use pill_renderer_api::{CullMode, DirectionalLightBlock, LightBlock, Role};
+use pill_renderer_api::{DirectionalLightBlock, LightBlock, RenderViewport, Role};
 
 // Current crate
-use super::{opaque, FrameValues};
-use crate::camera::{sanitize_orthographic_height, sanitize_projection_inputs, CameraParameters};
+use super::casters::{light_up, CasterPrints, Casters, TileDraw, TilePainter, Tiles};
+use crate::camera::{sanitize_orthographic_height, sanitize_projection_inputs};
 use crate::queries::SceneQuery;
 use crate::scene::visibility::ViewFrustum;
-use crate::scene::Aabb;
+use crate::scene::{Aabb, Part};
 
-const CASTER: ShaderFile = engine_shader(
-    "shaders/sun_shadow/caster_vertex.hlsl",
-    "shaders/sun_shadow/caster_fragment.hlsl",
-);
-const CUTOUT_CASTER: ShaderFile = engine_shader(
-    "shaders/sun_shadow/cutout_caster_vertex.hlsl",
-    "shaders/sun_shadow/cutout_caster_fragment.hlsl",
-);
+/// The maps: one near the eye, one past it, and one for the rest.
+const MAPS: usize = 3;
+
+/// The tiles in a row of the atlas, and the rows. The first three are the maps in their order.
+const TILES_PER_ROW: usize = 2;
+
+/// The tile with what moves in the middle map. The map itself holds what stands still.
+const MOVING_TILE: usize = 3;
+
+/// The share of a map's distance that it lights alone, 1 - `SUN_SHADOW_FADE` of `sun_shadow.hlsl`.
+const ALONE: f32 = 0.9;
+
+/// How many times as far as the near map the last one reaches before there are three.
+const FAR_WITH_TWO: f32 = 2.0;
+
+/// How much larger than needed a kept map is drawn, so the eye can move before it is drawn again.
+const KEPT_MARGIN: f32 = 1.25;
+
+/// How many times that size a kept map may have before it is drawn again for being too coarse.
+const KEPT_EXCESS: f32 = 2.0;
 
 /// What the pass reads.
 pub struct SunShadowInputs {
     pub scene: QueryHandle<SceneQuery>,
 }
 
-/// What the pass writes: the map, and a uniform buffer that says how to read it.
+/// What the pass writes: an atlas with every map, and a uniform buffer that says how to read it.
 #[derive(Clone, Copy)]
 pub struct SunShadowOutputs {
     pub map: Target,
@@ -45,9 +54,10 @@ pub struct SunShadowOutputs {
 }
 
 impl SunShadowOutputs {
-    /// Adds the map and its values to a pipeline.
+    /// Adds the maps and their values to a pipeline.
     pub fn add(pipeline: &mut Pipeline, settings: &SunShadowSettings) -> Self {
-        let size = (settings.map_size, settings.map_size);
+        let side = settings.map_size * TILES_PER_ROW as u32;
+        let size = (side, side);
         let values_size = size_of::<SunShadowValues>() as u64;
         Self {
             map: pipeline.fixed_target("sun_shadow", TextureFormat::Depth16Unorm, size),
@@ -56,11 +66,12 @@ impl SunShadowOutputs {
     }
 }
 
-/// Shadows reach `distance` from the camera. The biases keep a surface from shading itself, the
-/// second in texels. `map_size` is for [`SunShadowOutputs::add`]; an edit of the pass ignores it.
+/// The first map reaches `near_distance` from the camera, the others as far as something can be
+/// seen, or `distance`. The biases keep a surface from shading itself, the second in texels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SunShadowSettings {
     pub map_size: u32,
+    pub near_distance: f32,
     pub distance: f32,
     pub depth_bias: DepthBias,
     pub normal_bias: f32,
@@ -70,7 +81,8 @@ impl Default for SunShadowSettings {
     fn default() -> Self {
         Self {
             map_size: 2048,
-            distance: 30.0,
+            near_distance: 30.0,
+            distance: f32::INFINITY,
             depth_bias: DepthBias {
                 constant: 2,
                 slope: 2.0,
@@ -80,32 +92,68 @@ impl Default for SunShadowSettings {
     }
 }
 
-/// Draws the shadow map of the first directional light that casts shadows.
+impl SunShadowSettings {
+    /// How far each map reaches, as many as it takes to see as far as `farthest`.
+    fn distances(&self, farthest: f32) -> Vec<f32> {
+        let near = self.near_distance.min(self.distance);
+        let far = self.distance.min(farthest / ALONE);
+        if far <= near {
+            vec![near]
+        } else if far <= near * FAR_WITH_TWO {
+            vec![near, far]
+        } else {
+            vec![near, (near * far).sqrt(), far]
+        }
+    }
+}
+
+/// Draws the shadow maps of the first directional light that casts shadows.
 pub struct SunShadowPass {
     pub inputs: SunShadowInputs,
     pub outputs: SunShadowOutputs,
     pub settings: SunShadowSettings,
 }
 
-/// What the pass holds on the GPU.
+/// What the pass holds on the GPU, and what it knows of the tiles there.
 pub struct SunShadowGpu {
-    solid: PipelineId,
-    cutout: PipelineId,
-    camera_values: FrameValues,
-    camera: BindGroupId,
+    painter: TilePainter,
+    atlas: Option<TextureId>,
+    still_casters: CasterPrints,
+    kept: [Option<KeptMap>; MAPS - 1],
+    frame: usize,
+}
+
+/// What a map past the first was drawn with. `nearest` is the light-space height of its near side.
+struct KeptMap {
+    fit: LightFit,
+    direction: Vec3,
+    nearest: f32,
+    version: u64,
+    casters: u64,
+}
+
+/// `SunShadowMap` of `sun_shadow.hlsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct MapValues {
+    view_projection: Mat4,
+    place: [f32; 2],
+    distance: f32,
+    normal_offset: f32,
 }
 
 /// `SunShadowParams` of `sun_shadow.hlsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct SunShadowValues {
-    view_projection: Mat4,
+    maps: [MapValues; MAPS],
     forward: Vec3,
-    distance: f32,
-    normal_offset: f32,
-    map_size: f32,
     light_index: u32,
-    unused: u32,
+    moving_place: [f32; 2],
+    tile_share: f32,
+    texels: f32,
+    count: u32,
+    unused: [u32; 3],
 }
 
 impl Pass for SunShadowPass {
@@ -121,96 +169,232 @@ impl Pass for SunShadowPass {
         let format = ctx.format(self.outputs.map)?;
         // A caster between the light and the box throws the same shadow from the box's near side.
         let clamp_depth = ctx.gpu.can_clamp_depth();
-        let solid = RenderPipelineDescriptor {
-            depth_bias: self.settings.depth_bias,
-            clamp_depth,
-            ..RenderPipelineDescriptor::depth_only(CASTER, Bindings::Pass, format)
-        };
-        let materials = Bindings::MaterialOf(opaque::CUTOUT_SHADER.fragment);
-        let cutout = RenderPipelineDescriptor {
-            depth_bias: self.settings.depth_bias,
-            clamp_depth,
-            cull: CullMode::None,
-            ..RenderPipelineDescriptor::depth_only(CUTOUT_CASTER, materials, format)
-        };
-        let camera_values = FrameValues::new::<CameraParameters>(ctx, "sun shadow camera")?;
         Ok(SunShadowGpu {
-            solid: ctx.gpu.create_render_pipeline(&solid)?,
-            cutout: ctx.gpu.create_render_pipeline(&cutout)?,
-            camera: ctx.gpu.create_camera(camera_values.buffer)?,
-            camera_values,
+            painter: TilePainter::new(ctx.gpu, format, self.settings.depth_bias, clamp_depth)?,
+            atlas: None,
+            still_casters: CasterPrints::default(),
+            kept: Default::default(),
+            frame: 0,
         })
     }
 
     fn draw(&mut self, gpu: &mut SunShadowGpu, frame: &mut FrameContext<'_>) -> Result<()> {
-        let map_size = frame.gpu.texture_size(frame.texture(self.outputs.map)?).0;
+        let atlas = frame.texture(self.outputs.map)?;
+        let map_size = frame.gpu.texture_size(atlas).0 / TILES_PER_ROW as u32;
+        if gpu.atlas != Some(atlas) {
+            gpu.atlas = Some(atlas);
+            gpu.kept = Default::default();
+        }
+        gpu.frame += 1;
+        // Maps outlive the frame, so nothing may clear the whole texture.
+        frame.takes_first_use(self.outputs.map)?;
+
         let scene = frame.query(self.inputs.scene)?;
-        let mut values = SunShadowValues::default();
-        let mut casters = Vec::new();
-        // The lit shaders read a traced shadow instead of the map.
+        // The lit shaders read a traced shadow instead of the maps.
         let light = casting_light(&frame.data.lights)
             .filter(|_| !frame.gpu.is_traced(Role::ShadowVisibility));
+        let casters = |part: Part| match light {
+            Some(_) => Casters::of_part(scene, frame.gpu, part),
+            None => Casters::none(scene),
+        };
+        let (still, moving) = (casters(Part::Static), casters(Part::Dynamic));
+        let mut values = SunShadowValues::default();
+        let mut draws = Vec::new();
+        // With nothing to draw the maps say nothing, so the shaders are told not to read them.
+        let light = light.filter(|_| !(still.is_empty() && moving.is_empty()));
         if let Some((light_index, light)) = light {
-            let part = ShadowedPart::of_view(&frame.view(), self.settings.distance);
-            let fit = LightFit::new(&part, -Vec3::from(light.direction), map_size);
-            casters = scene.draws_in(frame.gpu, &fit.caster_frustum());
-            let nearest = if frame.gpu.can_clamp_depth() {
-                fit.max.z
-            } else {
-                let slots = casters.iter().flat_map(|draw| draw.instances.clone());
-                fit.nearest_to_light(slots.map(|slot| &scene.scene().bounds()[slot as usize]))
+            let view = frame.view();
+            let bounds = scene.scene().bounds();
+            let seen = ShadowedPart::of_view(&view, f32::INFINITY).distance;
+            let distances = self
+                .settings
+                .distances(farthest_of(bounds, &view).min(seen));
+            if distances.len() > 1 {
+                gpu.still_casters.update(scene, &still);
+            }
+            values.light_index = light_index;
+            values.count = distances.len() as u32;
+            values.texels = map_size as f32;
+            values.tile_share = 1.0 / TILES_PER_ROW as f32;
+            values.moving_place = [-1.0; 2];
+
+            let clamps_depth = frame.gpu.can_clamp_depth();
+            let sun = Sun {
+                direction: -Vec3::from(light.direction),
+                bounds: (!clamps_depth).then_some(bounds),
             };
-            values = SunShadowValues {
+            let values_of = |index: usize, fit: &LightFit, nearest: f32| MapValues {
                 view_projection: fit.view_projection(nearest),
-                forward: part.forward,
-                distance: part.distance,
+                place: place_of(index),
+                distance: distances[index],
                 normal_offset: self.settings.normal_bias * fit.texel_size,
-                map_size: map_size as f32,
-                light_index,
-                unused: 0,
             };
-        }
-        // With nothing to draw the map says nothing, so the shaders are told not to read it.
-        if casters.is_empty() {
-            values.distance = 0.0;
+            let part = ShadowedPart::of_view(&view, distances[0]);
+            let fit = LightFit::new(part.center, part.radius, sun.direction, map_size);
+            values.maps[0] = values_of(0, &fit, sun.nearest(&fit));
+            values.forward = part.forward;
+            draws.push(TileDraw {
+                viewport: viewport_of(0, map_size),
+                view: 0,
+                parts: &[Part::Static, Part::Dynamic],
+            });
+
+            for (index, distance) in distances.iter().enumerate().skip(1) {
+                let part = ShadowedPart::around_eye(&view, *distance);
+                let kept = &mut gpu.kept[index - 1];
+                let last = kept.as_ref().map(|map| map.fit.radius);
+                let turn = Turn {
+                    is_its_own: gpu.frame % 2 == index % 2,
+                    casters_can_wait: index > 1,
+                };
+                let casters = &gpu.still_casters;
+                if !kept
+                    .as_mut()
+                    .is_some_and(|map| map.is_kept(&part, &sun, casters, &turn))
+                {
+                    *kept = None;
+                    draws.push(TileDraw {
+                        viewport: viewport_of(index, map_size),
+                        view: index,
+                        parts: &[Part::Static],
+                    });
+                }
+                let map = kept.get_or_insert_with(|| {
+                    let radius = kept_radius(part.radius, last);
+                    let fit = LightFit::new(part.center, radius, sun.direction, map_size);
+                    KeptMap::new(fit, &sun, casters)
+                });
+                values.maps[index] = values_of(index, &map.fit, map.nearest);
+                if index == 1 && moving.any_in(&map.fit.caster_frustum()) {
+                    values.moving_place = place_of(MOVING_TILE);
+                    draws.push(TileDraw {
+                        viewport: viewport_of(MOVING_TILE, map_size),
+                        view: index,
+                        parts: &[Part::Dynamic],
+                    });
+                }
+            }
         }
         let values_buffer = frame.buffer(self.outputs.values)?;
         frame
             .gpu
             .write_buffer(values_buffer, 0, bytemuck::bytes_of(&values));
-        if casters.is_empty() {
-            frame.takes_first_use(self.outputs.map)?;
+        if draws.is_empty() {
             return Ok(());
         }
-
-        let mut camera = CameraParameters::new();
-        camera.update_from_matrices([0.0; 3], values.view_projection);
-        gpu.camera_values.write(frame.gpu, &camera);
-        let instances = frame.query_gpu(self.inputs.scene)?.id;
-        let solid = frame.gpu.shader_key(&opaque::SHADER);
-        let cutout = frame.gpu.shader_key(&opaque::CUTOUT_SHADER);
-
-        let mut pass = frame.begin("sun shadow", &[], Some(self.outputs.map), None, None)?;
-        pass.set_bind_group(1, gpu.camera);
-        pass.set_vertex_buffer(1, instances);
-        pass.set_pipeline(gpu.solid);
-        for draw in &casters {
-            if draw.material.shader.is_some() && draw.material.shader == solid {
-                pass.draw_mesh(&draw.mesh, draw.instances.clone());
-            }
-        }
-        pass.set_pipeline(gpu.cutout);
-        for draw in &casters {
-            if draw.material.shader.is_some() && draw.material.shader == cutout {
-                pass.set_material(&draw.material);
-                pass.draw_mesh(&draw.mesh, draw.instances.clone());
-            }
-        }
-        Ok(())
+        let views = values.maps.map(|map| map.view_projection);
+        let tiles = Tiles {
+            label: "sun shadow",
+            atlas,
+            instances: frame.query_gpu(self.inputs.scene)?.id,
+            views: &views,
+            draws: &draws,
+        };
+        gpu.painter.draw(frame.gpu, &tiles, [&still, &moving])
     }
 }
 
-/// The light the map is drawn for, and its place in the block.
+/// The column and the row of a tile.
+fn steps_to(tile: usize) -> [usize; 2] {
+    [tile % TILES_PER_ROW, tile / TILES_PER_ROW]
+}
+
+/// Where its corner is, as a texture coordinate.
+fn place_of(tile: usize) -> [f32; 2] {
+    steps_to(tile).map(|step| step as f32 / TILES_PER_ROW as f32)
+}
+
+fn viewport_of(tile: usize, map_size: u32) -> RenderViewport {
+    let [x, y] = steps_to(tile).map(|step| step as u32 * map_size);
+    RenderViewport::new(x, y, map_size, map_size)
+}
+
+/// How large to draw a kept map for what has this radius. Its texels stay where they are when it
+/// is as large as the one before.
+fn kept_radius(radius: f32, last: Option<f32>) -> f32 {
+    let wanted = radius * KEPT_MARGIN;
+    let fits = |last: &f32| (wanted..=wanted * KEPT_EXCESS).contains(last);
+    last.filter(fits).unwrap_or(wanted)
+}
+
+/// Every second frame is a kept map's own, so a sun that moves has one of them drawn per frame.
+/// Casters cannot wait where one that starts to stand still leaves the tile of what moves.
+struct Turn {
+    is_its_own: bool,
+    casters_can_wait: bool,
+}
+
+/// The light, and the world boxes of a scene whose maps cannot clamp depth.
+struct Sun<'a> {
+    direction: Vec3,
+    bounds: Option<&'a [Aabb]>,
+}
+
+impl Sun<'_> {
+    /// The light-space height a map of this box has to start at to hold every caster.
+    fn nearest(&self, fit: &LightFit) -> f32 {
+        let top = fit.center.z + fit.radius;
+        self.bounds
+            .map_or(top, |bounds| fit.nearest_to_light(bounds))
+    }
+}
+
+impl KeptMap {
+    fn new(fit: LightFit, sun: &Sun<'_>, casters: &CasterPrints) -> Self {
+        Self {
+            direction: sun.direction,
+            nearest: sun.nearest(&fit),
+            version: casters.version,
+            casters: casters.print_of(&fit.caster_frustum()),
+            fit,
+        }
+    }
+
+    /// Whether it can stay as it is for this frame.
+    fn is_kept(
+        &mut self,
+        part: &ShadowedPart,
+        sun: &Sun<'_>,
+        casters: &CasterPrints,
+        turn: &Turn,
+    ) -> bool {
+        self.serves(part, sun)
+            && (self.direction == sun.direction || !turn.is_its_own)
+            && (self.shows(casters) || (turn.casters_can_wait && !turn.is_its_own))
+    }
+
+    /// Whether it holds a part of the view, with everything that throws a shadow there.
+    fn serves(&self, part: &ShadowedPart, sun: &Sun<'_>) -> bool {
+        let place = self.fit.view.transform_point3(part.center);
+        let aside = (place - self.fit.center).abs().max_element();
+        aside + part.radius <= self.fit.radius
+            && self.fit.radius <= part.radius * KEPT_MARGIN * KEPT_EXCESS
+            && sun.nearest(&self.fit) <= self.nearest
+    }
+
+    /// Whether the meshes that stand still in it are the ones it was drawn with.
+    fn shows(&mut self, casters: &CasterPrints) -> bool {
+        let same = self.version == casters.version
+            || self.casters == casters.print_of(&self.fit.caster_frustum());
+        if same {
+            self.version = casters.version;
+        }
+        same
+    }
+}
+
+/// How far from the eye the farthest of these world boxes ends.
+fn farthest_of(bounds: &[Aabb], view: &View) -> f32 {
+    let eye = Vec3::from(view.transform.translation);
+    let boxes = bounds.iter().filter(|bounds| !bounds.is_empty());
+    let corners = boxes.map(|bounds| {
+        let [from_min, to_max] = [eye - Vec3::from(bounds.min), Vec3::from(bounds.max) - eye];
+        from_min.abs().max(to_max.abs()).length_squared()
+    });
+    corners.fold(0.0, f32::max).sqrt()
+}
+
+/// The light the maps are drawn for, and its place in the block.
 fn casting_light(lights: &LightBlock) -> Option<(u32, &DirectionalLightBlock)> {
     let live = &lights.directional[..lights.directional_count()];
     (0..)
@@ -263,61 +447,72 @@ impl ShadowedPart {
             forward: Vec3::ZERO,
         }
     }
+
+    /// The same whichever way the camera turns, unless the view has no perspective.
+    fn around_eye(view: &View, distance: f32) -> Self {
+        let part = Self::of_view(view, distance);
+        if view.camera.orthographic {
+            return part;
+        }
+        Self {
+            center: Vec3::from(view.transform.translation),
+            radius: part.distance,
+            ..part
+        }
+    }
 }
 
-/// The box a shadow map covers, in the light's own space. That looks along -Z, so `max.z` is the
-/// side nearest to the light.
+/// The box a shadow map covers, `radius` to each side of `center` in the light's own space. That
+/// looks along -Z, so the light is up.
 struct LightFit {
     view: Mat4,
-    min: Vec3,
-    max: Vec3,
+    center: Vec3,
+    radius: f32,
     texel_size: f32,
 }
 
 impl LightFit {
-    /// The box around the sphere. That is as large whichever way the camera turns, and the box
+    /// The box around a sphere. That is as large whichever way the camera turns, and the box
     /// moves by whole texels, so the edges of shadows stand still.
-    fn new(part: &ShadowedPart, direction: Vec3, map_size: u32) -> Self {
+    fn new(center: Vec3, radius: f32, direction: Vec3, map_size: u32) -> Self {
         let direction = direction.normalize_or(Vec3::NEG_Y);
         // Rounded up, so the last digits of the sum do not change the size of a texel.
-        let radius = (part.radius * 16.0).ceil() / 16.0;
+        let radius = (radius * 16.0).ceil() / 16.0;
 
         let view = look_to_mat4(Vec3::ZERO, direction, light_up(direction));
         let texel_size = 2.0 * radius / map_size.max(1) as f32;
-        let mut center = view.transform_point3(part.center);
+        let mut center = view.transform_point3(center);
         center.x = (center.x / texel_size).floor() * texel_size;
         center.y = (center.y / texel_size).floor() * texel_size;
         Self {
             view,
-            min: center - Vec3::splat(radius),
-            max: center + Vec3::splat(radius),
+            center,
+            radius,
             texel_size,
         }
     }
 
     /// From light-space height `nearest` down to the far side of the box.
     fn view_projection(&self, nearest: f32) -> Mat4 {
-        let Self { min, max, .. } = self;
+        let [min, max] = [-self.radius, self.radius].map(|side| self.center + side);
         orthographic(min.x, max.x, min.y, max.y, -nearest, -min.z) * self.view
     }
 
     /// Everything that can throw a shadow into the box, however near to the light it is.
     fn caster_frustum(&self) -> ViewFrustum {
-        ViewFrustum::from_view_projection(&self.view_projection(self.max.z)).without_near_plane()
+        let top = self.center.z + self.radius;
+        ViewFrustum::from_view_projection(&self.view_projection(top)).without_near_plane()
     }
 
-    /// The light-space height of the nearest of these world boxes, or of the box itself.
-    fn nearest_to_light<'a>(&self, bounds: impl Iterator<Item = &'a Aabb>) -> f32 {
+    /// The light-space height of the nearest of these world boxes that throws a shadow into the
+    /// box, or of the box itself.
+    fn nearest_to_light(&self, bounds: &[Aabb]) -> f32 {
+        let frustum = self.caster_frustum();
         let height = self.view.row(2);
-        let heights = bounds.map(|bounds| bounds.farthest_along(height));
-        heights.fold(self.max.z, f32::max)
+        let above = bounds.iter().filter(|bounds| frustum.intersects(bounds));
+        let heights = above.map(|bounds| bounds.farthest_along(height));
+        heights.fold(self.center.z + self.radius, f32::max)
     }
-}
-
-/// The light view's up: -Z, turned as straight down turns to `direction`. A sun that crosses the
-/// sky never flips it.
-fn light_up(direction: Vec3) -> Vec3 {
-    Quat::from_rotation_arc(Vec3::NEG_Y, direction) * Vec3::NEG_Z
 }
 
 #[cfg(test)]
@@ -326,7 +521,7 @@ mod tests {
     use pill_rendering::{CameraComponent, TransformComponent};
 
     use super::*;
-    use crate::camera::look_at_transform;
+    use crate::camera::{look_at_transform, CameraParameters};
 
     const DOWN_AND_ASIDE: Vec3 = Vec3::new(0.3, -0.9, 0.3);
 
@@ -352,6 +547,10 @@ mod tests {
         }
     }
 
+    fn fit_of(part: &ShadowedPart, direction: Vec3, map_size: u32) -> LightFit {
+        LightFit::new(part.center, part.radius, direction, map_size)
+    }
+
     fn part(forward: Vec3) -> ShadowedPart {
         ShadowedPart::of_view(&view(forward, false), REACH)
     }
@@ -366,8 +565,8 @@ mod tests {
         for orthographic in [false, true] {
             let view = view(Vec3::new(0.2, -0.1, -1.0), orthographic);
             let part = ShadowedPart::of_view(&view, REACH);
-            let fit = LightFit::new(&part, DOWN_AND_ASIDE, 2048);
-            let matrix = fit.view_projection(fit.max.z);
+            let fit = fit_of(&part, DOWN_AND_ASIDE, 2048);
+            let matrix = fit.view_projection(fit.center.z + fit.radius);
             let to_world = CameraParameters::of_view(&view).inverse_view_projection_matrix;
             let mut farthest = 0.0_f32;
             for step in 0..4000 {
@@ -392,52 +591,97 @@ mod tests {
     }
 
     #[test]
+    fn maps_reach_as_far_as_there_is_something_to_see() {
+        let settings = SunShadowSettings::default();
+        let distances = |farthest: f32| settings.distances(farthest);
+        assert_eq!(distances(5.0), [30.0]);
+        assert_eq!(distances(27.0), [30.0]);
+        assert_eq!(distances(45.0), [30.0, 50.0]);
+        assert_eq!(distances(432.0), [30.0, 120.0, 480.0]);
+        let short = SunShadowSettings {
+            distance: 3.0,
+            ..settings
+        };
+        assert_eq!(short.distances(432.0), [3.0]);
+    }
+
+    #[test]
+    fn kept_map_serves_until_the_eye_leaves_it_or_needs_far_less() {
+        let sun = Sun {
+            direction: DOWN_AND_ASIDE,
+            bounds: None,
+        };
+        let part = |forward: Vec3, aside: f32, distance: f32| {
+            let mut view = view(forward, false);
+            view.transform.translation[0] += aside;
+            ShadowedPart::around_eye(&view, distance)
+        };
+        let ahead = part(Vec3::NEG_Z, 0.0, 100.0);
+        let radius = kept_radius(ahead.radius, None);
+        let fit = LightFit::new(ahead.center, radius, sun.direction, 2048);
+        let map = KeptMap::new(fit, &sun, &CasterPrints::default());
+        for (forward, aside, distance, is_kept) in [
+            (Vec3::NEG_Z, 0.0, 100.0, true),
+            (Vec3::Z, 20.0, 100.0, true),
+            (Vec3::NEG_Z, 40.0, 100.0, false),
+            (Vec3::NEG_Z, 0.0, 130.0, false),
+            (Vec3::NEG_Z, 0.0, 55.0, true),
+            (Vec3::NEG_Z, 0.0, 45.0, false),
+        ] {
+            let serves = map.serves(&part(forward, aside, distance), &sun);
+            assert_eq!(serves, is_kept, "{aside} {distance}");
+        }
+    }
+
+    #[test]
+    fn kept_map_drawn_again_elsewhere_has_its_texels_where_they_were() {
+        let first = LightFit::new(EYE, kept_radius(67.3, None), DOWN_AND_ASIDE, 2048);
+        let radius = kept_radius(66.1, Some(first.radius));
+        let next = LightFit::new(EYE + 17.0, radius, DOWN_AND_ASIDE, 2048);
+        assert_eq!(first.texel_size, next.texel_size);
+        let moved = (next.center - first.center) / first.texel_size;
+        assert!((moved.x - moved.x.round()).abs() < 1e-2, "{moved}");
+        assert!((moved.y - moved.y.round()).abs() < 1e-2, "{moved}");
+    }
+
+    #[test]
     fn camera_turns_texel_size_stays() {
         let [ahead, aside] = [Vec3::NEG_Z, Vec3::new(1.0, -0.3, 0.2)]
-            .map(|forward| LightFit::new(&part(forward), DOWN_AND_ASIDE, 2048));
+            .map(|forward| fit_of(&part(forward), DOWN_AND_ASIDE, 2048));
         assert_eq!(ahead.texel_size, aside.texel_size);
     }
 
     #[test]
     fn box_moves_by_whole_texels() {
-        let fit = LightFit::new(&part(Vec3::NEG_Z), DOWN_AND_ASIDE, 1024);
-        let texels = (fit.min.x + fit.max.x) * 0.5 / fit.texel_size;
+        let fit = fit_of(&part(Vec3::NEG_Z), DOWN_AND_ASIDE, 1024);
+        let texels = fit.center.x / fit.texel_size;
         assert!((texels - texels.round()).abs() < 1e-2, "{texels}");
     }
 
     #[test]
     fn casters_above_the_box_are_kept_and_beyond_or_beside_it_are_not() {
-        let fit = LightFit::new(&part(Vec3::NEG_Z), Vec3::NEG_Y, 1024);
+        let fit = fit_of(&part(Vec3::NEG_Z), Vec3::NEG_Y, 1024);
+        let [min, max] = [-fit.radius, fit.radius].map(|side| fit.center + side);
         let to_world = fit.view.inverse();
         let cube = |x: f32, z: f32| {
-            let place = to_world.transform_point3(Vec3::new(x, (fit.min.y + fit.max.y) * 0.5, z));
+            let place = to_world.transform_point3(Vec3::new(x, fit.center.y, z));
             Aabb {
                 min: (place - 1.0).to_array(),
                 max: (place + 1.0).to_array(),
             }
         };
-        let middle = (fit.min.x + fit.max.x) * 0.5;
-        let above = cube(middle, fit.max.z + 10.0);
+        let above = cube(fit.center.x, max.z + 10.0);
         let frustum = fit.caster_frustum();
         assert!(frustum.intersects(&above));
-        assert!(!frustum.intersects(&cube(middle, fit.min.z - 10.0)));
-        assert!(!frustum.intersects(&cube(fit.max.x + 10.0, fit.max.z)));
+        assert!(!frustum.intersects(&cube(fit.center.x, min.z - 10.0)));
+        assert!(!frustum.intersects(&cube(max.x + 10.0, max.z)));
 
-        let nearest = fit.nearest_to_light([above, Aabb::EMPTY].iter());
-        assert!((nearest - fit.max.z - 11.0).abs() < 1e-3, "{nearest}");
+        let nearest = fit.nearest_to_light(&[above, Aabb::EMPTY]);
+        assert!((nearest - max.z - 11.0).abs() < 1e-3, "{nearest}");
         assert!(lies_in(
             fit.view_projection(nearest),
             Vec3::from(above.max) - 1.0
         ));
-    }
-
-    #[test]
-    fn light_up_is_at_a_right_angle_and_steady_near_the_zenith() {
-        for direction in [Vec3::NEG_Y, Vec3::X, DOWN_AND_ASIDE.normalize()] {
-            assert!(light_up(direction).dot(direction).abs() < 1e-5);
-        }
-        let near_zenith = |angle: f32| light_up(Vec3::new(angle.sin(), -angle.cos(), 0.0));
-        assert!(near_zenith(-1e-3).abs_diff_eq(near_zenith(1e-3), 1e-2));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 // A mesh with holes in a shadow map. Bound to the materials of `pbr_cutout_fragment.hlsl`.
-#define PBR_CUTOUT
 #include "pbr_material.hlsl"
+
+[[vk::binding(0, 2)]]
+ConstantBuffer<CutoutParams> material;
 
 [shader("fragment")]
 void fs_main([[vk::location(0)]] float2 texture_coords : TEXCOORD0)

@@ -1,27 +1,5 @@
-//! HLSL/Slang source in, SPIR-V out, through the `slangc` CLI.
-//!
 //! # Responsibilities
-//!
-//! - Compile the stages WGSL cannot express: ray generation, miss, closest hit,
-//!   any hit, intersection and compute.
-//! - Infer the stage and the entry point from the file name, so a source that
-//!   does not say which stage it is fails instead of guessing.
-//! - Write `<name>.spv` beside the source, so the staleness check and a build
-//!   script's `cargo:rerun-if-changed` lines work the way they do for WGSL.
-//!
-//! # Design
-//!
-//! This rule and [`super::HlslToWgsl`] split one shader tree between them. Each
-//! names the files it claims, and the pipeline refuses a source no rule claims.
-//! A ray tracing source therefore sits in the same tree as the raster ones and
-//! is cooked by the same walk. A module's `build.rs` and the development host's
-//! shader watcher both run it.
-//!
-//! The target is `spirv_1_5`. Ray tracing needs SPIR-V 1.4 or newer, and the
-//! ray tracing extensions build on Vulkan 1.2. So 1.5 is the version every
-//! device that can trace rays accepts. The compile passes `-O0 -g` as the WGSL
-//! rule does. Those flags turn optimization off and add debug information, so
-//! the names stay readable.
+//! - Compiles the ray tracing stages, which WGSL cannot express, to SPIR-V through `slangc`.
 
 // Standard library
 use std::path::{Path, PathBuf};
@@ -39,7 +17,8 @@ use crate::{walk_files, CookError, Rule};
 /// searching `PATH`.
 const SLANGC_ENV: &str = "PILL_SLANGC";
 
-/// The SPIR-V version the stages compile against.
+/// Ray tracing needs SPIR-V 1.4 or newer, and its extensions build on Vulkan 1.2, so every device
+/// that can trace rays takes 1.5.
 const SPIRV_PROFILE: &str = "spirv_1_5";
 
 /// The file suffix, the entry point and the `slangc` stage of each stage this
@@ -53,25 +32,18 @@ const STAGES: &[(&str, &str, &str)] = &[
     ("_closesthit.hlsl", "closesthit_main", "closesthit"),
     ("_anyhit.hlsl", "anyhit_main", "anyhit"),
     ("_intersection.hlsl", "intersection_main", "intersection"),
-    ("_compute.hlsl", "cs_main", "compute"),
 ];
 
 /// The suffixes this rule accepts, as one line for an error message.
-const STAGE_SUFFIXES: &str = "*_raygen.hlsl, *_miss.hlsl, *_closesthit.hlsl, *_anyhit.hlsl, \
-     *_intersection.hlsl or *_compute.hlsl";
+const STAGE_SUFFIXES: &str = "*_raygen.hlsl, *_miss.hlsl, *_closesthit.hlsl, *_anyhit.hlsl \
+     or *_intersection.hlsl";
 
 // =============================================================================
 // HlslToSpirv
 // =============================================================================
 
-/// Compiles the ray tracing and compute stages to SPIR-V beside the source
-/// through `slangc`.
-///
-/// Sources `#include` headers from an `include/` directory beside them, and
-/// [`HlslToSpirv::with_include_directory`] adds directories a header is shared
-/// from, exactly as the WGSL rule does. The compiler comes from `PILL_SLANGC`
-/// or the first `slangc` on `PATH`, and one that resolves inside the working
-/// directory is refused.
+/// Compiles the ray tracing stages to SPIR-V beside the source. Headers and the compiler are
+/// found as [`super::HlslToWgsl`] finds them.
 pub struct HlslToSpirv {
     /// Glob that selects the sources, relative to the root.
     source_glob: &'static str,
@@ -239,7 +211,6 @@ mod tests {
                 "intersection_main",
                 "intersection",
             ),
-            ("denoise_compute.hlsl", "cs_main", "compute"),
         ];
         for (file, entry_point, stage) in cases {
             assert_eq!(
@@ -255,6 +226,7 @@ mod tests {
         for file in [
             "default_vertex.hlsl",
             "pbr_fragment.hlsl",
+            "denoise_compute.hlsl",
             "shadow.hlsl",
             "common.hlsl",
         ] {

@@ -78,11 +78,7 @@ fn pipeline_with(after: After) -> Pipeline {
         _ => color,
     };
     pipeline.pass(OpaquePass {
-        inputs: OpaqueInputs {
-            scene,
-            sun_shadow: None,
-            lamps: None,
-        },
+        inputs: OpaqueInputs::new(scene),
         outputs: OpaqueOutputs {
             color: meshes_into,
             depth,

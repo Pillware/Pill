@@ -1,9 +1,15 @@
 // Reads a material into a surface and shades it. `pbr_fragment.hlsl` is this stage as it stands,
-// and `pbr_cutout_fragment.hlsl` is this stage with `PBR_CUTOUT`.
+// `pbr_cutout_fragment.hlsl` is it with `PBR_CUTOUT`, `pbr_translucent_fragment.hlsl` with both.
+#include "pbr_material_surface.hlsl"
 
-// The surface type and the shading live there; this stage only fills the type.
-#include "pbr_surface.hlsl"
-#include "pbr_material.hlsl"
+[[vk::binding(0, 2)]]
+#if defined(PBR_TRANSLUCENT)
+ConstantBuffer<TranslucentParams> material;
+#elif defined(PBR_CUTOUT)
+ConstantBuffer<CutoutParams> material;
+#else
+ConstantBuffer<MaterialParams> material;
+#endif
 
 struct PixelOutput
 {
@@ -17,50 +23,47 @@ PixelOutput fs_main(LitVaryings input, bool is_front : SV_IsFrontFace)
 PixelOutput fs_main(LitVaryings input)
 #endif
 {
-    PixelOutput result;
-
-    float4 base_sample = base_color_texture.Sample(
-        base_color_sampler,
-        input.vertex_texture_coords
-    );
+    float4 base_sample = sample_base_color(input);
+#if defined(PBR_TRANSLUCENT)
+    CutoutParams cutout = material.cutout;
+    MaterialParams shared = cutout.shared;
+    float dithered_share = 0.0;
+#elif defined(PBR_CUTOUT)
+    CutoutParams cutout = material;
+    MaterialParams shared = cutout.shared;
+    float dithered_share = cutout.pbr_transparency.x;
+#else
+    MaterialParams shared = material;
+#endif
 #ifdef PBR_CUTOUT
-    // The back is not culled, so a one-sided material drops it here.
-    bool is_hidden = !is_front && material.pbr_double_sided.x == 0.0;
-    if (is_hidden || base_sample.a < material.pbr_alpha_cutoff.x)
+    turn_to_viewer(is_front, input);
+#endif
+    PbrSurface surface = material_surface(shared, base_sample, input);
+    float3 light = shade_pbr_surface(surface, input);
+    ClearCoat coat = material_coat(shared);
+    if (coat.strength > 0.0)
+    {
+        light = coated(light, coat, surface, input);
+    }
+
+    PixelOutput result;
+#ifdef PBR_TRANSLUCENT
+    // The alpha is the share of what is behind that goes away, and the light is scaled already.
+    float opacity = base_sample.a * (1.0 - cutout.pbr_transparency.x);
+    bool is_additive = material.pbr_additive.x != 0.0;
+    if (is_additive)
+    {
+        light -= fog.color * fog_share(input.world_position);
+    }
+    result.output = float4(max(light, 0.0) * opacity, is_additive ? 0.0 : opacity);
+#else
+    result.output = float4(light, 1.0);
+#endif
+#ifdef PBR_CUTOUT
+    if (is_left_out(cutout, base_sample.a, is_front, dithered_share, input.sv_position))
     {
         discard;
     }
-    // The back of a surface faces the other way.
-    float side = is_front ? 1.0 : -1.0;
-    input.TBN_tangent *= side;
-    input.TBN_bitangent *= side;
-    input.TBN_normal *= side;
 #endif
-    float4 metal_rough = metallic_roughness_texture.Sample(
-        metallic_roughness_sampler,
-        input.vertex_texture_coords
-    );
-    float3 emissive_sample = emissive_texture.Sample(
-        emissive_sampler,
-        input.vertex_texture_coords
-    ).rgb;
-    float3 normal_sample = normal_texture.Sample(
-        normal_sampler,
-        input.vertex_texture_coords
-    ).rgb;
-
-    // glTF packs occlusion/roughness/metallic into one map: green, blue.
-    float roughness = saturate(metal_rough.g * material.pbr_roughness.x);
-    float metallic = saturate(metal_rough.b * material.pbr_metallic.x);
-
-    PbrSurface surface;
-    surface.albedo = base_sample.rgb * material.pbr_base.xyz;
-    surface.roughness = roughness;
-    surface.metallic = metallic;
-    // The map holds a direction in [0, 1]; shading reads it as a vector.
-    surface.tangent_normal = normalize(normal_sample * 2.0 - 1.0);
-    surface.emissive = emissive_sample * material.pbr_emissive.xyz;
-
-    result.output = float4(shade_pbr_surface(surface, input), 1.0);
     return result;
 }

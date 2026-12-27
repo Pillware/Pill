@@ -84,7 +84,7 @@ impl Gpu for NotingGpu {
         false
     }
 
-    fn create_compute_pipeline(&mut self, _shader: &AssetFile) -> Result<PipelineId> {
+    fn create_compute_pipeline(&mut self, _shader: &ComputeFile) -> Result<PipelineId> {
         unimplemented!()
     }
 
@@ -141,6 +141,10 @@ impl Gpu for NotingGpu {
     }
 
     fn light_meshes(&mut self, _light: &PreparedLight) -> Result<()> {
+        unimplemented!()
+    }
+
+    fn sky_light(&self) -> Result<SkyLight> {
         unimplemented!()
     }
 
@@ -250,6 +254,8 @@ impl RenderPass for NotingPass {
     fn set_index_buffer(&mut self, _buffer: BufferId) {}
     fn draw(&mut self, _vertices: Range<u32>, _instances: Range<u32>) {}
     fn draw_indexed(&mut self, _indices: Range<u32>, _instances: Range<u32>) {}
+    fn draw_indexed_indirect(&mut self, _arguments: BufferId, _offset: u64) {}
+    fn set_viewport(&mut self, _viewport: RenderViewport) {}
 }
 
 /// Fills its output with a triangle, and reads an input when it has one.
@@ -552,6 +558,28 @@ fn fixed_sizes_stay_and_the_others_follow_the_surface() {
         assert_eq!(made, sizes);
         assert_eq!(gpu.buffer_sizes, [u64::from(size.0 * size.1) * 8, 80]);
     }
+}
+
+#[test]
+fn a_resize_keeps_the_textures_and_buffers_with_a_size_of_their_own() {
+    let mut pipeline = Pipeline::new("sizes");
+    let surface = pipeline.surface();
+    pipeline.target("full", TextureFormat::Rgba16Float);
+    pipeline.fixed_target("map", TextureFormat::Depth16Unorm, (64, 32));
+    pipeline.fixed_buffer("values", 80, BufferUsage::Uniform);
+    pipeline.pixel_buffer("light", 8);
+    pipeline.pass(Fill::new("fill", None, surface));
+    let mut gpu = NotingGpu::new();
+    draw(&mut pipeline, &mut gpu, PRIMARY, (8, 4));
+
+    draw(&mut pipeline, &mut gpu, PRIMARY, (16, 8));
+
+    let maps = gpu.textures.values().filter(|(size, _)| *size == (64, 32));
+    assert_eq!(maps.count(), 1);
+    assert_eq!(gpu.buffer_sizes, [80, 8 * 4 * 8, 16 * 8 * 8]);
+    let live = gpu.live.len();
+    pipeline.release(&mut gpu);
+    assert_eq!((live, gpu.live.len(), gpu.freed_twice), (5, 0, 0));
 }
 
 #[test]

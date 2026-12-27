@@ -46,6 +46,7 @@ use pill_rendering::assets::{
 use pill_rendering::components::{
     AmbientLightComponent, CameraComponent, DirectionalLightComponent, FogComponent,
     MeshRendererComponent, PostProcessingComponent, SkyComponent, TransformComponent,
+    WetnessComponent,
 };
 use pill_rendering::AppendPipeline;
 
@@ -146,6 +147,8 @@ pub struct FrameInput<'a> {
     /// the scene asked for or from the sky's horizon. A zero density draws no
     /// fog and leaves the picture as it was.
     pub fog: pill_renderer_api::FogView,
+    /// How wet the scene is, from 0 for dry to 1.
+    pub wetness: f32,
     /// The colour the frame starts from, which is what a scene with no sky
     /// shows behind its geometry. A scene's sky draws over it.
     pub background: [f32; 4],
@@ -174,6 +177,7 @@ impl<'a> FrameInput<'a> {
             sky: None,
             post_processing: None,
             fog: pill_renderer_api::FogView::default(),
+            wetness: 0.0,
             background: pill_renderer_api::DEFAULT_BACKGROUND,
         }
     }
@@ -687,6 +691,7 @@ pub fn consumed_component_names() -> Vec<String> {
         SkyComponent::shared_name(),
         PostProcessingComponent::shared_name(),
         FogComponent::shared_name(),
+        WetnessComponent::shared_name(),
     ]
     .into_iter()
     .flatten()
@@ -779,6 +784,7 @@ pub fn update_frame(
     let files = frame_input.pipeline.map(|_| &frame.passes[..]);
     frame.post_processing = resolve_post_processing(assets, frame_input.post_processing, files);
     frame.fog = frame_input.fog;
+    frame.wetness = frame_input.wetness;
     frame.background = frame_input.background;
 
     // Step 3: Choose a camera for each surface, and the surfaces the editor

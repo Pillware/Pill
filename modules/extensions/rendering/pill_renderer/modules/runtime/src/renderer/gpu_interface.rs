@@ -21,7 +21,7 @@ use crate::gpu::pass_objects::*;
 use crate::gpu::pass_pipelines::{find_shader, PipelineContext, ReadyPipeline};
 use crate::gpu::texture::{create_texture_with_view, write_texture_mip_level};
 use crate::overlay::set_viewport;
-use crate::resources::{RendererMaterialHandle, RendererMesh};
+use crate::resources::{PixelLightBindings, RendererCamera, RendererMaterialHandle, RendererMesh};
 
 /// Which of a frame's pipelines a pass belongs to, in the order they draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -205,6 +205,12 @@ impl Renderer {
     pub(crate) fn view(&self, texture: TextureId) -> Result<&wgpu::TextureView> {
         texture_view(&self.objects, self.recording.as_ref(), texture)
     }
+
+    fn drawn_camera(&self) -> Result<&RendererCamera> {
+        let recording = self.recording.as_ref().ok_or_else(not_drawing)?;
+        let storage = &self.state.renderer_resource_storage;
+        storage.camera(recording.camera)
+    }
 }
 
 fn pipeline_context(state: &SharedGpuState) -> PipelineContext<'_> {
@@ -270,8 +276,8 @@ impl Gpu for Renderer {
         Ok(self.note_pipeline(PassObjects::pipeline_id(handle)))
     }
 
-    fn create_compute_pipeline(&mut self, shader: &AssetFile) -> Result<PipelineId> {
-        self.objects.scope.files.push(shader.clone());
+    fn create_compute_pipeline(&mut self, shader: &ComputeFile) -> Result<PipelineId> {
+        self.objects.scope.files.push(shader.file.clone());
         let handle = self
             .objects
             .pipelines
@@ -291,7 +297,12 @@ impl Gpu for Renderer {
             BufferUsage::Vertex => wgpu::BufferUsages::VERTEX,
             BufferUsage::Index => wgpu::BufferUsages::INDEX,
             BufferUsage::Uniform => wgpu::BufferUsages::UNIFORM,
-            BufferUsage::Storage => wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            BufferUsage::Storage => {
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::INDIRECT
+                    | wgpu::BufferUsages::COPY_SRC
+            }
         };
         let device = &self.state.device;
         let buffer = created(device, label, || {
@@ -410,11 +421,21 @@ impl Gpu for Renderer {
         let mut entries = Vec::with_capacity(bindings.len());
         for (place, binding) in bindings.iter().enumerate() {
             let resource = match binding {
+                Binding::Buffer(SKY_VALUES) => {
+                    self.drawn_camera()?.sky_light().0.as_entire_binding()
+                }
                 Binding::Buffer(buffer) => {
                     self.objects.buffer(storage, *buffer)?.as_entire_binding()
                 }
+                Binding::Texture(texture) if is_sky_diffuse(*texture) => {
+                    let (_, light, _) = self.drawn_camera()?.sky_light();
+                    wgpu::BindingResource::TextureView(&light.diffuse)
+                }
                 Binding::Texture(texture) => {
                     wgpu::BindingResource::TextureView(self.view(*texture)?)
+                }
+                Binding::Sampler(SKY_SAMPLER) => {
+                    wgpu::BindingResource::Sampler(self.drawn_camera()?.sky_light().2)
                 }
                 Binding::Sampler(sampler) => wgpu::BindingResource::Sampler(
                     self.objects
@@ -440,9 +461,8 @@ impl Gpu for Renderer {
     }
 
     fn create_camera(&mut self, values: BufferId) -> Result<BindGroupId> {
-        let recording = self.recording.as_ref().ok_or_else(not_drawing)?;
+        let camera = self.drawn_camera()?;
         let storage = &self.state.renderer_resource_storage;
-        let camera = storage.camera(recording.camera)?;
         let values = self.objects.buffer(storage, values)?;
         let device = &self.state.device;
         let bind_group = created(device, "camera of a view", || {
@@ -480,13 +500,45 @@ impl Gpu for Renderer {
                 *binding = objects.buffer(storage, id)?.clone();
             }
         }
+        if let Some(shadows) = light.lamp_shadows {
+            let atlas = objects.texture(shadows.atlas);
+            let atlas = atlas.ok_or_else(|| released("texture"))?;
+            bindings.lamp_shadow_atlas = atlas.view.clone();
+            bindings.lamp_shadow_values = objects.buffer(storage, shadows.values)?.clone();
+        }
+        bindings.reflections_follow = light.reflections_follow;
+        bindings.without_pixel_light = light.without_pixel_light;
+        let pixel_values = |id: Option<BufferId>| {
+            let values = id.map(|id| objects.buffer(storage, id).cloned());
+            values.transpose()
+        };
+        let occlusion = pixel_values(light.occlusion)?;
+        let indirect = pixel_values(light.indirect)?;
         let cameras = &mut state.renderer_resource_storage.cameras;
         let camera = cameras.get_mut(recording.camera);
         let camera = camera.ok_or(RendererError::RendererResourceNotFound)?;
+        let [occlusion_size, indirect_size] =
+            camera.pixel_light_sizes(&state.device, recording.size);
+        let sized = |values: Option<wgpu::Buffer>, size: &wgpu::Buffer| {
+            values.map(|values| PixelLightBindings {
+                values,
+                size: size.clone(),
+            })
+        };
+        bindings.occlusion = sized(occlusion, occlusion_size);
+        bindings.indirect = sized(indirect, indirect_size);
         recording.camera_bind_group = camera
             .bind_prepared_light(&state.device, &bindings)
             .clone();
         Ok(())
+    }
+
+    fn sky_light(&self) -> Result<SkyLight> {
+        Ok(SkyLight {
+            values: SKY_VALUES,
+            diffuse: sky_diffuse_id(self.drawn_camera()?.sky_generation()),
+            sampler: SKY_SAMPLER,
+        })
     }
 
     fn release(&mut self, object: GpuObject) {
@@ -873,6 +925,20 @@ impl RenderPass for WgpuRenderPass<'_> {
             self.count(&instances);
             self.pass.draw_indexed(indices, 0, instances);
         }
+    }
+
+    fn draw_indexed_indirect(&mut self, arguments: BufferId, offset: u64) {
+        if !self.drawable {
+            return;
+        }
+        if let Ok(arguments) = self.objects.buffer(self.storage, arguments) {
+            self.recorded.draws += 1;
+            self.pass.draw_indexed_indirect(arguments, offset);
+        }
+    }
+
+    fn set_viewport(&mut self, viewport: RenderViewport) {
+        set_viewport(&mut self.pass, viewport);
     }
 }
 
