@@ -1201,16 +1201,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_project_bistro_rust"
+name = "host_project_cube_rust"
 version = "0.1.0"
 dependencies = [
  "glam 0.33.7",
- "pill_assets",
- "pill_core",
  "pill_engine",
- "pill_project_ui",
  "pill_rendering",
- "serde",
 ]
 
 [[package]]
@@ -2433,7 +2429,6 @@ version = "0.1.0"
 dependencies = [
  "basisu",
  "goth-gltf",
- "nanoserde",
  "pill_asset_format",
  "png",
  "zune-jpeg",

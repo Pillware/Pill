@@ -122,13 +122,7 @@ fn sample_rail() -> (Vec<glam::Vec3>, Vec<f32>) {
         let (p0, p1, p2, p3) = (at(segment - 1), at(segment), at(segment + 1), at(segment + 2));
         for step in 0..SAMPLES_PER_SEGMENT {
             let t = step as f32 / SAMPLES_PER_SEGMENT as f32;
-            let (t2, t3) = (t * t, t * t * t);
-            points.push(
-                0.5 * (2.0 * p1
-                    + (p2 - p0) * t
-                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-                    + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3),
-            );
+            points.push(pill_spline::catmull_rom(p0, p1, p2, p3, t));
         }
     }
     points.push(at(control.len() as isize - 1));

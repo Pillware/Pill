@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 # Current package
+from .host_logs import FIRST_FRAME_TOKEN, LOAD_READY_PATTERN, RENDERER_READY_TOKEN, UPLOADS_DRAINED_TOKEN
 from .metrics_export import MetricsExportReader
 from .processes import TimedLine
 
@@ -41,10 +42,10 @@ COLUMNS: Tuple[Tuple[str, str], ...] = (
 EXPORT_STARTED_TOKEN = "metrics export started"
 
 EVENT_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
-    (re.compile(r"First frame presented"), "first frame"),
-    (re.compile(r"Load `([^`]+)` ready"), "{0} ready"),
-    (re.compile(r"Uploads drained"), "uploads drained"),
-    (re.compile(r"renderer ready"), "renderer ready"),
+    (re.compile(re.escape(FIRST_FRAME_TOKEN)), "first frame"),
+    (LOAD_READY_PATTERN, "{0} ready"),
+    (re.compile(re.escape(UPLOADS_DRAINED_TOKEN)), "uploads drained"),
+    (re.compile(re.escape(RENDERER_READY_TOKEN)), "renderer ready"),
     (re.compile(r"\] swap (unloaded|loaded)"), "swap {0}"),
 )
 

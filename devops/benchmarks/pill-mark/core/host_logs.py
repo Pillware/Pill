@@ -38,6 +38,10 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 STARTUP_TOKEN = "Entering project loop"
 ANALYTICS_HEADING_TOKEN = "BUILD / LINK / HOT-RELOAD ANALYTICS"
 MODULE_DLL_LOADED_TOKEN = "module DLL loaded successfully"
+FIRST_FRAME_TOKEN = "First frame presented"
+UPLOADS_DRAINED_TOKEN = "Uploads drained"
+RENDERER_READY_TOKEN = "renderer ready"
+LOAD_READY_PATTERN = re.compile(r"Load `([^`]+)` ready")
 
 HEARTBEAT_PATTERN = re.compile(r"Heartbeat\s*\|\s*fps=([0-9.]+)\s+entity_count=(\d+)")
 MODULE_BUILD_STARTED_PATTERN = re.compile(r'module build started\s*\|\s*step=(\d+)\s+steps=(\d+)\s+module="([^"]+)"')

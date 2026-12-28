@@ -36,7 +36,7 @@ const AMBIENT_INTENSITY: f32 = 0.15;
 /// load thread, then scene and lights enter the world a few per frame. Reloads run [`register`].
 #[pill_project(register = register)]
 pub fn init(engine: &mut Engine) -> u32 {
-    let started = std::time::Instant::now();
+    let started = pill_core::platform::Instant::now();
     let gltf_path = bistro_folder().join(GLTF_FILE);
     if !gltf_path.is_file() {
         pill_core::error!(
@@ -72,7 +72,7 @@ pub fn register(engine: &mut Engine) -> u32 {
 /// Bistro as engine data, before any of it is in the world, and how far it
 /// has got into the world.
 struct DecodedBistro {
-    started: std::time::Instant,
+    started: pill_core::platform::Instant,
     parse_seconds: f32,
     texture_bytes: usize,
     triangles: usize,
@@ -89,7 +89,7 @@ struct DecodedBistro {
 
 /// Reads the glTF into engine meshes and textures (texels decoded by the renderer at upload).
 /// Touches no world, so it runs on the load thread.
-fn decode_bistro(started: std::time::Instant) -> Result<DecodedBistro, String> {
+fn decode_bistro(started: pill_core::platform::Instant) -> Result<DecodedBistro, String> {
     let scene =
         pill_assets::gltf_scene::load(&bistro_folder().join(GLTF_FILE)).map_err(|error| {
             format!("{error} (run devops/benchmarks/projects/bistro/fetch_bistro.py)")
@@ -233,7 +233,11 @@ fn texture_slots(material: &SceneMaterial) -> [(&'static str, Option<usize>); 4]
     [
         ("base_color", material.base_color),
         ("normal", material.normal),
-        ("metallic_roughness", material.metallic_roughness),
+        // The Bistro conversion keeps occlusion/roughness/metal (R/G/B) in the specular texture.
+        (
+            "metallic_roughness",
+            material.metallic_roughness.or(material.specular),
+        ),
         ("emissive", material.emissive),
     ]
 }

@@ -13,9 +13,7 @@
 //! # Design
 //!
 //! No renderer types: the caller hands the data to its renderer's own
-//! constructors. `KHR_materials_specular.specularTexture` stands in for the
-//! metallic-roughness texture when a material has none, because the Bistro
-//! conversion stores occlusion/roughness/metal (R/G/B) there.
+//! constructors.
 
 // Standard library
 use std::collections::HashMap;
@@ -118,6 +116,8 @@ pub struct SceneMaterial {
     pub normal: Option<usize>,
     pub metallic_roughness: Option<usize>,
     pub emissive: Option<usize>,
+    /// `KHR_materials_specular.specularTexture`, read as linear data.
+    pub specular: Option<usize>,
     pub base_color_factor: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
@@ -181,7 +181,6 @@ pub fn parse(
     let mut materials = Vec::with_capacity(document.materials.len() + 1);
     for (index, material) in document.materials.iter().enumerate() {
         let pbr = &material.pbr_metallic_roughness;
-        // Bistro's conversion keeps occlusion/roughness/metal (R/G/B) in the specular texture.
         let specular = material
             .extensions
             .khr_materials_specular
@@ -191,8 +190,7 @@ pub fn parse(
         let metallic_roughness = pbr
             .metallic_roughness_texture
             .as_ref()
-            .map(|info| info.index)
-            .or(specular);
+            .map(|info| info.index);
         let mut slot = |texture: Option<usize>, kind| {
             texture_slot(&document, texture, kind, &mut textures_by_use, &mut jobs)
         };
@@ -211,6 +209,7 @@ pub fn parse(
                 material.emissive_texture.as_ref().map(|info| info.index),
                 TextureKind::Color,
             )?,
+            specular: slot(specular, TextureKind::Linear)?,
             base_color_factor: pbr.base_color_factor,
             metallic: pbr.metallic_factor,
             roughness: pbr.roughness_factor,
@@ -359,6 +358,7 @@ fn glTF_default_material() -> SceneMaterial {
         normal: None,
         metallic_roughness: None,
         emissive: None,
+        specular: None,
         base_color_factor: [1.0; 4],
         metallic: 1.0,
         roughness: 1.0,
@@ -563,7 +563,7 @@ fn read_primitive(
     let (normal_matrix, determinant) = normal_matrix(world);
     let handedness = if determinant < 0.0 { -1.0 } else { 1.0 };
     if determinant < 0.0 {
-        for triangle in indices.chunks_exact_mut(3) {
+        for triangle in indices.as_chunks_mut::<3>().0 {
             triangle.swap(1, 2);
         }
     }
@@ -670,28 +670,23 @@ fn read_floats(
         for component in 0..components {
             let at = base + element * stride + component * size;
             let bytes = &buffer[at..at + size];
-            let value = match entry.component_type {
+            let raw = match entry.component_type {
                 ComponentType::Float => {
                     f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
                 }
-                ComponentType::UnsignedByte => scale(bytes[0] as f32, 255.0, normalized),
-                ComponentType::UnsignedShort => scale(
-                    u16::from_le_bytes([bytes[0], bytes[1]]) as f32,
-                    65535.0,
-                    normalized,
-                ),
-                ComponentType::Byte => scale(bytes[0] as i8 as f32, 127.0, normalized).max(-1.0),
-                ComponentType::Short => scale(
-                    i16::from_le_bytes([bytes[0], bytes[1]]) as f32,
-                    32767.0,
-                    normalized,
-                )
-                .max(-1.0),
+                ComponentType::UnsignedByte => bytes[0] as f32,
+                ComponentType::UnsignedShort => u16::from_le_bytes([bytes[0], bytes[1]]) as f32,
+                ComponentType::Byte => bytes[0] as i8 as f32,
+                ComponentType::Short => i16::from_le_bytes([bytes[0], bytes[1]]) as f32,
                 ComponentType::UnsignedInt => {
                     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32
                 }
             };
-            out.push(value);
+            out.push(if normalized {
+                decode_normalized(entry.component_type, raw)
+            } else {
+                raw
+            });
         }
     }
     Ok(out)
@@ -725,11 +720,14 @@ fn read_indices(
         .collect()
 }
 
-fn scale(value: f32, max: f32, normalized: bool) -> f32 {
-    if normalized {
-        value / max
-    } else {
-        value
+/// glTF's normalised integer decode; the most negative signed value maps below -1, so it clamps.
+fn decode_normalized(component_type: ComponentType, raw: f32) -> f32 {
+    match component_type {
+        ComponentType::UnsignedByte => raw / 255.0,
+        ComponentType::UnsignedShort => raw / 65535.0,
+        ComponentType::Byte => (raw / 127.0).max(-1.0),
+        ComponentType::Short => (raw / 32767.0).max(-1.0),
+        ComponentType::Float | ComponentType::UnsignedInt => raw,
     }
 }
 
@@ -988,6 +986,13 @@ mod tests {
         let error = parse(gltf.as_bytes(), |uri| Err(format!("{uri} not found")))
             .expect_err("the buffer is missing");
         assert!(error.contains("geometry.bin"), "{error}");
+    }
+
+    #[test]
+    fn normalized_signed_minimum_clamps_to_minus_one() {
+        assert_eq!(decode_normalized(ComponentType::Short, -32768.0), -1.0);
+        assert_eq!(decode_normalized(ComponentType::Byte, -128.0), -1.0);
+        assert_eq!(decode_normalized(ComponentType::Byte, 127.0), 1.0);
     }
 
     #[test]

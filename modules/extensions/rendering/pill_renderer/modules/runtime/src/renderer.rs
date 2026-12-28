@@ -1636,22 +1636,16 @@ impl Renderer {
 }
 
 impl Renderer {
-    /// Drops the renderer, GPU waits included, as a job on the engine's pool, which may outlive a
-    /// reload: the host keeps module images mapped.
+    /// Drops the renderer as a job on the engine's pool, which may outlive a reload: the host
+    /// keeps module images mapped. The surfaces go here: the window gets a new swapchain next.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn release_off_thread(self) {
+    pub(crate) fn release_off_thread(mut self) {
+        self.wait_for_idle_gpu();
+        self.surface_targets.clear();
         pill_core::jobs::spawn_detached("renderer release", move || drop(self));
     }
-}
 
-impl Drop for Renderer {
-    /// Wait for the GPU to finish before the renderer's objects are released.
-    ///
-    /// A renderer is dropped when its module reloads, while the host keeps
-    /// running: work still in flight would otherwise reference buffers and
-    /// pipelines that are being destroyed, and the surface would be released
-    /// under a frame the driver has not presented yet.
-    fn drop(&mut self) {
+    fn wait_for_idle_gpu(&self) {
         if let Err(error) = self.state.device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
@@ -1661,6 +1655,14 @@ impl Drop for Renderer {
                 "the GPU did not go idle before the renderer was released: {error}"
             );
         }
+    }
+}
+
+impl Drop for Renderer {
+    /// Waits for the GPU first: a reload drops the renderer while submitted work may still use
+    /// its buffers, pipelines and surfaces.
+    fn drop(&mut self) {
+        self.wait_for_idle_gpu();
     }
 }
 
