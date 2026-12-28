@@ -152,7 +152,7 @@ pub fn panel_windows(
             })
             .map(|button_index| button_index == PANEL_MODAL_APPLY_BUTTON);
             if let Some(accepted) = modal_answer {
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     window = window.id.as_str(),
                     accepted,

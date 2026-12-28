@@ -43,6 +43,10 @@ from editor_step_support import (
     write_theme_file,
 )
 
+# The editor's default `editor.gizmo_scale`, the value the handles are drawn at
+# before a step changes it (`pill_editor_core::preferences::GIZMO_SCALE_DEFAULT`).
+GIZMO_SCALE_DEFAULT = 0.8
+
 
 def run_preferences_and_theme_steps(state: StepState) -> None:
     """The steps through: the theme layers merge in order, live, and refuse individually."""
@@ -223,11 +227,14 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     )
     session.wait(scaled_anchor, 60, "the handles rebuilt at the scaled length", anchor_begin)
     scaled_length = float(re.search(scaled_anchor, session.read_since(anchor_begin)).group(1))
-    assert abs(scaled_length - base_length * 2.0) <= base_length * 0.01, (
-        f"the gizmo handle length went {base_length} -> {scaled_length}, not doubled"
+    # The base length was drawn at the default scale, so a scale of 2 grows
+    # it by 2 over that default.
+    expected_length = base_length * 2.0 / GIZMO_SCALE_DEFAULT
+    assert abs(scaled_length - expected_length) <= expected_length * 0.01, (
+        f"the gizmo handle length went {base_length} -> {scaled_length}, not {expected_length}"
     )
     print_ok(
-        f"the gizmo scale doubled the handle length {base_length:.3f} -> {scaled_length:.3f}"
+        f"the gizmo scale grew the handle length {base_length:.3f} -> {scaled_length:.3f}"
     )
     press_begin = session.length()
     session.send("gizmo press x")
@@ -258,9 +265,11 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     )
     print_ok("a press still grabs the X handle at the scaled size")
     restore_begin = session.length()
-    session.send("edit preference editor.gizmo_scale 1")
+    session.send(f"edit preference editor.gizmo_scale {GIZMO_SCALE_DEFAULT}")
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(GIZMO_SCALE_TOKEN), r"\s+scale=1\.0\s"),
+        log_layout.message_then_fields_pattern(
+            re.escape(GIZMO_SCALE_TOKEN), r"\s+scale=" + re.escape(str(GIZMO_SCALE_DEFAULT)) + r"\s"
+        ),
         30,
         "the gizmo scale restored",
         restore_begin,

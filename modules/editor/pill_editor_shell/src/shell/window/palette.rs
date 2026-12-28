@@ -75,7 +75,7 @@ pub fn palette_window(
                 "command has no action"
             );
         }
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             query = palette.query.as_str(),
             matches = rows.len(),
@@ -194,7 +194,7 @@ pub fn run_selected(
     let label = row.title.clone();
     let action = menubar::action_for(row, viewer.snapshot, viewer.selection);
     palette.open = false;
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         command = row.id.as_str(),
         "palette closed"

@@ -240,6 +240,7 @@ impl Overlay {
                 outlined_slots: &outlined_slots,
                 grid_cell_size,
                 grid_colour: render_frame.grid_colour,
+                grid_line_width: render_frame.grid_line_width,
             },
         );
         let view_projection = &overlay_frame.camera.parameters_data.view_projection_matrix;
@@ -253,7 +254,7 @@ impl Overlay {
             &render_frame.debug,
             view_projection,
             viewport_size,
-            is_editor_view,
+            is_editor_view.then_some(pill_renderer_api::SurfaceId(overlay_frame.surface)),
         );
 
         // Step 3: Draw the overlay into the surface, in one pass: the editor's

@@ -90,7 +90,6 @@ pub struct FrameRequests {
 /// The order of the steps is the contract; the module docs say why each step
 /// sits where it does. `viewer` is the pass's own viewer: the popped-out
 /// windows draw through it, so it is passed whole instead of field by field.
-/// `frame_index` is the pass number a panel toast counts its lifetime from.
 // The arguments are distinct borrows of the shell's state, taken apart for
 // this one call. Grouping them would name a type that exists only to satisfy
 // the lint, and would hide which parts of the state this stage changes.
@@ -103,7 +102,6 @@ pub fn settle_pass(
     window_ping: &mut Option<(u16, String)>,
     toasts: &mut ToastSession,
     panels: &PanelRegistry,
-    frame_index: u64,
     viewer: &mut EditorPanelViewer<'_>,
     mut shell_frame: EditorShellFrame,
 ) -> EditorShellFrame {
@@ -118,7 +116,7 @@ pub fn settle_pass(
     // that draw the tab in the dock.
     if let Some(tab) = viewer.deferred.panel_popout {
         if dock.pop_out(tab) {
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 panel = tab.name().as_str(),
                 "popout moved"
@@ -135,7 +133,7 @@ pub fn settle_pass(
     // until now.
     if let Some(tab) = viewer.deferred.panel_close {
         if dock.close_tab(tab) {
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 panel = tab.name().as_str(),
                 "panel closed"
@@ -152,7 +150,7 @@ pub fn settle_pass(
             viewer.requests.pending_panel = Some(tab);
         } else if dock.can_open_scene_view() {
             dock.state_mut().push_to_focused_leaf(tab);
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 panel = tab.name().as_str(),
                 view = tab.scene_view().unwrap_or_default(),
@@ -193,7 +191,7 @@ pub fn settle_pass(
             title,
             entry.micros / 1000.0
         );
-        toasts.push_local(NoticeLevel::Warning, text, frame_index);
+        toasts.push_local(Notification::warning(text));
     }
     // Step 10: the asks this pass raised for the executable leave on the
     // frame. One take moves the whole value, so no request is left behind by

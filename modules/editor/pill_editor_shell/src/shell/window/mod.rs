@@ -7,7 +7,7 @@
 //!   bands.
 //! - [`bar`]: the menu bar's rows, the play toolbar and the actions they run.
 //! - [`palette`]: the searchable command popup.
-//! - [`toasts`]: the host's notices drawn as a short-lived stack.
+//! - [`toasts`]: the popup notifications, stacked in the bottom-right corner.
 //!
 //! # Design
 //!
@@ -64,14 +64,14 @@ pub use bar::run_play_control;
 pub use bar::MENU_TITLE_GAP;
 pub use bar::PLAY_BAND_PADDING;
 pub use bar::PLAY_BUTTON_GAP;
-pub use bar::PLAY_TOOLBAR_TOP;
 
 /// The [`palette`] module: the searchable command popup.
 pub mod palette;
 
 pub use palette::palette_window;
 
-/// The [`toasts`] module: the host's notices drawn as a short-lived stack.
+/// The [`toasts`] module: the popup notifications, stacked in the
+/// bottom-right corner.
 pub mod toasts;
 
 pub use toasts::{draw_toasts, push_notices};

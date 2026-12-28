@@ -49,6 +49,7 @@ pub use rows::LABEL_COLUMN_FRACTION;
 pub use rows::LABEL_COLUMN_MAX_FRACTION;
 pub use rows::LABEL_COLUMN_MAX_WIDTH;
 pub use rows::LABEL_COLUMN_MIN_WIDTH;
+pub use rows::LABEL_DIVIDER_ENABLED;
 pub use rows::LABEL_DIVIDER_HIT_WIDTH;
 pub use rows::LABEL_DIVIDER_LINE_WIDTH;
 pub use rows::ROW_HEIGHT;

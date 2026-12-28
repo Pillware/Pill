@@ -236,11 +236,16 @@ impl GizmoControl {
                 }
             }
             // The grid's switch is the alpha of its line colour: toggling it
-            // writes the colour back with the alpha of the controls the row
-            // leaves, keeping the colour itself.
+            // writes the colour back with no alpha to hide the grid, or with
+            // the default colour's alpha to show it, keeping the colour itself.
+            // Hiding stores no alpha, so showing again starts from the default.
             GizmoControl::Grid => {
                 let mut grid_colour = controls.grid_colour;
-                grid_colour[3] = if controls.grid { 0.0 } else { 1.0 };
+                grid_colour[3] = if controls.grid {
+                    0.0
+                } else {
+                    crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT[3]
+                };
                 EditorCommand::SetPreferences {
                     values: vec![(
                         crate::preferences::VIEWPORT_GRID_COLOUR_KEY.to_string(),

@@ -86,7 +86,7 @@ pub fn preferences_panel(
                         value_field::StoredValueEdit::Write(text) => text,
                         value_field::StoredValueEdit::Reset => String::new(),
                     };
-                    pill_core::info!(
+                    pill_core::debug!(
                         target: telemetry_target::EDITOR,
                         key = field.key,
                         value = written_text.as_str(),
@@ -222,7 +222,7 @@ pub fn preferences_panel(
                                 type_name: gizmo_type.type_name.clone(),
                                 visible,
                             }]);
-                            pill_core::info!(
+                            pill_core::debug!(
                                 target: telemetry_target::EDITOR,
                                 gizmo_type = gizmo_type.type_name.as_str(),
                                 visible,

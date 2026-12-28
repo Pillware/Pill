@@ -7,7 +7,8 @@
 //!   drawing is a line segment, a shape (stored as line segments), a text
 //!   label placed in the world or on the screen, or gizmo geometry: a line, a
 //!   triangle, or a point that either carries a handle id or only marks a
-//!   position.
+//!   position. A gizmo line or triangle can name the one surface that
+//!   draws it, so an editor can size a gizmo for each view's own camera.
 //! - Keep each drawing as long as its caller asked: one frame, or a set number
 //!   of seconds. Gizmo geometry always lasts one frame.
 //! - Count the times down and return one frame of plain data for the renderer.
@@ -28,6 +29,9 @@
 
 // External crates
 use pill_engine::Resource;
+
+// Current crate
+use crate::SurfaceId;
 
 // =============================================================================
 // Constants
@@ -270,6 +274,16 @@ pub struct GizmoLine {
     /// The id a pick of this line reports. It must fit in the low 31 bits,
     /// because a pick sets the top bit to mark a handle.
     pub handle: u32,
+    /// The one surface that draws it, or `None` for every editor view.
+    pub surface: Option<SurfaceId>,
+}
+
+impl GizmoLine {
+    /// Whether the editor view drawn through `surface` draws this line.
+    pub fn is_drawn_on(&self, surface: SurfaceId) -> bool {
+        self.surface
+            .is_none_or(|own_surface| own_surface == surface)
+    }
 }
 
 // =============================================================================
@@ -287,6 +301,16 @@ pub struct GizmoTriangle {
     /// The id a pick of this triangle reports. It must fit in the low 31 bits,
     /// because a pick sets the top bit to mark a handle.
     pub handle: u32,
+    /// The one surface that draws it, or `None` for every editor view.
+    pub surface: Option<SurfaceId>,
+}
+
+impl GizmoTriangle {
+    /// Whether the editor view drawn through `surface` draws this triangle.
+    pub fn is_drawn_on(&self, surface: SurfaceId) -> bool {
+        self.surface
+            .is_none_or(|own_surface| own_surface == surface)
+    }
 }
 
 // =============================================================================
@@ -619,7 +643,8 @@ impl DebugDraw {
         self
     }
 
-    /// Draws a gizmo line on top for the next frame, pickable by `handle`.
+    /// Draws a gizmo line on top of every editor view for the next frame,
+    /// pickable by `handle`.
     pub fn gizmo_line(
         &mut self,
         start: [f32; 3],
@@ -627,30 +652,49 @@ impl DebugDraw {
         color: DebugColor,
         handle: u32,
     ) -> &mut Self {
-        if self.enabled {
-            self.gizmo_lines.push(GizmoLine {
-                start,
-                end,
-                color,
-                handle,
-            });
-        }
-        self
+        self.push_gizmo_line(GizmoLine {
+            start,
+            end,
+            color,
+            handle,
+            surface: None,
+        })
     }
 
-    /// Draws a gizmo triangle on top for the next frame, pickable by `handle`.
+    /// Draws a gizmo triangle on top of every editor view for the next frame,
+    /// pickable by `handle`.
     pub fn gizmo_triangle(
         &mut self,
         corners: [[f32; 3]; 3],
         color: DebugColor,
         handle: u32,
     ) -> &mut Self {
+        self.push_gizmo_triangle(GizmoTriangle {
+            corners,
+            color,
+            handle,
+            surface: None,
+        })
+    }
+
+    /// Draws `gizmo_line` for the next frame, on the surface it names or on
+    /// every editor view.
+    ///
+    /// A gizmo kept at one size on screen has a different length in the world
+    /// in each view, so an editor draws one copy per view, each on its own
+    /// surface.
+    pub fn push_gizmo_line(&mut self, gizmo_line: GizmoLine) -> &mut Self {
         if self.enabled {
-            self.gizmo_triangles.push(GizmoTriangle {
-                corners,
-                color,
-                handle,
-            });
+            self.gizmo_lines.push(gizmo_line);
+        }
+        self
+    }
+
+    /// Draws `gizmo_triangle` for the next frame, on the surface it names or
+    /// on every editor view, as [`Self::push_gizmo_line`] does for a line.
+    pub fn push_gizmo_triangle(&mut self, gizmo_triangle: GizmoTriangle) -> &mut Self {
+        if self.enabled {
+            self.gizmo_triangles.push(gizmo_triangle);
         }
         self
     }

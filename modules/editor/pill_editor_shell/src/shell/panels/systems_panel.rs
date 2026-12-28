@@ -411,10 +411,10 @@ mod tests {
 
         let project_title = find_painted_y(&painted_texts, "Project");
         let pre_project_heading = find_painted_y(&painted_texts, "Pre-project");
-        let project_row = find_painted_y(&painted_texts, "project_pre");
+        let project_row = find_painted_y(&painted_texts, "Project Pre");
         let engine_title = find_painted_y(&painted_texts, "Engine");
         let post_project_heading = find_painted_y(&painted_texts, "Post-project");
-        let engine_row = find_painted_y(&painted_texts, "engine_post");
+        let engine_row = find_painted_y(&painted_texts, "Engine Post");
         assert!(project_title < pre_project_heading);
         assert!(pre_project_heading < project_row);
         assert!(
@@ -504,10 +504,10 @@ mod tests {
             Vec::new(),
         );
         assert!(
-            !folded.iter().any(|(text, _)| text == "project_only"),
+            !folded.iter().any(|(text, _)| text == "Project Only"),
             "a folded section hides its systems"
         );
-        assert!(folded.iter().any(|(text, _)| text == "engine_only"));
+        assert!(folded.iter().any(|(text, _)| text == "Engine Only"));
 
         draw_panel_pass(
             &egui_context,
@@ -524,7 +524,7 @@ mod tests {
             Vec::new(),
         );
         assert!(
-            opened.iter().any(|(text, _)| text == "project_only"),
+            opened.iter().any(|(text, _)| text == "Project Only"),
             "a second click opens the section again"
         );
     }
@@ -558,7 +558,7 @@ mod tests {
         );
         end_pass(&mut debugger);
 
-        assert!(folded.iter().any(|(text, _)| text == "probe"));
+        assert!(folded.iter().any(|(text, _)| text == "Probe"));
         assert!(
             !folded.iter().any(|(text, _)| text == "ShellProbe"),
             "a folded row lists none of its access: {folded:?}"

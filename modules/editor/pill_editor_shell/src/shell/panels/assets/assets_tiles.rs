@@ -387,7 +387,7 @@ pub fn asset_tile(
             ui.input(|input| input.pointer.any_down() && input.pointer.hover_pos().is_none());
         if left_window {
             *writes.drag_out = Some(row.path.clone());
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 path = row.path.as_str(),
                 "drag out requested"
@@ -551,7 +551,7 @@ pub fn asset_container_menu(
     .clicked()
     {
         pending.reveal(folder.to_owned());
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             path = folder,
             "reveal queued"

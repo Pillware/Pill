@@ -381,7 +381,7 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     # The reload's own notice reaches the toast stack, with the
     # level the host assigned and the timing its build reported.
     session.wait(
-        TOAST_PREAMBLE.format("info") + r'[^"]*reloaded in \d+ ms',
+        TOAST_PREAMBLE.format("success") + r'[^"]*reloaded in \d+ ms',
         60,
         "reload toast",
         toast_start,

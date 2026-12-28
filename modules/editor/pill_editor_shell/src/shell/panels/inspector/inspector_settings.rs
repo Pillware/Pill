@@ -395,7 +395,7 @@ pub fn reference_list_entry_row(
                 if button.clicked() {
                     walk.session.reference_picker.open_key = Some(key.to_string());
                     walk.session.reference_picker.search.clear();
-                    pill_core::info!(
+                    pill_core::debug!(
                         target: telemetry_target::EDITOR,
                         slot = key,
                         target = field.target.as_str(),
@@ -455,7 +455,7 @@ pub fn reference_list_entry_row(
             family,
             JsonValue::Array(remaining_entries),
         );
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             slot = key,
             "settings list entry removed"
@@ -630,7 +630,7 @@ pub fn list_drag_update(
         family,
         JsonValue::Array(reordered_entries),
     );
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         family,
         from = released.index,
@@ -1043,7 +1043,7 @@ pub fn reference_row(
             walk.overlay_regions,
         );
         if outcome.field_response.clicked() {
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 slot = key,
                 target = field.target.as_str(),

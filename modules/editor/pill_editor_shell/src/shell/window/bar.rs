@@ -25,10 +25,6 @@ pub const MENU_TITLE_GAP: f32 = 2.0;
 /// The gap between two play-toolbar buttons, in points.
 pub const PLAY_BUTTON_GAP: f32 = 4.0;
 
-/// How far below the window's top the play toolbar sits, in points. The bar is
-/// [`menubar::MENU_BAR_HEIGHT`] tall and the toolbar is centred in it.
-pub const PLAY_TOOLBAR_TOP: f32 = 4.0;
-
 /// How far the lit band reaches past the play controls on each side, in points,
 /// so the group sits in a block of the strip rather than in an exact outline.
 pub const PLAY_BAND_PADDING: f32 = 8.0;
@@ -54,11 +50,21 @@ pub fn menu_bar(
 ) {
     let style = ui.ctx().global_style();
     let mark_tint = style.visuals.text_color();
+    // The vertical margins centre the menu row's band in the bar, on the
+    // middle line the play controls and the window caption are centred on.
+    // The panel reserves its separator line's width inside its bottom edge,
+    // so the bottom margin is that much smaller.
+    let row_top = menubar::MENU_BAR_ROW_TOP as i8;
+    let separator_width = style.visuals.widgets.noninteractive.bg_stroke.width.round() as i8;
+    let row_margin = egui::Margin {
+        left: 0,
+        right: 0,
+        top: row_top,
+        bottom: row_top.saturating_sub(separator_width),
+    };
     egui::Panel::top("pill_editor_shell.menu_bar")
         .exact_size(menubar::MENU_BAR_HEIGHT)
-        .frame(
-            egui::Frame::side_top_panel(style.as_ref()).inner_margin(egui::Margin::symmetric(0, 4)),
-        )
+        .frame(egui::Frame::side_top_panel(style.as_ref()).inner_margin(row_margin))
         .show(ui, |ui| {
             // Step 1: Log the strip's rectangle when it moved.
             let bar_rect = ui.max_rect();
@@ -136,7 +142,7 @@ pub fn menu_bar(
             if let Some(menu) = open_menu {
                 if session.open != Some(menu) {
                     session.open = Some(menu);
-                    pill_core::info!(
+                    pill_core::debug!(
                         target: telemetry_target::EDITOR,
                         menu = menu.name(),
                         "menu opened"
@@ -239,6 +245,9 @@ pub fn play_band(ui: &egui::Ui, session: &MenubarSession, viewer: &EditorPanelVi
 /// Draws the play controls centred over the menu bar: Play or Stop, then
 /// Pause or Resume, then Step.
 ///
+/// The group's centre is the window's horizontal middle and the bar's vertical
+/// middle, so it lines up with the menu row and the window buttons whatever
+/// height the theme gives its buttons.
 /// The first button's label follows the run mode, so one control both starts a
 /// session and ends it. Every press queues the same command the View menu's row
 /// and the scripted channel queue, and none is recorded: a session is not an
@@ -261,8 +270,14 @@ pub fn play_toolbar(
         icons::Icon::Pause
     };
     let mut group_rect = None;
+    let screen = ui.ctx().content_rect();
+    let bar_middle = egui::pos2(
+        screen.center().x,
+        screen.top() + menubar::MENU_BAR_HEIGHT * 0.5,
+    );
     egui::Area::new(egui::Id::new("pill_editor_shell.play_toolbar"))
-        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, PLAY_TOOLBAR_TOP))
+        .fixed_pos(bar_middle)
+        .pivot(egui::Align2::CENTER_CENTER)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
             ui.horizontal(|ui| {
@@ -364,7 +379,7 @@ pub fn play_button(ui: &mut egui::Ui, icon: icons::Icon, label: &str, shortcut: 
 /// Queues one play control's command, unrecorded, and logs the press.
 pub fn run_play_control(control: &str, command: EditorCommand, viewer: &mut EditorPanelViewer<'_>) {
     viewer.pending.push(vec![command]);
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         control,
         "play control"
@@ -509,7 +524,7 @@ pub fn run_menu_action(
         // it, so the invocation leaves with the pass and the executable hands
         // it to the inbox.
         menubar::MenuAction::Invoke(invocation) => {
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 command = invocation.id.as_str(),
                 "command requested"
@@ -538,7 +553,7 @@ pub fn run_menu_action(
                 viewer.snapshot,
                 viewer.pending,
             );
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 action = match clipboard_action {
                     pill_editor_core::clipboard::ClipboardAction::Copy => "copy",
@@ -551,7 +566,7 @@ pub fn run_menu_action(
         }
     }
     // Step 2: Log which menu ran which row, so a suite can follow the surface.
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         menu = menu_name,
         label,
@@ -800,10 +815,19 @@ mod tests {
         let context = egui::Context::default();
         style::apply(&context);
 
+        // The group is centred on its size from the pass before, so a first
+        // pass measures it and the second is the settled placement.
+        toolbar_pass(&context, &snapshot, &mut pending, &mut session)
+            .expect("the toolbar claims its rectangle on the first pass");
         let group = toolbar_pass(&context, &snapshot, &mut pending, &mut session)
             .expect("the toolbar claims its rectangle");
 
         assert!(group.width > 0.0 && group.height > 0.0, "the bar drew");
+        let group_middle = group.y + group.height * 0.5;
+        assert!(
+            (group_middle - pill_editor_core::menubar::MENU_BAR_HEIGHT * 0.5).abs() <= 0.5,
+            "the toolbar is centred on the bar's middle, but its middle is at {group_middle}"
+        );
         assert!(
             group.y < pill_editor_core::menubar::MENU_BAR_HEIGHT,
             "the toolbar sits in the menu bar, but it starts at {}",
@@ -1181,6 +1205,17 @@ mod tests {
             .geometry
             .get(&MenubarSlot::Bar)
             .expect("the bar records the band it laid out");
+        // The bar starts where the harness's panel places it, so its middle is
+        // measured from the band's own top margin.
+        let bar_top = band.top() - menubar::MENU_BAR_ROW_TOP;
+        assert!(
+            (band.height() - menubar::MENU_BAR_ROW_HEIGHT).abs() <= 0.01,
+            "the menu row's band keeps its height: {band:?}"
+        );
+        assert!(
+            (band.center().y - (bar_top + menubar::MENU_BAR_HEIGHT * 0.5)).abs() <= 0.01,
+            "the menu row's band is centred in the bar: {band:?}"
+        );
         assert!(
             (logo_rect.left() - (band.left() + menubar::MENU_MARK_LEFT)).abs() < 0.01,
             "the logo starts at {} instead of {}",

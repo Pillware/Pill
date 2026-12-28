@@ -810,8 +810,8 @@ pub fn update_frame(
             }
         }
     }
-    // The scene grid's finest level and colour, when a frontend turned the grid
-    // on and at least one surface is bound to a view camera. Only those
+    // The scene grid's finest level, colour and line width, when a frontend
+    // turned the grid on and at least one surface is bound to a view camera. Only those
     // view-bound surfaces draw the grid, and they are the editor views listed
     // below; a surface drawn through a world camera never draws it.
     let scene_grid = frame_input
@@ -821,6 +821,9 @@ pub fn update_frame(
     frame.grid_colour = scene_grid
         .map(|grid| grid.colour)
         .unwrap_or(pill_renderer_api::editor::DEFAULT_GRID_COLOUR);
+    frame.grid_line_width = scene_grid
+        .map(|grid| grid.line_width)
+        .unwrap_or(pill_renderer_api::editor::DEFAULT_GRID_LINE_WIDTH);
     // The surfaces the editor draws its own gizmo handles and selection
     // outlines on. This is the view-bound set whether the grid is on or off, so
     // switching the grid off never moves the gizmo onto the game's surface.

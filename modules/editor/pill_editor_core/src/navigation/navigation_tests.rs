@@ -235,23 +235,32 @@ fn each_row_draws_its_icon() {
 }
 
 #[test]
-fn the_rows_form_one_centred_column_below_the_circle() {
+fn the_rows_form_one_centred_row_below_the_circle() {
     let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     assert_eq!(layout.rows.len(), NAVIGATION_ROW_COUNT);
-    let mut above = layout.circle.bottom();
+    let mut right_of_previous: Option<f32> = None;
     for (row, rect) in &layout.rows {
         assert!(
-            (rect.center().x - layout.centre.x).abs() < 0.001,
-            "{} is not centred under the circle: {rect:?}",
+            (rect.min.y - layout.circle.bottom() - NAVIGATION_ROW_GAP - NAVIGATION_ROW_DROP).abs()
+                < 0.001,
+            "{} is not one row gap and the row drop below the circle: {rect:?}",
             row.name()
         );
-        assert!(
-            (rect.min.y - above - NAVIGATION_ROW_GAP).abs() < 0.001,
-            "{} is not one row gap below what it sits under: {rect:?}",
-            row.name()
-        );
-        above = rect.max.y;
+        if let Some(previous_right) = right_of_previous {
+            assert!(
+                (rect.min.x - previous_right - NAVIGATION_ROW_GAP).abs() < 0.001,
+                "{} is not one row gap right of the previous row: {rect:?}",
+                row.name()
+            );
+        }
+        right_of_previous = Some(rect.max.x);
     }
+    let leftmost = layout.rows[0].1.min.x;
+    let rightmost = layout.rows[layout.rows.len() - 1].1.max.x;
+    assert!(
+        ((leftmost + rightmost) * 0.5 - layout.centre.x).abs() < 0.001,
+        "the row of buttons is not centred under the circle"
+    );
 }
 
 #[test]

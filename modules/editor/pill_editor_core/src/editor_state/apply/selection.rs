@@ -130,7 +130,7 @@ pub(super) fn apply(
                 ));
             }
             // The suites read this line to see what a tool selected.
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 kind = kind.as_str(),
                 selected = selection.elements().elements().len(),
@@ -170,7 +170,7 @@ pub(super) fn apply(
             // The egui editor's suite matches this line, so its token and
             // fields are a contract: it checks the selection a resource row
             // makes, and the one its undo restores.
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 resource = resource.as_deref().unwrap_or("none"),
                 "resource selected"
@@ -214,7 +214,7 @@ pub(super) fn apply(
             // undo it requires an `entity` that is not `none`, because the
             // undo has to bring the entity slot back. Clearing only the
             // resource slot is not enough.
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 entity = selection
                     .primary()
@@ -243,7 +243,7 @@ pub(super) fn apply(
                 component: component.clone(),
                 field: field.clone(),
             });
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
                 component = component.as_str(),

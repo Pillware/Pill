@@ -54,7 +54,8 @@ impl EditorWindow {
     /// ids set. The geometry that is drawn is also the geometry the hover
     /// test reads, so a handle a drag grabs is always one that was on
     /// screen. Each handle keeps a constant size on screen: its length in the
-    /// world follows the active view's camera distance. The debug drawing
+    /// world follows the camera distance, so every scene view gets its own
+    /// copy, drawn on that view's surface alone. The debug drawing
     /// holds only one frame's worth of gizmo geometry, so nothing has to be
     /// cleared here.
     pub(super) fn publish_gizmo_geometry(&mut self) {
@@ -94,17 +95,15 @@ impl EditorWindow {
                     // No handles on screen. The next selection logs its
                     // anchor at once instead of waiting for the heartbeat.
                     self.gizmo_logged = None;
-                    self.gizmo_geometry = GizmoGeometry::default();
-                    self.gizmo_reference = 0.0;
-                    self.gizmo_world_per_pixel = 0.0;
+                    self.gizmo_views.clear();
                     self.hovered_handle = None;
                     return;
                 }
             }
         };
-        // Step 2: build the handles and hand them to the debug drawing the
-        // renderer reads. A drag over an element selection pivots on the
-        // elements, so a turn and a scale carry all of them.
+        // Step 2: work out the handles' pivot and lengths in the active view.
+        // A drag over an element selection pivots on the elements, so a turn
+        // and a scale carry all of them.
         let gizmo_origin = match &element_press {
             Some(press) => element_pivot(press, transform.translation),
             None => transform.translation,
@@ -133,13 +132,33 @@ impl EditorWindow {
             },
             None => [handle_length; 3],
         };
-        let geometry = gizmo::build_geometry_styled(
-            gizmo_settings.mode,
-            gizmo_origin,
-            basis,
-            handle_lengths,
-            handle_states,
-        );
+        // Step 3: build one copy of the handles per scene view. Each view's
+        // handles are sized for its own camera: the active view's lengths,
+        // scaled by how much longer a handle has to be in that view to keep
+        // the same size on screen.
+        let mut view_gizmos = vec![ViewGizmo::default(); self.views.len()];
+        let mut view_surfaces = Vec::with_capacity(self.views.len());
+        for (view_index, scene_view) in self.views.iter().enumerate() {
+            let Some(scene_view) = scene_view else {
+                continue;
+            };
+            let view_handle_length = self.gizmo_length(view_index, gizmo_origin);
+            let length_ratio = view_handle_length / handle_length.max(1e-6);
+            view_gizmos[view_index] = ViewGizmo {
+                geometry: gizmo::build_geometry_styled(
+                    gizmo_settings.mode,
+                    gizmo_origin,
+                    basis,
+                    handle_lengths.map(|length| length * length_ratio),
+                    handle_states,
+                ),
+                handle_length: view_handle_length,
+                world_per_pixel: self
+                    .measure_world_per_pixel(view_index, gizmo_origin)
+                    .unwrap_or(0.0),
+            };
+            view_surfaces.push((view_index, scene_view.surface_id));
+        }
         let screen_anchor = self.project_to_screen(gizmo_origin);
         let guides = self.gizmo_drag.as_ref().map(|drag| {
             (
@@ -155,11 +174,27 @@ impl EditorWindow {
             world.insert_resource(DebugDraw::new(true));
         }
         if let Some(debug_draw) = world.get_resource_mut::<DebugDraw>() {
-            for (start, end, color, handle) in &geometry.lines {
-                debug_draw.gizmo_line(*start, *end, *color, *handle);
-            }
-            for (corners, color, handle) in &geometry.triangles {
-                debug_draw.gizmo_triangle(*corners, *color, *handle);
+            // Each view's copy is drawn on that view's surface alone, so no
+            // view shows the handles another view's camera sized.
+            for (view_index, surface) in &view_surfaces {
+                let geometry = &view_gizmos[*view_index].geometry;
+                for (start, end, color, handle) in &geometry.lines {
+                    debug_draw.push_gizmo_line(GizmoLine {
+                        start: *start,
+                        end: *end,
+                        color: *color,
+                        handle: *handle,
+                        surface: Some(*surface),
+                    });
+                }
+                for (corners, color, handle) in &geometry.triangles {
+                    debug_draw.push_gizmo_triangle(GizmoTriangle {
+                        corners: *corners,
+                        color: *color,
+                        handle: *handle,
+                        surface: Some(*surface),
+                    });
+                }
             }
             if let Some((kind, drag_basis, start_pivot, current_pivot, reference)) = guides {
                 draw_gizmo_guides(
@@ -178,13 +213,13 @@ impl EditorWindow {
         if self.gizmo_guides != Some(guide_kind.is_some()) {
             self.gizmo_guides = Some(guide_kind.is_some());
             match dragged_axis {
-                Some(axis) => info!(
+                Some(axis) => debug!(
                     target: telemetry_target::EDITOR,
                     axis = gizmo_axis_name(axis),
                     dotted,
                     "gizmo guides"
                 ),
-                None => info!(
+                None => debug!(
                     target: telemetry_target::EDITOR,
                     guides = guide_kind.is_some(),
                     dotted,
@@ -192,12 +227,8 @@ impl EditorWindow {
                 ),
             }
         }
-        self.gizmo_geometry = geometry;
-        self.gizmo_reference = handle_length;
-        self.gizmo_world_per_pixel = self
-            .measure_world_per_pixel(view, gizmo_origin)
-            .unwrap_or(0.0);
-        // Step 3: log the anchor on a change or on the periodic cadence. It
+        self.gizmo_views = view_gizmos;
+        // Step 4: log the anchor on a change or on the periodic cadence. It
         // tells a developer, and the suite, where the handles are.
         if let Some((x, y)) = screen_anchor {
             let anchor_key = (
@@ -212,8 +243,10 @@ impl EditorWindow {
                 || self.frame_index.is_multiple_of(GIZMO_HEARTBEAT_FRAMES)
             {
                 self.gizmo_logged = Some(anchor_key);
-                let geometry = &self.gizmo_geometry;
-                info!(
+                let handle_count = self.gizmo_views.get(view).map_or(0, |view_gizmo| {
+                    view_gizmo.geometry.lines.len() + view_gizmo.geometry.triangles.len()
+                });
+                debug!(
                     target: telemetry_target::EDITOR,
                     entity = %entity,
                     mode = gizmo_mode_name(gizmo_settings.mode),
@@ -221,7 +254,7 @@ impl EditorWindow {
                     frame = frame_name.as_deref().unwrap_or("-"),
                     x,
                     y,
-                    handles = geometry.lines.len() + geometry.triangles.len(),
+                    handles = handle_count,
                     snapped = gizmo_settings.is_snapping(gizmo_settings.mode),
                     length = handle_length,
                     "gizmo anchor"
@@ -280,7 +313,7 @@ impl EditorWindow {
                 snap_angle: None,
             }]);
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             mode = gizmo_mode_name(mode),
             "gizmo tool"
@@ -571,7 +604,7 @@ impl EditorWindow {
         // dimmed for as long as the drag runs.
         self.set_hovered_handle(view, Some(handle));
         match kind.plane() {
-            Some((first, second)) => info!(
+            Some((first, second)) => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(GizmoMode::Translate),
                 plane = gizmo_plane_name(first, second),
@@ -579,7 +612,7 @@ impl EditorWindow {
                 handle,
                 "gizmo drag started"
             ),
-            None => info!(
+            None => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(gizmo::handle_axis(handle).map(|(mode, _)| mode).unwrap_or(GizmoMode::Translate)),
                 axis = gizmo_axis_name(kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
@@ -1035,7 +1068,7 @@ impl EditorWindow {
             if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
                 pending.push_recorded(vec![command], label, None);
             }
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 entity = %drag.entity,
                 kind = kind.as_str(),
@@ -1074,7 +1107,7 @@ impl EditorWindow {
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(recorded_commands, label, None);
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             entity = %drag.entity,
             field = %transform_field,
@@ -1092,7 +1125,7 @@ impl EditorWindow {
         let gizmo_settings = self.gizmo_settings();
         let mode = gizmo_drag_mode(drag.kind);
         match (drag.kind.plane(), drag.last_value) {
-            (Some((first, second)), Some(value)) => info!(
+            (Some((first, second)), Some(value)) => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(mode),
                 plane = gizmo_plane_name(first, second),
@@ -1101,14 +1134,14 @@ impl EditorWindow {
                 snapped = gizmo_settings.is_snapping(mode),
                 "gizmo drag ended"
             ),
-            (Some((first, second)), None) => info!(
+            (Some((first, second)), None) => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(mode),
                 plane = gizmo_plane_name(first, second),
                 entity = %drag.entity,
                 "gizmo drag ended without a move"
             ),
-            (None, Some(value)) => info!(
+            (None, Some(value)) => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(mode),
                 axis = gizmo_axis_name(drag.kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
@@ -1117,7 +1150,7 @@ impl EditorWindow {
                 snapped = gizmo_settings.is_snapping(mode),
                 "gizmo drag ended"
             ),
-            (None, None) => info!(
+            (None, None) => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(mode),
                 axis = gizmo_axis_name(drag.kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
@@ -1161,7 +1194,7 @@ impl EditorWindow {
                 "gizmo drag restore failed"
             );
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             mode = gizmo_mode_name(gizmo_drag_mode(drag.kind)),
             entity = %drag.entity,
@@ -1174,7 +1207,7 @@ impl EditorWindow {
     /// release is coming to finish them.
     pub(super) fn cancel_interactions(&mut self, reason: &str) {
         if self.camera_drag.take().is_some() {
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 reason,
                 "camera navigation canceled"
@@ -1292,14 +1325,14 @@ impl EditorWindow {
         // then run the drag. A scripted grab needs no GPU pick: the CPU test is
         // the one a real press uses, and it answers without waiting a frame.
         match kind.plane() {
-            Some((first, second)) => info!(
+            Some((first, second)) => debug!(
                 target: telemetry_target::EDITOR,
                 plane = gizmo_plane_name(first, second),
                 x,
                 y,
                 "gizmo drag press"
             ),
-            None => info!(
+            None => debug!(
                 target: telemetry_target::EDITOR,
                 axis = gizmo_axis_name(kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
                 x,
@@ -1321,12 +1354,12 @@ impl EditorWindow {
             );
             return;
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             handle,
             "scene pick handle"
         );
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             view,
             handle,

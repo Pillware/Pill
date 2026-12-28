@@ -815,7 +815,7 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     # that toast never reaches the scene: the row's rectangle joins the
     # frame's overlay regions.
     session.wait(
-        log_layout.message_then_fields_pattern(re.escape(TOAST_TOKEN), r'\s+level="warning"[^\n]*text="Keybinding conflict:[^"]*'),
+        log_layout.message_then_fields_pattern(re.escape(TOAST_TOKEN), r'\s+level="warning"[^\n]*text="Keybinding conflict"'),
         30,
         "the conflict raised a warning toast",
         begin,

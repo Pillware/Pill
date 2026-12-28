@@ -29,9 +29,9 @@ EDITOR_WINDOW_CREATED_TOKEN = "window created"
 # line carries the posture (`loading` or `closing`) and the bar's section count.
 SPLASH_SHOWN_TOKEN = "splash shown"
 SPLASH_HIDDEN_TOKEN = "splash hidden"
-# The splash message line, once per text change: the words under the bar,
-# including the startup batch's crate counts once the host has precalculated
-# them.
+# The splash message line, once per change of the words under the bar. The
+# startup batch's crate count is logged in tenths of the batch, so a cold build
+# writes a handful of lines instead of one per crate.
 SPLASH_MESSAGE_TOKEN = "splash message"
 # The startup batch's crate plan: the total the host precalculated, and on the
 # finish line how many crates cargo had reported.
@@ -474,13 +474,14 @@ KEY_INJECTED_TOKEN = "key injected"
 TOAST_TOKEN = "toast"
 
 # One toast line as the shell logs it, cut after the opening quote of the
-# text: the level (a quoted string field), the notice id and the text the
-# executable produced, whose own pattern each check appends inside the
-# quotes.
+# title: the level (success, info, warning or failure, a quoted string
+# field), the notice id and the title the executable produced, whose own
+# pattern each check appends inside the quotes. The smaller detail text is
+# the line's last field, after the card's rectangle.
 TOAST_PREAMBLE = log_layout.message_then_fields_pattern(re.escape(TOAST_TOKEN), r'\s+level="{}"\s+seq=\d+\s+text="')
 
-# A whole toast line, rectangle included: the level, the id, the text and
-# where the row landed, so a check can click the toast itself.
+# A whole toast line, rectangle included: the level, the id, the title and
+# where the card landed, so a check can click the toast itself.
 TOAST_LINE_PATTERN = (
     log_layout.message_then_fields_pattern(re.escape(TOAST_TOKEN), r'\s+level="(\w+)"\s+seq=\d+\s+text="((?:[^"\\]|\\.)*)"')
     + r"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)"
@@ -508,9 +509,10 @@ ROWS_PATTERN = (
 )
 DOCK_DUMP_PATTERN = log_layout.message_then_fields_pattern(re.escape(EGUI_DOCK_DUMP_TOKEN), r"\s+surfaces=(\d+)")
 # One leaf of the dock dump: the surface and node that hold it, the tab in
-# front and every tab it holds, in draw order.
+# front and every tab it holds, in draw order. A panel name can carry
+# underscores (`editor_ui_debugger`, `project_settings`).
 DOCK_LEAF_PATTERN = (
-    log_layout.message_then_fields_pattern(re.escape(LAYOUT_LEAF_TOKEN), r"\s+surface=(\d+)\s+node=(\d+)\s+active=([a-z0-9]*)\s+panels=([a-z0-9,]*)")
+    log_layout.message_then_fields_pattern(re.escape(LAYOUT_LEAF_TOKEN), r"\s+surface=(\d+)\s+node=(\d+)\s+active=([a-z0-9_]*)\s+panels=([a-z0-9_,]*)")
 )
 # The scene view rect's runtime values, in the field order the frontend logs
 # them: view, x, y, width, height, visible.

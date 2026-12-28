@@ -78,7 +78,7 @@ pub fn report_selection_change(
     if selection.entities() == before {
         return false;
     }
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         entity = %entity,
         count = selection.entities().len(),
@@ -98,7 +98,7 @@ pub fn select_asset(selection: &mut EditorSelection, path: &str) -> bool {
         return false;
     }
     selection.select_asset(path.to_string());
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         path,
         "asset selected"

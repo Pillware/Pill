@@ -29,6 +29,7 @@ pub use dock_chrome::build_panel_accent_corners;
 pub use dock_chrome::build_panel_accent_rect;
 pub use dock_chrome::paint_panel_accent_line;
 pub use dock_chrome::panel_icon;
+pub use dock_chrome::PANEL_ACCENT_LINE_ENABLED;
 
 /// The [`overlay_regions`] module: the rectangles the frame reports as the
 /// UI's, so a press on them is never a scene pick.

@@ -47,10 +47,11 @@ pub use pill_editor_core::gizmo_controls;
 pub use pill_editor_core::icons;
 pub use pill_editor_core::inspector;
 pub use pill_editor_core::kit;
+pub use pill_editor_core::labels;
 pub use pill_editor_core::layout::EditorPanel;
 pub use pill_editor_core::menubar;
 pub use pill_editor_core::navigation;
-pub use pill_editor_core::notices::{EditorNotices, Notice, NoticeLevel, ProblemRow};
+pub use pill_editor_core::notices::{EditorNotices, Notice, NoticeLevel, Notification, ProblemRow};
 pub use pill_editor_core::panels::{
     PanelCommand, PanelComponentValues, PanelContext, PanelDrawFn, PanelEntityDetail,
     PanelEntityRow, PanelFieldValue, PanelRegistry, PanelWindowRequest,
@@ -69,7 +70,7 @@ pub use pill_editor_core::session::{
     PanelWindowAnswer, PanelWindowSession, PanelWindowState, RevealFlash, RevealSession,
     RevealTarget, StatisticsSession, Toast, ToastSession, ViewportToolbarPopup,
     ViewportToolbarSession, PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX,
-    REVEAL_FLASH_SECONDS, REVEAL_REPAINT_MILLIS, TOASTS_MAX, TOAST_FRAMES,
+    REVEAL_FLASH_SECONDS, REVEAL_REPAINT_MILLIS, TOASTS_MAX, TOAST_HEIGHT_ESTIMATE,
 };
 pub use pill_editor_core::slider;
 pub use pill_editor_core::style;

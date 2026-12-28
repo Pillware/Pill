@@ -122,7 +122,7 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
                 EditorCommand::apply_recorded_observed(engine, &batch.commands, &mut hook_session);
             let failed_command_count = recorded_apply.failures.len();
             let replay_label = batch.replay_label.clone().unwrap_or_default();
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 count = batch.commands.len(),
                 failed = failed_command_count,
@@ -198,7 +198,7 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
                     break;
                 };
                 history.remap_entity(*previous, *assigned);
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     previous = %previous,
                     assigned = %assigned,
@@ -222,7 +222,7 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
                 if let Some(history) = world.get_resource_mut::<CommandHistory>() {
                     let pushed =
                         history.push(entry, now_millis, CommandHistory::DEFAULT_COALESCE_WINDOW);
-                    pill_core::info!(
+                    pill_core::debug!(
                         target: telemetry_target::EDITOR,
                         label = batch.label.as_str(),
                         steps = pushed.steps,
@@ -309,7 +309,7 @@ fn expand_element_menu(engine: &mut Engine, batch: &mut crate::commands::Pending
         match registry.active_menu_run(entity, &kind, &selected, item, world) {
             Ok(commands) => {
                 batch.label = format!("tool {item}");
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     item = item.as_str(),
                     commands = commands.len(),
@@ -366,7 +366,7 @@ fn follow_selection(
                 if selection.asset.as_deref() == Some(from.as_str()) =>
             {
                 selection.select_asset(to.clone());
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     path = to.as_str(),
                     "selection followed the move"
@@ -376,7 +376,7 @@ fn follow_selection(
                 if selection.asset.as_deref() == Some(path.as_str()) =>
             {
                 selection.asset = None;
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     path = path.as_str(),
                     "selection cleared with the delete"
@@ -389,7 +389,7 @@ fn follow_selection(
                     continue;
                 };
                 selection.select_asset(created.clone());
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     path = created.as_str(),
                     "selection followed the create"
@@ -500,7 +500,7 @@ pub fn step_history(engine: &mut Engine, direction: HistoryDirection) -> History
         HistoryDirection::Redo => history.pop_redo(),
     };
     let Some(history_entry) = history_entry else {
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             "history {} empty",
             direction_name
@@ -527,7 +527,7 @@ pub fn step_history(engine: &mut Engine, direction: HistoryDirection) -> History
             pending.push_replay(commands, direction, Some(label.as_str()));
         }
     }
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         label = label.as_str(),
         remaining = remaining_step_count,
@@ -567,7 +567,7 @@ pub fn prune_history(engine: &mut Engine) -> usize {
         current_registry_stamp,
     );
     if dropped_entry_count > 0 {
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             dropped = dropped_entry_count,
             steps = step_count,
@@ -799,18 +799,21 @@ mod tests {
         let refusal = notices
             .events
             .iter()
-            .find(|notice| notice.text.starts_with("Play refused"))
+            .find(|notice| notice.notification.title == "Play refused")
             .unwrap_or_else(|| {
                 panic!(
                     "a refused Play must show a toast, but the notices are {:?}",
                     notices.events
                 )
             });
-        assert_eq!(refusal.level, crate::notices::NoticeLevel::Error);
+        assert_eq!(
+            refusal.notification.level,
+            crate::notices::NoticeLevel::Failure
+        );
         assert!(
-            refusal.text.contains("UncopyableProbe"),
+            refusal.notification.detail.contains("UncopyableProbe"),
             "the toast names the type: {}",
-            refusal.text
+            refusal.notification.detail
         );
     }
 

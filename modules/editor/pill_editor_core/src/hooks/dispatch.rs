@@ -30,14 +30,14 @@ use pill_engine::{Engine, Entity, World};
 // Current crate
 use crate::commands::PendingCommandBatch;
 use crate::editor_state::{CommandObserver, EditorCommand, EditorSelection};
-use crate::hooks::context::{HookContext, HookNotice, HookNotices, HookQueue};
+use crate::hooks::context::{HookContext, HookNotices, HookQueue};
 use crate::hooks::events::{
     AssetEdit, AssetEditKind, ComponentEdit, EntityEdit, FieldEditCause, FieldEditPhase,
     FieldEditView, HistoryEdit, HookVerdict, PlayEdit, SceneEdit,
 };
 use crate::hooks::registry::{EditorHookRegistry, HookCallback, HookEvent, LiveHook};
 use crate::hooks::watch::{self, HookWatch};
-use crate::notices::NoticeLevel;
+use crate::notices::Notification;
 
 /// Calls every live callback of one event with one payload.
 ///
@@ -74,7 +74,7 @@ pub struct HookSession {
     /// Every live callback, copied out of the registry.
     live: Vec<LiveHook>,
     /// The notices the callbacks posted this drain.
-    notices: Vec<HookNotice>,
+    notices: Vec<Notification>,
     /// The commands the callbacks queued.
     queue: HookQueue,
     /// What made the current batch happen.
@@ -164,10 +164,10 @@ impl HookSession {
                         if cause == FieldEditCause::HistoryRestored {
                             continue;
                         }
-                        self.notices.push(HookNotice {
-                            level: NoticeLevel::Warning,
-                            text: format!("{} refused the edit: {reason}", hook.source),
-                        });
+                        self.notices.push(Notification::warning(format!(
+                            "{} refused the edit: {reason}",
+                            hook.source
+                        )));
                         pill_core::warn!(
                             target: telemetry_target::EDITOR,
                             source = hook.source.as_str(),

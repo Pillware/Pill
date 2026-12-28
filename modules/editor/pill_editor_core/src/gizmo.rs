@@ -729,15 +729,18 @@ pub fn styled_color(base_color: [f32; 4], handle_id: u32, handle_states: HandleS
     }
 }
 
-/// Returns the colour a plane square draws in: its two axes' colours averaged,
-/// at [`PLANE_ALPHA`].
+/// Returns the colour a plane square draws in: the colour of the axis the
+/// plane leaves out - the one it faces along - at [`PLANE_ALPHA`]. The XY
+/// square is blue, the XZ square green and the YZ square red.
 pub fn plane_color(first_axis: usize, second_axis: usize) -> [f32; 4] {
-    let first_color = AXIS_COLORS[first_axis];
-    let second_color = AXIS_COLORS[second_axis];
+    // The three axis indices sum to 3, so the one the pair leaves out is what
+    // remains.
+    let facing_axis = 3 - first_axis - second_axis;
+    let facing_color = AXIS_COLORS[facing_axis];
     [
-        (first_color[0] + second_color[0]) * 0.5,
-        (first_color[1] + second_color[1]) * 0.5,
-        (first_color[2] + second_color[2]) * 0.5,
+        facing_color[0],
+        facing_color[1],
+        facing_color[2],
         PLANE_ALPHA,
     ]
 }
@@ -2111,12 +2114,22 @@ mod tests {
         );
         // Other handles keep their normal look.
         assert_eq!(styled_color(base_color, 2, states), base_color);
-        // A plane handle's colour is its axes' average, translucent.
-        let plane_square_color = plane_color(0, 2);
-        assert!(plane_square_color[3] < 1.0, "plane squares are translucent");
-        assert!(
-            (plane_square_color[0] - (AXIS_COLORS[0][0] + AXIS_COLORS[2][0]) * 0.5).abs() < 1e-5
-        );
+        // A plane handle takes the colour of the axis it leaves out,
+        // translucent: XY is blue, XZ green and YZ red.
+        for (first_axis, second_axis, facing_axis) in [(0, 1, 2), (0, 2, 1), (1, 2, 0)] {
+            let plane_square_color = plane_color(first_axis, second_axis);
+            assert!(plane_square_color[3] < 1.0, "plane squares are translucent");
+            assert_eq!(
+                plane_square_color[..3],
+                AXIS_COLORS[facing_axis][..3],
+                "the square of axes {first_axis} and {second_axis}"
+            );
+            assert_eq!(
+                plane_color(second_axis, first_axis),
+                plane_square_color,
+                "the pair's order does not matter"
+            );
+        }
     }
 
     /// A scale handle follows the scale factor, clamped at both ends.

@@ -263,7 +263,7 @@ fn a_refusal_drops_the_whole_batch() {
         .expect("the notice queue exists")
         .drain();
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].text.contains("the probe is frozen"));
+    assert!(notices[0].title.contains("the probe is frozen"));
 }
 
 // =============================================================================

@@ -358,7 +358,7 @@ pub fn scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view:
     // Step 3: select the entity whose badge was clicked.
     if let Some(entity) = picked_entity {
         select_entity(viewer.selection, entity);
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             entity = %entity,
             "scene badge"

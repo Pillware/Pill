@@ -65,7 +65,7 @@ pub const INSPECTOR_ACTION_SIZE: f32 = 16.0;
 // =============================================================================
 
 /// Draws the Inspector tab for the one subject the selection names: nothing
-/// draws a centred `No selection`, an entity draws its header and component
+/// draws a centred, muted `No selection`, an entity draws its header and component
 /// sections, an asset draws its kind and import settings, and a resource draws
 /// its fields.
 ///
@@ -118,7 +118,7 @@ pub fn inspector_panel(
     match &subject {
         InspectorState::None => {
             ui.centered_and_justified(|ui| {
-                ui.label("No selection");
+                ui.label(egui::RichText::new("No selection").color(style::text_muted()));
             });
         }
         InspectorState::Entity(entity) => {
@@ -196,7 +196,7 @@ pub fn asset_inspector(
         // and a suite has no single moment to wait for; this line marks
         // the first draw.
         if session.notices_logged.insert(detail.key()) {
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 asset = detail.key().as_str(),
                 "inspector row kind=asset-read-only"
@@ -296,7 +296,7 @@ pub fn inspector_header(
             if button.clicked() {
                 session.add_open = !session.add_open;
                 if session.add_open {
-                    pill_core::info!(
+                    pill_core::debug!(
                         target: telemetry_target::EDITOR,
                         "inspector add opened"
                     );
@@ -495,7 +495,7 @@ pub fn entity_inspector(
             } else {
                 session.collapsed.insert(component.type_name.clone());
             }
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 component = component.type_name.as_str(),
                 collapsed = !collapsed,

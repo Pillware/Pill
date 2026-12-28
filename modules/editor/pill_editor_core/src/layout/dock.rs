@@ -282,18 +282,15 @@ pub struct EditorDock {
 }
 
 impl EditorDock {
-    /// A dock with the default layout: the game and scene viewports tabbed
-    /// together in the center, the entity list as the left column, the
+    /// A dock with the default layout: one scene viewport and the game
+    /// viewport tabbed together in the center (Window > New Scene View adds
+    /// more scene views), the entity list as the left column, the
     /// inspector above the system list on the right, and the assets, console,
     /// problems, statistics and editor UI debugger tabs as a bottom row across
     /// the window.
     pub fn new() -> Self {
-        let mut state = DockState::new(vec![
-            EditorPanel::Scene(0),
-            EditorPanel::Scene(1),
-            EditorPanel::Game,
-        ]);
-        let tree = state.main_surface_mut();
+        let mut dock_state = DockState::new(vec![EditorPanel::Scene(0), EditorPanel::Game]);
+        let tree = dock_state.main_surface_mut();
         // Step 1: split the bottom row off the root first, because it spans
         // the full window width. The node that was there keeps the space
         // above it.
@@ -337,7 +334,7 @@ impl EditorDock {
             schema_version: super::LAYOUT_SCHEMA_VERSION,
             panel_ids: Vec::new(),
             popouts: Vec::new(),
-            state,
+            state: dock_state,
         }
     }
 
@@ -596,7 +593,12 @@ mod tests {
     #[test]
     fn the_default_layout_holds_every_tab() {
         let dock = EditorDock::new();
-        for tab in EditorPanel::ALL {
+        // The default layout holds one scene view; Window > New Scene View adds
+        // the others, so only the first is expected here.
+        for tab in EditorPanel::ALL
+            .into_iter()
+            .filter(|tab| tab.scene_view().unwrap_or(0) == 0)
+        {
             assert!(
                 dock.contains(tab),
                 "{tab:?} is missing from the default layout"
@@ -657,11 +659,7 @@ mod tests {
         );
         assert_eq!(
             tabs_at(rest.left()),
-            vec![
-                EditorPanel::Scene(0),
-                EditorPanel::Scene(1),
-                EditorPanel::Game
-            ]
+            vec![EditorPanel::Scene(0), EditorPanel::Game]
         );
         // The right column stacks the inspector above the systems list,
         // with the preferences form and the project settings tabbed beside
@@ -700,7 +698,12 @@ mod tests {
         // the worst case and must round-trip.
         let json = serde_json::to_string(&dock.settled()).expect("serialize the dock");
         let restored: EditorDock = serde_json::from_str(&json).expect("deserialize the dock");
-        for tab in EditorPanel::ALL {
+        // The default layout holds one scene view; Window > New Scene View adds
+        // the others, so only the first is expected here.
+        for tab in EditorPanel::ALL
+            .into_iter()
+            .filter(|tab| tab.scene_view().unwrap_or(0) == 0)
+        {
             assert!(restored.contains(tab));
         }
         assert_eq!(restored.schema_version(), dock.schema_version());
@@ -757,7 +760,6 @@ mod tests {
         let mut dock = EditorDock::new();
         for tab in [
             EditorPanel::Scene(0),
-            EditorPanel::Scene(1),
             EditorPanel::Game,
             EditorPanel::Entities,
             EditorPanel::Systems,
@@ -814,10 +816,10 @@ mod tests {
             dock.focused_panel().is_some(),
             "a fresh dock still marks one tab before the first click"
         );
-        // Bringing Scene 2 forward focuses the centre group and marks it, not
-        // the group's first tab.
-        assert!(activate_panel(dock.state_mut(), EditorPanel::Scene(1)));
-        assert_eq!(dock.focused_panel(), Some(EditorPanel::Scene(1)));
+        // Bringing the Game tab forward focuses the centre group and marks
+        // it, not the group's first tab.
+        assert!(activate_panel(dock.state_mut(), EditorPanel::Game));
+        assert_eq!(dock.focused_panel(), Some(EditorPanel::Game));
         // Another group's tab takes the mark over with its own leaf.
         assert!(activate_panel(dock.state_mut(), EditorPanel::Inspector));
         assert_eq!(dock.focused_panel(), Some(EditorPanel::Inspector));
@@ -835,18 +837,25 @@ mod tests {
 
     #[test]
     fn a_new_scene_view_takes_the_next_index() {
-        let dock = EditorDock::new();
+        let mut dock = EditorDock::new();
+        assert_eq!(
+            dock.scene_view_count(),
+            1,
+            "the default layout has one scene view"
+        );
+        assert_eq!(dock.next_scene_view(), EditorPanel::Scene(1));
+        dock.state_mut().push_to_focused_leaf(EditorPanel::Scene(1));
         assert_eq!(dock.next_scene_view(), EditorPanel::Scene(2));
-        let mut dock = dock;
-        dock.state_mut().push_to_focused_leaf(EditorPanel::Scene(2));
-        assert_eq!(dock.next_scene_view(), EditorPanel::Scene(3));
-        assert_eq!(dock.scene_view_count(), 3);
+        assert_eq!(dock.scene_view_count(), 2);
     }
 
     #[test]
     fn a_second_view_survives_as_its_own_tab_and_title() {
-        let dock = EditorDock::new();
+        let mut dock = EditorDock::new();
         assert!(dock.contains(EditorPanel::Scene(0)));
+        assert!(!dock.contains(EditorPanel::Scene(1)));
+        let second_view = dock.next_scene_view();
+        dock.state_mut().push_to_focused_leaf(second_view);
         assert!(dock.contains(EditorPanel::Scene(1)));
         assert_eq!(EditorPanel::Scene(0).title(), "Scene");
         assert_eq!(EditorPanel::Scene(1).title(), "Scene 2");

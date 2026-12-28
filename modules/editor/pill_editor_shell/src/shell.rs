@@ -452,7 +452,7 @@ pub fn run_frame(
                     .find_map(|(_path, leaf)| leaf.tabs.get(leaf.active.0).copied());
                 state.panel_before_play = in_front.filter(|tab| *tab != EditorPanel::Game);
                 state.requests.pending_panel = Some(EditorPanel::Game);
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     panel = "game",
                     "play focused the game panel"
@@ -460,7 +460,7 @@ pub fn run_frame(
             }
         } else if let Some(tab) = state.panel_before_play.take() {
             state.requests.pending_panel = Some(tab);
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 panel = tab.name(),
                 "play restored the panel"
@@ -568,7 +568,7 @@ pub fn run_frame(
     begin_pass(viewer.ui_debugger);
     // egui's own hover callstack, only in the opt-in callstack build: the
     // check compiles away in every other build.
-    if pill_editor_shell::shell::CALLSTACK_AVAILABLE {
+    if pill_editor_shell::shell::prelude::CALLSTACK_AVAILABLE {
         pill_editor_shell::shell::sync_ui_debugger_hover_callstack(
             &context,
             viewer.ui_debugger.picking,
@@ -622,12 +622,7 @@ pub fn run_frame(
             );
             // The toast stack floats over the dock and every viewport it covers,
             // so its rows join the frame's overlay regions.
-            pill_editor_shell::shell::draw_toasts(
-                toasts,
-                frame_index,
-                ui.ctx(),
-                &mut viewer.overlay_regions,
-            );
+            pill_editor_shell::shell::draw_toasts(toasts, ui.ctx(), &mut viewer.overlay_regions);
             // The command palette draws last so it sits above every other surface:
             // it is driven from the keyboard, not from the pointer.
             pill_editor_shell::shell::palette_window(ui.ctx(), palette, menubar, &mut viewer);
@@ -640,7 +635,7 @@ pub fn run_frame(
                     .unwrap_or_default();
                 match request {
                     PanelCommand::OpenWindow(request) => {
-                        pill_core::info!(
+                        pill_core::debug!(
                             target: telemetry_target::EDITOR,
                             slot,
                             window = request.id.as_str(),
@@ -650,7 +645,7 @@ pub fn run_frame(
                         windows.open(&source, slot, &request)
                     }
                     PanelCommand::CloseWindow(id) => {
-                        pill_core::info!(
+                        pill_core::debug!(
                             target: telemetry_target::EDITOR,
                             slot,
                             window = id.as_str(),
@@ -716,7 +711,6 @@ pub fn run_frame(
         window_ping,
         toasts,
         panels,
-        frame_index,
         &mut viewer,
         shell_frame,
     );
@@ -779,7 +773,7 @@ pub fn run_popout_passes(
         let input = inputs.by_panel.get(&name).cloned().unwrap_or_default();
         let raw_input = pill_editor_core::input::raw_input(&input);
         viewer.scene_rects = vec![None; dock.scene_view_count()];
-        pill_editor_shell::shell::set_pass_view(view);
+        pill_editor_shell::shell::prelude::set_pass_view(view);
         let mut output = context.run_ui(raw_input, |ui| {
             // The window has no dock around it, so it draws the one control
             // the dock would give it: the Redock button.
@@ -809,7 +803,7 @@ pub fn run_popout_passes(
             );
             pill_editor_shell::shell::paint_ui_debugger_overlay(ui, viewer.ui_debugger, view);
         });
-        pill_editor_shell::shell::set_pass_view(0);
+        pill_editor_shell::shell::prelude::set_pass_view(0);
         if redock.contains(&tab) {
             // Its window closes the moment the dock stops listing it, so no
             // frame is built for this pass. Its texture updates are never
@@ -828,7 +822,7 @@ pub fn run_popout_passes(
     }
     for tab in redock {
         if dock.redock(tab) {
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 panel = tab.name().as_str(),
                 "popout returned"
@@ -887,7 +881,8 @@ pub fn panel_feed(snapshot: &EditorSnapshot, panels: &PanelRegistry) -> PanelFee
 ///
 /// A module panel's title comes from the registry, so it changes when the
 /// module unloads. A panel that went over its frame budget gets a `(slow)` mark
-/// that no other tab carries.
+/// that no other tab carries. Every scene view's tab reads `Scene`, without
+/// its number.
 #[pill_hot_fn]
 pub fn panel_title(viewer: &mut EditorPanelViewer<'_>, tab: EditorPanel) -> egui::WidgetText {
     if let Some(slot) = tab.module_slot() {
@@ -897,9 +892,55 @@ pub fn panel_title(viewer: &mut EditorPanelViewer<'_>, tab: EditorPanel) -> egui
         } else {
             title
         };
-        return icons::rich(panel_icon(tab), label.as_str()).into();
+        return build_panel_title(panel_icon(tab), &label);
     }
-    icons::rich(panel_icon(tab), tab.title().as_str()).into()
+    // Every scene view's tab reads the same plain word. The numbered title
+    // stays for the places that list the views side by side - the Window
+    // menu, the Statistics rows and a popped-out view's window title - where
+    // the number is what tells them apart.
+    let tab_text = match tab {
+        EditorPanel::Scene(_) => EditorPanel::Scene(0).title(),
+        _ => tab.title(),
+    };
+    build_panel_title(panel_icon(tab), &tab_text)
+}
+
+/// How many points larger than its title's letters a dock tab's icon is drawn.
+pub const PANEL_TITLE_ICON_SIZE_INCREASE: f32 = 3.0;
+
+/// How many points smaller than the theme's `button` text a dock tab's title
+/// is drawn.
+pub const PANEL_TITLE_TEXT_SIZE_DECREASE: f32 = 1.0;
+
+/// The empty space a dock tab's title adds before its icon and after its
+/// label, in points, on top of the dock's own spacing.
+pub const PANEL_TITLE_SIDE_PADDING: f32 = 2.0;
+
+/// The gap between a dock tab's icon and its title, in points.
+pub const PANEL_TITLE_ICON_GAP: f32 = 4.0;
+
+/// The title text size when the theme defines no `button` style. The dock
+/// draws its tab titles in egui's Button style, and this is egui's default
+/// size for it.
+pub const PANEL_TITLE_FALLBACK_SIZE: f32 = 14.0;
+
+/// Builds a dock tab's title: `icon`, [`PANEL_TITLE_ICON_GAP`], then `label`,
+/// with [`PANEL_TITLE_SIDE_PADDING`] on both sides. The letters are
+/// [`PANEL_TITLE_TEXT_SIZE_DECREASE`] points smaller than the theme's `button`
+/// size, the style the dock lays its titles out in, and the icon is
+/// [`PANEL_TITLE_ICON_SIZE_INCREASE`] points larger than the letters. Both
+/// keep the tab's own text colour.
+pub fn build_panel_title(icon: icons::Icon, label: &str) -> egui::WidgetText {
+    let button_size = style::read_text_style_size("button").unwrap_or(PANEL_TITLE_FALLBACK_SIZE);
+    icons::build_icon_label_layout(
+        icon,
+        label,
+        button_size - PANEL_TITLE_TEXT_SIZE_DECREASE,
+        PANEL_TITLE_ICON_SIZE_INCREASE,
+        PANEL_TITLE_ICON_GAP,
+        PANEL_TITLE_SIDE_PADDING,
+    )
+    .into()
 }
 
 /// Draws one active tab's body and records how long it took.
@@ -925,7 +966,13 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
         Some(slot) => format!("module:{slot}"),
         None => tab.name(),
     };
-    begin_panel_rows(ui, &panel_key, viewer.label_columns.get_width(&panel_key));
+    // A dragged width applies only while the divider that set it is drawn.
+    let remembered_label_width = if LABEL_DIVIDER_ENABLED {
+        viewer.label_columns.get_width(&panel_key)
+    } else {
+        None
+    };
+    begin_panel_rows(ui, &panel_key, remembered_label_width);
     // Everything the tab draws is recorded inside this container, so a picked
     // element climbs to its tab before its panel.
     let tab_container = begin_container(|| {
@@ -1040,7 +1087,9 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
         ),
         EditorPanel::Module(slot) => draw_module_panel(viewer, ui, slot),
     }
-    draw_label_column_divider(ui, &panel_key, viewer.label_columns);
+    if LABEL_DIVIDER_ENABLED {
+        draw_label_column_divider(ui, &panel_key, viewer.label_columns);
+    }
     end_panel_rows(ui);
     viewer
         .stats
@@ -1167,15 +1216,16 @@ pub fn panel_context_menu(
     });
 }
 
-/// The tab button hook: the focused tab's accent line, a middle click that
-/// closes the tab, and the tab menu's once-per-click log.
+/// The tab button hook: the focused tab's accent line (while
+/// [`PANEL_ACCENT_LINE_ENABLED`] is on), a middle click that closes the tab,
+/// and the tab menu's once-per-click log.
 #[pill_hot_fn]
 pub fn panel_button(
     viewer: &mut EditorPanelViewer<'_>,
     tab: EditorPanel,
     response: &egui::Response,
 ) {
-    if viewer.accent_panel == Some(tab) {
+    if PANEL_ACCENT_LINE_ENABLED && viewer.accent_panel == Some(tab) {
         paint_panel_accent_line(response);
     }
     if response.middle_clicked() {

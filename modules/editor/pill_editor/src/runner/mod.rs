@@ -69,7 +69,7 @@ use pill_editor_core::layout::{
     layout_directory, EditorPanel, BOTTOM_ROW_FRACTION, SIDE_COLUMN_FRACTION,
 };
 use pill_editor_core::navigation::{self, SceneCameraRequest};
-use pill_editor_core::notices::{EditorNotices, Notice, NoticeLevel, ProblemRow};
+use pill_editor_core::notices::{EditorNotices, Notification, ProblemRow};
 use pill_editor_core::panels::{
     ModuleLiveness, PanelCommand, PanelCommands, PanelRegistrations, PanelRegistry, PanelRequest,
 };
@@ -102,7 +102,7 @@ use pill_player::{
     CameraBinding, CameraComponent, FrameDriver, SurfaceCameras, SurfaceId, SurfaceOptions,
     TransformComponent, WindowedFrameDriver,
 };
-use pill_renderer_api::debug_draw::{DebugDraw, DebugStyle};
+use pill_renderer_api::debug_draw::{DebugDraw, DebugStyle, GizmoLine, GizmoTriangle};
 use pill_renderer_api::editor::icons::{editor_icons_mut, IconQuad, IconShape, SHEET_TEXTURE_ID};
 use pill_renderer_api::editor::{
     editor_view_surfaces, PickHit, PickRequests, PickResults, SelectionOutlines,
@@ -849,10 +849,14 @@ impl ApplicationHandler for EditorApplication {
                     // the shell's too, so the splitters and the tab bar around
                     // it can be grabbed. While the game holds the input the
                     // shell's drawing over its window takes nothing: the game
-                    // owns the mouse.
+                    // owns the mouse. A press the shell already holds - a
+                    // splitter drag that began beside the game view - keeps the
+                    // game window's pointer events until its release, because
+                    // the window under the pointer is the game's once the drag
+                    // crosses into it.
                     let over_ui = carries_pointer(&event)
                         && if is_game {
-                            editor.game_point_is_ui()
+                            editor.shell_holds_left_button || editor.game_point_is_ui()
                         } else {
                             !editor.game_capture && editor.pointer_is_ui()
                         };
@@ -875,7 +879,13 @@ impl ApplicationHandler for EditorApplication {
                         editor.popout_event(tab, event);
                         continue;
                     }
-                    match route_event(is_game, over_ui) {
+                    let event_route = route_event(is_game, over_ui);
+                    editor.shell_holds_left_button = track_shell_left_button(
+                        editor.shell_holds_left_button,
+                        &event,
+                        event_route,
+                    );
+                    match event_route {
                         EventRoute::Game => {
                             // A pointer move the game takes is no longer over
                             // the shell's drawing, so egui lets go of the
@@ -1035,7 +1045,7 @@ impl EditorWindow {
                     return;
                 }
                 Some(SceneHandle::Gizmo(handle)) => {
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         view,
                         handle,
@@ -1070,7 +1080,7 @@ impl EditorWindow {
         };
         self.set_hovered_handle(view, Some(handle));
         let click = SelectionClick::from_modifiers(self.modifiers.shift, self.modifiers.control);
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             view,
             element = target.element,
@@ -1091,7 +1101,7 @@ impl EditorWindow {
             return;
         };
         self.press_pick = Some(PressPick { request_id });
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             view,
             x = physical_x,
@@ -1140,7 +1150,7 @@ impl EditorWindow {
             navigation,
             last_point: start,
         });
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             view,
             navigation = camera_navigation_name(navigation),
@@ -1199,7 +1209,7 @@ impl EditorWindow {
         let Some(drag) = self.camera_drag.take() else {
             return;
         };
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             view = drag.view,
             navigation = camera_navigation_name(drag.navigation),
@@ -1211,7 +1221,7 @@ impl EditorWindow {
     fn zoom_camera(&mut self, view: usize, lines: f32) {
         self.cameras[view].zoom(lines);
         self.camera_dirty[view] = true;
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             view,
             lines,
@@ -1243,16 +1253,17 @@ impl EditorWindow {
     /// so a handle that lights up under the pointer is a handle the press
     /// grabs.
     fn handle_at(&self, view: usize, x: f32, y: f32) -> Option<u32> {
-        if self.gizmo_geometry.lines.is_empty() && self.gizmo_geometry.triangles.is_empty() {
+        let view_gizmo = self.gizmo_views.get(view)?;
+        if view_gizmo.geometry.lines.is_empty() && view_gizmo.geometry.triangles.is_empty() {
             return None;
         }
         let (ray_origin, ray_direction) = self.scene_ray(view, x, y)?;
         let radius = gizmo::hit_radius(
-            self.gizmo_reference,
+            view_gizmo.handle_length,
             self.gizmo_hit_radius,
-            self.gizmo_world_per_pixel,
+            view_gizmo.world_per_pixel,
         );
-        gizmo::hit_test(&self.gizmo_geometry, ray_origin, ray_direction, radius)
+        gizmo::hit_test(&view_gizmo.geometry, ray_origin, ray_direction, radius)
     }
 
     /// Record the hovered handle, logging the change once - the suite's
@@ -1269,24 +1280,24 @@ impl EditorWindow {
         let was_element =
             previous.is_some_and(|handle| gizmo::element_handle_slot(handle).is_some());
         match handle {
-            Some(handle) if gizmo::element_handle_slot(handle).is_some() => info!(
+            Some(handle) if gizmo::element_handle_slot(handle).is_some() => debug!(
                 target: telemetry_target::EDITOR,
                 view,
                 handle,
                 "element hover handle"
             ),
-            Some(handle) => info!(
+            Some(handle) => debug!(
                 target: telemetry_target::EDITOR,
                 view,
                 handle,
                 "gizmo hover handle"
             ),
-            None if was_element => info!(
+            None if was_element => debug!(
                 target: telemetry_target::EDITOR,
                 view,
                 "element hover none"
             ),
-            None => info!(
+            None => debug!(
                 target: telemetry_target::EDITOR,
                 view,
                 "gizmo hover none"
@@ -1452,7 +1463,7 @@ impl EditorWindow {
             self.press_pick = None;
             match result.hit {
                 PickHit::Entity(entity) => {
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         entity = %entity,
                         "scene pick entity"
@@ -1478,7 +1489,7 @@ impl EditorWindow {
                         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
                             pending.push_recorded(vec![edit], label, Some(coalesce));
                         }
-                        info!(
+                        debug!(
                             target: telemetry_target::EDITOR,
                             component = armed_request.component.as_str(),
                             field = armed_request.field.as_str(),
@@ -1487,7 +1498,7 @@ impl EditorWindow {
                     } else if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
                         if selection.primary() != Some(entity) || selection.entities().len() != 1 {
                             selection.select_only(entity);
-                            info!(
+                            debug!(
                                 target: telemetry_target::EDITOR,
                                 entity = %entity,
                                 "selection changed"
@@ -1496,7 +1507,7 @@ impl EditorWindow {
                     }
                 }
                 PickHit::Nothing => {
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         "scene pick nothing"
                     );
@@ -1690,7 +1701,7 @@ impl EditorWindow {
                 .map(|entity| badge_style(badge_state, entity, selected.contains(&entity)).1)
                 .unwrap_or(1.0)
         };
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             hot = %label(badge_state.hot),
             hot_brightness = brightness(badge_state.hot),
@@ -1910,13 +1921,13 @@ impl EditorWindow {
             outlines.entities = selected.clone();
         }
         match selected.last() {
-            Some(entity) => info!(
+            Some(entity) => debug!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
                 count = selected.len(),
                 "outline set"
             ),
-            None => info!(
+            None => debug!(
                 target: telemetry_target::EDITOR,
                 "outline cleared"
             ),
@@ -1943,7 +1954,7 @@ impl EditorWindow {
             .map(|selection| selection.replace(selected.clone(), None))
             .unwrap_or(false);
         if selection_changed {
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 count = selected.len(),
                 "gizmo selection"
@@ -1997,7 +2008,7 @@ impl EditorWindow {
             return false;
         }
         if let Some(action) = command_action(&command) {
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 command = command.as_str(),
                 "shortcut ran"
@@ -2033,7 +2044,7 @@ impl EditorWindow {
             };
             shell_state.ui_debugger.toggle();
             let debugger = &shell_state.ui_debugger;
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 state = debugger.state_name(),
                 picking = debugger.picking,
@@ -2058,7 +2069,7 @@ impl EditorWindow {
     fn open_source(&mut self, source: &pill_editor_core::ui_debugger::SourceLocation) {
         let absolute_file = resolve_source_file_path(&source.file);
         match self.open_in_code_editor(&absolute_file.to_string_lossy(), Some(source.line)) {
-            Ok((command, target)) => info!(
+            Ok((command, target)) => debug!(
                 target: telemetry_target::EDITOR,
                 command = command.as_str(),
                 target = target.as_str(),
@@ -2276,7 +2287,7 @@ impl EditorWindow {
         if let Some(inbox) = world.get_resource_mut::<CommandInbox>() {
             inbox.push(invocation);
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             command = command_id.as_str(),
             target = target.as_str(),
@@ -2356,7 +2367,7 @@ impl EditorWindow {
         };
         match request {
             ClipboardRequest::Write(text) => match crate::clipboard::write(&text) {
-                Ok(()) => info!(
+                Ok(()) => debug!(
                     target: telemetry_target::EDITOR,
                     bytes = text.len(),
                     writer = crate::clipboard::process_id(),
@@ -2368,7 +2379,7 @@ impl EditorWindow {
                         error = message.as_str(),
                         "clipboard write failed"
                     );
-                    self.push_toast(NoticeLevel::Warning, format!("clipboard: {message}"));
+                    self.push_toast(Notification::warning("Clipboard").with_detail(message));
                 }
             },
             ClipboardRequest::Read => self.apply_paste(),
@@ -2382,8 +2393,7 @@ impl EditorWindow {
             Ok(Some(text)) => text,
             Ok(None) => {
                 self.push_toast(
-                    NoticeLevel::Warning,
-                    "clipboard: the clipboard is empty".to_string(),
+                    Notification::warning("Nothing to paste").with_detail("The clipboard is empty"),
                 );
                 return;
             }
@@ -2393,7 +2403,7 @@ impl EditorWindow {
                     error = message.as_str(),
                     "clipboard read failed"
                 );
-                self.push_toast(NoticeLevel::Warning, format!("clipboard: {message}"));
+                self.push_toast(Notification::warning("Clipboard").with_detail(message));
                 return;
             }
         };
@@ -2410,7 +2420,7 @@ impl EditorWindow {
                     error = message.as_str(),
                     "clipboard payload refused"
                 );
-                self.push_toast(NoticeLevel::Warning, format!("clipboard: {message}"));
+                self.push_toast(Notification::warning("Clipboard").with_detail(message));
                 return;
             }
         };
@@ -2430,7 +2440,7 @@ impl EditorWindow {
                     error = message.as_str(),
                     "clipboard paste refused"
                 );
-                self.push_toast(NoticeLevel::Warning, format!("clipboard: {message}"));
+                self.push_toast(Notification::warning("Clipboard").with_detail(message));
                 return;
             }
         };
@@ -2442,9 +2452,9 @@ impl EditorWindow {
             }
         }
         if !plan.note.is_empty() {
-            self.push_toast(NoticeLevel::Warning, format!("clipboard: {}", plan.note));
+            self.push_toast(Notification::warning("Clipboard").with_detail(plan.note.clone()));
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             kind = clipboard_payload.kind(),
             label = plan.label.as_str(),
@@ -2454,7 +2464,7 @@ impl EditorWindow {
         );
         if !plan.skipped.is_empty() {
             let message = format!("skipped {}", plan.skipped.join(", "));
-            self.push_toast(NoticeLevel::Warning, format!("clipboard: {message}"));
+            self.push_toast(Notification::warning("Clipboard").with_detail(message));
         }
     }
 
@@ -2516,7 +2526,7 @@ impl EditorWindow {
                 .unwrap_or_default()
         };
         for notice in notices {
-            self.push_toast(notice.level, notice.text);
+            self.push_toast(notice);
         }
     }
 
@@ -2557,7 +2567,7 @@ impl EditorWindow {
                     if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
                         selection.select_only(entity);
                     }
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         entity = %entity,
                         "panel selected an entity"
@@ -2586,14 +2596,7 @@ impl EditorWindow {
                     text = text.as_str(),
                     "panel log"
                 ),
-                PanelCommand::Notify { warning, text } => {
-                    let level = if warning {
-                        NoticeLevel::Warning
-                    } else {
-                        NoticeLevel::Note
-                    };
-                    self.push_toast(level, text);
-                }
+                PanelCommand::Notify(notification) => self.push_toast(notification),
             }
         }
     }
@@ -2645,7 +2648,7 @@ impl EditorWindow {
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(recorded.commands, recorded.label, Some(recorded.coalesce));
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             component = component.as_str(),
             field,
@@ -2695,7 +2698,7 @@ impl EditorWindow {
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(recorded.commands, recorded.label, Some(recorded.coalesce));
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             component = component.as_str(),
             field,
@@ -2890,7 +2893,7 @@ impl EditorWindow {
                 SceneCameraRequest::Zoom { lines } => {
                     self.cameras[view].zoom(lines);
                     self.camera_dirty[view] = true;
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         view,
                         orthographic = self.cameras[view].orthographic,
@@ -2901,7 +2904,7 @@ impl EditorWindow {
                     let camera = &mut self.cameras[view];
                     camera.orthographic = !camera.orthographic;
                     self.camera_dirty[view] = true;
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         view,
                         orthographic = camera.orthographic,
@@ -2931,7 +2934,7 @@ impl EditorWindow {
             pill_core::platform::Instant::now(),
         ));
         self.camera_dirty[view] = true;
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             view,
             axis = axis.name(),
@@ -2958,7 +2961,7 @@ impl EditorWindow {
             self.camera_dirty[view] = true;
             if landed {
                 self.camera_snaps[view] = None;
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     view,
                     orthographic = self.cameras[view].orthographic,
@@ -2997,7 +3000,7 @@ impl EditorWindow {
                     .reveal
                     .start(RevealTarget::Asset(key.clone()), Instant::now());
             }
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 path = key.as_str(),
                 "asset focused in the panel"
@@ -3011,7 +3014,7 @@ impl EditorWindow {
                     .reveal
                     .start(RevealTarget::Entity(entity), Instant::now());
             }
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
                 "entity focused in the panel"
@@ -3063,7 +3066,7 @@ impl EditorWindow {
             match assets::reveal_target_in(&asset_root, &module_roots, &path) {
                 Ok(target) => {
                     open_in_file_manager(&target);
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         path = path.as_str(),
                         target = %target.display(),
@@ -3106,7 +3109,7 @@ impl EditorWindow {
         };
         let directory = layout_directory();
         match write_gizmo_preferences(&directory, &project_key, &gizmo_settings) {
-            Ok(()) => info!(
+            Ok(()) => debug!(
                 target: telemetry_target::EDITOR,
                 project = project_key.as_str(),
                 mode = ?gizmo_settings.mode,
@@ -3158,7 +3161,7 @@ impl EditorWindow {
         }
         let directory = layout_directory();
         match write_gizmo_hidden_types(&directory, &hidden_types) {
-            Ok(()) => info!(
+            Ok(()) => debug!(
                 target: telemetry_target::EDITOR,
                 hidden = hidden_types.len(),
                 "gizmo visibility written"
@@ -3192,10 +3195,24 @@ impl EditorWindow {
         // Step 1: Read the file's text and parse the document the panels and
         // the dump read.
         let preferences_text = self.preferences.text().map(str::to_string);
-        let file_preferences = preferences_text
-            .as_deref()
-            .and_then(|text| editor_files::parse_yaml::<EditorPreferences>(text.as_bytes()).ok())
-            .unwrap_or_default();
+        // A typed read that fails leaves every typed setting at its default:
+        // the viewport's, the snapping steps and the history limits. It is
+        // logged as a warning, because a file whose values all stop applying at
+        // once otherwise looks like controls that do nothing.
+        let file_preferences = match preferences_text.as_deref() {
+            Some(text) => match editor_files::parse_yaml::<EditorPreferences>(text.as_bytes()) {
+                Ok(file_preferences) => file_preferences,
+                Err(error) => {
+                    warn!(
+                        target: telemetry_target::EDITOR,
+                        error = error.as_str(),
+                        "preferences settings refused"
+                    );
+                    EditorPreferences::default()
+                }
+            },
+            None => EditorPreferences::default(),
+        };
         self.preferences_document = match preferences_text.as_deref() {
             Some(text) => match preferences::parse_document(text) {
                 Ok(document) => document,
@@ -3219,7 +3236,7 @@ impl EditorWindow {
         let keymap = preferences::keymap_preset(&self.preferences_document);
         if keymap != self.keymap {
             self.keymap = keymap;
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 preset = %keymap,
                 "camera keymap"
@@ -3230,7 +3247,7 @@ impl EditorWindow {
         let hit_radius = preferences::gizmo_hit_radius(&self.preferences_document);
         if (hit_radius - self.gizmo_hit_radius).abs() > f32::EPSILON {
             self.gizmo_hit_radius = hit_radius;
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 hit_radius,
                 "gizmo hit radius"
@@ -3242,7 +3259,7 @@ impl EditorWindow {
         let gizmo_scale = preferences::gizmo_scale(&self.preferences_document);
         if (gizmo_scale - self.gizmo_scale).abs() > f32::EPSILON {
             self.gizmo_scale = gizmo_scale;
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 scale = gizmo_scale,
                 "gizmo scale"
@@ -3277,7 +3294,7 @@ impl EditorWindow {
                 // stay blank for the session.
                 state.previews.clear_refused();
             }
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 enabled = render_previews,
                 "asset previews"
@@ -3330,18 +3347,19 @@ impl EditorWindow {
             if let Some(surface_cameras) = world.get_resource_mut::<SurfaceCameras>() {
                 write_viewport_settings(surface_cameras, &viewport_settings);
                 if viewport_settings.is_grid_visible() != previous_viewport.is_grid_visible() {
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         enabled = viewport_settings.is_grid_visible(),
                         "scene grid"
                     );
                 }
             }
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 fov = viewport_settings.fov,
                 background = ?viewport_settings.background,
                 grid_colour = ?viewport_settings.grid_colour,
+                grid_line_width = viewport_settings.grid_line_width,
                 "viewport settings"
             );
         }
@@ -3367,7 +3385,7 @@ impl EditorWindow {
                         continue;
                     }
                     gizmo_registry.set_type_visible(type_name, visible);
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         gizmo_type = %type_name,
                         visible,
@@ -3894,7 +3912,7 @@ impl EditorWindow {
                 error = problem.as_str(),
                 "keybinding not applied"
             );
-            self.push_toast(NoticeLevel::Warning, problem);
+            self.push_toast(Notification::warning("Keybinding not applied").with_detail(problem));
         }
         for (chord, commands) in conflicts {
             warn!(
@@ -3904,8 +3922,8 @@ impl EditorWindow {
                 "keybinding conflict"
             );
             self.push_toast(
-                NoticeLevel::Warning,
-                format!("Keybinding conflict: {chord} is bound to {commands}"),
+                Notification::warning("Keybinding conflict")
+                    .with_detail(format!("{chord} is bound to {commands}")),
             );
         }
     }
@@ -3921,7 +3939,7 @@ impl EditorWindow {
     /// Code, CLion and every other editor's command line accepts. A missing
     /// or empty preference falls back to `code`.
     fn open_problem(&mut self, index: usize) {
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             index,
             problems = self.notices.problems.len(),
@@ -3934,7 +3952,7 @@ impl EditorWindow {
             return;
         };
         match self.open_in_code_editor(&file, problem.problem.line) {
-            Ok((command, target)) => info!(
+            Ok((command, target)) => debug!(
                 target: telemetry_target::EDITOR,
                 command = command.as_str(),
                 target = target.as_str(),
@@ -4101,26 +4119,26 @@ impl EditorWindow {
             asset_directory.join(relative_path)
         };
         match crate::drag_out::start(&absolute_path.to_string_lossy(), driven_by_pointer) {
-            crate::drag_out::DragOutOutcome::Dropped(effect) => info!(
+            crate::drag_out::DragOutOutcome::Dropped(effect) => debug!(
                 target: telemetry_target::EDITOR,
                 path = %absolute_path.display(),
                 effect = effect.code(),
                 "drag out finished"
             ),
-            crate::drag_out::DragOutOutcome::Cancelled => info!(
+            crate::drag_out::DragOutOutcome::Cancelled => debug!(
                 target: telemetry_target::EDITOR,
                 path = %absolute_path.display(),
                 "drag out cancelled"
             ),
             // A drag needs the pointer's button down; without it the modal
             // loop would never see the input that ends it.
-            crate::drag_out::DragOutOutcome::NoButtonHeld => info!(
+            crate::drag_out::DragOutOutcome::NoButtonHeld => debug!(
                 target: telemetry_target::EDITOR,
                 path = %absolute_path.display(),
                 "drag out skipped: no button held"
             ),
             // Only the Windows shell hands a file to the OS as a drag source.
-            crate::drag_out::DragOutOutcome::Unsupported => info!(
+            crate::drag_out::DragOutOutcome::Unsupported => debug!(
                 target: telemetry_target::EDITOR,
                 path = %absolute_path.display(),
                 "drag out skipped: this platform has no file drag source"
@@ -4153,10 +4171,7 @@ impl EditorWindow {
         // Step 2: Turn each notice into a toast, and a failure into Problems
         // rows for its module.
         for notice in &notices {
-            let (level, text) = notice_toast(notice);
-            let seq = self.notices.next_event_seq;
-            self.notices.next_event_seq = seq + 1;
-            self.notices.events.push(Notice { seq, level, text });
+            self.notices.push(build_host_notification(notice));
             match notice {
                 HostNotice::ModuleFailed { module, output } => {
                     self.notices.problems.retain(|row| row.module != *module);
@@ -4253,16 +4268,15 @@ impl EditorWindow {
         }
     }
 
-    /// Queue one toast the editor itself raised, and publish it to the shell.
+    /// Queue one notification the editor itself raised, and publish it to the
+    /// shell.
     ///
     /// The host's notices arrive through `fold_host_notices`, which returns
     /// early when the host said nothing; an editor warning (a keybinding
     /// conflict, a refused drop) has to reach the same event list and the
     /// world resource on its own, or the stack would only ever show reloads.
-    fn push_toast(&mut self, level: NoticeLevel, text: String) {
-        let seq = self.notices.next_event_seq;
-        self.notices.next_event_seq = seq + 1;
-        self.notices.events.push(Notice { seq, level, text });
+    fn push_toast(&mut self, notification: Notification) {
+        self.notices.push(notification);
         self.notices.revision = self.notices.revision.wrapping_add(1);
         let world = self.host.host_mut().engine_mut().world_mut();
         match world.get_resource_mut::<EditorNotices>() {
@@ -4298,7 +4312,7 @@ impl EditorWindow {
         };
         let rect = egui::Rect::from_min_size(egui::pos2(220.0, 160.0), egui::vec2(360.0, 480.0));
         let index = dock.detach_tab(location, rect);
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             panel = tab.name(),
             surface = index.0,
@@ -4320,7 +4334,7 @@ impl EditorWindow {
             return;
         };
         if pill_editor_core::layout::activate_panel(state.dock.state_mut(), tab) {
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 panel = tab.name(),
                 "panel activated"
@@ -4330,7 +4344,7 @@ impl EditorWindow {
             // and a panel that registers later joins the focused leaf rather
             // than rewriting their arrangement.
             state.dock.state_mut().push_to_focused_leaf(tab);
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 panel = tab.name(),
                 "module panel docked"
@@ -4340,7 +4354,7 @@ impl EditorWindow {
             // the person added has no other way in.
             state.dock.state_mut().push_to_focused_leaf(tab);
             pill_editor_core::layout::activate_panel(state.dock.state_mut(), tab);
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 panel = tab.name(),
                 "scene panel docked"
@@ -4351,7 +4365,7 @@ impl EditorWindow {
             // comes back to the focused leaf instead of being dropped.
             state.dock.state_mut().push_to_focused_leaf(tab);
             pill_editor_core::layout::activate_panel(state.dock.state_mut(), tab);
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 panel = tab.name(),
                 "panel docked"
@@ -4454,7 +4468,7 @@ impl EditorWindow {
                 }
                 WindowControl::Resize(edge) => self.begin_resize_drag(edge),
                 WindowControl::Minimize => {
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         control = "minimize",
                         "window control"
@@ -4463,7 +4477,7 @@ impl EditorWindow {
                 }
                 WindowControl::ToggleMaximize => {
                     let maximized = self.window.is_maximized();
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         control = "maximize",
                         maximized = !maximized,
@@ -4472,7 +4486,7 @@ impl EditorWindow {
                     self.window.set_maximized(!maximized);
                 }
                 WindowControl::Close => {
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         control = "close",
                         "window control"
@@ -4566,11 +4580,8 @@ impl EditorWindow {
                     QuitPromptState::Closed
                 } else if frames_waited >= QUIT_SAVE_WAIT_FRAMES {
                     self.push_toast(
-                        NoticeLevel::Warning,
-                        format!(
-                            "Not saved, so the editor stays open: {}",
-                            unsaved_labels.join(", ")
-                        ),
+                        Notification::warning("Not saved, so the editor stays open")
+                            .with_detail(unsaved_labels.join(", ")),
                     );
                     QuitPromptState::Closed
                 } else {
@@ -4686,6 +4697,23 @@ fn badge_style(badge_state: &BadgeState, entity: Entity, selected: bool) -> ([f3
 // =============================================================================
 // Scene Views
 // =============================================================================
+
+/// One scene view's copy of the transform gizmo.
+///
+/// The handles keep one size on screen, so their length in the world follows
+/// each view's own camera: a view zoomed in draws shorter handles than one
+/// zoomed out. Each copy is drawn on its view's surface alone.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ViewGizmo {
+    /// The handles drawn in the view, the ones its hover test and press read.
+    geometry: GizmoGeometry,
+    /// How long the handles are in the world, in world units. The hit test's
+    /// radius follows it.
+    handle_length: f32,
+    /// How many world units one physical pixel spans at the gizmo's origin in
+    /// the view: the hit test's pixel padding converts with it.
+    world_per_pixel: f32,
+}
 
 /// One scene view: its child window and its renderer surface.
 struct SceneView {
@@ -4829,45 +4857,42 @@ fn paste_chord(events: &[InputEvent]) -> bool {
 // Editor Notices
 // =============================================================================
 
-/// The toast a host notice becomes: its level and its one line.
-fn notice_toast(notice: &HostNotice) -> (NoticeLevel, String) {
+/// The notification a host notice becomes: a success for a reload or a live
+/// patch, a warning for a rollback and a failure for a failed build or patch,
+/// with what to know about it as the detail line.
+fn build_host_notification(notice: &HostNotice) -> Notification {
     match notice {
-        HostNotice::ModuleFailed { module, .. } => (
-            NoticeLevel::Error,
-            format!("{module}: reload failed; the previous generation still runs"),
-        ),
+        HostNotice::ModuleFailed { module, .. } => {
+            Notification::failure(format!("{module} reload failed"))
+                .with_detail("The previous generation still runs. The Problems panel lists why.")
+        }
         HostNotice::Reloaded { module, build_ms } => {
-            let text = if *build_ms == 0 {
-                format!("{module} reloaded")
+            if *build_ms == 0 {
+                Notification::success(format!("{module} reloaded"))
             } else {
-                format!("{module} reloaded in {build_ms} ms")
-            };
-            (NoticeLevel::Note, text)
+                Notification::success(format!("{module} reloaded in {build_ms} ms"))
+            }
         }
         HostNotice::PatchApplied {
             function,
             milliseconds,
-        } => (
-            NoticeLevel::Note,
-            format!("{function} patched live in {milliseconds:.0} ms"),
-        ),
-        HostNotice::PatchFailed { function, detail } => (
-            NoticeLevel::Error,
-            format!("{function} patch failed: {detail}"),
-        ),
+        } => Notification::success(format!("{function} patched live in {milliseconds:.0} ms")),
+        HostNotice::PatchFailed { function, detail } => {
+            Notification::failure(format!("{function} patch failed")).with_detail(detail.clone())
+        }
         HostNotice::RolledBack {
             function,
             to_generation,
             automatic,
         } => {
-            let text = if *automatic {
-                format!(
-                    "{function} rolled back to generation {to_generation} after repeated panics"
-                )
+            let rollback = Notification::warning(format!(
+                "{function} rolled back to generation {to_generation}"
+            ));
+            if *automatic {
+                rollback.with_detail("It panicked repeatedly.")
             } else {
-                format!("{function} rolled back to generation {to_generation}")
-            };
-            (NoticeLevel::Warning, text)
+                rollback
+            }
         }
     }
 }
@@ -5175,6 +5200,49 @@ fn point_is_outside_view_body(
     !body.contains(logical_x, logical_y)
 }
 
+/// Returns `rect` grown by `overshoot` on every side, except where another
+/// viewport in `viewport_rects` lies beside that side.
+///
+/// The composition overlay hides a grown window's margin under the panel's
+/// padding and outline, but nothing hides it over another viewport: both are
+/// child windows, so the margin would paint over the neighbour's edge. A side
+/// that faces a viewport within the margin grows by half the gap between the
+/// two at most, so the two windows meet under the splitter between them.
+/// `viewport_rects` may hold `rect` itself; it is skipped.
+fn grow_view_rect(rect: ShellRect, overshoot: f32, viewport_rects: &[ShellRect]) -> ShellRect {
+    let rect_right = rect.x + rect.width;
+    let rect_bottom = rect.y + rect.height;
+    let [mut left_growth, mut top_growth, mut right_growth, mut bottom_growth] = [overshoot; 4];
+    for other in viewport_rects.iter().filter(|other| **other != rect) {
+        let other_right = other.x + other.width;
+        let other_bottom = other.y + other.height;
+        // Step 1: a neighbour counts only when it overlaps the strip the
+        // margin would cover on that side, corners included.
+        let shares_rows = other.y < rect_bottom + overshoot && other_bottom > rect.y - overshoot;
+        let shares_columns = other.x < rect_right + overshoot && other_right > rect.x - overshoot;
+        // Step 2: limit the side to half the gap, so neither window reaches
+        // into the other.
+        if shares_rows && other.x >= rect_right - 0.5 && other.x < rect_right + overshoot {
+            right_growth = right_growth.min(((other.x - rect_right) * 0.5).max(0.0));
+        }
+        if shares_rows && other_right <= rect.x + 0.5 && other_right > rect.x - overshoot {
+            left_growth = left_growth.min(((rect.x - other_right) * 0.5).max(0.0));
+        }
+        if shares_columns && other.y >= rect_bottom - 0.5 && other.y < rect_bottom + overshoot {
+            bottom_growth = bottom_growth.min(((other.y - rect_bottom) * 0.5).max(0.0));
+        }
+        if shares_columns && other_bottom <= rect.y + 0.5 && other_bottom > rect.y - overshoot {
+            top_growth = top_growth.min(((rect.y - other_bottom) * 0.5).max(0.0));
+        }
+    }
+    ShellRect {
+        x: rect.x - left_growth,
+        y: rect.y - top_growth,
+        width: rect.width + left_growth + right_growth,
+        height: rect.height + top_growth + bottom_growth,
+    }
+}
+
 /// A shell rectangle in logical points as the child window's own client
 /// pixels: scaled, rounded, kept at least one pixel wide, and clamped inside
 /// the window so a viewport that overhangs an edge never asks for pixels the
@@ -5258,6 +5326,31 @@ fn route_event(is_game_window: bool, pointer_over_ui: bool) -> EventRoute {
     }
 }
 
+/// Whether the shell holds the left button after one routed event.
+///
+/// A left press the shell received starts the hold and a left release ends it,
+/// whichever window reported the release. A release that reaches no editor
+/// window - the button let go outside every window - leaves the hold set; the
+/// next press and release clear it, because while held that press goes to the
+/// shell too.
+fn track_shell_left_button(
+    shell_holds_left_button: bool,
+    event: &InputEvent,
+    event_route: EventRoute,
+) -> bool {
+    match event {
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+        } => event_route == EventRoute::Shell,
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+        } => false,
+        _ => shell_holds_left_button,
+    }
+}
+
 /// Whether this event is the pointer's, and so can be claimed by the UI.
 ///
 /// Keys, text and modifiers are never claimed: they belong to whichever window
@@ -5293,12 +5386,13 @@ fn offset_pointer(event: InputEvent, (delta_x, delta_y): (f32, f32)) -> InputEve
 // =============================================================================
 
 /// Writes the scene viewport's settings into the renderer's surface camera
-/// resource: the grid's visibility and line colour, and the colour the
+/// resource: the grid's visibility, line colour and line width, and the colour the
 /// editor's views clear their background to. The grid's cell size stays what
 /// the renderer was given.
 fn write_viewport_settings(cameras: &mut SurfaceCameras, viewport: &ViewportSettings) {
     cameras.grid.enabled = viewport.is_grid_visible();
     cameras.grid.colour = viewport.grid_colour;
+    cameras.grid.line_width = viewport.grid_line_width;
     cameras.background = Some(viewport.background);
 }
 
@@ -6280,6 +6374,63 @@ mod tests {
         assert_eq!(route_event(false, true), EventRoute::Shell);
     }
 
+    /// A left press the shell takes holds the pointer until a left release
+    /// from any window: a splitter drag that ends over the game view still
+    /// ends. A press the game takes, and other buttons, start no hold.
+    #[test]
+    fn the_shell_holds_its_left_press_until_the_release() {
+        let left_press = InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+        };
+        let left_release = InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+        };
+        let right_press = InputEvent::MouseButton {
+            button: MouseButton::Right,
+            state: ButtonState::Pressed,
+        };
+        let cursor_move = InputEvent::CursorMoved {
+            position: pill_core::math::Vector2f::new(10.0, 20.0),
+        };
+        assert!(track_shell_left_button(
+            false,
+            &left_press,
+            EventRoute::Shell
+        ));
+        assert!(!track_shell_left_button(
+            false,
+            &left_press,
+            EventRoute::Game
+        ));
+        assert!(track_shell_left_button(
+            true,
+            &cursor_move,
+            EventRoute::Shell
+        ));
+        assert!(track_shell_left_button(
+            true,
+            &right_press,
+            EventRoute::Shell
+        ));
+        assert!(!track_shell_left_button(
+            false,
+            &right_press,
+            EventRoute::Shell
+        ));
+        assert!(!track_shell_left_button(
+            true,
+            &left_release,
+            EventRoute::Shell
+        ));
+        assert!(!track_shell_left_button(
+            true,
+            &left_release,
+            EventRoute::Game
+        ));
+    }
+
     /// Only the pointer's own events can be claimed by the UI; a key keeps the
     /// focus rule, so a chord meant for the game is never taken by a dialog the
     /// pointer happens to rest on.
@@ -6361,6 +6512,98 @@ mod tests {
             height: 0.1,
         };
         assert_eq!(scaled_view_rect(tiny, 1.0, (1280, 800)), (4, 4, 1, 1));
+    }
+
+    /// A view grows its full margin where no viewport is beside it, and only
+    /// half the gap towards a viewport that is, so two views side by side
+    /// never paint over each other.
+    #[test]
+    fn a_view_rect_grows_only_halfway_towards_a_neighbouring_viewport() {
+        let left_view = ShellRect {
+            x: 0.0,
+            y: 40.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let right_view = ShellRect {
+            x: 404.0,
+            y: 40.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let viewport_rects = [left_view, right_view];
+        let grown_left = grow_view_rect(left_view, 16.0, &viewport_rects);
+        assert_eq!(grown_left.x, -16.0, "the free left side takes the margin");
+        assert_eq!(grown_left.y, 24.0, "the free top side takes the margin");
+        assert_eq!(
+            grown_left.height, 332.0,
+            "the free bottom side takes the margin"
+        );
+        assert_eq!(
+            grown_left.x + grown_left.width,
+            402.0,
+            "the right side stops halfway across the gap"
+        );
+        let grown_right = grow_view_rect(right_view, 16.0, &viewport_rects);
+        assert_eq!(
+            grown_right.x, 402.0,
+            "the left side stops halfway across the gap"
+        );
+        assert_eq!(grown_right.x + grown_right.width, 820.0);
+        // A view alone keeps the whole margin on every side.
+        let grown_alone = grow_view_rect(left_view, 16.0, &[left_view]);
+        assert_eq!(
+            grown_alone,
+            ShellRect {
+                x: -16.0,
+                y: 24.0,
+                width: 432.0,
+                height: 332.0,
+            }
+        );
+        // A view far away is not a neighbour.
+        let far_view = ShellRect {
+            x: 900.0,
+            ..right_view
+        };
+        assert_eq!(
+            grow_view_rect(left_view, 16.0, &[left_view, far_view]),
+            grown_alone
+        );
+    }
+
+    /// A view stacked under another grows halfway across the gap between them,
+    /// the same rule as side by side.
+    #[test]
+    fn a_view_rect_grows_only_halfway_towards_a_viewport_below() {
+        let top_view = ShellRect {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 200.0,
+        };
+        let bottom_view = ShellRect {
+            x: 0.0,
+            y: 230.0,
+            width: 400.0,
+            height: 200.0,
+        };
+        let grown_top = grow_view_rect(top_view, 16.0, &[top_view, bottom_view]);
+        assert_eq!(
+            grown_top.y + grown_top.height,
+            216.0,
+            "a 30 point gap is wider than the margin"
+        );
+        let close_bottom = ShellRect {
+            y: 210.0,
+            ..bottom_view
+        };
+        let grown_top_beside_close = grow_view_rect(top_view, 16.0, &[top_view, close_bottom]);
+        assert_eq!(
+            grown_top_beside_close.y + grown_top_beside_close.height,
+            205.0,
+            "a 10 point gap is split"
+        );
     }
 
     /// A press in the margin the composition overlay grows a viewport window

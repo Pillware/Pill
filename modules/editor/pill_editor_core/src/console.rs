@@ -486,13 +486,13 @@ impl ConsoleState {
         }
     }
 
-    /// The notice level a capture level maps to: warning for 4, error for 5,
-    /// and a note for anything else.
+    /// The notification type a capture level maps to: warning for 4, failure
+    /// for 5, and info for anything else.
     pub fn notice_level(level: u8) -> NoticeLevel {
         match level {
             4 => NoticeLevel::Warning,
-            5 => NoticeLevel::Error,
-            _ => NoticeLevel::Note,
+            5 => NoticeLevel::Failure,
+            _ => NoticeLevel::Info,
         }
     }
 }

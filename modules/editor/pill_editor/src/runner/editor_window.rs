@@ -161,9 +161,11 @@ pub(super) struct EditorWindow {
     pub(super) scene_rects: Vec<Option<ShellRect>>,
     /// The gizmo drag in progress, when one is.
     pub(super) gizmo_drag: Option<GizmoDrag>,
-    /// The gizmo geometry drawn this frame. The hover test runs against these
-    /// exact handles, so the highlight cannot disagree with what is on screen.
-    pub(super) gizmo_geometry: GizmoGeometry,
+    /// The gizmo drawn in each scene view this frame, indexed by view. Each
+    /// view sizes the handles for its own camera, and the hover test of a
+    /// view runs against that view's exact handles, so the highlight cannot
+    /// disagree with what is on screen. Empty while nothing is selected.
+    pub(super) gizmo_views: Vec<ViewGizmo>,
     /// The active tool's element handles drawn this frame, in the tool's own
     /// report order. The hover, the press and the marquee all read them, so
     /// nothing acts on an element that is no longer drawn.
@@ -181,9 +183,6 @@ pub(super) struct EditorWindow {
     pub(super) marquee: Option<MarqueeDrag>,
     /// The handle under the pointer, when one is.
     pub(super) hovered_handle: Option<u32>,
-    /// How long the handles were when they were last built, in world units.
-    /// The hover test's radius and the drag guides' dash length follow it.
-    pub(super) gizmo_reference: f32,
     /// The handle hit radius as a fraction of the handle length, from the
     /// preferences file: the hover test and the press share it.
     pub(super) gizmo_hit_radius: f32,
@@ -191,10 +190,6 @@ pub(super) struct EditorWindow {
     /// on the handle length the geometry, the press's grab point and the
     /// hover test all measure from.
     pub(super) gizmo_scale: f32,
-    /// How many world units one physical pixel spans at the gizmo's origin in
-    /// the view the handles were built for: the hover test's pixel padding
-    /// converts with it.
-    pub(super) gizmo_world_per_pixel: f32,
     /// Whether the preferences file asks for rendered asset previews.
     pub(super) render_previews: bool,
     /// The preview images the renderer has not answered yet, keyed by the
@@ -319,6 +314,11 @@ pub(super) struct EditorWindow {
     pub(super) press_pointer: Option<pill_core::math::Vector2f>,
     /// Whether the left button is held down.
     pub(super) left_button_down: bool,
+    /// Whether the shell received the press of the left button that is held
+    /// now, from any window. While it holds the press, the game window's
+    /// pointer events go to the shell too, so a splitter drag that ends over
+    /// the game view still delivers its moves and its release to egui.
+    pub(super) shell_holds_left_button: bool,
     /// The window's scale factor: how many physical pixels one logical point
     /// covers.
     pub(super) scale_factor: f32,
@@ -904,17 +904,15 @@ impl EditorWindow {
             overlay_regions: Vec::new(),
             scene_rects: Vec::new(),
             gizmo_drag: None,
-            gizmo_geometry: GizmoGeometry::default(),
+            gizmo_views: Vec::new(),
             element_handles: Vec::new(),
             element_kinds: Vec::new(),
             element_map: gizmo::ElementHandleMap::new(),
             element_logged: None,
             marquee: None,
             hovered_handle: None,
-            gizmo_reference: 0.0,
             gizmo_hit_radius: GIZMO_HIT_RADIUS_DEFAULT,
             gizmo_scale: GIZMO_SCALE_DEFAULT,
-            gizmo_world_per_pixel: 0.0,
             render_previews: false,
             preview_in_flight: std::collections::HashMap::new(),
             badges: Vec::new(),
@@ -966,6 +964,7 @@ impl EditorWindow {
             resize_drag: None,
             press_pointer: None,
             left_button_down: false,
+            shell_holds_left_button: false,
             scale_factor,
             frame_index: 0,
             last_frame_time: None,

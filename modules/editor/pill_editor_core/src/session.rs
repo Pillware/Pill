@@ -57,7 +57,7 @@ use crate::boundary::SCENE_VIEWS_MAX;
 use crate::browser::ProjectBrowser;
 use crate::editor_state::InspectorState;
 use crate::layout::{EditorDock, EditorPanel};
-use crate::notices::NoticeLevel;
+use crate::notices::Notification;
 use crate::requests::ShellRequests;
 
 // =============================================================================
@@ -70,8 +70,9 @@ pub const PANEL_WINDOWS_MAX: usize = 8;
 /// How many toasts show at once; older ones drop off the stack.
 pub const TOASTS_MAX: usize = 5;
 
-/// Frames a toast stays up - about four seconds at 60 fps.
-pub const TOAST_FRAMES: u64 = 240;
+/// The height a toast is laid out at before its first pass measures it, in
+/// points: about one with a title and a detail line.
+pub const TOAST_HEIGHT_ESTIMATE: f32 = 56.0;
 
 /// How long one panel body may take, in microseconds, before the editor says
 /// so.
@@ -472,9 +473,8 @@ pub enum ViewportToolbarPopup {
     /// The editor tool's picker, when the selection offers several component
     /// tools.
     ToolPicker,
-    /// The visibility popup.
-    Visibility,
-    /// The viewport popup: field of view, background and grid colour.
+    /// The viewport popup: the gizmos switch, then the viewport's field of
+    /// view, background colour, grid colour and grid line width.
     Viewport,
 }
 
@@ -590,17 +590,49 @@ pub struct MenubarSession {
     pub open: Option<crate::menubar::Menu>,
 }
 
-/// One toast on screen: a short-lived line about something the host did.
+/// One popup notification on screen and the clock its animation and its
+/// expiry run on.
+///
+/// The times are egui's input time, in seconds. A toast's clock only runs
+/// while the pointer is off it, so a person reading one keeps it up.
 #[derive(Clone, Debug)]
 pub struct Toast {
-    /// The notice event's id, so a frame never queues the same line twice.
+    /// The notice event's id, so a frame never queues the same notification
+    /// twice.
     pub seq: u64,
-    /// Error, warning or note, picking the stripe's colour.
-    pub level: NoticeLevel,
-    /// The line to show.
-    pub text: String,
-    /// The frame index at which it disappears.
-    pub expires_at_frame: u64,
+    /// What the toast shows and how long it stays up.
+    pub notification: Notification,
+    /// The time the toast was first drawn at; `None` until then. Its entrance
+    /// animation runs from here.
+    pub appeared_at: Option<f64>,
+    /// The time of the last pass that drew it.
+    pub last_drawn_at: Option<f64>,
+    /// How long it has been on screen without the pointer resting on it, in
+    /// seconds.
+    pub shown_seconds: f32,
+    /// Whether the pointer rested on it in the last pass.
+    pub is_hovered: bool,
+    /// The time its closing animation started - its duration ran out or the
+    /// person closed it; `None` while it stays.
+    pub closing_since: Option<f64>,
+    /// Its height as last drawn, in points, which places the toasts above it.
+    pub measured_height: f32,
+}
+
+impl Toast {
+    /// Creates the toast for the notice `seq`, not drawn yet.
+    pub fn new(seq: u64, notification: Notification) -> Self {
+        Self {
+            seq,
+            notification,
+            appeared_at: None,
+            last_drawn_at: None,
+            shown_seconds: 0.0,
+            is_hovered: false,
+            closing_since: None,
+            measured_height: TOAST_HEIGHT_ESTIMATE,
+        }
+    }
 }
 
 /// The toast stack's session state.
@@ -625,20 +657,25 @@ impl ToastSession {
     pub const LOCAL_SEQ_BASE: u64 = u64::MAX / 2;
 
     /// Queue one toast the shell itself produced - a panel over its budget,
-    /// rather than something the host reported.
-    pub fn push_local(&mut self, level: NoticeLevel, text: String, frame_index: u64) -> u64 {
-        if self.toasts.len() >= TOASTS_MAX {
-            self.toasts.pop_front();
+    /// rather than something the host reported - printing it in the Console
+    /// when it asks to be, and return its id.
+    pub fn push_local(&mut self, notification: Notification) -> u64 {
+        if notification.print_in_console {
+            notification.print_to_console();
         }
         let seq = Self::LOCAL_SEQ_BASE + self.local_toast_count;
         self.local_toast_count += 1;
-        self.toasts.push_back(Toast {
-            seq,
-            level,
-            text,
-            expires_at_frame: frame_index + TOAST_FRAMES,
-        });
+        self.push_toast(Toast::new(seq, notification));
         seq
+    }
+
+    /// Adds `toast` as the newest one, dropping the oldest when the stack
+    /// already holds [`TOASTS_MAX`].
+    pub fn push_toast(&mut self, toast: Toast) {
+        if self.toasts.len() >= TOASTS_MAX {
+            self.toasts.pop_front();
+        }
+        self.toasts.push_back(toast);
     }
 }
 

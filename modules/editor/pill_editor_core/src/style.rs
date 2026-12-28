@@ -240,6 +240,21 @@ pub fn current_layers() -> Vec<ThemeLayerInfo> {
     read_resolved_theme(|resolved| resolved.layers.clone())
 }
 
+/// The size in points of the installed theme's `style_name` text style
+/// (`body`, `button`, ...), or `None` when the theme does not define it.
+///
+/// A text layout that sets its own font sizes reads the theme's size here, so
+/// it still follows a theme that changes the size.
+pub fn read_text_style_size(style_name: &str) -> Option<f32> {
+    read_resolved_theme(|resolved| {
+        resolved
+            .theme
+            .text_styles
+            .get(style_name)
+            .map(|text_style| text_style.size)
+    })
+}
+
 /// The active dock tab's accent line width, in points, from the theme's
 /// `shape.tab_underline_width`.
 pub fn tab_underline_width() -> f32 {
@@ -942,6 +957,13 @@ pub fn caption_line(theme: &Theme, run_mode: RunMode) -> Option<Color32> {
     Some(Palette::from_theme(theme).caption_accent)
 }
 
+/// The height of a dock tab, in points.
+pub const DOCK_TAB_HEIGHT: f32 = 29.0;
+
+/// The empty band above the dock's tabs, in points. The tab strip is this
+/// much taller than a tab, and the tabs sit at its bottom edge.
+pub const DOCK_TAB_TOP_MARGIN: i8 = 5;
+
 /// The rounded top corner radius of a dock tab, in points.
 ///
 /// An active tab is a raised block whose top corners are rounded and whose
@@ -960,15 +982,21 @@ pub fn dock_style(egui_style: &egui::Style, palette: &Palette) -> egui_dock::Sty
     let mut style = egui_dock::Style::from_egui(egui_style);
     style.main_surface_border_stroke = Stroke::NONE;
     style.dock_area_padding = None;
-    // The tab strip is a darker band under raised tab blocks. No vertical
-    // margin, so a tab fills the strip's height and the active block's bottom
-    // edge meets the panel body it joins. The line under the tabs is the
-    // neutral separator.
+    // The tab strip is a darker band under raised tab blocks. Its top margin
+    // leaves an empty band above the tabs; there is no bottom margin, so the
+    // active block's bottom edge meets the panel body it joins. The strip
+    // draws no line under the tabs: the band's own colour is what separates it
+    // from the panel body.
     style.tab_bar.bg_fill = palette.frame;
-    style.tab_bar.height = 30.0;
+    style.tab_bar.height = DOCK_TAB_HEIGHT + f32::from(DOCK_TAB_TOP_MARGIN);
     style.tab_bar.corner_radius = CornerRadius::ZERO;
-    style.tab_bar.hline_color = palette.line;
-    style.tab_bar.inner_margin = egui::Margin::symmetric(6, 0);
+    style.tab_bar.hline_color = Color32::TRANSPARENT;
+    style.tab_bar.inner_margin = egui::Margin {
+        left: 6,
+        right: 6,
+        top: DOCK_TAB_TOP_MARGIN,
+        bottom: 0,
+    };
     // Tabs that do not fit scroll with the wheel over the strip, and the bar
     // the dock would draw under them is hidden, so the strip keeps its height.
     style.tab_bar.show_scroll_bar_on_overflow = false;
@@ -984,8 +1012,9 @@ pub fn dock_style(egui_style: &egui::Style, palette: &Palette) -> egui_dock::Sty
     // the block's top edge itself, because the dock draws one line colour for
     // every tab.
     style.tab.hline_below_active_tab_name = false;
-    // Inactive tabs have no fill or border, so the gap is what separates them.
-    style.tab.spacing = 8.0;
+    // Tabs sit close together: the raised block of the active or hovered tab
+    // marks it, and the inactive tabs need only a small gap between them.
+    style.tab.spacing = 2.0;
     style.tab.tab_body.bg_fill = palette.panel;
     style.tab.tab_body.inner_margin = egui::Margin::same(6);
     style.tab.tab_body.corner_radius = CornerRadius::ZERO;
@@ -1412,13 +1441,23 @@ mod tests {
         let palette = Palette::from_theme(&default_theme());
         let dock = dock_style(&egui::Style::default(), &palette);
         assert_eq!(dock.tab_bar.bg_fill, palette.frame);
-        assert_eq!(dock.tab_bar.hline_color, palette.line);
-        assert_eq!(dock.tab_bar.height, 30.0);
         assert_eq!(
-            dock.tab_bar.inner_margin.top, 0,
-            "a tab fills the strip's height, so the active block meets its body"
+            dock.tab_bar.hline_color,
+            Color32::TRANSPARENT,
+            "the tab strip draws no line along its bottom edge"
         );
-        assert_eq!(dock.tab_bar.inner_margin.bottom, 0);
+        assert_eq!(
+            dock.tab_bar.height, 34.0,
+            "a 29 point tab under a 5 point band"
+        );
+        assert_eq!(
+            dock.tab_bar.inner_margin.top, 5,
+            "the strip leaves an empty band above the tabs"
+        );
+        assert_eq!(
+            dock.tab_bar.inner_margin.bottom, 0,
+            "a tab reaches the strip's bottom edge, so the active block meets its body"
+        );
         assert!(
             !dock.tab_bar.show_scroll_bar_on_overflow,
             "the tab bar hides its scroll bar; the wheel still scrolls the tabs"
@@ -1474,10 +1513,7 @@ mod tests {
                 "the block's fill alone separates the tab from the strip"
             );
         }
-        assert_eq!(
-            dock.tab.spacing, 8.0,
-            "inactive tabs have no fill or border, so the gap separates them"
-        );
+        assert_eq!(dock.tab.spacing, 2.0, "tabs sit 2 points apart");
     }
 
     #[test]

@@ -140,7 +140,7 @@ impl EditorWindow {
             press_pointer,
             min_window_size(self.scale_factor),
         ));
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             edge = edge.name(),
             "window resize drag started"
@@ -199,7 +199,7 @@ impl EditorWindow {
             return;
         };
         let size = self.window.inner_size();
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             edge = drag.edge().name(),
             reason,
@@ -254,7 +254,7 @@ impl EditorWindow {
         scene.window.placed = None;
         let (width, height) = (width.max(1), height.max(1));
         self.host.resize_surface(scene.surface_id, width, height);
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             width,
             height,
@@ -276,7 +276,7 @@ impl EditorWindow {
         game.placed = None;
         let (width, height) = (width.max(1), height.max(1));
         self.host.resize_surface(SurfaceId::PRIMARY, width, height);
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             width,
             height,
@@ -320,7 +320,7 @@ impl EditorWindow {
                     &self.cameras[view_index],
                     self.viewport_settings.fov,
                 );
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     view = view_index,
                     surface = scene.surface_id.0,
@@ -462,8 +462,13 @@ impl EditorWindow {
 
     /// Places one scene view at the dock's scene rectangle, converted from
     /// logical points to the client area's physical pixels.
-    pub(super) fn place_view_rect(&mut self, view: usize, rect: ShellRect) {
-        let (x, y, width, height) = self.view_rect_pixels(rect);
+    pub(super) fn place_view_rect(
+        &mut self,
+        view: usize,
+        rect: ShellRect,
+        viewport_rects: &[ShellRect],
+    ) {
+        let (x, y, width, height) = self.view_rect_pixels(rect, viewport_rects);
         let screen_offset = self.child_screen_offset();
         let Some(scene) = &mut self.views[view] else {
             return;
@@ -476,8 +481,8 @@ impl EditorWindow {
 
     /// Places the game window at the dock's game rectangle, converted from
     /// logical points to the client area's physical pixels.
-    pub(super) fn place_game_rect(&mut self, rect: ShellRect) {
-        let (x, y, width, height) = self.view_rect_pixels(rect);
+    pub(super) fn place_game_rect(&mut self, rect: ShellRect, viewport_rects: &[ShellRect]) {
+        let (x, y, width, height) = self.view_rect_pixels(rect, viewport_rects);
         let screen_offset = self.child_screen_offset();
         self.game_body_rect = Some(rect);
         let Some(game) = &mut self.game_surface else {
@@ -496,16 +501,16 @@ impl EditorWindow {
     /// the composition overlay draws the UI above it. Without that overlay the
     /// view window is above the UI, so a grown window hides the tab bar and the
     /// edge of the panel next to it - the view looks too large and slightly out
-    /// of place.
-    pub(super) fn view_rect_pixels(&self, rect: ShellRect) -> (i32, i32, u32, u32) {
+    /// of place. A side that borders another viewport in `viewport_rects`
+    /// grows only halfway across the gap (`grow_view_rect`), so two views side
+    /// by side never paint over each other.
+    pub(super) fn view_rect_pixels(
+        &self,
+        rect: ShellRect,
+        viewport_rects: &[ShellRect],
+    ) -> (i32, i32, u32, u32) {
         let rect = if self.overlay_is_composition() {
-            let overshoot = COMPOSITION_VIEW_OVERSHOOT as f32;
-            ShellRect {
-                x: rect.x - overshoot,
-                y: rect.y - overshoot,
-                width: rect.width + 2.0 * overshoot,
-                height: rect.height + 2.0 * overshoot,
-            }
+            grow_view_rect(rect, COMPOSITION_VIEW_OVERSHOOT as f32, viewport_rects)
         } else {
             rect
         };
@@ -653,7 +658,7 @@ impl EditorWindow {
             return;
         }
         self.active_view = view;
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             view,
             "active viewport"
@@ -689,7 +694,7 @@ impl EditorWindow {
             .collect();
         for tab in stale_panels {
             if self.popouts.remove(&tab).is_some() {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     panel = tab.as_str(),
                     "popout closed"
@@ -750,7 +755,7 @@ impl EditorWindow {
                     // line instead of a window that was never painted.
                     if has_drawn && !popout.presented {
                         popout.presented = true;
-                        info!(
+                        debug!(
                             target: telemetry_target::EDITOR,
                             panel = frame.panel.as_str(),
                             "popout presented"
@@ -811,7 +816,7 @@ impl EditorWindow {
             EDITOR_FORMAT,
             egui_wgpu::RendererOptions::default(),
         );
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             panel = tab,
             width = size.width,
@@ -882,7 +887,7 @@ impl EditorWindow {
                 state.dock.redock(editor_panel);
             }
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             panel = tab,
             "popout closed"
@@ -999,6 +1004,14 @@ impl EditorWindow {
         // the dock reported, so a view is never put at a guessed position and
         // then moved off it on the next frame.
         self.ensure_scene_views(scene_rects.len(), event_loop);
+        // Every viewport shown this pass, so a window never grows over the
+        // viewport beside it.
+        let viewport_rects: Vec<ShellRect> = scene_rects
+            .iter()
+            .flatten()
+            .copied()
+            .chain(game_rect)
+            .collect();
         if dock_reported_rects {
             for view in 0..self.views.len() {
                 match scene_rects.get(view).copied().flatten() {
@@ -1006,7 +1019,7 @@ impl EditorWindow {
                         // A view whose tab is back in the dock needs its child
                         // window again.
                         self.ensure_view_docked(event_loop, view);
-                        self.place_view_rect(view, rect);
+                        self.place_view_rect(view, rect, &viewport_rects);
                     }
                     None => self.hide_view(view),
                 }
@@ -1018,7 +1031,7 @@ impl EditorWindow {
         // primary surface's window sits where the Game tab's body is, and it
         // disappears while another tab of its group is active.
         match game_rect {
-            Some(rect) => self.place_game_rect(rect),
+            Some(rect) => self.place_game_rect(rect, &viewport_rects),
             None => self.hide_game(),
         }
         // The chips the shell drew over the viewports, kept for scene click
@@ -1030,7 +1043,7 @@ impl EditorWindow {
         // Step 2: log the change when egui starts or stops claiming the
         // pointer or the keyboard.
         if wants_pointer != self.claimed_pointer || wants_keyboard != self.claimed_keyboard {
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 pointer = wants_pointer,
                 keyboard = wants_keyboard,
@@ -1054,7 +1067,7 @@ impl EditorWindow {
             // egui's own copy (a text field's selection) goes through the
             // same clipboard writer the editor's structured copy uses.
             match crate::clipboard::write(&text) {
-                Ok(()) => info!(
+                Ok(()) => debug!(
                     target: telemetry_target::EDITOR,
                     bytes = text.len(),
                     "clipboard written"
@@ -1275,7 +1288,7 @@ impl EditorWindow {
     /// splitter is invisible to the person dragging it.
     pub(super) fn apply_cursor_icon(&mut self, icon: egui::CursorIcon) {
         if icon != self.last_cursor {
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 icon = format!("{icon:?}").as_str(),
                 "cursor icon"
@@ -1329,7 +1342,7 @@ impl EditorWindow {
         if allowed != self.ime_allowed {
             window.set_ime_allowed(allowed);
             self.ime_allowed = allowed;
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 allowed,
                 "ime allowed changed"
@@ -1345,7 +1358,7 @@ impl EditorWindow {
                     winit::dpi::LogicalPosition::new(rect.x as f64, rect.y as f64),
                     winit::dpi::LogicalSize::new(rect.width as f64, rect.height as f64),
                 );
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     x = rect.x,
                     y = rect.y,

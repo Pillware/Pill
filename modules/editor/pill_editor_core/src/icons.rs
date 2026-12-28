@@ -32,8 +32,8 @@ use std::sync::Arc;
 
 // External crates
 use egui::{
-    Color32, FontData, FontDefinitions, FontFamily, FontId, Painter, Rect, Response, Sense,
-    StrokeKind, TextStyle, Ui, Vec2, Widget,
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Painter, Rect, Response,
+    Sense, StrokeKind, TextStyle, Ui, Vec2, Widget,
 };
 
 // Current crate
@@ -188,11 +188,14 @@ pub enum Icon {
     ArrowsOutLineHorizontal,
     /// A broom: the Console's clear button.
     Broom,
+    /// Two rays meeting at a marked angle: the viewport toolbar's angle
+    /// snapping.
+    Angle,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 51] = [
+    pub const ALL: [Icon; 52] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -244,6 +247,7 @@ impl Icon {
         Icon::Bug,
         Icon::ArrowsOutLineHorizontal,
         Icon::Broom,
+        Icon::Angle,
     ];
 
     /// The icon's codepoint in the vendored fonts: the regular font draws
@@ -301,6 +305,7 @@ impl Icon {
             Icon::Bug => 0xe5f4,
             Icon::ArrowsOutLineHorizontal => 0xe534,
             Icon::Broom => 0xec54,
+            Icon::Angle => 0xe7bc,
         }
     }
 
@@ -358,6 +363,7 @@ impl Icon {
             Icon::Bug => "bug",
             Icon::ArrowsOutLineHorizontal => "arrows-out-line-horizontal",
             Icon::Broom => "broom",
+            Icon::Angle => "angle",
         }
     }
 
@@ -403,6 +409,7 @@ pub struct IconButton<'a> {
     fixed_size: Option<Vec2>,
     small_framed: bool,
     count: Option<usize>,
+    corner_radius_override: Option<CornerRadius>,
 }
 
 impl<'a> IconButton<'a> {
@@ -417,6 +424,7 @@ impl<'a> IconButton<'a> {
             fixed_size: None,
             small_framed: false,
             count: None,
+            corner_radius_override: None,
         }
     }
 
@@ -454,6 +462,19 @@ impl<'a> IconButton<'a> {
     pub fn fixed_size(mut self, fixed_size: Vec2) -> Self {
         self.fixed_size = Some(fixed_size);
         self
+    }
+
+    /// Rounds the button's corners by `corner_radius` instead of the theme's
+    /// button corners, so two buttons drawn edge to edge can square the side
+    /// they share (`crate::combo_button`).
+    pub fn corner_radius(mut self, corner_radius: CornerRadius) -> Self {
+        self.corner_radius_override = Some(corner_radius);
+        self
+    }
+
+    /// Returns the label the button shows, empty for an icon on its own.
+    pub fn label_text(&self) -> &'a str {
+        self.label
     }
 }
 
@@ -511,10 +532,10 @@ impl Widget for IconButton<'_> {
                         override_fill
                     }
                 });
-            let corner_radius = if self.small_framed {
-                visuals.corner_radius
-            } else {
-                ui.style().visuals.widgets.inactive.corner_radius
+            let corner_radius = match self.corner_radius_override {
+                Some(override_radius) => override_radius,
+                None if self.small_framed => visuals.corner_radius,
+                None => ui.style().visuals.widgets.inactive.corner_radius,
             };
             ui.painter().rect(
                 rect,
@@ -658,6 +679,62 @@ pub fn rich(icon: Icon, label: &str) -> egui::RichText {
     egui::RichText::new(format!("{line}  {label}")).family(FontFamily::Name(DUOTONE_FAMILY.into()))
 }
 
+/// Lays out `icon` and `label` as one line whose icon is drawn larger than its
+/// letters: the label at `label_size` points, the icon `icon_size_increase`
+/// points larger, with `gap` points between them and `side_padding` points of
+/// empty space before the icon and after the label.
+///
+/// The side padding is part of the layout's width, so a widget that sizes
+/// itself to its text (a dock tab) grows by twice the padding and keeps the
+/// text centred.
+///
+/// It is [`rich`] for a place that wants the icon to stand out from short text,
+/// such as a dock tab's title. The icon draws in the duotone family and the
+/// label in the UI's proportional family, so the label's spaces have the UI
+/// font's width: the duotone face maps the space itself, half an em wide. Both
+/// runs are centred on one line. Their colour is [`Color32::PLACEHOLDER`], so
+/// the widget that draws the layout still tints it with its own text colour.
+pub fn build_icon_label_layout(
+    icon: Icon,
+    label: &str,
+    label_size: f32,
+    icon_size_increase: f32,
+    gap: f32,
+    side_padding: f32,
+) -> egui::text::LayoutJob {
+    let (_, line) = icon.duotone();
+    let build_format = |size: f32, family: FontFamily| egui::text::TextFormat {
+        font_id: FontId::new(size, family),
+        color: Color32::PLACEHOLDER,
+        valign: egui::Align::Center,
+        ..Default::default()
+    };
+    let mut layout = egui::text::LayoutJob::default();
+    layout.append(
+        &line.to_string(),
+        side_padding,
+        build_format(
+            label_size + icon_size_increase,
+            FontFamily::Name(DUOTONE_FAMILY.into()),
+        ),
+    );
+    layout.append(
+        label,
+        gap,
+        build_format(label_size, FontFamily::Proportional),
+    );
+    // An empty run's leading space still moves the text cursor, and the line
+    // is as wide as the cursor ends, so this run is the padding after the label.
+    if side_padding > 0.0 {
+        layout.append(
+            "",
+            side_padding,
+            build_format(label_size, FontFamily::Proportional),
+        );
+    }
+    layout
+}
+
 /// Returns `color` with its alpha channel scaled by `opacity_factor`.
 ///
 /// The factor is clamped between 0 and 1.
@@ -771,6 +848,7 @@ mod tests {
                 0xe534,
             ),
             (Icon::Broom, "broom", 0xec54),
+            (Icon::Angle, "angle", 0xe7bc),
         ] {
             assert_eq!(icon.name(), name);
             assert_eq!(icon.codepoint(), codepoint);
@@ -932,6 +1010,36 @@ mod tests {
         let (_, magnet_line) = Icon::Magnet.duotone();
         assert!(magnet.text().starts_with(magnet_line));
         assert_ne!(grid.text(), magnet.text());
+    }
+
+    /// Checks the icon-and-label layout: the icon in the duotone family at its
+    /// larger size, the label in the UI's proportional family (whose spaces
+    /// are narrower than the duotone face's), and the side padding on both
+    /// ends.
+    #[test]
+    fn an_icon_label_layout_draws_the_label_in_the_ui_family() {
+        let layout = build_icon_label_layout(Icon::Gear, "Project Settings", 11.5, 3.0, 4.0, 2.0);
+        let (_, gear_line) = Icon::Gear.duotone();
+        assert_eq!(layout.text, format!("{gear_line}Project Settings"));
+        assert_eq!(
+            layout.sections.len(),
+            3,
+            "the icon, the label and the trailing padding"
+        );
+        let icon_section = &layout.sections[0];
+        assert_eq!(
+            icon_section.format.font_id,
+            FontId::new(14.5, FontFamily::Name(DUOTONE_FAMILY.into()))
+        );
+        assert_eq!(icon_section.leading_space, 2.0);
+        let label_section = &layout.sections[1];
+        assert_eq!(
+            label_section.format.font_id,
+            FontId::new(11.5, FontFamily::Proportional)
+        );
+        assert_eq!(label_section.leading_space, 4.0);
+        assert_eq!(layout.sections[2].leading_space, 2.0);
+        assert!(layout.sections[2].byte_range.is_empty());
     }
 
     /// Checks that an icon's codepoint is answered by its Phosphor face, not

@@ -81,7 +81,7 @@ impl EditorWindow {
                 // for this file forever.
                 if image.is_empty() {
                     shell_state.previews.mark_refused(&path);
-                    info!(
+                    debug!(
                         target: telemetry_target::EDITOR,
                         path = path.as_str(),
                         id = image.id,
@@ -100,7 +100,7 @@ impl EditorWindow {
                     texture,
                     versions.get(&path).copied().flatten(),
                 );
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     path = path.as_str(),
                     width = image.width,
@@ -169,7 +169,7 @@ impl EditorWindow {
                 }
             }
             for key in &skipped_keys {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     path = key.as_str(),
                     "preview skipped"
@@ -198,7 +198,7 @@ impl EditorWindow {
             preview_requests.request(asset)
         };
         self.preview_in_flight.insert(id, path.clone());
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             path = path.as_str(),
             id,
@@ -355,7 +355,7 @@ impl EditorWindow {
             .collect();
         let listing_changed = tree_moved || requested_by_edit;
         if listing_changed {
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 count = self.asset_entries.len(),
                 types = self.standalone_types.len(),
@@ -635,19 +635,21 @@ impl EditorWindow {
             .file_name()
             .map(|file_name| file_name.to_string_lossy().to_string())
             .unwrap_or_else(|| path.display().to_string());
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             path = %path.display(),
             folder = folder.as_str(),
             "drop preview"
         );
-        self.push_toast(NoticeLevel::Note, format!("drop {file_name} into {folder}"));
+        self.push_toast(
+            Notification::info(format!("Drop {file_name}")).with_detail(format!("into {folder}")),
+        );
     }
 
     /// Clears the drop preview when the drag has left every window.
     pub(super) fn cancel_drop_preview(&mut self) {
         if self.drop_preview.take().is_some() {
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 "drop preview cancelled"
             );
@@ -691,8 +693,8 @@ impl EditorWindow {
                 "drop refused: the host knows no asset directory"
             );
             self.push_toast(
-                NoticeLevel::Warning,
-                "drop refused: no asset directory".to_string(),
+                Notification::warning("Drop refused")
+                    .with_detail("The project has no asset directory"),
             );
             return;
         };
@@ -705,7 +707,7 @@ impl EditorWindow {
                     folder = folder.as_str(),
                     "drop refused: {message}"
                 );
-                self.push_toast(NoticeLevel::Warning, format!("drop refused: {message}"));
+                self.push_toast(Notification::warning("Drop refused").with_detail(message));
                 return;
             }
         };
@@ -719,20 +721,17 @@ impl EditorWindow {
         let mut sources = Vec::new();
         for path in paths {
             if path.is_dir() {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     path = %path.display(),
                     "drop refused: folder"
                 );
-                self.push_toast(
-                    NoticeLevel::Warning,
-                    format!(
+                self.push_toast(Notification::warning("Drop refused").with_detail(format!(
                         "{} is a folder; drop its files instead",
                         path.file_name()
                             .map(|name| name.to_string_lossy().to_string())
                             .unwrap_or_else(|| path.display().to_string())
-                    ),
-                );
+                    )));
                 continue;
             }
             sources.push(path.display().to_string());
@@ -753,15 +752,15 @@ impl EditorWindow {
             );
         }
         self.asset_listing_dirty = true;
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             count = sources.len(),
             folder = folder.as_str(),
             "files dropped"
         );
         self.push_toast(
-            NoticeLevel::Note,
-            format!("importing {} file(s) into {folder}", sources.len()),
+            Notification::info(format!("Importing {} file(s)", sources.len()))
+                .with_detail(format!("into {folder}")),
         );
     }
 }
@@ -847,7 +846,7 @@ fn load_preview_asset(
         },
     };
     if let Err(error) = load_result {
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             error = error.as_str(),
             "preview asset not loaded"

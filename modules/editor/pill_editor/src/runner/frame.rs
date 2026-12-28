@@ -449,7 +449,7 @@ impl EditorWindow {
             self.cadence.record_wait();
         }
         if polling && !self.polling {
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 poll_millis = pill_editor_core::cadence::IDLE_POLL.as_millis() as u64,
                 frame_millis,

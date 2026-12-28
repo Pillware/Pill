@@ -140,7 +140,7 @@ impl ProjectBrowser {
             return false;
         }
         self.folder = folder;
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             path = self.folder.as_str(),
             "browser folder"

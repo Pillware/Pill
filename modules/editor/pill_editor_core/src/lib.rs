@@ -12,6 +12,8 @@
 //!   icon fonts with the icons the chrome paints ([`icons`]).
 //! - Provide the toggle button ([`toggle`]): two opposite values of one
 //!   boolean inside a single track, the chosen value filled.
+//! - Provide the combo button ([`combo_button`]): an action's icon button with
+//!   the chevron that opens its menu joined to its right edge, no gap between.
 //! - Provide the value slider ([`slider`]): one track filled up to the value,
 //!   with a grip at the fill's right edge and the value text at the right end.
 //! - Provide the reference field ([`reference_field`]): the row every panel
@@ -109,6 +111,9 @@ pub mod cadence;
 pub mod camera;
 /// The clipboard documents that the copy and paste commands share.
 pub mod clipboard;
+/// The combo button: an icon button with a chevron button joined to its
+/// right edge.
+pub mod combo_button;
 /// The command registry: named actions, menus and rebindable shortcuts.
 pub mod commands;
 /// The Console tab's history, channels and filters.
@@ -153,6 +158,8 @@ pub mod icons;
 pub mod input;
 /// The Inspector's editing helpers: field edits and asset settings rows.
 pub mod inspector;
+/// The text a label paints: an identifier turned into capitalized words.
+pub mod labels;
 /// The `egui_dock` layout: tab set, default layout and persistence.
 pub mod layout;
 /// The editor's menu bar: its titles, metrics and the items each menu holds.

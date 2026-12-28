@@ -1100,20 +1100,40 @@ pub struct EditorPreferences {
 }
 
 /// Snapping steps the gizmo's drags use.
+///
+/// Every step has a default, because the toolbar's step popups and the
+/// Preferences rows write one key at a time: a file can hold the translation
+/// step alone. A required field would make that file unreadable as a whole,
+/// and every other setting in it would fall back to its default too.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct SnappingSteps {
     /// Translation step in world units.
+    #[serde(default = "default_translation_step")]
     pub translation: f32,
     /// Rotation step in degrees.
+    #[serde(default = "default_rotation_step")]
     pub rotation_degrees: f32,
     /// Scale step, as a factor increment.
     #[serde(default = "default_scale_step")]
     pub scale: f32,
 }
 
-/// The scale step a preferences file without one uses.
+/// The translation step a preferences file without one uses: the gizmo's own
+/// default.
+fn default_translation_step() -> f32 {
+    crate::gizmo::GizmoSettings::default().translate_step
+}
+
+/// The rotation step a preferences file without one uses: the gizmo's own
+/// default.
+fn default_rotation_step() -> f32 {
+    crate::gizmo::GizmoSettings::default().rotate_step_degrees
+}
+
+/// The scale step a preferences file without one uses: the gizmo's own
+/// default.
 fn default_scale_step() -> f32 {
-    0.1
+    crate::gizmo::GizmoSettings::default().scale_step
 }
 
 /// The scene viewport's persisted settings: the camera's field of view, its
@@ -1133,11 +1153,14 @@ pub struct ViewportPreferences {
     /// hides the grid.
     #[serde(default)]
     pub grid_colour: Option<String>,
+    /// The scene grid's line width, in pixels.
+    #[serde(default)]
+    pub grid_line_width: Option<f32>,
 }
 
 /// The scene viewport's settings resolved against their defaults: the camera's
 /// vertical field of view in degrees, the background colour and the grid's line
-/// colour, both in linear channels.
+/// colour, both in linear channels, and the grid's line width in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewportSettings {
     /// The scene camera's vertical field of view, in degrees.
@@ -1146,6 +1169,8 @@ pub struct ViewportSettings {
     pub background: [f32; 4],
     /// The scene grid's line colour; an alpha of zero hides the grid.
     pub grid_colour: [f32; 4],
+    /// The scene grid's line width, in pixels.
+    pub grid_line_width: f32,
 }
 
 impl Default for ViewportSettings {
@@ -1154,6 +1179,7 @@ impl Default for ViewportSettings {
             fov: crate::preferences::VIEWPORT_FOV_DEFAULT,
             background: crate::preferences::VIEWPORT_BACKGROUND_DEFAULT,
             grid_colour: crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT,
+            grid_line_width: crate::preferences::VIEWPORT_GRID_LINE_WIDTH_DEFAULT,
         }
     }
 }
@@ -1190,6 +1216,15 @@ impl ViewportSettings {
             .and_then(crate::preferences::parse_preference_color)
         {
             resolved.grid_colour = grid_colour;
+        }
+        if let Some(grid_line_width) = viewport
+            .grid_line_width
+            .filter(|grid_line_width| grid_line_width.is_finite())
+        {
+            resolved.grid_line_width = grid_line_width.clamp(
+                crate::preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.0,
+                crate::preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.1,
+            );
         }
         resolved
     }
@@ -1800,6 +1835,34 @@ pub fn ensure_command_resources(world: &mut pill_engine::World) {
 mod tests {
     use super::*;
 
+    /// A file whose snapping block holds only the translation step - what the
+    /// toolbar's grid-steps popup writes - still reads as a whole: the missing
+    /// steps take the gizmo's defaults and the viewport settings beside them
+    /// apply.
+    #[test]
+    fn a_partial_snapping_block_keeps_the_rest_of_the_file_readable() {
+        let file_text = "snapping_steps:\n  translation: 0.25\nviewport:\n  fov: 75\n  background: '#9c6c6cff'\n";
+        let file_preferences =
+            crate::editor_files::parse_yaml::<EditorPreferences>(file_text.as_bytes())
+                .expect("a partial snapping block parses");
+        let snapping_steps = file_preferences
+            .snapping_steps
+            .expect("the snapping block is read");
+        let gizmo_defaults = crate::gizmo::GizmoSettings::default();
+        assert_eq!(snapping_steps.translation, 0.25);
+        assert_eq!(
+            snapping_steps.rotation_degrees,
+            gizmo_defaults.rotate_step_degrees
+        );
+        assert_eq!(snapping_steps.scale, gizmo_defaults.scale_step);
+        let viewport_settings = ViewportSettings::from_preferences(&file_preferences);
+        assert_eq!(viewport_settings.fov, 75.0);
+        assert_eq!(
+            Some(viewport_settings.background),
+            crate::preferences::parse_preference_color("#9c6c6cff")
+        );
+    }
+
     /// The gizmo choices round-trip through the preferences file, and the
     /// keys another writer owns survive.
     #[test]
@@ -1951,6 +2014,7 @@ mod tests {
                 fov: Some(42.0),
                 background: Some("#00000000".to_string()),
                 grid_colour: Some("#ff0000ff".to_string()),
+                grid_line_width: Some(2.5),
             }),
             ..EditorPreferences::default()
         };
@@ -1958,15 +2022,22 @@ mod tests {
         assert_eq!(resolved.fov, 42.0);
         assert_eq!(resolved.background[3], 0.0);
         assert!((resolved.grid_colour[0] - 1.0).abs() < 0.001);
+        assert_eq!(resolved.grid_line_width, 2.5);
         assert!(resolved.is_grid_visible());
 
         preferences.viewport = Some(ViewportPreferences {
             fov: Some(500.0),
             background: Some("not a colour".to_string()),
             grid_colour: Some("#ff000000".to_string()),
+            grid_line_width: Some(100.0),
         });
         resolved = ViewportSettings::from_preferences(&preferences);
         assert_eq!(resolved.fov, crate::preferences::VIEWPORT_FOV_RANGE.1);
+        assert_eq!(
+            resolved.grid_line_width,
+            crate::preferences::VIEWPORT_GRID_LINE_WIDTH_RANGE.1,
+            "a line width past the range is clamped to its widest"
+        );
         assert_eq!(
             resolved.background,
             crate::preferences::VIEWPORT_BACKGROUND_DEFAULT

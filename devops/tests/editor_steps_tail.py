@@ -116,7 +116,7 @@ def run_tail_steps(state: StepState) -> None:
         + 'compile_error!("egui suite deliberate failure");\n',
     )
     session.wait(
-        TOAST_PREAMBLE.format("error") + r'[^"]*reload failed',
+        TOAST_PREAMBLE.format("failure") + r'[^"]*reload failed',
         240,
         "build-failed toast",
         failure_start,

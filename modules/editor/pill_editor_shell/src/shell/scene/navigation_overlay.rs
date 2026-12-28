@@ -33,6 +33,9 @@ const CIRCLE_STROKE: f32 = 1.2;
 /// How wide an axis line draws, in points.
 const AXIS_LINE_WIDTH: f32 = 2.0;
 
+/// How opaque a row's button is while the pointer is away from it.
+const ROW_BUTTON_IDLE_OPACITY: f32 = 0.4;
+
 /// Draws one scene view's navigation gizmo and queues what a press on it asked
 /// for.
 ///
@@ -64,12 +67,12 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
         egui::Sense::click_and_drag(),
     );
     let painter = ui.painter();
-    // Step 3: The circle, only while the button is held on the figure (the
-    // theme's muted gray) or the pointer is over it (the theme's border ring).
+    // Step 3: The circle, only while the button is held on the figure (a
+    // lighter gray) or the pointer is over it (the theme's muted gray).
     let circle_colour = if circle_response.is_pointer_button_down_on() {
-        Some(style::text_muted())
+        Some(style::text())
     } else if circle_response.hovered() {
-        Some(style::overlay_border())
+        Some(style::text_muted())
     } else {
         None
     };
@@ -145,9 +148,10 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
             }
         }
     }
-    // Step 6: The three rows under the figure, each one icon button in the
-    // theme's button style. The projection row takes a click; the zoom and pan
-    // rows are drag handles, so they take a drag and no click.
+    // Step 6: The three buttons in one row under the figure, filled with the
+    // theme's light gray: half transparent at rest and opaque while hovered or
+    // held. The projection button takes a click; the zoom and pan buttons are
+    // drag handles, so they take a drag and no click.
     let icon_side = ui.text_style_height(&egui::TextStyle::Button);
     for (row, rect) in &layout.rows {
         let sense = match row {
@@ -163,19 +167,22 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
                 sense,
             ),
         );
-        let visuals = ui.style().interact(&button);
+        let opaque = button.hovered() || button.is_pointer_button_down_on() || button.dragged();
+        let opacity = if opaque { 1.0 } else { ROW_BUTTON_IDLE_OPACITY };
+        let fill = icons::with_alpha(style::text(), opacity);
+        let icon_colour = icons::with_alpha(style::frame(), opacity);
         ui.painter().rect(
             *rect,
-            visuals.corner_radius,
-            visuals.weak_bg_fill,
-            visuals.bg_stroke,
+            ui.style().visuals.widgets.inactive.corner_radius,
+            fill,
+            egui::Stroke::NONE,
             egui::StrokeKind::Inside,
         );
         icons::paint_duotone(
             ui.painter(),
             egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(icon_side)),
             row.select_icon(camera.orthographic),
-            visuals.fg_stroke.color,
+            icon_colour,
         );
         let hovered_button = button.on_hover_text(row.label());
         if hovered_button.clicked() {
@@ -199,7 +206,7 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
     // say what it was so the suite reads the click rather than guessing.
     if let Some(request) = request {
         viewer.pending.request_scene_camera(view, request);
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             view,
             request = request.describe().as_str(),
@@ -521,8 +528,8 @@ mod tests {
     }
 
     /// The circle is hidden while no pointer is over the figure, shows as the
-    /// theme's border ring while the pointer is over it, and as the theme's
-    /// muted gray while the pointer button is held on it.
+    /// theme's muted gray while the pointer is over it, and as a lighter gray
+    /// while the pointer button is held on it.
     #[test]
     fn the_navigation_circle_shows_only_on_hover_and_in_gray_while_held() {
         fn collect_circle_strokes(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Stroke> {
@@ -598,7 +605,7 @@ mod tests {
             1,
             "one circle draws while the pointer is over it"
         );
-        assert_eq!(hover_strokes[0].color, style::overlay_border());
+        assert_eq!(hover_strokes[0].color, style::text_muted());
         assert_eq!(hover_strokes[0].width, CIRCLE_STROKE);
         let held_strokes = &strokes_per_pass[3];
         assert_eq!(
@@ -606,6 +613,101 @@ mod tests {
             1,
             "one circle draws while the button is held"
         );
-        assert_eq!(held_strokes[0].color, style::text_muted());
+        assert_eq!(held_strokes[0].color, style::text());
+    }
+
+    /// Each button in the row under the figure is filled with the theme's
+    /// light gray, half transparent at rest and fully opaque while the pointer
+    /// is over it or the button is held.
+    #[test]
+    fn the_navigation_buttons_are_translucent_until_hovered_or_held() {
+        fn collect_rect_fills(
+            shapes: &[egui::epaint::ClippedShape],
+            target: egui::Rect,
+        ) -> Vec<egui::Color32> {
+            fn walk(
+                shapes: &[egui::Shape],
+                target: egui::Rect,
+                found_fills: &mut Vec<egui::Color32>,
+            ) {
+                for shape in shapes {
+                    match shape {
+                        egui::Shape::Rect(rect_shape)
+                            if rect_shape.rect == target && rect_shape.fill.a() > 0 =>
+                        {
+                            found_fills.push(rect_shape.fill);
+                        }
+                        egui::Shape::Vec(children) => walk(children, target, found_fills),
+                        _ => {}
+                    }
+                }
+            }
+            let mut collected = Vec::new();
+            for clipped in shapes {
+                walk(std::slice::from_ref(&clipped.shape), target, &mut collected);
+            }
+            collected
+        }
+
+        let camera = navigation::SceneCameraView {
+            yaw: 0.0,
+            pitch: 0.0,
+            ..navigation::SceneCameraView::default()
+        };
+        let snapshot = EditorSnapshot {
+            scene_view_cameras: vec![camera],
+            ..EditorSnapshot::default()
+        };
+        let egui_context = egui::Context::default();
+        style::apply(&egui_context);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let input_with = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut row_rect = egui::Rect::NOTHING;
+        let mut row_centre = egui::Pos2::ZERO;
+        let mut fills_per_pass: Vec<Vec<egui::Color32>> = Vec::new();
+        for scenario in 0..4 {
+            let events = match scenario {
+                0 | 1 => Vec::new(),
+                2 => vec![egui::Event::PointerMoved(row_centre)],
+                _ => vec![
+                    egui::Event::PointerMoved(row_centre),
+                    egui::Event::PointerButton {
+                        pos: row_centre,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            };
+            let pass = draw_navigation_pass(&egui_context, &snapshot, input_with(events));
+            if scenario == 0 {
+                row_rect = pass
+                    .layout
+                    .row_rect(navigation::NavigationRow::ToggleProjection);
+                row_centre = row_rect.center();
+            }
+            fills_per_pass.push(collect_rect_fills(&pass.frame_output.shapes, row_rect));
+        }
+        let idle_fills = &fills_per_pass[1];
+        assert_eq!(idle_fills.len(), 1, "one button fill draws at rest");
+        assert_eq!(
+            idle_fills[0],
+            icons::with_alpha(style::text(), ROW_BUTTON_IDLE_OPACITY),
+            "the button at rest is dimmed to its idle opacity"
+        );
+        let hover_fills = &fills_per_pass[2];
+        assert_eq!(hover_fills.len(), 1, "one button fill draws on hover");
+        assert_eq!(
+            hover_fills[0],
+            style::text(),
+            "the hovered button is opaque"
+        );
+        let held_fills = &fills_per_pass[3];
+        assert_eq!(held_fills.len(), 1, "one button fill draws while held");
+        assert_eq!(held_fills[0], style::text(), "the held button is opaque");
     }
 }

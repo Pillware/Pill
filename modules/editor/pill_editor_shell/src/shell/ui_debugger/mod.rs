@@ -59,7 +59,7 @@ pub use editor_ui_debugger_panel::DebuggerEntry;
 /// drew it, the helper that drew it and how many containers stand around it,
 /// so a suite can wait for the pin and read it back without a dump.
 pub fn log_ui_debugger_pin(recorded: &RecordedElement) {
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         role = recorded.role.name(),
         label = recorded.label.as_deref().unwrap_or(""),

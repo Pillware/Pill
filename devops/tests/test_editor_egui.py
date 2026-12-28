@@ -10,7 +10,8 @@ trusted - and starts it on
 `scene` - three models and a camera, so the frames are fast and
 the heartbeat waits are short - with the scripted input channel
 (`PILL_EDITOR_TEST_COMMANDS`), and asserts on its log tokens: startup and the
-two scene surfaces (the Scene and Scene 2 viewports), the egui shell module
+two scene surfaces (the default layout's Scene viewport and the Scene 2
+viewport the session opens through New Scene View), the egui shell module
 loading, both tabs reporting rows, a scene click that picks an entity through
 the renderer's pick contract, moves the shared selection and publishes the
 outline, the inspector reporting the picked entity's detail and one of that
@@ -64,6 +65,7 @@ session closes; everything else it starts is its own process tree.
 import argparse
 import json
 import os
+import re
 import time
 import yaml
 import sys
@@ -83,9 +85,16 @@ from core.suite_common import (  # noqa: E402
     concurrent_workspace_build_refusal,
     verify_editor_binary,
 )
+from core import log_layout  # noqa: E402
 from core.editor_log_tokens import (  # noqa: E402
+    EDITOR_SHELL_LOADED_TOKEN,
     EGUI_EDITOR_BINARY,
-)# Steps 11-14 (the sessions after the main one) live in their own module, one
+    PANEL_ACTIVATED_TOKEN,
+    SCENE_SURFACE_RESIZED_TOKEN,
+    SCENE_VIEW_ADDED_TOKEN,
+)
+
+# Steps 11-14 (the sessions after the main one) live in their own module, one
 # function per step area. The import is top level: the vocabulary they read is
 # `core.editor_log_tokens`, so nothing holds a cycle together.
 from editor_step_support import (  # noqa: E402
@@ -99,6 +108,58 @@ from editor_step_areas import (  # noqa: E402
     print_subset_banner,
     select_areas,
 )
+
+
+# Opens the second scene view the areas drive (`scene2`, view 1) once the shell
+# has loaded. The default layout holds a single scene view, and every area -
+# in a full run or a subset - expects the two views, so the session opens it
+# before the first area runs. A new view docks in the focused tab group, so the
+# Scene tab is brought forward first: the second view then joins the centre
+# group beside Scene and Game, and Scene is brought back to the front. The
+# waits search the whole log, so the startup area still finds every token
+# logged before this.
+def open_second_scene_view(session: EditorSession) -> None:
+    session.wait_for_match(
+        re.escape(EDITOR_SHELL_LOADED_TOKEN), 240, "shell load before the second view"
+    )
+    activate_scene_tab(session, "the scene tab's group focused")
+    added_begin = session.length()
+    session.send("command editor.scene_new_view")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(SCENE_VIEW_ADDED_TOKEN), r'\s+panel="scene2"\s+view=1\b'
+        ),
+        60,
+        "the second scene view",
+        added_begin,
+    )
+    # The executable opens the second view's window at startup, before its
+    # tab exists, so the sign the new tab took the window over is the window
+    # being sized to the tab's body.
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(SCENE_SURFACE_RESIZED_TOKEN), r"\s+width=\d+\s+height=\d+\s+view=1\b"
+        ),
+        60,
+        "the second scene view sized to its tab",
+        added_begin,
+    )
+    activate_scene_tab(session, "the scene tab back in front")
+
+
+# Brings the Scene tab to the front of its group, which also focuses that
+# group, and waits until the shell reports the activation.
+def activate_scene_tab(session: EditorSession, description: str) -> None:
+    activated_begin = session.length()
+    session.send("panel scene")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(PANEL_ACTIVATED_TOKEN), r'\s+panel="scene"'
+        ),
+        30,
+        description,
+        activated_begin,
+    )
 
 
 # The last run's per-area outcome, read back by `--steps failed`.
@@ -340,6 +401,7 @@ def main() -> int:
         preferences={"editor.continuous_redraw": True},
         preflight=concurrent_workspace_build_refusal,
     )
+    open_second_scene_view(session)
     state = StepState()
     state.session = session
     state.asset_root = asset_root

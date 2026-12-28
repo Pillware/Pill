@@ -161,7 +161,7 @@ pub fn entity_menu_items(
     {
         let (command, label) = entities::entity_create();
         pending.push_recorded(vec![command], label, None);
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             "new entity queued"
         );
@@ -176,7 +176,7 @@ pub fn entity_menu_items(
         {
             let (commands, label) = entities::entity_delete(entity, selection.asset.clone());
             pending.push_recorded(commands, label, None);
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
                 "delete entity queued"

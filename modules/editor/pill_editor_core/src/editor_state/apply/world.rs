@@ -352,7 +352,7 @@ pub(super) fn apply(
                 .world_mut()
                 .write_component_field(*entity, component, field, value)
                 .map_err(|error| format!("{command:?}: {error}"))?;
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 component = component.as_str(),
                 field = field.as_str(),
@@ -407,7 +407,7 @@ pub(super) fn apply(
                 .world_mut()
                 .write_component_field(*entity, component, field, value)
                 .map_err(|error| format!("{command:?}: {error}"))?;
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 component = component.as_str(),
                 field = field.as_str(),
@@ -511,7 +511,7 @@ pub(super) fn apply(
                     "{command:?}: no active tool writes element transforms"
                 ));
             }
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
                 kind = kind.as_str(),
@@ -563,7 +563,7 @@ pub(super) fn apply(
                     "{command:?}: the tool could not insert element {element}"
                 ));
             }
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
                 kind = kind.as_str(),
@@ -612,7 +612,7 @@ pub(super) fn apply(
             if count == 0 {
                 return Err(format!("{command:?}: the tool removed no element"));
             }
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
                 kind = kind.as_str(),

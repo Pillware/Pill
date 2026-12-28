@@ -100,7 +100,7 @@ macro_rules! log_row_once {
     ($logged:expr, $flag:expr, $type_name:expr, $kind:literal, $($field:tt)*) => {
         if !$logged.has($flag) {
             $logged.mark($flag);
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 component = $type_name,
                 $($field)*
@@ -597,7 +597,7 @@ pub fn inspector_asset_row(
     // that hold the same asset are two rows.
     let key = format!("{}.{type_name}.{}", row_input.entity, row_input.field);
     if remember_asset_row_text(session, &key, &text) {
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             entity = %row_input.entity,
             component = type_name,
@@ -749,7 +749,7 @@ pub fn inspector_entity_row(
     // one.
     let key = format!("{}.{type_name}.{}", row_input.entity, row_input.field);
     if remember_entity_row_text(session, &key, &text) {
-        pill_core::info!(
+        pill_core::debug!(
             target: telemetry_target::EDITOR,
             entity = %row_input.entity,
             component = type_name,

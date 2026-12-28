@@ -111,6 +111,7 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     assert bar, "the menu bar never reported its rectangle"
     bar_rect = (float(bar.group(1)), float(bar.group(2)), float(bar.group(3)))
     bar_height = float(bar.group(4))
+    # The logged rectangle is the menu row's band, centred in the bar.
     assert bar_rect[1] < 10.0, f"the bar is not at the top of the window: {bar_rect}"
     assert bar_rect[2] > 200.0, f"the bar is too narrow to hold the menus: {bar_rect}"
     assert bar_height >= 20.0, f"the bar is too short to hold the mark: {bar_height}"

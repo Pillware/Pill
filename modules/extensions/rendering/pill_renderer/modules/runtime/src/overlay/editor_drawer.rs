@@ -79,8 +79,9 @@ struct OutlineParameters {
     width_and_padding: [f32; 4],
 }
 
-/// The grid uniform: the finest level's floor in `cell_size[0]`, the drawing
-/// region in `viewport`, in pixels, and the line colour in `colour`. The
+/// The grid uniform: the finest level's floor in `cell_size[0]` and the line
+/// width in pixels in `cell_size[1]`, the drawing region in `viewport`, in
+/// pixels, and the line colour in `colour`. The
 /// fragment shader turns each pixel back into a clip-space ray through that
 /// region and picks its cell level from the ray's screen density.
 #[repr(C)]
@@ -137,6 +138,8 @@ pub(crate) struct EditorDrawInputs<'a, 'b> {
     /// The scene grid's line colour, in linear channels; its alpha scales the
     /// line opacity.
     pub grid_colour: [f32; 4],
+    /// The scene grid's line width, in pixels.
+    pub grid_line_width: f32,
 }
 
 /// What one surface's editor chrome needs when the overlay's pass opens.
@@ -532,6 +535,7 @@ impl EditorDrawer {
         let outlined_slots = inputs.outlined_slots;
         let grid_cell_size = inputs.grid_cell_size;
         let grid_colour = inputs.grid_colour;
+        let grid_line_width = inputs.grid_line_width;
         let draws_outline = !outlined_slots.is_empty();
         if draws_outline {
             self.record_outline_mask(encoder, overlay_targets, overlay_frame, outlined_slots);
@@ -590,7 +594,7 @@ impl EditorDrawer {
         }
         if let Some(cell_size) = grid_cell_size {
             let grid_parameters = GridParameters {
-                cell_size: [cell_size, 0.0, 0.0, 0.0],
+                cell_size: [cell_size, grid_line_width, 0.0, 0.0],
                 viewport: [
                     overlay_frame.viewport.x as f32,
                     overlay_frame.viewport.y as f32,

@@ -471,7 +471,7 @@ pub fn queue_write(
         value: value.to_string(),
         local: layer.file == project_settings::SettingsFile::Local,
     }]);
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         setting = row.full_path.as_str(),
         layer = layer.picker_label().as_str(),

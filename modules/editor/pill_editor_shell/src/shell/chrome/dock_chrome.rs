@@ -8,7 +8,8 @@
 //!   accent cap along the tab's top edge and the rounded top corners it
 //!   follows.
 //! - [`paint_panel_accent_line`]: the accent line on the focused tab's top
-//!   edge, which the dock does not draw itself.
+//!   edge, which the dock does not draw itself, drawn only while
+//!   [`PANEL_ACCENT_LINE_ENABLED`] is on.
 //! - [`apply_panel_redock`]: puts a floating surface's tabs back into the dock.
 //!
 //! The globs below are absolute paths, so a patch crate resolves them too.
@@ -23,6 +24,15 @@ use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
 // =============================================================================
+// Constants
+// =============================================================================
+
+/// Whether the focused group's active tab draws the accent line along its top
+/// edge. While it is off, the raised block and the text colour alone mark the
+/// active tab; [`paint_panel_accent_line`] itself still works when called.
+pub const PANEL_ACCENT_LINE_ENABLED: bool = false;
+
+// =============================================================================
 // Free Functions
 // =============================================================================
 
@@ -30,8 +40,8 @@ use pill_editor_shell::shell::*;
 /// tab shows.
 pub fn panel_icon(tab: EditorPanel) -> icons::Icon {
     match tab {
-        EditorPanel::Scene(0) => icons::Icon::Cube,
-        EditorPanel::Scene(_) => icons::Icon::CubeTransparent,
+        // Every scene view shows the same grid, so they share one icon.
+        EditorPanel::Scene(_) => icons::Icon::GridFour,
         EditorPanel::Game => icons::Icon::MonitorPlay,
         EditorPanel::Entities => icons::Icon::TreeStructure,
         EditorPanel::Systems => icons::Icon::Gear,
@@ -109,7 +119,7 @@ pub fn apply_panel_redock(dock: &mut DockState<EditorPanel>, surface: SurfaceInd
     for tab in &tabs {
         dock.push_to_first_leaf(*tab);
     }
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         count = tabs.len(),
         "panels redocked"
@@ -123,6 +133,17 @@ pub fn apply_panel_redock(dock: &mut DockState<EditorPanel>, surface: SurfaceInd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every scene view's tab shows the same grid icon, whatever its index.
+    #[test]
+    fn every_scene_tab_shows_the_grid_icon() {
+        for view_index in 0..4 {
+            assert_eq!(
+                panel_icon(EditorPanel::Scene(view_index)),
+                icons::Icon::GridFour
+            );
+        }
+    }
 
     /// The accent cap spans the tab's whole width and sits on its top edge.
     #[test]

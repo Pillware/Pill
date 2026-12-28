@@ -345,6 +345,11 @@ COLOUR_LITERAL_ALLOWLIST = (
         "an icon test's sample colour",
     ),
     (
+        "pill_editor_core/src/icons.rs",
+        "Color32::PLACEHOLDER",
+        "no colour of its own: the widget drawing the text tints it",
+    ),
+    (
         "pill_editor_core/src/brand.rs",
         "Color32::from_white_alpha",
         "the brand mark's coverage alpha",

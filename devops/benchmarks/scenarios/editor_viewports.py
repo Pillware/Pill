@@ -112,8 +112,8 @@ from devops.core.projects import MINIMAL_SCENE_PROJECT_ROOT  # noqa: E402
 
 DEFAULT_PROJECT = repository_relative(MINIMAL_SCENE_PROJECT_ROOT)
 # The viewport tabs of the default layout, by the names the scripted `tab`
-# command takes: the two scene views, then the project's own view.
-DEFAULT_TABS = "scene,scene2,game"
+# command takes: the one scene view, then the project's own view.
+DEFAULT_TABS = "scene,game"
 # How long one scripted command may take to answer. A software adapter draws a
 # frame in about a second, and a dump waits for the next drawn frame.
 COMMAND_TIMEOUT_SECONDS = 60.0

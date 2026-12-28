@@ -77,7 +77,10 @@ pub mod gbuffer;
 
 pub use defaults::{ensure_editor_resources, DefaultShader};
 pub use gbuffer::GBufferDebugView;
-pub use grid::{frame_grid, FrameGrid, SceneGrid, DEFAULT_GRID_COLOUR};
+pub use grid::{
+    frame_grid, FrameGrid, SceneGrid, DEFAULT_GRID_COLOUR, DEFAULT_GRID_LINE_WIDTH,
+    GRID_LINE_WIDTH_RANGE,
+};
 pub use picking::{PickHit, PickRequest, PickRequests, PickResult, PickResults};
 pub use preview::{
     ensure_preview_resources, PreviewAsset, PreviewGeneration, PreviewImage, PreviewRequest,

@@ -241,7 +241,7 @@ pub fn start(absolute_path: &str, driven_by_pointer: bool) -> DragOutOutcome {
     // Step 4: run the drag while the button is held, then free the item list.
     let drag_outcome = match data_object {
         Ok(data_object) => {
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 path = absolute_path,
                 "drag out prepared"

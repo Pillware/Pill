@@ -113,6 +113,12 @@ pub const LABEL_COLUMN_MAX_FRACTION: f32 = 0.6;
 /// field has the same room above and below it and none is cut at its edge.
 pub const ROW_HEIGHT: f32 = 26.0;
 
+/// Whether the panels draw the draggable label-column divider. While it is
+/// off, every panel fits its label column to its labels and a width dragged
+/// earlier is ignored, because without the divider there is no double click
+/// to drop it. [`draw_label_column_divider`] itself still works when called.
+pub const LABEL_DIVIDER_ENABLED: bool = false;
+
 /// How wide the divider's grab strip is, in points, centred on the label
 /// column's right edge.
 pub const LABEL_DIVIDER_HIT_WIDTH: f32 = 8.0;
@@ -254,7 +260,8 @@ pub fn label_column_width(ui: &egui::Ui) -> f32 {
 }
 
 /// Reports `label` to the active panel scope so the panel's column fits it,
-/// measuring the text the label draws as. Outside a scope it does nothing.
+/// measuring the text the label draws as (`label` as the label cell formats it,
+/// [`labels::format_display_label`]). Outside a scope it does nothing.
 ///
 /// The row helpers call this for every label they draw; an empty label, and a
 /// label no wider than the widest one already seen, costs one read of egui's
@@ -275,7 +282,11 @@ pub fn report_label_width(ui: &egui::Ui, label: &str) {
         .unwrap_or_else(|| egui::FontId::proportional(12.5));
     let text_width = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font, style::text_muted())
+        .layout_no_wrap(
+            labels::format_display_label(label),
+            font,
+            style::text_muted(),
+        )
         .size()
         .x;
     if text_width <= scope.widest_label {
@@ -425,6 +436,10 @@ pub fn label_cell_in(
 
 /// Draws and records one label cell, attributed to `caller` and `drawn_by`.
 ///
+/// The cell paints `label` as capitalized words
+/// ([`labels::format_display_label`]) and records it as given, so the UI
+/// debugger and the suites name the row the way its caller does.
+///
 /// The row helpers pass the caller they captured before entering their layout
 /// closure: a closure does not inherit `#[track_caller]`, so a helper called
 /// inside one would otherwise name the closure's line in this file.
@@ -450,7 +465,12 @@ pub fn draw_label_cell(
                 .max_rect(text_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         )
-        .add(egui::Label::new(egui::RichText::new(label).color(style::text_muted())).truncate());
+        .add(
+            egui::Label::new(
+                egui::RichText::new(labels::format_display_label(label)).color(style::text_muted()),
+            )
+            .truncate(),
+        );
     if let Some(tooltip) = tooltip {
         label_response = kit::tooltip::on_hover_text(label_response, tooltip);
     }
@@ -664,7 +684,8 @@ mod tests {
     use super::*;
     use crate::shell::test_support::*;
 
-    /// The width the editor theme lays `label` out at, in points.
+    /// The width the editor theme lays `label` out at, in points, as the label
+    /// cell paints it.
     fn measure_label_text_width(egui_context: &egui::Context, label: &str) -> f32 {
         let mut text_width = 0.0;
         run_pass(egui_context, &mut |ui| {
@@ -672,7 +693,11 @@ mod tests {
                 let font = ui.style().text_styles[&egui::TextStyle::Body].clone();
                 text_width = ui
                     .painter()
-                    .layout_no_wrap(label.to_owned(), font, style::text_muted())
+                    .layout_no_wrap(
+                        labels::format_display_label(label),
+                        font,
+                        style::text_muted(),
+                    )
                     .size()
                     .x;
             });
@@ -836,6 +861,37 @@ mod tests {
         );
         assert!(row_parent.rect.contains_rect(recorded[0].rect));
         assert!(row_parent.rect.contains_rect(recorded[1].rect));
+    }
+
+    /// A label cell paints its label as capitalized words and records the name
+    /// it was given, so the UI debugger and the suites keep finding the row by
+    /// that name.
+    #[test]
+    fn a_label_cell_paints_capitalized_words_and_records_the_given_name() {
+        let mut debugger = EditorUiDebugger::default();
+        debugger.set_enabled(true);
+        let egui_context = egui::Context::default();
+        begin_pass(&debugger);
+        let mut frame_output =
+            egui_context.run_ui(egui::RawInput::default(), &mut |ui: &mut egui::Ui| {
+                rows::row(ui, "present_mode", None, &mut |control| {
+                    control.label("7");
+                });
+            });
+        frame_output.textures_delta.clear();
+        end_pass(&mut debugger);
+
+        let painted_texts = collect_painted_texts(&frame_output.shapes);
+        assert!(
+            painted_texts.iter().any(|(text, _)| text == "Present Mode"),
+            "the cell paints the formatted label: {painted_texts:?}"
+        );
+        assert!(
+            !painted_texts.iter().any(|(text, _)| text == "present_mode"),
+            "the raw name is not painted"
+        );
+        assert_eq!(debugger.elements[0].role, ElementRole::LabelCell);
+        assert_eq!(debugger.elements[0].label.as_deref(), Some("present_mode"));
     }
 
     /// A control that fills its column keeps its content at the column's left
@@ -1064,7 +1120,7 @@ mod tests {
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
         let panel_width = 520.0;
-        let label = "a label long enough to fill a column";
+        let label = "a label long enough to fill";
         let fitted_width = measure_fitted_width(&egui_context, label);
         assert!(
             fitted_width > LABEL_COLUMN_MIN_WIDTH,

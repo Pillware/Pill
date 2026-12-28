@@ -58,6 +58,10 @@ pub const NAVIGATION_ROW_SIZE: f32 = 18.0;
 /// The gap between the circle and the rows, and between two rows, in points.
 pub const NAVIGATION_ROW_GAP: f32 = 3.0;
 
+/// How far below the circle's gap the rows sit, in points, so the row line
+/// stands apart from the axis balls.
+pub const NAVIGATION_ROW_DROP: f32 = 16.0;
+
 /// The zoom lines one point of a vertical drag on the zoom row feeds the
 /// camera, the unit the wheel uses.
 pub const NAVIGATION_ZOOM_LINES_PER_POINT: f32 = 0.05;
@@ -237,7 +241,7 @@ pub enum NavigationRow {
 }
 
 impl NavigationRow {
-    /// The rows, in the order the figure stacks them.
+    /// The rows, in the order the figure runs them left to right.
     pub const ALL: [NavigationRow; NAVIGATION_ROW_COUNT] = [
         NavigationRow::ToggleProjection,
         NavigationRow::Zoom,
@@ -419,7 +423,7 @@ pub struct NavigationLayout {
     /// The balls, farthest first, so drawing them in order leaves the nearest on
     /// top.
     pub balls: Vec<NavigationBall>,
-    /// The rows under the figure, in the order they stack.
+    /// The rows under the figure, in the order they run left to right.
     pub rows: Vec<(NavigationRow, Rect)>,
     /// The circle's square: the part of the figure that hides a pointer from the
     /// scene.
@@ -445,15 +449,16 @@ impl NavigationLayout {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         hide_covered_balls(&mut balls);
+        // The rows sit in one horizontal line centred under the circle.
+        let row_span = NAVIGATION_ROW_COUNT as f32 * NAVIGATION_ROW_SIZE
+            + (NAVIGATION_ROW_COUNT - 1) as f32 * NAVIGATION_ROW_GAP;
+        let row_left = centre.x - row_span * 0.5;
+        let row_top = circle.bottom() + NAVIGATION_ROW_GAP + NAVIGATION_ROW_DROP;
         let mut rows = Vec::with_capacity(NAVIGATION_ROW_COUNT);
         for (index, row) in NavigationRow::ALL.into_iter().enumerate() {
-            let top = circle.bottom()
-                + NAVIGATION_ROW_GAP
-                + index as f32 * (NAVIGATION_ROW_SIZE + NAVIGATION_ROW_GAP);
-            let rect = Rect::from_min_size(
-                Pos2::new(centre.x - NAVIGATION_ROW_SIZE * 0.5, top),
-                Vec2::splat(NAVIGATION_ROW_SIZE),
-            );
+            let left = row_left + index as f32 * (NAVIGATION_ROW_SIZE + NAVIGATION_ROW_GAP);
+            let rect =
+                Rect::from_min_size(Pos2::new(left, row_top), Vec2::splat(NAVIGATION_ROW_SIZE));
             rows.push((row, rect));
         }
         Self {

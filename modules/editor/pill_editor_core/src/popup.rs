@@ -23,8 +23,8 @@
 //! Contents that open a popup of their own within the popup - a colour field's
 //! picker, say - push that popup's rectangle into the nested rectangle list;
 //! a press inside one of those rectangles keeps the floating popup open, so
-//! choosing a colour inside the Viewport popup does not close the Viewport
-//! popup under it.
+//! choosing a colour inside the viewport toolbar's visibility popup does not
+//! close that popup under it.
 //!
 //! The popup is an egui `Area` in the context its caller passes; the shell
 //! clears egui's data map on the first frame of every generation
@@ -61,8 +61,10 @@ pub struct FloatingPopup {
 /// A popup draws in a foreground `Area` under the control it belongs to, so it
 /// floats over the rows below instead of pushing them down. The popup's
 /// rectangle joins the frame's overlay regions, so a click inside it never
-/// becomes a scene pick. `width` is the popup's minimum width in points, and
-/// `contents` draws the popup's body. A nested popup the contents opens pushes
+/// becomes a scene pick. `width` is the popup's width in points, its least
+/// and its most: a row that stretches to the room left - a drag value, a
+/// colour field - would otherwise widen an `Area`, which has no width limit,
+/// to the whole screen. `contents` draws the popup's body. A nested popup the contents opens pushes
 /// its rectangle into `nested_popups`, which keeps a press inside that popup
 /// from counting as outside this one.
 pub fn draw_floating_popup(
@@ -85,7 +87,7 @@ pub fn draw_floating_popup(
                 "popup",
                 egui::Frame::popup(ui.style()),
                 |ui| {
-                    ui.set_min_width(width);
+                    ui.set_width(width);
                     contents(ui, &mut nested_popups);
                 },
             );
@@ -185,6 +187,46 @@ mod tests {
         assert_eq!(on_anchor, Some(false), "the press that opened it keeps it");
         assert_eq!(inside, Some(false), "a press inside the list keeps it");
         assert_eq!(outside, Some(true), "a press away from it closes it");
+    }
+
+    /// A popup keeps the width it was given even when its contents stretch to
+    /// all the room left, the way a drag value or a colour field does.
+    #[test]
+    fn a_floating_popup_keeps_its_width_around_stretching_contents() {
+        let egui_context = egui::Context::default();
+        crate::style::apply(&egui_context);
+        let anchor = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(120.0, 20.0));
+        let popup_width = 190.0;
+        let mut popup_rect = None;
+        let mut frame_margins = 0.0;
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            let mut regions: Vec<ShellRect> = Vec::new();
+            let popup = draw_floating_popup(
+                ui,
+                egui::Id::new("pill_editor_core.test_wide_contents"),
+                anchor,
+                popup_width,
+                &mut regions,
+                &mut |ui, _nested_popups| {
+                    ui.horizontal(|row_ui| {
+                        row_ui.label("fov");
+                        let mut number = 60.0;
+                        crate::value_field::add_stretched_drag_value(
+                            row_ui,
+                            egui::DragValue::new(&mut number),
+                        );
+                    });
+                },
+            );
+            popup_rect = Some(popup.response.rect);
+            frame_margins = egui::Frame::popup(ui.style()).total_margin().sum().x;
+        });
+        frame_output.textures_delta.clear();
+        let drawn_width = popup_rect.expect("the popup drew its rectangle").width();
+        assert!(
+            drawn_width <= popup_width + frame_margins + 1.0,
+            "the popup is {drawn_width} wide, not at most {popup_width} plus its frame"
+        );
     }
 
     /// A popup whose contents open a popup of their own keeps itself open when

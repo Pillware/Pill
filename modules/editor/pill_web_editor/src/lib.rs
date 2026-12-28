@@ -613,8 +613,8 @@ fn publish_hook_notices(engine: &mut pill_engine_core::Engine) {
         world.insert_resource(EditorNotices::default());
     }
     if let Some(editor_notices) = world.get_resource_mut::<EditorNotices>() {
-        for notice in notices {
-            editor_notices.push_event(notice.level, notice.text);
+        for notification in notices {
+            editor_notices.push(notification);
         }
     }
 }

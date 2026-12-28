@@ -22,7 +22,7 @@
 
 // External crates
 use pill_core::telemetry::telemetry_target;
-use pill_core::{info, warn};
+use pill_core::{debug, warn};
 use pill_editor_core::boundary::ShellGameCapture;
 use pill_editor_core::commands::CommandRegistry;
 use pill_engine_core::input::{ButtonState, Modifiers as EngineModifiers, MouseButton};
@@ -132,7 +132,7 @@ impl EditorWindow {
             return;
         }
         self.game_capture = true;
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             via,
             "game input captured"
@@ -146,7 +146,7 @@ impl EditorWindow {
             return;
         }
         self.game_capture = false;
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             reason,
             "game input released"
@@ -197,7 +197,7 @@ impl EditorWindow {
             mode: applied_mode,
             visible: game_cursor.visible,
         };
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             mode = cursor_mode_name(applied_mode),
             visible = game_cursor.visible,

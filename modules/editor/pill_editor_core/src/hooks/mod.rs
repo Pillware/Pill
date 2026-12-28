@@ -78,7 +78,10 @@
 //!   builders `queue_add_component`, `queue_remove_component`,
 //!   `queue_create_entity`, `queue_destroy_entity`, `queue_selection` and
 //!   `queue_gizmo`, which queue exactly what the editor's own rows queue;
-//! - `post_notice(level, text)` for a message the editor shows as a toast.
+//! - `post_notice(level, text)` for a message the editor shows as a popup
+//!   notification, and `post_notification(notification)` for one with a
+//!   detail line, its own duration or a Console line
+//!   ([`crate::notices::Notification`]).
 //!
 //! What a verdict does: [`HookVerdict::Keep`] applies the edit as planned,
 //! [`HookVerdict::Replace`] applies another value and keeps the planned one as
@@ -111,7 +114,7 @@ pub mod requests;
 /// The last reported selection and tool state, for the diff-driven events.
 pub mod watch;
 
-pub use context::{HookContext, HookNotice, HookNotices};
+pub use context::{HookContext, HookNotices};
 pub use dispatch::HookSession;
 pub use events::{
     AssetEdit, AssetEditKind, ComponentEdit, ElementSelectionChanged, EntityEdit, FieldEdit,

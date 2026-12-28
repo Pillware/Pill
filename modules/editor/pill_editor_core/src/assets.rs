@@ -173,7 +173,7 @@ pub fn open_create(
         kind: CreateKind::Asset,
         overwrite: None,
     });
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         dialog = "create",
         folder = folder.as_str(),
@@ -217,7 +217,7 @@ pub fn open_create_scene(
         *type_name = scene_type.type_name.clone();
         *chosen_kind = kind;
     }
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         dialog = "create scene",
         "asset dialog opened"
@@ -286,7 +286,7 @@ pub fn open_rename(
         from: row.path.clone(),
         name: stem.to_string(),
     });
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         dialog = "rename",
         from = row.path.as_str(),
@@ -360,7 +360,7 @@ pub fn submit_create(
         pending.push_recorded(commands, label, None);
     }
     // Step 3: report the command and close the dialog.
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         type_name = type_name.as_str(),
         name = name.as_str(),
@@ -449,7 +449,7 @@ pub fn submit_rename(
         format!("rename asset {new_file_name}"),
         None,
     );
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         from = from.as_str(),
         to = to.as_str(),
@@ -469,7 +469,7 @@ pub fn cancel(dialog: &mut Option<AssetDialog>) -> bool {
         AssetDialog::Rename { .. } => "rename",
     };
     *dialog = None;
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         dialog = dialog_kind,
         "asset dialog closed"
@@ -486,7 +486,7 @@ pub fn queue_delete(pending: &mut PendingEditorCommands, path: &str) {
         format!("delete asset {path}"),
         None,
     );
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         path,
         "asset delete queued"
@@ -503,7 +503,7 @@ pub fn queue_write_meta(pending: &mut PendingEditorCommands, path: &str) {
         format!("write meta {path}"),
         None,
     );
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         path,
         "asset meta queued"
@@ -523,7 +523,7 @@ pub fn queue_move(pending: &mut PendingEditorCommands, from: &str, to: &str) {
         format!("move asset {from}"),
         None,
     );
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         from,
         to,
@@ -730,7 +730,7 @@ pub fn reveal_target(asset_root: &Path, path: &str) -> Result<PathBuf, String> {
 /// Closes the dialog and logs it under `dialog_kind`.
 fn close_dialog(dialog: &mut Option<AssetDialog>, dialog_kind: &str) {
     *dialog = None;
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         dialog = dialog_kind,
         "asset dialog closed"

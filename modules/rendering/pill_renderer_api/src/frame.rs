@@ -529,6 +529,9 @@ pub struct RenderFrame {
     /// alpha scales the line opacity. It is read only while
     /// [`Self::grid_cell_size`] is `Some`.
     pub grid_colour: [f32; 4],
+    /// The scene grid's line width in pixels, the axis lines included. It is
+    /// read only while [`Self::grid_cell_size`] is `Some`.
+    pub grid_line_width: f32,
     /// Which G-buffer channel the editor's scene views show this frame, or
     /// `None` for the normal picture. The renderer draws it only on
     /// [`Self::editor_views`].
@@ -613,6 +616,7 @@ impl Default for RenderFrame {
             provider_toggles: crate::providers::ProviderToggles::new(),
             grid_cell_size: None,
             grid_colour: crate::editor::DEFAULT_GRID_COLOUR,
+            grid_line_width: crate::editor::DEFAULT_GRID_LINE_WIDTH,
             gbuffer_debug_view: None,
             editor_views: Vec::new(),
             snapshot_requests: Vec::new(),

@@ -53,7 +53,7 @@ pub(super) fn apply(
                 subject: subject.clone(),
                 payload: payload.clone(),
             });
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 channel = channel.as_str(),
                 subject = subject.as_str(),

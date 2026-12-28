@@ -162,7 +162,7 @@ pub(super) fn apply(
                     crate::gizmo::GizmoSpace::World => "world",
                     crate::gizmo::GizmoSpace::Local => "local",
                 });
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     space = label,
                     "gizmo space"
@@ -189,7 +189,7 @@ pub(super) fn apply(
             };
             if surface_cameras.gbuffer_debug_view != *view {
                 surface_cameras.gbuffer_debug_view = *view;
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     view = view.map(|view| view.name()).unwrap_or("off"),
                     "gbuffer debug view"
@@ -209,7 +209,7 @@ pub(super) fn apply(
             // no line.
             if gizmo_registry.is_enabled() != *enabled {
                 gizmo_registry.set_enabled(*enabled);
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     enabled = *enabled,
                     "gizmos"
@@ -223,7 +223,7 @@ pub(super) fn apply(
             // space the gizmo is on, which the arriving tool was last on.
             crate::tools::activate_tool(engine.world_mut(), tool.as_deref())
                 .map_err(|reason| format!("{command:?}: {reason}"))?;
-            pill_core::info!(
+            pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 tool = tool.as_deref().unwrap_or("none"),
                 "tool activated"
@@ -238,7 +238,7 @@ pub(super) fn apply(
             };
             if gizmo_registry.is_type_visible(type_name) != *visible {
                 gizmo_registry.set_type_visible(type_name, *visible);
-                pill_core::info!(
+                pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     gizmo_type = type_name.as_str(),
                     visible = *visible,
@@ -315,17 +315,17 @@ pub(super) fn apply(
     }
 }
 
-/// Adds one error notice for a refused Play, so the person sees the reason as
-/// a toast instead of only in the Console.
+/// Adds one failure notification for a refused Play, its reason as the detail
+/// line, so the person sees it as a popup instead of only in the Console.
 fn push_play_refusal_notice(world: &mut pill_engine::World, reason: &str) {
-    use crate::notices::{EditorNotices, NoticeLevel};
+    use crate::notices::{EditorNotices, Notification};
     if world.get_resource::<EditorNotices>().is_none() {
         world.insert_resource(EditorNotices::default());
     }
     let Some(notices) = world.get_resource_mut::<EditorNotices>() else {
         return;
     };
-    notices.push_event(NoticeLevel::Error, format!("Play refused: {reason}"));
+    notices.push(Notification::failure("Play refused").with_detail(reason));
 }
 
 /// Records the gizmo's space as the active tool's own choice.

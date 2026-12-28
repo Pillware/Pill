@@ -31,9 +31,18 @@ use crate::systems;
 // Constants
 // =============================================================================
 
-/// The bar's height in points, tall enough for one row of menu buttons and
-/// the mark.
-pub const MENU_BAR_HEIGHT: f32 = 30.0;
+/// The bar's height in points. The menu row's band is centred in it, and the
+/// play controls, the window buttons and the project's name are centred on the
+/// same middle line.
+pub const MENU_BAR_HEIGHT: f32 = 32.0;
+
+/// The height of the band the menu row is laid out in, in points: one row of
+/// menu buttons and the mark.
+pub const MENU_BAR_ROW_HEIGHT: f32 = 22.0;
+
+/// How far below the bar's top the menu row's band starts, in points: the
+/// room that centres the band in the bar.
+pub const MENU_BAR_ROW_TOP: f32 = (MENU_BAR_HEIGHT - MENU_BAR_ROW_HEIGHT) * 0.5;
 
 /// The mark's height in points: the logo font's em, so the wordmark's letters
 /// come out the same size as the titles beside them.
@@ -529,7 +538,10 @@ mod tests {
 
     #[test]
     fn the_mark_sits_left_in_the_band_and_stands_on_the_title_baseline() {
-        let band = Rect::from_min_size(pos2(0.0, 4.0), Vec2::new(1280.0, 21.0));
+        let band = Rect::from_min_size(
+            pos2(0.0, MENU_BAR_ROW_TOP),
+            Vec2::new(1280.0, MENU_BAR_ROW_HEIGHT),
+        );
         let rect = mark_rect(band);
         assert!((rect.width() - MENU_MARK_WIDTH).abs() < 0.01);
         assert!((rect.height() - MENU_MARK_HEIGHT).abs() < 0.01);
@@ -540,14 +552,23 @@ mod tests {
 
     #[test]
     fn the_mark_stays_inside_the_band_it_is_drawn_in() {
-        // The band the shell lays the titles out in: the bar minus its frame
-        // margins and the line along the strip's bottom edge.
-        let band = Rect::from_min_size(pos2(0.0, 4.0), Vec2::new(1280.0, 21.0));
+        // The band the shell lays the titles out in: the bar minus the frame
+        // margins that centre the band in it.
+        let band = Rect::from_min_size(
+            pos2(0.0, MENU_BAR_ROW_TOP),
+            Vec2::new(1280.0, MENU_BAR_ROW_HEIGHT),
+        );
+        assert!(
+            (band.center().y - MENU_BAR_HEIGHT * 0.5).abs() < 0.01,
+            "the band is centred in the bar"
+        );
         let rect = mark_rect(band);
         assert!(
             rect.top() >= band.top(),
             "the mark rises above the band: {rect:?} in {band:?}"
         );
+        // The logo's box keeps room under its baseline that reaches a little
+        // past the band, so the bottom is held to the bar.
         assert!(
             rect.bottom() <= MENU_BAR_HEIGHT,
             "the mark leaves the bar: {rect:?}"

@@ -28,7 +28,7 @@ use pill_editor_shell::shell::*;
 /// reports a tab right-click from a hook that carries no [`context_menu`]
 /// response.
 pub fn log_context_menu(area: &str) {
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         area,
         "context menu"

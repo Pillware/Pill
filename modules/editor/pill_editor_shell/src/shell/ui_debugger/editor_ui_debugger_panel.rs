@@ -285,7 +285,7 @@ pub fn queue_open_location(source: &SourceLocation, requests: &mut ShellRequests
     if source.line == 0 || source.file.is_empty() {
         return false;
     }
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         file = source.file.as_str(),
         line = source.line,
@@ -306,7 +306,7 @@ pub fn queue_open_source(recorded: &RecordedElement, requests: &mut ShellRequest
 
 /// Logs the `editor ui debugger` line for a control that flipped the state.
 pub fn log_ui_debugger_state(debugger: &EditorUiDebugger) {
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         state = debugger.state_name(),
         picking = debugger.picking,

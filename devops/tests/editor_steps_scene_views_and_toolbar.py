@@ -473,13 +473,15 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
         "the second viewport's panel activated",
         begin,
     )
+    # The whole log is searched: a group is logged once per placement, and the
+    # session's setup showed the second view in this same tab group once, so
+    # its toolbar may already be logged at this exact place.
     session.wait(
         log_layout.message_then_fields_pattern(
             re.escape(VIEWPORT_TOOLBAR_RECT_TOKEN), r'\s+view=1\s+group="left"'
         ),
         30,
         "the second viewport's toolbar placed",
-        begin,
     )
     session.request(
         "dump scenes", SCENE_RECT_PATTERN, 30, "the second viewport's rects"

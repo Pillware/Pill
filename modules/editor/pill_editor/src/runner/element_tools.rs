@@ -163,7 +163,7 @@ impl EditorWindow {
             || self.frame_index.is_multiple_of(GIZMO_HEARTBEAT_FRAMES)
         {
             self.element_logged = Some(log_signature);
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
                 kind_count = element_kinds.len(),
@@ -171,7 +171,7 @@ impl EditorWindow {
                 "element handles"
             );
             for (element, (_, x, y, selected)) in element_handles.iter().zip(&log_rows) {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     view,
                     kind = element.kind.as_str(),
@@ -294,7 +294,7 @@ impl EditorWindow {
         match press_response {
             tools::PressResponse::Default => {}
             tools::PressResponse::Consume => {
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     entity = %target.entity,
                     element = target.element,
@@ -312,7 +312,7 @@ impl EditorWindow {
                     .collect();
                 let count = elements.len();
                 queue_element_selection(world, target.kind.clone(), elements);
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     entity = %target.entity,
                     element = target.element,
@@ -324,7 +324,7 @@ impl EditorWindow {
             tools::PressResponse::Commands(commands) => {
                 let command_count = commands.len();
                 queue_tool_commands(world, commands);
-                info!(
+                debug!(
                     target: telemetry_target::EDITOR,
                     entity = %target.entity,
                     element = target.element,
@@ -357,7 +357,7 @@ impl EditorWindow {
         let elements = next_selection.elements().to_vec();
         let count = elements.len();
         queue_element_selection(world, element_kind, elements);
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             entity = %target.entity,
             kind = target.kind.as_str(),
@@ -411,7 +411,7 @@ impl EditorWindow {
         }
         drag.live = true;
         let (from, to) = (drag.from, drag.to);
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             view,
             from_x = from.0,
@@ -466,7 +466,7 @@ impl EditorWindow {
                 None,
             );
         }
-        info!(
+        debug!(
             target: telemetry_target::EDITOR,
             view = drag.view,
             count,
@@ -478,7 +478,7 @@ impl EditorWindow {
     /// Drops the marquee in flight because no release is coming.
     pub(super) fn cancel_marquee(&mut self, reason: &str) {
         if let Some(drag) = self.marquee.take() {
-            info!(
+            debug!(
                 target: telemetry_target::EDITOR,
                 view = drag.view,
                 reason,

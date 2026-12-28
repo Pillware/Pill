@@ -316,7 +316,12 @@ mod tests {
         let dock = load_from_path(&path);
 
         assert!(dock.is_current());
-        for tab in EditorPanel::ALL {
+        // The default layout holds one scene view; Window > New Scene View adds
+        // the others, so only the first is expected here.
+        for tab in EditorPanel::ALL
+            .into_iter()
+            .filter(|tab| tab.scene_view().unwrap_or(0) == 0)
+        {
             assert!(dock.contains(tab), "{tab:?} is missing from the default");
         }
         std::fs::remove_dir_all(&directory).ok();
@@ -390,7 +395,12 @@ mod tests {
         let dock = load_from_path(&path);
 
         assert!(dock.is_current());
-        for tab in EditorPanel::ALL {
+        // The default layout holds one scene view; Window > New Scene View adds
+        // the others, so only the first is expected here.
+        for tab in EditorPanel::ALL
+            .into_iter()
+            .filter(|tab| tab.scene_view().unwrap_or(0) == 0)
+        {
             assert!(dock.contains(tab), "{tab:?} is missing from the default");
         }
         std::fs::remove_dir_all(&directory).ok();

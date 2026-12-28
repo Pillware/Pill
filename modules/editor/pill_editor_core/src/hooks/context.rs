@@ -33,20 +33,11 @@ use pill_engine::{Entity, Resource, World};
 use crate::editor_state::{EditorCommand, EditorSelection};
 use crate::gizmo::{GizmoMode, GizmoSpace};
 use crate::hooks::events::FieldEditCause;
-use crate::notices::NoticeLevel;
+use crate::notices::{NoticeLevel, Notification};
 
 // =============================================================================
 // Notices
 // =============================================================================
-
-/// One notice a callback posted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HookNotice {
-    /// How serious the notice is.
-    pub level: NoticeLevel,
-    /// The line the editor shows.
-    pub text: String,
-}
 
 /// The notices this frame's callbacks posted, waiting for the executable.
 ///
@@ -57,17 +48,17 @@ pub struct HookNotice {
 #[derive(Debug, Default)]
 pub struct HookNotices {
     /// The notices, oldest first.
-    notices: Vec<HookNotice>,
+    notices: Vec<Notification>,
 }
 
 impl HookNotices {
     /// Queues one notice.
-    pub fn push(&mut self, notice: HookNotice) {
-        self.notices.push(notice);
+    pub fn push(&mut self, notification: Notification) {
+        self.notices.push(notification);
     }
 
     /// Takes every queued notice and leaves the queue empty.
-    pub fn drain(&mut self) -> Vec<HookNotice> {
+    pub fn drain(&mut self) -> Vec<Notification> {
         std::mem::take(&mut self.notices)
     }
 
@@ -181,7 +172,7 @@ pub struct HookContext<'a> {
     /// The commands the callback queued.
     queue: &'a mut HookQueue,
     /// The notices the callback posted.
-    notices: &'a mut Vec<HookNotice>,
+    notices: &'a mut Vec<Notification>,
     /// What made the edit happen.
     cause: FieldEditCause,
     /// The callback this context belongs to, as it registered.
@@ -194,7 +185,7 @@ impl<'a> HookContext<'a> {
         world: &'a mut World,
         selection: &'a EditorSelection,
         queue: &'a mut HookQueue,
-        notices: &'a mut Vec<HookNotice>,
+        notices: &'a mut Vec<Notification>,
         cause: FieldEditCause,
         source: &'a str,
     ) -> Self {
@@ -349,11 +340,15 @@ impl<'a> HookContext<'a> {
         self.selection.asset.clone()
     }
 
-    /// Posts a notice the editor shows as a toast.
+    /// Posts a notification of `level` titled `text`, with the type's
+    /// default duration: the short form of [`HookContext::post_notification`].
     pub fn post_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
-        self.notices.push(HookNotice {
-            level,
-            text: text.into(),
-        });
+        self.notices.push(Notification::new(level, text));
+    }
+
+    /// Posts `notification`, which the editor shows as a popup notification
+    /// and, when it asks to be, prints in the Console.
+    pub fn post_notification(&mut self, notification: Notification) {
+        self.notices.push(notification);
     }
 }

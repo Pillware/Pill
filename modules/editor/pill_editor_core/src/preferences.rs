@@ -67,9 +67,10 @@ pub const GIZMO_HIT_RADIUS_KEY: &str = "editor.gizmo_hit_radius";
 /// The preference key the transform gizmo's scale lives under.
 pub const GIZMO_SCALE_KEY: &str = "editor.gizmo_scale";
 
-/// The gizmo scale used when the file says nothing: the handles as they have
-/// always been drawn.
-pub const GIZMO_SCALE_DEFAULT: f32 = 1.0;
+/// The gizmo scale used when the file says nothing. It draws the handles at
+/// four fifths of the camera-distance fraction the executable sizes them by,
+/// so they cover less of the scene.
+pub const GIZMO_SCALE_DEFAULT: f32 = 0.8;
 
 /// The range a file's gizmo scale is clamped into: a multiplier on the handle
 /// length, small enough to stay grabbable with the shared hit padding and
@@ -134,6 +135,9 @@ pub const VIEWPORT_BACKGROUND_KEY: &str = "viewport.background";
 /// text. An alpha of zero hides the grid.
 pub const VIEWPORT_GRID_COLOUR_KEY: &str = "viewport.grid_colour";
 
+/// The preference key the scene grid's line width lives under, in pixels.
+pub const VIEWPORT_GRID_LINE_WIDTH_KEY: &str = "viewport.grid_line_width";
+
 /// The field of view the scene camera uses when the file says nothing: the
 /// camera component's own default, in degrees.
 pub const VIEWPORT_FOV_DEFAULT: f32 = 60.0;
@@ -148,6 +152,16 @@ pub const VIEWPORT_BACKGROUND_DEFAULT: [f32; 4] = pill_renderer_api::DEFAULT_BAC
 /// The grid colour the scene grid draws with when the file says nothing: the
 /// renderer contract's default grid line colour.
 pub const VIEWPORT_GRID_COLOUR_DEFAULT: [f32; 4] = pill_renderer_api::editor::DEFAULT_GRID_COLOUR;
+
+/// The line width the scene grid draws with when the file says nothing: the
+/// renderer contract's default, in pixels.
+pub const VIEWPORT_GRID_LINE_WIDTH_DEFAULT: f32 =
+    pill_renderer_api::editor::DEFAULT_GRID_LINE_WIDTH;
+
+/// The range a file's grid line width is clamped into, in pixels: the range
+/// the renderer contract draws.
+pub const VIEWPORT_GRID_LINE_WIDTH_RANGE: (f32, f32) =
+    pill_renderer_api::editor::GRID_LINE_WIDTH_RANGE;
 
 /// A number that cannot go below zero, edited with fractional steps.
 const NON_NEGATIVE_FRACTIONAL: NumberShape = NumberShape::FRACTIONAL.with_bounds(Some(0.0), None);
@@ -185,7 +199,7 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
     PreferenceField {
         key: GIZMO_SCALE_KEY,
         label: "gizmo scale",
-        fallback: "1",
+        fallback: "0.8",
         kind: ValueKind::Number(
             NumberShape::FRACTIONAL
                 .with_slider(GIZMO_SCALE_RANGE.0 as f64, GIZMO_SCALE_RANGE.1 as f64)
@@ -843,6 +857,10 @@ mod tests {
             VIEWPORT_GRID_COLOUR_DEFAULT,
             pill_renderer_api::editor::DEFAULT_GRID_COLOUR
         );
+        assert_eq!(
+            VIEWPORT_GRID_LINE_WIDTH_DEFAULT,
+            pill_renderer_api::editor::DEFAULT_GRID_LINE_WIDTH
+        );
     }
 
     #[test]
@@ -857,7 +875,7 @@ mod tests {
     #[test]
     fn the_gizmo_scale_defaults_and_clamps() {
         let mut document = Map::new();
-        // With no key, the default keeps the handles at their current size.
+        // With no key, the default scale is used.
         assert_eq!(gizmo_scale(&document), GIZMO_SCALE_DEFAULT);
         // Both a number and a numeric string are read.
         set_key(&mut document, GIZMO_SCALE_KEY, serde_json::json!(2)).unwrap();
@@ -879,7 +897,8 @@ mod tests {
             .find(|field| field.key == GIZMO_SCALE_KEY)
             .expect("the tab carries a gizmo scale row");
         assert_eq!(row.label, "gizmo scale");
-        assert_eq!(row.fallback, "1");
+        assert_eq!(row.fallback, "0.8");
+        assert_eq!(row.fallback.parse::<f32>(), Ok(GIZMO_SCALE_DEFAULT));
     }
 
     #[test]

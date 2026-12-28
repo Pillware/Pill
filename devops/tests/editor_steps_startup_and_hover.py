@@ -95,8 +95,9 @@ def run_startup_and_hover_steps(state: StepState) -> None:
         120,
         "scene surface",
     )
-    # Both scene viewports attach at startup: the Scene tab's surface
-    # and the second viewport's.
+    # Both scene viewports attach: the default layout's Scene tab at startup,
+    # and the second viewport the session opens through New Scene View once
+    # the shell has loaded (`open_second_scene_view`).
     session.wait_occurrence(
         log_layout.message_then_fields_pattern(re.escape(SCENE_SURFACE_TOKEN), r"\s+surface=\d+\s+detached=false"),
         2,

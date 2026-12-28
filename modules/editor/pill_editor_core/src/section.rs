@@ -118,7 +118,8 @@ pub struct SectionHeader {
 // =============================================================================
 
 /// Draws one section's header: a separator line across the panel, then the
-/// foldout caret, `icon` when given, `title` and `note` (weak, after the
+/// foldout caret, `icon` when given, `title` (painted as capitalized words,
+/// [`crate::labels::format_display_label`]) and `note` (weak, after the
 /// title), with no fill behind them.
 ///
 /// `actions_width` points are reserved at the header's right end when it is
@@ -243,7 +244,8 @@ fn draw_header_bar(ui: &mut Ui, bar: SectionHeaderBar<'_>) -> SectionHeader {
                 }
                 // The title and the note share what the mark and the reserved
                 // buttons leave, so a long title truncates instead of pushing
-                // the buttons past the panel's edge.
+                // the buttons past the panel's edge. The title paints as
+                // capitalized words; the section key keeps identifying it.
                 let mark_width = if bar.mark.is_some() {
                     SECTION_MARK_GAP + SECTION_ICON_SIZE
                 } else {
@@ -257,7 +259,11 @@ fn draw_header_bar(ui: &mut Ui, bar: SectionHeaderBar<'_>) -> SectionHeader {
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.add(
-                            egui::Label::new(egui::RichText::new(bar.title).strong()).truncate(),
+                            egui::Label::new(
+                                egui::RichText::new(crate::labels::format_display_label(bar.title))
+                                    .strong(),
+                            )
+                            .truncate(),
                         );
                         if let Some(note) = bar.note {
                             ui.add(egui::Label::new(egui::RichText::new(note).weak()).truncate());
@@ -327,7 +333,7 @@ pub fn apply_row_click(header: &SectionHeader, sections: &mut SectionSession, ro
 
 /// Logs one fold change, under the key the fold state uses.
 fn log_section_toggle(section_key: &str, collapsed: bool) {
-    pill_core::info!(
+    pill_core::debug!(
         target: telemetry_target::EDITOR,
         section = section_key,
         collapsed,
