@@ -119,6 +119,8 @@ pub enum Icon {
     PlusCircle,
     /// A circled minus: remove a component.
     MinusCircle,
+    /// A tick: a menu row that is switched on.
+    Check,
     /// A circled tick: confirm.
     CheckCircle,
     /// A circled cross: a problem or an error.
@@ -180,7 +182,7 @@ pub enum Icon {
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 52] = [
+    pub const ALL: [Icon; 53] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -207,6 +209,7 @@ impl Icon {
         Icon::SkipForward,
         Icon::PlusCircle,
         Icon::MinusCircle,
+        Icon::Check,
         Icon::CheckCircle,
         Icon::XCircle,
         Icon::FloppyDisk,
@@ -265,6 +268,7 @@ impl Icon {
             Icon::SkipForward => 0xe5a6,
             Icon::PlusCircle => 0xe3d6,
             Icon::MinusCircle => 0xe32c,
+            Icon::Check => 0xe182,
             Icon::CheckCircle => 0xe184,
             Icon::XCircle => 0xe4f8,
             Icon::FloppyDisk => 0xe248,
@@ -323,6 +327,7 @@ impl Icon {
             Icon::SkipForward => "skip-forward",
             Icon::PlusCircle => "plus-circle",
             Icon::MinusCircle => "minus-circle",
+            Icon::Check => "check",
             Icon::CheckCircle => "check-circle",
             Icon::XCircle => "x-circle",
             Icon::FloppyDisk => "floppy-disk",
@@ -402,6 +407,8 @@ pub struct IconButton<'a> {
     count: Option<usize>,
     corner_radius_override: Option<CornerRadius>,
     icon_size_override: Option<f32>,
+    rest_color_override: Option<Color32>,
+    content_shift: f32,
 }
 
 impl<'a> IconButton<'a> {
@@ -421,6 +428,8 @@ impl<'a> IconButton<'a> {
             count: None,
             corner_radius_override: None,
             icon_size_override: None,
+            rest_color_override: None,
+            content_shift: 0.0,
         }
     }
 
@@ -502,6 +511,22 @@ impl<'a> IconButton<'a> {
         self
     }
 
+    /// Paints an icon button's icon with `rest_color` instead of the muted
+    /// text colour while it is off and the pointer is elsewhere, for a surface
+    /// whose icons stand over a picture.
+    pub fn rest_color(mut self, rest_color: Color32) -> Self {
+        self.rest_color_override = Some(rest_color);
+        self
+    }
+
+    /// Moves the icon and label `content_shift` points right of the button's
+    /// centre, or left when negative, so an icon beside a rounded end looks
+    /// centred.
+    pub fn content_shift(mut self, content_shift: f32) -> Self {
+        self.content_shift = content_shift;
+        self
+    }
+
     /// Returns the label the button shows, empty for an icon on its own.
     pub fn label_text(&self) -> &'a str {
         self.label
@@ -563,7 +588,8 @@ impl<'a> IconButton<'a> {
             look.content_color = if self.active || is_pointed {
                 crate::style::text_strong()
             } else {
-                crate::style::text_muted()
+                self.rest_color_override
+                    .unwrap_or_else(crate::style::text_muted)
             };
         } else if self.active {
             look.content_color = crate::style::text_strong();
@@ -669,7 +695,7 @@ impl Widget for IconButton<'_> {
             );
             let icon_rect = Rect::from_center_size(
                 egui::pos2(
-                    rect.center().x - content_size.x * 0.5 + icon_size * 0.5,
+                    rect.center().x + self.content_shift - content_size.x * 0.5 + icon_size * 0.5,
                     rect.center().y,
                 ),
                 Vec2::splat(icon_size),
@@ -815,8 +841,10 @@ pub fn rich(icon: Icon, label: &str) -> egui::RichText {
 /// such as a dock tab's title. The icon draws in the duotone family and the
 /// label in the UI's proportional family, so the label's spaces have the UI
 /// font's width: the duotone face maps the space itself, half an em wide. Both
-/// runs are centred on one line. Their colour is [`Color32::PLACEHOLDER`], so
-/// the widget that draws the layout still tints it with its own text colour.
+/// runs are centred on one line. The label's colour is
+/// [`Color32::PLACEHOLDER`], so the widget that draws the layout still tints it
+/// with its own text colour. The icon takes `icon_color`, and without one it
+/// follows the label.
 pub fn build_icon_label_layout(
     icon: Icon,
     label: &str,
@@ -824,6 +852,7 @@ pub fn build_icon_label_layout(
     icon_size_increase: f32,
     gap: f32,
     side_padding: f32,
+    icon_color: Option<Color32>,
 ) -> egui::text::LayoutJob {
     let (_, line) = icon.duotone();
     let build_format = |size: f32, family: FontFamily| egui::text::TextFormat {
@@ -832,15 +861,15 @@ pub fn build_icon_label_layout(
         valign: egui::Align::Center,
         ..Default::default()
     };
-    let mut layout = egui::text::LayoutJob::default();
-    layout.append(
-        &line.to_string(),
-        side_padding,
-        build_format(
+    let icon_format = egui::text::TextFormat {
+        color: icon_color.unwrap_or(Color32::PLACEHOLDER),
+        ..build_format(
             label_size + icon_size_increase,
             FontFamily::Name(DUOTONE_FAMILY.into()),
-        ),
-    );
+        )
+    };
+    let mut layout = egui::text::LayoutJob::default();
+    layout.append(&line.to_string(), side_padding, icon_format);
     layout.append(
         label,
         gap,
@@ -1213,7 +1242,15 @@ mod tests {
     /// ends.
     #[test]
     fn an_icon_label_layout_draws_the_label_in_the_ui_family() {
-        let layout = build_icon_label_layout(Icon::Gear, "Project Settings", 11.5, 3.0, 4.0, 2.0);
+        let layout = build_icon_label_layout(
+            Icon::Gear,
+            "Project Settings",
+            11.5,
+            3.0,
+            4.0,
+            2.0,
+            Some(crate::style::text_muted()),
+        );
         let (_, gear_line) = Icon::Gear.duotone();
         assert_eq!(layout.text, format!("{gear_line}Project Settings"));
         assert_eq!(
@@ -1227,6 +1264,8 @@ mod tests {
             FontId::new(14.5, FontFamily::Name(DUOTONE_FAMILY.into()))
         );
         assert_eq!(icon_section.leading_space, 2.0);
+        assert_eq!(icon_section.format.color, crate::style::text_muted());
+        assert_eq!(layout.sections[1].format.color, Color32::PLACEHOLDER);
         let label_section = &layout.sections[1];
         assert_eq!(
             label_section.format.font_id,

@@ -125,6 +125,56 @@ pub fn remember_pane_rect(browser: &mut ProjectBrowser, rect: egui::Rect) {
     );
 }
 
+/// Returns whether an asset dragged over `response` would move into `folder`:
+/// false over a read-only folder, and for an asset that already lives there.
+pub fn is_fitting_asset_over(response: &egui::Response, folder: &str, read_only: bool) -> bool {
+    !read_only
+        && response
+            .dnd_hover_payload::<String>()
+            .is_some_and(|dragged_asset| assets::drop_destination(&dragged_asset, folder).is_some())
+}
+
+/// Draws one folder row of the tree through `add_row` and, while an asset that
+/// fits is dragged over it, gives it the selection tint and the active border.
+///
+/// The tint lies behind the row, so its place in the paint order is reserved
+/// before the row is drawn.
+pub fn draw_folder_drop_row(
+    ui: &mut egui::Ui,
+    folder: &str,
+    read_only: bool,
+    add_row: &mut dyn FnMut(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    let tint_shape_index = ui.painter().add(egui::Shape::Noop);
+    let response = add_row(ui);
+    if is_fitting_asset_over(&response, folder, read_only) {
+        let corner_radius = ui.visuals().widgets.hovered.corner_radius;
+        ui.painter().set(
+            tint_shape_index,
+            egui::epaint::RectShape::filled(response.rect, corner_radius, style::selection()),
+        );
+        paint_folder_drop_border(ui, response.rect, corner_radius);
+    }
+    response
+}
+
+/// Paints the solid border of a folder row or tile a fitting asset is over.
+pub fn paint_folder_drop_border(
+    ui: &egui::Ui,
+    folder_rect: egui::Rect,
+    corner_radius: egui::CornerRadius,
+) {
+    ui.painter().rect_stroke(
+        folder_rect,
+        corner_radius,
+        egui::Stroke::new(
+            style::editor_tokens().field.border_width,
+            outline::select_drop_border_color(true),
+        ),
+        egui::StrokeKind::Inside,
+    );
+}
+
 /// Queues the move a tile dropped on `response` asks for, unless `folder`
 /// names a read-only tree.
 pub fn accept_asset_drop(
@@ -180,14 +230,19 @@ pub fn asset_tile(
     remember_tile_rect(browser, &key, rect);
     let visuals = ui.visuals().clone();
     let selected = writes.selection.asset() == Some(key.as_str());
-    if selected || response.hovered() {
-        let fill = if selected {
+    let is_drop_target =
+        browser::is_folder(row) && is_fitting_asset_over(&response, &key, row.read_only);
+    if selected || is_drop_target || response.hovered() {
+        let fill = if selected || is_drop_target {
             visuals.selection.bg_fill
         } else {
             visuals.widgets.hovered.weak_bg_fill
         };
         ui.painter()
             .rect_filled(rect, assets_metrics.tile_corner_radius, fill);
+    }
+    if is_drop_target {
+        paint_folder_drop_border(ui, rect, assets_metrics.tile_corner_radius.into());
     }
     // Step 2: draw the preview image, or the type icon alone, then the name
     // under it.
@@ -345,7 +400,7 @@ pub fn asset_tile(
             );
         }
     }
-    kit::tooltip::on_hover_text(response, key.as_str());
+    tooltip::on_hover_text(response, key.as_str());
 }
 
 /// Returns the icon a row's tile draws: a folder icon, an asset type's icon by
@@ -423,22 +478,17 @@ pub fn asset_menu_items(
     pending: &mut PendingEditorCommands,
     placements: &mut PlacementHost<'_>,
 ) {
-    if icons::add_icon_button(
-        ui,
-        icons::IconButton::new(icons::Icon::PencilSimple, "Rename Asset..."),
-    )
-    .clicked()
-    {
+    let rename_row = MenuRow::new("Rename Asset...").with_icon(icons::Icon::PencilSimple);
+    if add_menu_row(ui, rename_row).clicked() {
         assets::open_rename(dialog, selection, &snapshot.assets);
         ui.close();
     }
-    if icons::add_icon_button_enabled(
-        ui,
-        assets::can_delete(selection, &snapshot.assets),
-        icons::IconButton::new(icons::Icon::Trash, "Delete Asset"),
-    )
-    .clicked()
-    {
+    add_menu_separator(ui);
+    let delete_row = MenuRow::new("Delete Asset")
+        .with_icon(icons::Icon::Trash)
+        .with_enabled(assets::can_delete(selection, &snapshot.assets))
+        .with_destructive_look();
+    if add_menu_row(ui, delete_row).clicked() {
         assets::delete_selection(pending, selection, &snapshot.assets);
         ui.close();
     }
@@ -476,9 +526,9 @@ pub fn asset_container_menu(
     folder: &str,
 ) {
     if !assets::is_read_only_key(&snapshot.assets, folder)
-        && icons::add_icon_button(
+        && add_menu_row(
             ui,
-            icons::IconButton::new(icons::Icon::Plus, "Create New Asset..."),
+            MenuRow::new("Create New Asset...").with_icon(icons::Icon::Plus),
         )
         .clicked()
     {
@@ -490,12 +540,9 @@ pub fn asset_container_menu(
         );
         ui.close();
     }
-    if icons::add_icon_button(
-        ui,
-        icons::IconButton::new(icons::Icon::FolderOpen, "Open Folder in File Explorer"),
-    )
-    .clicked()
-    {
+    let reveal_row =
+        MenuRow::new("Open Folder in File Explorer").with_icon(icons::Icon::FolderOpen);
+    if add_menu_row(ui, reveal_row).clicked() {
         pending.reveal(folder.to_owned());
         pill_core::debug!(
             target: telemetry_target::EDITOR,
@@ -625,7 +672,7 @@ pub fn asset_dialog_window(
                                 ui.checkbox(&mut keep, "Keep the existing guid")
                             }),
                         );
-                        if kit::tooltip::on_hover_text(
+                        if tooltip::on_hover_text(
                             keep_checkbox,
                             "Other assets that reference this one stay valid. Untick to write a fresh guid.",
                         )

@@ -3,6 +3,7 @@
 //! # Responsibilities
 //!
 //! - [`inspector_panel`]: the panel body, its header and its sections.
+//! - [`subject_header`]: the icon tile, name and second line at the top.
 //! - [`inspector_fields`]: the field rows and the control each row draws.
 //! - [`inspector_widgets`]: the field controls.
 //! - [`inspector_settings`]: the asset import settings rows.
@@ -32,6 +33,15 @@ pub use inspector_panel::inspector_panel;
 pub use inspector_panel::inspector_section_commands;
 pub use inspector_panel::inspector_section_header;
 
+/// The [`subject_header`] module: the row at the top of the Inspector that names its subject.
+pub mod subject_header;
+
+pub use subject_header::draw_second_line_text;
+pub use subject_header::draw_subject_header;
+pub use subject_header::format_component_count;
+pub use subject_header::SubjectHeader;
+pub use subject_header::SubjectHeaderPlacement;
+
 /// The [`inspector_fields`] module: the inspector's field rows: the decorators
 /// a component declares, the row model and the control each row draws.
 pub mod inspector_fields;
@@ -54,13 +64,14 @@ pub use inspector_fields::EntityRowInput;
 /// The [`inspector_widgets`] module: the inspector's field controls.
 pub mod inspector_widgets;
 
-pub use inspector_widgets::axis_slot;
 pub use inspector_widgets::build_field_edit;
 pub use inspector_widgets::draw_float_field;
 pub use inspector_widgets::draw_inspector_color_field;
+pub use inspector_widgets::draw_text_row;
 pub use inspector_widgets::enum_edit;
 pub use inspector_widgets::fixed_width_field;
 pub use inspector_widgets::integer_edit;
+pub use inspector_widgets::paint_asset_drop_border;
 pub use inspector_widgets::read_only_row;
 pub use inspector_widgets::scalar_edit;
 pub use inspector_widgets::scalar_edit_decorated;

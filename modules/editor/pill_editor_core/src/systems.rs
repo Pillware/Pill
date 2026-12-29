@@ -8,9 +8,8 @@
 //!   and which one a system's owner puts it in.
 //! - [`collect_systems_by_phase`] and [`build_phase_heading`]: a section's systems in run
 //!   order under their phase headings.
-//! - [`build_system_row_key`] and [`build_system_row_title`]: the row's fold
-//!   key and its text, marked `[ambiguous]` when another system has the same
-//!   name.
+//! - [`build_system_row_key`] and [`collect_system_tags`]: the row's fold
+//!   key and its tags, one of which says that another system has the same name.
 //! - [`system_state_label`] and [`system_toggle`]: the `on`/`off` button text
 //!   and the recorded `SetSystemEnabled` edit it queues, under the history
 //!   label `system {index} on|off`.
@@ -32,6 +31,8 @@ use pill_engine::{RunPhase, SystemOwner};
 
 // Current crate
 use crate::editor_state::{EditorCommand, SystemSummary};
+use crate::icons::Icon;
+use crate::tag::{Tag, TagLook};
 
 // =============================================================================
 // SystemSection
@@ -130,14 +131,18 @@ pub fn build_system_row_key(index: usize) -> String {
     format!("systems.system.{index}")
 }
 
-/// The title a system's row shows: its name, marked `[ambiguous]` when another
-/// system shares the name.
-pub fn build_system_row_title(system: &SystemSummary) -> String {
-    if system.name_is_ambiguous {
-        format!("{} [ambiguous]", system.name)
-    } else {
-        system.name.clone()
-    }
+/// The tags a system's row shows after its name: `Play` when it runs only
+/// while the game plays, and `Ambiguous` when another system shares its name.
+pub fn collect_system_tags(system: &SystemSummary) -> Vec<Tag<'static>> {
+    let play_tag = (!system.run_in_edit_mode).then(|| {
+        Tag::new("Play")
+            .with_icon(Icon::Play)
+            .with_look(TagLook::Play)
+    });
+    let ambiguous_tag = system
+        .name_is_ambiguous
+        .then(|| Tag::new("Ambiguous").with_look(TagLook::Warning));
+    play_tag.into_iter().chain(ambiguous_tag).collect()
 }
 
 /// The state button's text for a system: `on` or `off`.
@@ -209,17 +214,18 @@ mod tests {
     }
 
     #[test]
-    fn the_row_title_marks_an_ambiguous_name() {
+    fn the_row_tags_name_play_only_and_ambiguous_systems() {
         assert_eq!(build_system_row_key(3), "systems.system.3");
         let plain_system = build_summary(0, "tick", SystemOwner::PROJECT, RunPhase::Project);
-        assert_eq!(build_system_row_title(&plain_system), "tick");
+        let ambiguous_tag = Tag::new("Ambiguous").with_look(TagLook::Warning);
+        assert!(!collect_system_tags(&plain_system).contains(&ambiguous_tag));
         let mut ambiguous_system =
             build_summary(0, "tick", SystemOwner::PROJECT_EDITOR, RunPhase::Project);
         ambiguous_system.name_is_ambiguous = true;
-        assert_eq!(
-            build_system_row_title(&ambiguous_system),
-            "tick [ambiguous]"
-        );
+        ambiguous_system.run_in_edit_mode = true;
+        assert_eq!(collect_system_tags(&ambiguous_system), [ambiguous_tag]);
+        ambiguous_system.run_in_edit_mode = false;
+        assert_eq!(collect_system_tags(&ambiguous_system).len(), 2);
     }
 
     #[test]

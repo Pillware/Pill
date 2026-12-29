@@ -506,9 +506,10 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     )
     print_ok(f"inspector detail {state.picked_entity} components={match.group(1)}")
 
-    # The Inspector's top row is its subject: a circle icon at the heading's
-    # size beside the entity's name, which is drawn larger than a body row.
-    # The shell reports the row's geometry and both sizes once per placement.
+    # The Inspector's top row is its subject: an icon on a tile beside the
+    # entity's name, which is drawn larger than a body row. The shell reports
+    # the rectangle around the tile and the name, and both sizes, once per
+    # placement.
     header_pattern = (
         log_layout.message_then_fields_pattern(
             re.escape(INSPECTOR_HEADER_TOKEN),
@@ -520,16 +521,17 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     # from an earlier frame: search the whole log rather than from `begin`.
     header_line = session.wait(header_pattern, 60, "the inspector header")
     header = session.find(header_pattern, 0)
+    header_height = float(header.group(4))
     icon_size = float(header.group(5))
     font_size = float(header.group(6))
-    assert icon_size > 0.0, f"the header drew no circle: {header.group(0)}"
-    assert icon_size == font_size, (
-        "the circle is not the heading's size: {}".format(header.group(0))
+    assert icon_size > 0.0, f"the header drew no icon: {header.group(0)}"
+    assert icon_size < header_height, (
+        "the icon does not fit the header's tile: {}".format(header.group(0))
     )
     assert font_size > BODY_TEXT_SIZE, (
         "the entity's name is not larger than a body row: {}".format(header.group(0))
     )
-    print_ok(f"inspector header circle={icon_size} name={font_size}")
+    print_ok(f"inspector header icon={icon_size} name={font_size}")
 
     # The Inspector's rows are editable: a scripted `edit
     # array` mirrors a DragValue edit on the entity's component fields.

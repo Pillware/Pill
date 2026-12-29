@@ -131,6 +131,16 @@ pub enum ScriptedCommand {
         /// The point the release happens at.
         to: (f32, f32),
     },
+    /// `drag hold <x1> <y1> <x2> <y2>` - the same drag without its release, so
+    /// a run can look at the editor in the middle of a drag.
+    DragHold {
+        /// The point the press starts at.
+        from: (f32, f32),
+        /// The point the pointer is held at.
+        to: (f32, f32),
+    },
+    /// `drag release` - release the button a `drag hold` keeps down.
+    DragRelease,
     /// `gizmo drag <axis|plane> <dx> <dy>` - press a handle and drag it.
     GizmoDrag {
         /// The axis (`x`, `y`, `z`) or plane (`xy`, `xz`, `yz`) name.
@@ -890,7 +900,11 @@ impl ScriptedCommand {
             // one file to the OS drag. No mouse button is held there, so the
             // drag ends at once and is safe to drive from the file.
             // `drag element <id> <dx> <dy> <dz>` nudges one element instead.
+            // `drag hold x1 y1 x2 y2` keeps the button down until
+            // `drag release`.
             "drag" => {
+                let is_drag_hold = cursor.rest().starts_with("hold ");
+                let is_drag_release = cursor.rest() == "release";
                 let is_drag_out = {
                     let rest = cursor.rest();
                     rest == "out" || rest.starts_with("out ")
@@ -911,6 +925,14 @@ impl ScriptedCommand {
                     let z = number(&mut cursor, "drag element needs three deltas")?;
                     cursor.finish(verb)?;
                     Ok(ScriptedCommand::DragElement { id, delta: [x, y, z] })
+                } else if is_drag_hold {
+                    cursor.word();
+                    let from = point(&mut cursor, "drag hold needs x1 y1 x2 y2")?;
+                    let to = point(&mut cursor, "drag hold needs x1 y1 x2 y2")?;
+                    cursor.finish(verb)?;
+                    Ok(ScriptedCommand::DragHold { from, to })
+                } else if is_drag_release {
+                    Ok(ScriptedCommand::DragRelease)
                 } else {
                     let from = point(&mut cursor, "drag needs x1 y1 x2 y2")?;
                     let to = point(&mut cursor, "drag needs x1 y1 x2 y2")?;
@@ -2273,6 +2295,17 @@ mod tests {
                     from: (10.0, 20.0),
                     to: (40.0, 60.0),
                 },
+            },
+            Accept {
+                line: "drag hold 10 20 40 60",
+                command: ScriptedCommand::DragHold {
+                    from: (10.0, 20.0),
+                    to: (40.0, 60.0),
+                },
+            },
+            Accept {
+                line: "drag release",
+                command: ScriptedCommand::DragRelease,
             },
             Accept {
                 line: "drag out local/temp/shot.png",

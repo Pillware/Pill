@@ -10,8 +10,8 @@
 //! - Provide the bridge from the shell's window events to egui's input
 //!   ([`input`]), the editor's egui style ([`style`]) and Phosphor's vendored
 //!   icon fonts with the icons the chrome paints ([`icons`]).
-//! - Provide the toggle button ([`toggle`]): two opposite values of one
-//!   boolean inside a single track, the chosen value filled.
+//! - Provide the switch ([`switch`]) for an on/off setting and the tag
+//!   ([`tag`]) for a short state word.
 //! - Provide the combo button ([`combo_button`]): an action's icon button with
 //!   the chevron that opens its menu joined to its right edge, no gap between.
 //! - Provide the value slider ([`slider`]): one track filled up to the value,
@@ -162,6 +162,9 @@ pub mod inspector;
 pub mod labels;
 /// The `egui_dock` layout: tab set, default layout and persistence.
 pub mod layout;
+/// The row every menu draws: a slot for an icon or a check, the label and the
+/// command's shortcut.
+pub mod menu_row;
 /// The editor's menu bar: its titles, metrics and the items each menu holds.
 pub mod menubar;
 /// The viewport navigation gizmo: its geometry, what a click names and what it
@@ -170,6 +173,12 @@ pub mod navigation;
 /// What the host and the editor did, as plain data: toast events and Problems
 /// rows.
 pub mod notices;
+/// The number field: a value that is dragged or typed, with an optional axis
+/// tab inside its left edge.
+pub mod number_field;
+/// The dashed outline of a read-only field and a drop strip, and the border of
+/// a field an item is dragged over.
+pub mod outline;
 /// The editor panels a module registers: their ids, draw functions, a marker
 /// that says whether their module is still loaded, and the dock tab slot they
 /// fill.
@@ -223,15 +232,18 @@ pub mod splash;
 pub mod state_watch;
 /// The editor's egui theme.
 pub mod style;
+/// The switch: an on/off setting drawn as a knob sliding in a track.
+pub mod switch;
 /// The Systems tab's shared logic: row labels, system toggles and the pause
 /// control.
 pub mod systems;
-/// The toggle button: two opposite values in one rounded track, the chosen
-/// one filled.
-pub mod toggle;
+/// The tag: a short state word in a rounded pill.
+pub mod tag;
 /// The tool layer: the modes a scene view can be in, the registry that holds
 /// them and which one is active.
 pub mod tools;
+/// The editor's tooltips, in its own padding and text size.
+pub mod tooltip;
 /// How a module's declared type name matches a stored type name.
 pub(crate) mod type_names;
 /// The editor UI debugger: its state, the elements the shell's helpers record

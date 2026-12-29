@@ -1,0 +1,211 @@
+//! The tag: a short state word in a fully rounded pill, such as `Play` beside
+//! a system or `Restart` beside a preference.
+//!
+//! # Responsibilities
+//!
+//! - [`Tag`]: the widget, a word with an optional small icon before it.
+//! - [`TagLook`]: which pair of colours it takes.
+//! - [`add_tag`]: adds a tag and records it for the editor UI debugger.
+//!
+//! # Design
+//!
+//! A tag only shows a state and takes no clicks, so the row it sits in keeps
+//! its own click area. Its size comes from [`Tag::measure_size`], which a row
+//! that reserves the space first calls before it lays its text out.
+
+// External crates
+use egui::{Color32, FontId, Pos2, Rect, Response, Sense, Ui, Vec2, Widget};
+
+// Current crate
+use crate::icons::{paint_duotone, Icon};
+use crate::style;
+use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
+
+// =============================================================================
+// Types
+// =============================================================================
+
+/// The colours a tag takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TagLook {
+    /// Grey: a plain fact or a count.
+    #[default]
+    Neutral,
+    /// Blue: something that happens only while the game plays.
+    Play,
+    /// Yellow: something to look at.
+    Warning,
+}
+
+impl TagLook {
+    /// The pill's fill and the colour of its word and icon, in that order.
+    pub fn select_colors(self) -> (Color32, Color32) {
+        match self {
+            Self::Neutral => (style::tag_neutral_fill(), style::text()),
+            Self::Play => (style::tag_play_fill(), style::axis_z_text()),
+            Self::Warning => (style::tag_warn_fill(), style::warning()),
+        }
+    }
+}
+
+/// A short word in a rounded pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tag<'a> {
+    /// The word the pill shows, as written.
+    label: &'a str,
+    /// The small icon before the word.
+    icon: Option<Icon>,
+    /// The pill's colours.
+    look: TagLook,
+}
+
+impl<'a> Tag<'a> {
+    /// Creates a grey tag that shows `label` and no icon.
+    pub fn new(label: &'a str) -> Self {
+        Self {
+            label,
+            icon: None,
+            look: TagLook::Neutral,
+        }
+    }
+
+    /// Puts `icon` before the word.
+    pub fn with_icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// Gives the tag the colours of `look`.
+    pub fn with_look(mut self, look: TagLook) -> Self {
+        self.look = look;
+        self
+    }
+
+    /// The size the tag takes in `ui`, in points.
+    pub fn measure_size(&self, ui: &Ui) -> Vec2 {
+        let tag_metrics = style::editor_tokens().tag;
+        let label_width = self.build_label_galley(ui).size().x;
+        Vec2::new(
+            self.measure_label_offset() + label_width + tag_metrics.side_padding,
+            tag_metrics.height,
+        )
+    }
+
+    /// The distance from the pill's left edge to the word: the padding, and the
+    /// icon with its gap when there is one.
+    fn measure_label_offset(&self) -> f32 {
+        let editor_tokens = style::editor_tokens();
+        let tag_metrics = editor_tokens.tag;
+        match self.icon {
+            Some(_) => {
+                tag_metrics.icon_side_padding + editor_tokens.icons.tag + tag_metrics.icon_gap
+            }
+            None => tag_metrics.side_padding,
+        }
+    }
+
+    /// Lays the word out in the tag's text size and colour.
+    fn build_label_galley(&self, ui: &Ui) -> std::sync::Arc<egui::Galley> {
+        let (_, text_color) = self.look.select_colors();
+        ui.painter().layout_no_wrap(
+            self.label.to_owned(),
+            FontId::proportional(style::editor_tokens().tag.text_size),
+            text_color,
+        )
+    }
+}
+
+impl Widget for Tag<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let icon_size = style::editor_tokens().icons.tag;
+        let (fill_color, text_color) = self.look.select_colors();
+        let (tag_rect, response) = ui.allocate_exact_size(self.measure_size(ui), Sense::hover());
+        ui.painter()
+            .rect_filled(tag_rect, tag_rect.height() / 2.0, fill_color);
+        if let Some(icon) = self.icon {
+            let icon_left = tag_rect.left() + style::editor_tokens().tag.icon_side_padding;
+            let icon_rect = Rect::from_min_size(
+                Pos2::new(icon_left, tag_rect.center().y - icon_size / 2.0),
+                Vec2::splat(icon_size),
+            );
+            paint_duotone(ui.painter(), icon_rect, icon, text_color);
+        }
+        let label_galley = self.build_label_galley(ui);
+        let label_position = Pos2::new(
+            tag_rect.left() + self.measure_label_offset(),
+            tag_rect.center().y - label_galley.size().y / 2.0,
+        );
+        ui.painter()
+            .galley(label_position, label_galley, text_color);
+        response
+    }
+}
+
+// =============================================================================
+// Free Functions
+// =============================================================================
+
+/// Adds `tag` to `ui` and records it for the editor UI debugger under its
+/// word.
+#[track_caller]
+pub fn add_tag(ui: &mut Ui, tag: Tag<'_>) -> Response {
+    let response = ui.add(tag);
+    record_element(
+        ElementRole::Tag,
+        Some(tag.label),
+        response.rect,
+        std::panic::Location::caller(),
+        HelperOrigin::new("add_tag", file!(), line!()),
+    );
+    response
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, RawInput};
+
+    /// Runs `check` inside one egui pass in the editor's style.
+    fn run_in_pass(mut check: impl FnMut(&mut Ui)) {
+        let egui_context = Context::default();
+        style::apply(&egui_context);
+        let mut pass_output = egui_context.run_ui(RawInput::default(), |ui| check(ui));
+        // Nothing paints here, so the font atlas has no texture to reach.
+        pass_output.textures_delta.clear();
+    }
+
+    /// The icon adds its size and gap, and the padding before it is smaller
+    /// than the padding before a word.
+    #[test]
+    fn an_icon_widens_the_pill() {
+        run_in_pass(|ui| {
+            let plain_size = Tag::new("Play").measure_size(ui);
+            let icon_size = Tag::new("Play").with_icon(Icon::Play).measure_size(ui);
+            assert_eq!(plain_size.y, 18.0);
+            assert_eq!(icon_size.y, 18.0);
+            // 6 + 8 + 4 before the word instead of 8.
+            assert_eq!(icon_size.x - plain_size.x, 10.0);
+            assert_eq!(ui.add(Tag::new("Play")).rect.size(), plain_size);
+        });
+    }
+
+    #[test]
+    fn each_look_has_its_own_colors() {
+        assert_eq!(
+            TagLook::Neutral.select_colors(),
+            (style::tag_neutral_fill(), style::text())
+        );
+        assert_eq!(
+            TagLook::Play.select_colors(),
+            (style::tag_play_fill(), style::axis_z_text())
+        );
+        assert_eq!(
+            TagLook::Warning.select_colors(),
+            (style::tag_warn_fill(), style::warning())
+        );
+    }
+}

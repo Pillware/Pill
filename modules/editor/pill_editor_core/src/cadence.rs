@@ -3,8 +3,8 @@
 //! # Responsibilities
 //!
 //! - Name every reason a frame is asked for: input, a scripted command, a
-//!   changed snapshot, a resize, something moving, or egui's own repaint
-//!   request.
+//!   changed snapshot, a resize, something moving, egui's own repaint request
+//!   or a changed scene badge.
 //! - Decide whether the loop draws at once or sleeps for the idle poll.
 //! - Count the frames it drew, how many of them were asked for, and how often
 //!   it waited.
@@ -13,17 +13,16 @@
 //!
 //! # Rules
 //!
-//! A frame is drawn at once when something asks for it - input arrived, a
-//! scripted command arrived, the snapshot changed, the window resized, egui
-//! asked for a repaint - or while something is moving, which keeps a running
-//! project at the display rate. Only a settled editor sleeps for
-//! [`IDLE_POLL`], so an idle one stops drawing.
+//! Any one of those reasons gets a frame drawn at once. A running project
+//! always counts as moving, so it keeps drawing at the display rate. When there
+//! is no reason to draw, the loop sleeps for [`IDLE_POLL_INTERVAL`] between
+//! frames.
 //!
 //! # Design
 //!
 //! The decision is plain data, so it can be tested without an event loop. The
-//! frontend collects this frame's [`FrameDemand`] and asks a [`Cadence`] what
-//! to do next. Nothing here touches a window, a clock or the world.
+//! frontend collects this frame's [`FrameDemand`] and asks a [`RedrawCadence`]
+//! what to do next. Nothing here touches a window, a clock or the world.
 
 // Standard library
 use std::time::Duration;
@@ -39,11 +38,11 @@ use std::time::Duration;
 /// event does. The loop wakes on this timer instead and draws the change, so
 /// this value is the Console tab's worst-case delay. Input still wakes the
 /// loop sooner.
-pub const IDLE_POLL: Duration = Duration::from_millis(250);
+pub const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How much of each new frame's rate goes into the displayed FPS; the rest
 /// keeps the running average.
-const FPS_SMOOTHING: f32 = 0.1;
+const NEW_FRAME_FPS_WEIGHT: f32 = 0.1;
 
 // =============================================================================
 // Types
@@ -51,54 +50,55 @@ const FPS_SMOOTHING: f32 = 0.1;
 
 /// What asks for the next frame.
 ///
-/// Each flag is set by whoever knows about it: the event handler sets `input`
-/// and `resized`, the scripted channel sets `scripted`, and the frame itself
-/// sets `snapshot`, `animating` and `repaint_requested`. The whole demand is
-/// cleared at the end of the frame that honoured it.
+/// The code that notices a reason sets its flag. The event handler sets
+/// `input_arrived` and `window_resized`, and the scripted channel sets
+/// `scripted_command_arrived`. The frame itself sets the other flags. All flags
+/// are cleared at the end of each frame, once the next wake is decided.
 ///
 /// Any flag asks for a frame at once. `animating` and `repaint_requested` are
 /// set again on each frame while something is moving or egui has asked to
-/// repaint, so the loop keeps drawing until both clear.
+/// repaint, so the loop keeps drawing until both stay unset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameDemand {
     /// Input arrived from a window - a pointer move or button, a key or text,
     /// the wheel - or a drag out of the editor finished.
-    pub input: bool,
+    pub input_arrived: bool,
     /// A scripted command arrived from the test channel.
-    pub scripted: bool,
+    pub scripted_command_arrived: bool,
     /// The snapshot this frame published differs from the last one.
-    pub snapshot: bool,
+    pub snapshot_changed: bool,
     /// The window's size or its scale factor changed.
-    pub resized: bool,
+    pub window_resized: bool,
     /// Something is moving: the engine is not paused, or a camera navigation
-    /// or scripted drag is in flight.
+    /// or scripted drag is in progress.
     pub animating: bool,
-    /// egui asked for a repaint at its own pace.
+    /// egui asked for another repaint. The delay egui gave is ignored, so the
+    /// next frame is drawn at once.
     pub repaint_requested: bool,
-    /// The pointer's scene badge changed - it went over one, pressed one or
-    /// left it. The renderer builds its picture before the shell reports the
-    /// state, so the style it carries lands on the following frame, and that
-    /// frame is owed whether or not anything else asks for it.
-    pub badge: bool,
+    /// The scene badge under the pointer, or the one being pressed, changed.
+    /// The renderer draws the badges before the shell reports this state, so
+    /// the new highlight only shows on the next frame. This flag makes sure
+    /// that frame is drawn.
+    pub scene_badge_changed: bool,
 }
 
 impl FrameDemand {
     /// Whether any reason to draw is set.
-    pub fn any(&self) -> bool {
-        self.input
-            || self.scripted
-            || self.snapshot
-            || self.resized
+    pub fn has_any_reason(&self) -> bool {
+        self.input_arrived
+            || self.scripted_command_arrived
+            || self.snapshot_changed
+            || self.window_resized
             || self.animating
             || self.repaint_requested
-            || self.badge
+            || self.scene_badge_changed
     }
 }
 
 /// When the loop draws next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameWake {
-    /// Draw as soon as the loop gets the turn.
+    /// Draw again without sleeping first.
     Immediate,
     /// Sleep this long first; input still wakes the loop sooner.
     After(Duration),
@@ -106,78 +106,79 @@ pub enum FrameWake {
 
 /// The editor's redraw counters, and the mode that sets when it draws next.
 #[derive(Clone, Debug)]
-pub struct Cadence {
-    continuous: bool,
+pub struct RedrawCadence {
+    draws_every_frame: bool,
     /// Frames drawn since startup.
-    frames: u64,
+    drawn_frame_count: u64,
     /// Frames drawn because something asked for one; the continuous mode
     /// counts every frame.
-    demanded: u64,
-    /// Times the loop went to sleep instead of drawing.
-    waits: u64,
+    demanded_frame_count: u64,
+    /// Times the loop went to sleep instead of drawing again at once.
+    wait_count: u64,
 }
 
-impl Cadence {
-    /// A cadence with an explicit mode: `continuous` draws every frame,
-    /// whatever the demand is.
-    pub fn new(continuous: bool) -> Self {
+impl RedrawCadence {
+    /// Creates a cadence with all counters at zero. When `draws_every_frame` is
+    /// true the loop never sleeps, whatever the demand is.
+    pub fn new(draws_every_frame: bool) -> Self {
         Self {
-            continuous,
-            frames: 0,
-            demanded: 0,
-            waits: 0,
+            draws_every_frame,
+            drawn_frame_count: 0,
+            demanded_frame_count: 0,
+            wait_count: 0,
         }
     }
 
     /// Whether every frame is drawn regardless of demand.
-    pub fn continuous(&self) -> bool {
-        self.continuous
+    pub fn draws_every_frame(&self) -> bool {
+        self.draws_every_frame
     }
 
     /// Frames drawn since startup.
-    pub fn frames(&self) -> u64 {
-        self.frames
+    pub fn drawn_frame_count(&self) -> u64 {
+        self.drawn_frame_count
     }
 
     /// Frames drawn because something asked for one; the continuous mode
     /// counts every frame.
-    pub fn demanded(&self) -> u64 {
-        self.demanded
+    pub fn demanded_frame_count(&self) -> u64 {
+        self.demanded_frame_count
     }
 
     /// How many times the loop slept between frames.
-    pub fn waits(&self) -> u64 {
-        self.waits
+    pub fn wait_count(&self) -> u64 {
+        self.wait_count
     }
 
-    /// Count the frame the loop just drew.
+    /// Counts the frame the loop just drew, and counts it as demanded when
+    /// `demand` holds a reason or the cadence is continuous.
     pub fn record_frame(&mut self, demand: FrameDemand) {
-        self.frames += 1;
-        if self.continuous || demand.any() {
-            self.demanded += 1;
+        self.drawn_frame_count += 1;
+        if self.draws_every_frame || demand.has_any_reason() {
+            self.demanded_frame_count += 1;
         }
     }
 
-    /// Count a sleep the loop took.
+    /// Counts one sleep of the loop.
     pub fn record_wait(&mut self) {
-        self.waits += 1;
+        self.wait_count += 1;
     }
 
-    /// Decide when to draw next.
+    /// Decides when to draw next.
     ///
     /// The loop draws at once when the cadence is continuous or
-    /// [`FrameDemand::any`] reports a reason to draw, and sleeps for
-    /// [`IDLE_POLL`] otherwise.
-    pub fn decide(&self, demand: FrameDemand) -> FrameWake {
-        if self.continuous || demand.any() {
+    /// [`FrameDemand::has_any_reason`] reports a reason to draw. Otherwise it
+    /// sleeps for [`IDLE_POLL_INTERVAL`].
+    pub fn decide_next_wake(&self, demand: FrameDemand) -> FrameWake {
+        if self.draws_every_frame || demand.has_any_reason() {
             FrameWake::Immediate
         } else {
-            FrameWake::After(IDLE_POLL)
+            FrameWake::After(IDLE_POLL_INTERVAL)
         }
     }
 }
 
-impl Default for Cadence {
+impl Default for RedrawCadence {
     fn default() -> Self {
         Self::new(false)
     }
@@ -190,15 +191,15 @@ impl Default for Cadence {
 /// Computes the displayed frame rate after one frame.
 ///
 /// `delta_seconds` is the frame's duration; a non-positive duration leaves
-/// `previous` unchanged. A non-positive `previous` seeds the average from the
-/// first frame's rate.
-pub fn compute_smoothed_fps(previous: f32, delta_seconds: f32) -> f32 {
+/// `previous_fps` unchanged. When `previous_fps` is zero or less there is no
+/// average yet, so this frame's own rate is returned.
+pub fn compute_smoothed_fps(previous_fps: f32, delta_seconds: f32) -> f32 {
     if delta_seconds <= 0.0 {
-        return previous;
+        return previous_fps;
     }
     let instantaneous_fps = 1.0 / delta_seconds;
-    if previous > 0.0 {
-        previous * (1.0 - FPS_SMOOTHING) + instantaneous_fps * FPS_SMOOTHING
+    if previous_fps > 0.0 {
+        previous_fps * (1.0 - NEW_FRAME_FPS_WEIGHT) + instantaneous_fps * NEW_FRAME_FPS_WEIGHT
     } else {
         instantaneous_fps
     }
@@ -216,64 +217,67 @@ mod tests {
     fn the_smoothed_rate_seeds_from_the_first_frame_and_moves_by_one_weight() {
         assert!((compute_smoothed_fps(0.0, 0.02) - 50.0).abs() < f32::EPSILON);
         let smoothed_rate = compute_smoothed_fps(50.0, 0.04);
-        let expected = 50.0 * (1.0 - FPS_SMOOTHING) + 25.0 * FPS_SMOOTHING;
-        assert!((smoothed_rate - expected).abs() < 1e-4);
+        let expected_rate = 50.0 * (1.0 - NEW_FRAME_FPS_WEIGHT) + 25.0 * NEW_FRAME_FPS_WEIGHT;
+        assert!((smoothed_rate - expected_rate).abs() < 1e-4);
         assert_eq!(compute_smoothed_fps(smoothed_rate, 0.0), smoothed_rate);
         assert_eq!(compute_smoothed_fps(smoothed_rate, -1.0), smoothed_rate);
     }
 
     #[test]
     fn a_continuous_cadence_always_draws_at_once() {
-        let cadence = Cadence::new(true);
-        assert_eq!(cadence.decide(FrameDemand::default()), FrameWake::Immediate);
+        let cadence = RedrawCadence::new(true);
+        assert_eq!(
+            cadence.decide_next_wake(FrameDemand::default()),
+            FrameWake::Immediate
+        );
     }
 
     #[test]
     fn each_urgent_reason_draws_at_once() {
-        let cadence = Cadence::new(false);
+        let cadence = RedrawCadence::new(false);
         for demand in [
             FrameDemand {
-                input: true,
+                input_arrived: true,
                 ..FrameDemand::default()
             },
             FrameDemand {
-                scripted: true,
+                scripted_command_arrived: true,
                 ..FrameDemand::default()
             },
             FrameDemand {
-                snapshot: true,
+                snapshot_changed: true,
                 ..FrameDemand::default()
             },
             FrameDemand {
-                resized: true,
+                window_resized: true,
                 ..FrameDemand::default()
             },
             FrameDemand {
-                badge: true,
+                scene_badge_changed: true,
                 ..FrameDemand::default()
             },
         ] {
-            assert!(demand.any());
-            assert_eq!(cadence.decide(demand), FrameWake::Immediate);
+            assert!(demand.has_any_reason());
+            assert_eq!(cadence.decide_next_wake(demand), FrameWake::Immediate);
         }
     }
 
     #[test]
     fn a_repaint_request_draws_at_once() {
-        let cadence = Cadence::new(false);
+        let cadence = RedrawCadence::new(false);
         let demand = FrameDemand {
             repaint_requested: true,
             ..FrameDemand::default()
         };
-        assert_eq!(cadence.decide(demand), FrameWake::Immediate);
+        assert_eq!(cadence.decide_next_wake(demand), FrameWake::Immediate);
     }
 
     #[test]
     fn an_idle_editor_sleeps_for_the_poll_interval() {
-        let cadence = Cadence::new(false);
+        let cadence = RedrawCadence::new(false);
         assert_eq!(
-            cadence.decide(FrameDemand::default()),
-            FrameWake::After(IDLE_POLL)
+            cadence.decide_next_wake(FrameDemand::default()),
+            FrameWake::After(IDLE_POLL_INTERVAL)
         );
     }
 
@@ -283,22 +287,22 @@ mod tests {
             animating: true,
             ..FrameDemand::default()
         };
-        assert!(demand.any());
-        let cadence = Cadence::new(false);
-        assert_eq!(cadence.decide(demand), FrameWake::Immediate);
+        assert!(demand.has_any_reason());
+        let cadence = RedrawCadence::new(false);
+        assert_eq!(cadence.decide_next_wake(demand), FrameWake::Immediate);
     }
 
     #[test]
     fn the_counters_separate_demanded_frames_from_idle_ones() {
-        let mut cadence = Cadence::new(false);
+        let mut cadence = RedrawCadence::new(false);
         cadence.record_frame(FrameDemand {
-            input: true,
+            input_arrived: true,
             ..FrameDemand::default()
         });
         cadence.record_frame(FrameDemand::default());
         cadence.record_wait();
-        assert_eq!(cadence.frames(), 2);
-        assert_eq!(cadence.demanded(), 1);
-        assert_eq!(cadence.waits(), 1);
+        assert_eq!(cadence.drawn_frame_count(), 2);
+        assert_eq!(cadence.demanded_frame_count(), 1);
+        assert_eq!(cadence.wait_count(), 1);
     }
 }

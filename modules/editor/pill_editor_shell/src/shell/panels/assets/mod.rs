@@ -26,6 +26,8 @@ pub use assets_panel::assets_path_bar;
 pub use assets_panel::assets_tree;
 pub use assets_panel::assets_zoom_bar;
 pub use assets_panel::folder_tree_rows;
+pub use assets_panel::format_drop_strip_text;
+pub use assets_panel::paint_drop_strip;
 
 /// The [`assets_tiles`] module: the assets tab's tiles, their menu and the asset dialog.
 pub mod assets_tiles;
@@ -38,6 +40,9 @@ pub use assets_tiles::asset_icon;
 pub use assets_tiles::asset_menu_items;
 pub use assets_tiles::asset_tile;
 pub use assets_tiles::asset_type_icon;
+pub use assets_tiles::draw_folder_drop_row;
+pub use assets_tiles::is_fitting_asset_over;
+pub use assets_tiles::paint_folder_drop_border;
 pub use assets_tiles::remember_pane_rect;
 pub use assets_tiles::remember_tree_row_rect;
 pub use assets_tiles::tile_name_job;

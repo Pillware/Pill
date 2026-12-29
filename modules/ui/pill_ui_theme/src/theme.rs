@@ -273,6 +273,10 @@ pub struct Spacing {
     /// Whether scroll bars float over the content. A floating bar is thin
     /// until the pointer reaches it and takes no layout width.
     pub scroll_floating: bool,
+    /// Whether a floating scroll bar's handle shows while the pointer is
+    /// elsewhere. The handle is then painted with the widget states' fills
+    /// (`bg_fill`) instead of their text colours.
+    pub scroll_handle_always_visible: bool,
 }
 
 impl Default for Spacing {
@@ -297,6 +301,7 @@ impl Default for Spacing {
             menu_spacing: 0.0,
             scroll_bar_width: 8.0,
             scroll_floating: false,
+            scroll_handle_always_visible: false,
         }
     }
 }
@@ -718,6 +723,7 @@ impl Theme {
                 menu_spacing: 0.0,
                 scroll_bar_width: 8.0,
                 scroll_floating: false,
+                scroll_handle_always_visible: false,
             },
             shape: Shape {
                 corner_radius: 0,
@@ -993,6 +999,9 @@ fn merge_spacing(spacing: &mut Spacing, overrides: &SpacingOverrides) -> Result<
     }
     if let Some(value) = overrides.scroll_floating {
         spacing.scroll_floating = value;
+    }
+    if let Some(value) = overrides.scroll_handle_always_visible {
+        spacing.scroll_handle_always_visible = value;
     }
     Ok(())
 }

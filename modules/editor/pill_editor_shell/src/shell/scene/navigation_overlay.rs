@@ -136,12 +136,12 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
             }
         }
     }
-    // Step 6: The three buttons in one row under the figure, in the viewport
-    // toolbar's look: the overlay's fill and border, its hover fill under the
-    // pointer and its open fill while held, the icon muted at rest and strong
-    // under the pointer. The projection button takes a click; the zoom and pan
+    // Step 6: The three round buttons in one column under the figure, in the
+    // viewport toolbar's look: the overlay's fill and border, its hover fill
+    // under the pointer and its open fill while held, the icon strong under the
+    // pointer. The projection button takes a click; the zoom and pan
     // buttons are drag handles, so they take a drag and no click.
-    let icon_side = ui.text_style_height(&egui::TextStyle::Button);
+    let icon_side = style::icon_metrics().toolbar;
     for (row, rect) in &layout.rows {
         let sense = match row {
             navigation::NavigationRow::ToggleProjection => egui::Sense::click(),
@@ -162,12 +162,12 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
         } else if button.hovered() {
             (style::overlay_hover(), style::text_strong())
         } else {
-            (style::overlay(), style::text_muted())
+            (style::overlay(), style::text())
         };
         let editor_tokens = style::editor_tokens();
         ui.painter().rect(
             *rect,
-            editor_tokens.scene.overlay_corner_radius,
+            rect.height() * 0.5,
             fill,
             egui::Stroke::new(
                 editor_tokens.floating_panel.border_width,
@@ -181,7 +181,7 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
             row.select_icon(camera.orthographic),
             icon_colour,
         );
-        let hovered_button = button.on_hover_text(row.label());
+        let hovered_button = tooltip::on_hover_text(button, row.label());
         if hovered_button.clicked() {
             request = navigation::row_request(*row);
         }
@@ -287,6 +287,7 @@ mod tests {
         let mut rendered = egui_context.run_ui(raw_input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 let mut viewer = EditorPanelViewer {
+                    unfocused_front_tabs: Vec::new(),
                     snapshot,
                     selection: &mut EditorSelection::default(),
                     ui_debugger: &mut EditorUiDebugger::default(),

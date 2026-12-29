@@ -394,6 +394,7 @@ mod tests {
         let command_states = pill_editor_core::placements::CommandStates::default();
         let command_draws = pill_editor_core::placements::CommandDraws::default();
         let mut viewer = EditorPanelViewer {
+            unfocused_front_tabs: Vec::new(),
             snapshot: &snapshot,
             selection: &mut selection,
             ui_debugger: &mut ui_debugger,

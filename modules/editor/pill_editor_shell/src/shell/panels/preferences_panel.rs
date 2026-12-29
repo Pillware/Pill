@@ -67,7 +67,12 @@ pub fn preferences_panel(
                 );
                 for field in preferences::PREFERENCE_FIELDS {
                     let mut row_edit = None;
-                    row(ui, field.label, Some(field.label), &mut |ui| {
+                    let label_tooltip = if field.needs_restart {
+                        format!("{} (takes effect after a restart)", field.label)
+                    } else {
+                        field.label.to_owned()
+                    };
+                    row(ui, field.label, Some(&label_tooltip), &mut |ui| {
                         row_edit = value_field::draw_stored_value_row(
                             ui,
                             egui::Id::new(("pill_editor_shell.preference", field.key)),
@@ -75,6 +80,7 @@ pub fn preferences_panel(
                             view.text(field.key),
                             view.is_stored(field.key),
                             "Remove the value from the preferences file, so the default applies.",
+                            field.needs_restart.then(|| tag::Tag::new("Restart")),
                         );
                     });
                     // Step 2: Preview the value while a drag is held, write the
@@ -230,7 +236,7 @@ pub fn preferences_panel(
                 for gizmo_type in &snapshot.gizmo_types {
                     row(ui, &gizmo_type.type_name, None, &mut |ui| {
                         let mut visible = gizmo_type.visible;
-                        if value_field::draw_bool_field(ui, &mut visible).is_some() {
+                        if switch::add_switch(ui, &mut visible).changed() {
                             pending.push(vec![EditorCommand::SetGizmoTypeVisible {
                                 type_name: gizmo_type.type_name.clone(),
                                 visible,

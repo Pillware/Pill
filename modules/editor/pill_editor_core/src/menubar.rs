@@ -131,9 +131,13 @@ pub enum MenuEntry {
         action: MenuAction,
         /// Whether the item can act. A disabled row is drawn greyed out.
         enabled: bool,
-        /// `Some(on)` marks a toggle or radio row, which the theme
-        /// highlights. `None` is a plain item.
+        /// `Some(on)` marks a toggle or radio row, which shows a check while
+        /// it is on. `None` is a plain item.
         checked: Option<bool>,
+        /// The keys that run the same command, as the row shows them.
+        shortcut: Option<String>,
+        /// Whether the row deletes something, which draws it in red.
+        is_destructive: bool,
     },
 }
 
@@ -304,6 +308,8 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
             action,
             enabled: true,
             checked: control_checked,
+            shortcut: command.shortcut.clone(),
+            is_destructive: false,
         });
     }
     let mut enabled = true;
@@ -425,6 +431,8 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
         action,
         enabled,
         checked,
+        shortcut: command.shortcut.clone(),
+        is_destructive: command.id == "editor.entity_delete",
     })
 }
 
@@ -450,15 +458,16 @@ pub fn play_toggle_command(run_mode: RunMode) -> EditorCommand {
 
 /// Returns the gizmo control a built-in command id names, if it names one.
 fn find_gizmo_control(command_id: &str) -> Option<GizmoControl> {
-    match command_id {
-        "editor.tool_translate" => Some(GizmoControl::Translate),
-        "editor.tool_rotate" => Some(GizmoControl::Rotate),
-        "editor.tool_scale" => Some(GizmoControl::Scale),
-        "editor.tool_space_toggle" => Some(GizmoControl::Space),
-        "editor.tool_snap_toggle" => Some(GizmoControl::Snap),
-        "editor.grid_toggle" => Some(GizmoControl::Grid),
-        _ => None,
-    }
+    [
+        GizmoControl::Translate,
+        GizmoControl::Rotate,
+        GizmoControl::Scale,
+        GizmoControl::Space,
+        GizmoControl::Snap,
+        GizmoControl::Grid,
+    ]
+    .into_iter()
+    .find(|control| control.command_id() == command_id)
 }
 
 /// Returns a gizmo control row as menu data: the label it shows for the current
@@ -608,7 +617,7 @@ mod tests {
                 "Save Scene",
                 "Save Scene As",
                 "Write Asset Meta",
-                "Editor preferences",
+                "Editor Preferences",
                 "Quit Editor",
             ]
         );
@@ -870,6 +879,7 @@ mod tests {
             separator_before: false,
             owner: crate::commands::BUILTIN_OWNER.to_string(),
             icon: None,
+            shortcut: None,
             placements: Vec::new(),
         });
         let snapshot = snapshot_fixture();
@@ -898,6 +908,7 @@ mod tests {
             separator_before: false,
             owner: "test_editor".to_string(),
             icon: None,
+            shortcut: None,
             placements: Vec::new(),
         });
         let snapshot = snapshot_fixture();

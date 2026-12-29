@@ -38,27 +38,28 @@ const DEFAULT_MAX_DECIMALS: usize = 3;
 /// response reports `changed` only when the value moved.
 pub struct ValueSlider<'a> {
     /// The number the slider reads and writes.
-    current: &'a mut f64,
-    /// The two ends a press picks the value between, low first.
-    range: RangeInclusive<f64>,
+    current_value: &'a mut f64,
+    /// The lowest and highest value the slider can pick.
+    value_range: RangeInclusive<f64>,
     /// The most digits the picked value keeps after the decimal point.
     max_decimals: usize,
     /// Whether the value text is drawn at the right end of the track.
-    show_value: bool,
+    should_show_value: bool,
     /// The width the track takes, or `None` for the width left in the row.
-    width: Option<f32>,
+    track_width: Option<f32>,
 }
 
 impl<'a> ValueSlider<'a> {
-    /// Creates a slider over `range` that reads and writes `current`, keeps
-    /// [`DEFAULT_MAX_DECIMALS`] digits and shows the value text.
-    pub fn new(current: &'a mut f64, range: RangeInclusive<f64>) -> Self {
+    /// Creates a slider over `value_range` that reads and writes
+    /// `current_value`, keeps [`DEFAULT_MAX_DECIMALS`] digits and shows the
+    /// value text.
+    pub fn new(current_value: &'a mut f64, value_range: RangeInclusive<f64>) -> Self {
         Self {
-            current,
-            range,
+            current_value,
+            value_range,
             max_decimals: DEFAULT_MAX_DECIMALS,
-            show_value: true,
-            width: None,
+            should_show_value: true,
+            track_width: None,
         }
     }
 
@@ -70,43 +71,45 @@ impl<'a> ValueSlider<'a> {
     }
 
     /// Sets whether the value text is drawn at the track's right end.
-    pub fn show_value(mut self, show_value: bool) -> Self {
-        self.show_value = show_value;
+    pub fn with_value_text_shown(mut self, should_show_value: bool) -> Self {
+        self.should_show_value = should_show_value;
         self
     }
 
     /// Sets the width the track takes, instead of the width left in the row.
-    pub fn with_width(mut self, width: f32) -> Self {
-        self.width = Some(width);
+    pub fn with_width(mut self, track_width: f32) -> Self {
+        self.track_width = Some(track_width);
         self
     }
 
-    /// Answers how far along the track the value sits, from `0.0` at the left
-    /// end to `1.0` at the right.
+    /// Returns how far along the track the value sits, from `0.0` at the left
+    /// end to `1.0` at the right. An empty or infinite range gives `0.0`.
     fn track_fraction(&self) -> f32 {
-        let low = *self.range.start();
-        let high = *self.range.end();
-        let span = high - low;
-        if span <= 0.0 || !span.is_finite() {
+        let lowest_value = *self.value_range.start();
+        let highest_value = *self.value_range.end();
+        let value_span = highest_value - lowest_value;
+        if value_span <= 0.0 || !value_span.is_finite() {
             return 0.0;
         }
-        (((*self.current - low) / span) as f32).clamp(0.0, 1.0)
+        (((*self.current_value - lowest_value) / value_span) as f32).clamp(0.0, 1.0)
     }
 
-    /// Answers the value under `pointer_x` on `track_rect`, rounded to the
+    /// Returns the value under `pointer_x` on `track_rect`, rounded to the
     /// slider's digits and kept inside its range.
     fn pick_value(&self, pointer_x: f32, track_rect: Rect) -> f64 {
-        let low = *self.range.start();
-        let high = *self.range.end();
-        let fraction = if track_rect.width() > 0.0 {
+        let lowest_value = *self.value_range.start();
+        let highest_value = *self.value_range.end();
+        let pointer_fraction = if track_rect.width() > 0.0 {
             ((f64::from(pointer_x) - f64::from(track_rect.left())) / f64::from(track_rect.width()))
                 .clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let scale = 10_f64.powi(self.max_decimals as i32);
-        let picked = low + fraction * (high - low);
-        ((picked * scale).round() / scale).max(low).min(high)
+        let rounding_scale = 10_f64.powi(self.max_decimals as i32);
+        let unrounded_value = lowest_value + pointer_fraction * (highest_value - lowest_value);
+        ((unrounded_value * rounding_scale).round() / rounding_scale)
+            .max(lowest_value)
+            .min(highest_value)
     }
 }
 
@@ -126,23 +129,27 @@ impl Widget for ValueSlider<'_> {
             .unwrap_or_else(|| FontId::proportional(crate::style::metrics().fallback_text_size));
         let text_padding = ui.style().spacing.button_padding.x;
         // Step 2: Claim the track and write the value under the pointer.
-        let track_width = self.width.unwrap_or_else(|| ui.available_width()).max(0.0);
+        let track_width = self
+            .track_width
+            .unwrap_or_else(|| ui.available_width())
+            .max(0.0);
         let (track_rect, mut response) = ui.allocate_exact_size(
             Vec2::new(track_width, slider_height),
             Sense::click_and_drag(),
         );
         if let Some(pointer) = response.interact_pointer_pos() {
-            let picked = self.pick_value(pointer.x, track_rect);
-            if picked != *self.current {
-                *self.current = picked;
+            let picked_value = self.pick_value(pointer.x, track_rect);
+            if picked_value != *self.current_value {
+                *self.current_value = picked_value;
                 response.mark_changed();
             }
         }
-        // Step 3: Paint the track, the fill up to the value, the track's border
-        // in the widget state the slider is in, the grip at the fill's right
-        // edge and the value text at the right end.
-        let fill_right = track_rect.left() + track_rect.width() * self.track_fraction();
-        let fill_rect = Rect::from_min_max(track_rect.min, Pos2::new(fill_right, track_rect.max.y));
+        // Step 3: Paint the track, the fill, the border, the grip and the value
+        // text, in that order. The colours depend on whether the slider is
+        // idle, under the pointer or dragged.
+        let fill_right_x = track_rect.left() + track_rect.width() * self.track_fraction();
+        let fill_rect =
+            Rect::from_min_max(track_rect.min, Pos2::new(fill_right_x, track_rect.max.y));
         let is_dragged = response.is_pointer_button_down_on();
         let is_pointed = response.hovered() || is_dragged;
         let (fill_token, text_token) = if is_pointed {
@@ -172,9 +179,9 @@ impl Widget for ValueSlider<'_> {
             ui.style().interact(&response).bg_stroke,
             StrokeKind::Inside,
         );
-        paint_grip(ui, track_rect, fill_right, grip_colour);
-        if self.show_value {
-            let shown_text = format_decimals(*self.current, self.max_decimals);
+        paint_grip(ui, track_rect, fill_right_x, grip_colour);
+        if self.should_show_value {
+            let shown_text = format_decimals(*self.current_value, self.max_decimals);
             let galley = ui
                 .painter()
                 .layout_no_wrap(shown_text, text_font, text_colour);
@@ -194,36 +201,39 @@ impl Widget for ValueSlider<'_> {
 
 /// Paints the grip: three dots in a column just inside the fill's right edge,
 /// kept inside the track.
-fn paint_grip(ui: &Ui, track_rect: Rect, fill_right: f32, colour: Color32) {
-    let grip = crate::style::editor_tokens().slider;
-    let leftmost_x = track_rect.left() + grip.grip_edge_inset;
-    let rightmost_x = (track_rect.right() - grip.grip_edge_inset).max(leftmost_x);
-    let grip_x = (fill_right - grip.grip_edge_inset).clamp(leftmost_x, rightmost_x);
-    for dot in -1..=1 {
-        let dot_y = track_rect.center().y + dot as f32 * grip.grip_dot_spacing;
-        ui.painter()
-            .circle_filled(Pos2::new(grip_x, dot_y), grip.grip_dot_radius, colour);
+fn paint_grip(ui: &Ui, track_rect: Rect, fill_right_x: f32, grip_colour: Color32) {
+    let slider_look = crate::style::editor_tokens().slider;
+    let leftmost_x = track_rect.left() + slider_look.grip_edge_inset;
+    let rightmost_x = (track_rect.right() - slider_look.grip_edge_inset).max(leftmost_x);
+    let grip_x = (fill_right_x - slider_look.grip_edge_inset).clamp(leftmost_x, rightmost_x);
+    for dot_offset in -1..=1 {
+        let dot_y = track_rect.center().y + dot_offset as f32 * slider_look.grip_dot_spacing;
+        ui.painter().circle_filled(
+            Pos2::new(grip_x, dot_y),
+            slider_look.grip_dot_radius,
+            grip_colour,
+        );
     }
 }
 
-/// Formats `shown` with at most `max_decimals` digits after the decimal point,
-/// dropping the trailing zeros so `0.3` reads `0.3` rather than `0.300`.
-fn format_decimals(shown: f64, max_decimals: usize) -> String {
-    // A negative zero formats as "-0", which is no value a slider shows.
-    let zeroed = if shown == 0.0 { 0.0 } else { shown };
-    let digits = format!("{:.*}", max_decimals, zeroed);
-    let trimmed = if max_decimals == 0 {
-        digits
+/// Formats `shown_value` with at most `max_decimals` digits after the decimal
+/// point, dropping the trailing zeros so `0.3` reads `0.3` rather than `0.300`.
+fn format_decimals(shown_value: f64, max_decimals: usize) -> String {
+    // A negative zero would format as "-0", so turn it into a plain zero.
+    let value_without_negative_zero = if shown_value == 0.0 { 0.0 } else { shown_value };
+    let formatted_value = format!("{:.*}", max_decimals, value_without_negative_zero);
+    let trimmed_text = if max_decimals == 0 {
+        formatted_value
     } else {
-        digits
+        formatted_value
             .trim_end_matches('0')
             .trim_end_matches('.')
             .to_string()
     };
-    if trimmed == "-0" {
+    if trimmed_text == "-0" {
         "0".to_string()
     } else {
-        trimmed
+        trimmed_text
     }
 }
 
@@ -235,8 +245,8 @@ fn format_decimals(shown: f64, max_decimals: usize) -> String {
 #[track_caller]
 pub fn add_value_slider(ui: &mut Ui, slider: ValueSlider<'_>) -> Response {
     let shown_text = slider
-        .show_value
-        .then(|| format_decimals(*slider.current, slider.max_decimals));
+        .should_show_value
+        .then(|| format_decimals(*slider.current_value, slider.max_decimals));
     let response = ui.add(slider);
     record_element(
         ElementRole::Slider,
@@ -279,20 +289,20 @@ mod tests {
     /// What one drawn frame of a slider answered: its track and whether the
     /// frame reported a change.
     struct SliderFrame {
-        track: Rect,
+        track_rect: Rect,
         changed: bool,
     }
 
-    /// Draws one slider over `range` for one frame carrying `events`.
+    /// Draws one slider over `value_range` for one frame carrying `events`.
     fn draw_slider_pass(
         egui_context: &Context,
-        current: &mut f64,
-        range: RangeInclusive<f64>,
+        current_value: &mut f64,
+        value_range: RangeInclusive<f64>,
         max_decimals: usize,
         events: Vec<Event>,
     ) -> SliderFrame {
         let mut changed = false;
-        let mut track = Rect::NOTHING;
+        let mut track_rect = Rect::NOTHING;
         let mut frame_output = egui_context.run_ui(
             RawInput {
                 screen_rect: Some(screen_rect()),
@@ -302,72 +312,91 @@ mod tests {
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let response = ui.add(
-                        ValueSlider::new(current, range.clone())
+                        ValueSlider::new(current_value, value_range.clone())
                             .with_max_decimals(max_decimals)
                             .with_width(SLIDER_WIDTH),
                     );
-                    track = response.rect;
+                    track_rect = response.rect;
                     changed = response.changed();
                 });
             },
         );
         frame_output.textures_delta.clear();
-        SliderFrame { track, changed }
+        SliderFrame {
+            track_rect,
+            changed,
+        }
     }
 
     /// Draws one frame with no pointer events and answers where the track is.
     fn find_slider_track(
         egui_context: &Context,
-        current: &mut f64,
-        range: RangeInclusive<f64>,
+        current_value: &mut f64,
+        value_range: RangeInclusive<f64>,
         max_decimals: usize,
     ) -> Rect {
-        let frame = draw_slider_pass(egui_context, current, range, max_decimals, Vec::new());
-        frame.track
+        let slider_frame = draw_slider_pass(
+            egui_context,
+            current_value,
+            value_range,
+            max_decimals,
+            Vec::new(),
+        );
+        slider_frame.track_rect
     }
 
     /// Draws one frame carrying `events` and answers whether it reported a
     /// change.
-    fn measure_slider_change(
+    fn draw_and_detect_change(
         egui_context: &Context,
-        current: &mut f64,
-        range: RangeInclusive<f64>,
+        current_value: &mut f64,
+        value_range: RangeInclusive<f64>,
         max_decimals: usize,
         events: Vec<Event>,
     ) -> bool {
-        let frame = draw_slider_pass(egui_context, current, range, max_decimals, events);
-        frame.changed
+        let slider_frame = draw_slider_pass(
+            egui_context,
+            current_value,
+            value_range,
+            max_decimals,
+            events,
+        );
+        slider_frame.changed
     }
 
-    /// Clicks the track at `fraction` of its width, starting from `start`,
-    /// and answers the value the slider ended with and whether the click
-    /// reported a change.
-    fn pick_slider(
-        start: f64,
-        fraction: f32,
-        range: RangeInclusive<f64>,
+    /// Clicks the track at `click_fraction` of its width, starting from
+    /// `start_value`, and answers the value the slider ended with and whether
+    /// the click reported a change.
+    fn click_slider_track(
+        start_value: f64,
+        click_fraction: f32,
+        value_range: RangeInclusive<f64>,
         max_decimals: usize,
     ) -> (f64, bool) {
         let egui_context = Context::default();
-        let mut current = start;
-        let track_rect =
-            find_slider_track(&egui_context, &mut current, range.clone(), max_decimals);
-        let click = pos2(
-            track_rect.left() + track_rect.width() * fraction,
+        let mut current_value = start_value;
+        let track_rect = find_slider_track(
+            &egui_context,
+            &mut current_value,
+            value_range.clone(),
+            max_decimals,
+        );
+        let click_position = pos2(
+            track_rect.left() + track_rect.width() * click_fraction,
             track_rect.center().y,
         );
-        let changed = measure_slider_change(
+        let changed = draw_and_detect_change(
             &egui_context,
-            &mut current,
-            range,
+            &mut current_value,
+            value_range,
             max_decimals,
             vec![
-                Event::PointerMoved(click),
-                build_button_event(click, true),
-                build_button_event(click, false),
+                Event::PointerMoved(click_position),
+                build_button_event(click_position, true),
+                build_button_event(click_position, false),
             ],
         );
-        (current, changed)
+        (current_value, changed)
     }
 
     /// A click picks the value under the pointer, rounded to the slider's
@@ -375,22 +404,22 @@ mod tests {
     #[test]
     fn clicking_the_track_picks_the_value_under_the_pointer() {
         assert_eq!(
-            pick_slider(0.0, 0.3, 0.0..=1.0, 3),
+            click_slider_track(0.0, 0.3, 0.0..=1.0, 3),
             (0.3, true),
             "a click at 30% of a 0 to 1 track picks 0.3"
         );
         assert_eq!(
-            pick_slider(0.0, 1.0, 0.0..=1.0, 3),
+            click_slider_track(0.0, 1.0, 0.0..=1.0, 3),
             (1.0, true),
             "a click on the right edge picks the top of the range"
         );
         assert_eq!(
-            pick_slider(0.0, 0.3, 0.0..=10.0, 0),
+            click_slider_track(0.0, 0.3, 0.0..=10.0, 0),
             (3.0, true),
             "a slider with no digits picks whole numbers"
         );
         assert_eq!(
-            pick_slider(2.0, 1.0 / 3.0, 0.0..=1.0, 3),
+            click_slider_track(2.0, 1.0 / 3.0, 0.0..=1.0, 3),
             (0.333, true),
             "a click at a third of the track picks a third to three digits"
         );
@@ -401,7 +430,7 @@ mod tests {
     #[test]
     fn clicking_the_current_value_changes_nothing() {
         assert_eq!(
-            pick_slider(0.5, 0.5, 0.0..=1.0, 2),
+            click_slider_track(0.5, 0.5, 0.0..=1.0, 2),
             (0.5, false),
             "a click at the value already held keeps the value"
         );
@@ -413,43 +442,44 @@ mod tests {
     #[test]
     fn dragging_sweeps_the_value_across_the_track() {
         let egui_context = Context::default();
-        let mut current = 0.0;
-        let track_rect = find_slider_track(&egui_context, &mut current, 0.0..=1.0, 2);
-        let pressed_at = pos2(
+        let mut current_value = 0.0;
+        let track_rect = find_slider_track(&egui_context, &mut current_value, 0.0..=1.0, 2);
+        let press_position = pos2(
             track_rect.left() + track_rect.width() * 0.2,
             track_rect.center().y,
         );
-        let moved_to = pos2(
+        let drag_position = pos2(
             track_rect.left() + track_rect.width() * 0.8,
             track_rect.center().y,
         );
-        let sweep = [
+        let drag_steps = [
             (
                 "the press picks the value under the pointer",
                 vec![
-                    Event::PointerMoved(pressed_at),
-                    build_button_event(pressed_at, true),
+                    Event::PointerMoved(press_position),
+                    build_button_event(press_position, true),
                 ],
                 0.2,
                 true,
             ),
             (
                 "the drag carries the value with the pointer",
-                vec![Event::PointerMoved(moved_to)],
+                vec![Event::PointerMoved(drag_position)],
                 0.8,
                 true,
             ),
             (
                 "the release keeps the value and reports no change",
-                vec![build_button_event(moved_to, false)],
+                vec![build_button_event(drag_position, false)],
                 0.8,
                 false,
             ),
         ];
-        for (reason, events, expected_value, expected_changed) in sweep {
-            let changed = measure_slider_change(&egui_context, &mut current, 0.0..=1.0, 2, events);
+        for (reason, events, expected_value, expected_changed) in drag_steps {
+            let changed =
+                draw_and_detect_change(&egui_context, &mut current_value, 0.0..=1.0, 2, events);
             assert_eq!(
-                (current, changed),
+                (current_value, changed),
                 (expected_value, expected_changed),
                 "{reason}"
             );
@@ -464,30 +494,30 @@ mod tests {
         let mut debugger = EditorUiDebugger::default();
         debugger.set_enabled(true);
         let egui_context = Context::default();
-        let mut shown = 0.3;
-        let mut hidden = 0.75;
+        let mut labelled_value = 0.3;
+        let mut unlabelled_value = 0.75;
         begin_pass(&debugger);
         let slider_line = line!() + 2;
         let mut frame_output = egui_context.run_ui(RawInput::default(), |ui| {
-            add_value_slider(ui, ValueSlider::new(&mut shown, 0.0..=1.0));
+            add_value_slider(ui, ValueSlider::new(&mut labelled_value, 0.0..=1.0));
             add_value_slider(
                 ui,
-                ValueSlider::new(&mut hidden, 0.0..=1.0).show_value(false),
+                ValueSlider::new(&mut unlabelled_value, 0.0..=1.0).with_value_text_shown(false),
             );
         });
         frame_output.textures_delta.clear();
         end_pass(&mut debugger);
 
         assert_eq!(debugger.elements.len(), 2);
-        let recorded = &debugger.elements[0];
-        assert_eq!(recorded.role, ElementRole::Slider);
-        assert_eq!(recorded.label.as_deref(), Some("0.3"));
-        assert_eq!(recorded.source.line, slider_line);
+        let recorded_slider = &debugger.elements[0];
+        assert_eq!(recorded_slider.role, ElementRole::Slider);
+        assert_eq!(recorded_slider.label.as_deref(), Some("0.3"));
+        assert_eq!(recorded_slider.source.line, slider_line);
         assert_eq!(
-            recorded.drawn_by.map(|origin| origin.name),
+            recorded_slider.drawn_by.map(|origin| origin.name),
             Some("add_value_slider")
         );
-        assert!(recorded.rect.width() > 0.0);
+        assert!(recorded_slider.rect.width() > 0.0);
         assert_eq!(
             debugger.elements[1].label, None,
             "a slider without the value text has no label"

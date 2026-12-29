@@ -437,7 +437,7 @@ impl EditorWindow {
         };
         self.cadence.record_frame(frame_demand);
         self.last_demand = frame_demand;
-        self.next_wake = self.cadence.decide(frame_demand);
+        self.next_wake = self.cadence.decide_next_wake(frame_demand);
         let polling = matches!(self.next_wake, FrameWake::After(_));
         if polling {
             self.cadence.record_wait();
@@ -445,7 +445,7 @@ impl EditorWindow {
         if polling && !self.polling {
             debug!(
                 target: telemetry_target::EDITOR,
-                poll_millis = pill_editor_core::cadence::IDLE_POLL.as_millis() as u64,
+                poll_millis = pill_editor_core::cadence::IDLE_POLL_INTERVAL.as_millis() as u64,
                 frame_millis,
                 "frame idle"
             );

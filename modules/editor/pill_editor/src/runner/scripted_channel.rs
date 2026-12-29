@@ -71,7 +71,7 @@ fn reject_on_failure(line: &str, step_outcome: Result<(), String>) {
 
 impl EditorWindow {
     /// Advances a scripted drag by one frame: first the press, then the move,
-    /// then the release. The line it logs on the release tells a suite that
+    /// then the release, which a held drag waits with. The line it logs on the release tells a suite that
     /// the drag is over and the pointer is free again.
     ///
     /// A drag that starts inside a scene viewport is a scene gesture as well
@@ -84,6 +84,9 @@ impl EditorWindow {
             return;
         };
         let (from, to, stage) = (drag.from, drag.to, drag.stage);
+        if drag.is_held && stage == ScriptedDragStage::Release {
+            return;
+        }
         let scene_view = self.find_scene_view_at(from);
         match stage {
             ScriptedDragStage::Press => {
@@ -197,15 +200,15 @@ impl EditorWindow {
         let paused = self.host.host().engine().systems_paused();
         info!(
             target: telemetry_target::EDITOR,
-            continuous = self.cadence.continuous(),
-            frames = self.cadence.frames(),
-            demanded = self.cadence.demanded(),
-            waits = self.cadence.waits(),
+            continuous = self.cadence.draws_every_frame(),
+            frames = self.cadence.drawn_frame_count(),
+            demanded = self.cadence.demanded_frame_count(),
+            waits = self.cadence.wait_count(),
             paused,
-            input = self.last_demand.input,
-            scripted = self.last_demand.scripted,
-            snapshot = self.last_demand.snapshot,
-            resized = self.last_demand.resized,
+            input = self.last_demand.input_arrived,
+            scripted = self.last_demand.scripted_command_arrived,
+            snapshot = self.last_demand.snapshot_changed,
+            resized = self.last_demand.window_resized,
             repaint = self.last_demand.repaint_requested,
             animating = self.last_demand.animating,
             "[test] cadence"
@@ -709,7 +712,7 @@ impl EditorWindow {
         for (index, row) in self.notices.problems.iter().take(40).enumerate() {
             info!(
                 target: telemetry_target::EDITOR,
-                module = row.module.as_str(),
+                module = row.reporter_name.as_str(),
                 severity = row.problem.severity.name(),
                 file = row.problem.file.as_deref().unwrap_or(""),
                 line = row.problem.line.unwrap_or(0),
@@ -1325,7 +1328,7 @@ impl EditorWindow {
         for line in scripted_lines {
             // A scripted line arrives between frames. The loop must not stay
             // asleep over it.
-            self.demand.scripted = true;
+            self.demand.scripted_command_arrived = true;
             match ScriptedCommand::parse(&line) {
                 Ok(command) => self.run_scripted(&line, command),
                 Err(error) => reject_scripted_command(&line, &error.reason),
@@ -1396,8 +1399,15 @@ impl EditorWindow {
             ScriptedCommand::Click { x, y } => self.inject_click(x, y),
             ScriptedCommand::RightClick { x, y } => self.inject_rclick(x, y),
             ScriptedCommand::Drag { from, to } => {
-                reject_on_failure(line, self.start_scripted_drag(from, to))
+                reject_on_failure(line, self.start_scripted_drag(from, to, false))
             }
+            ScriptedCommand::DragHold { from, to } => {
+                reject_on_failure(line, self.start_scripted_drag(from, to, true))
+            }
+            ScriptedCommand::DragRelease => match self.scripted_drag.as_mut() {
+                Some(drag) => drag.is_held = false,
+                None => reject_scripted_command(line, "no scripted drag is held"),
+            },
             ScriptedCommand::GizmoDrag { target, delta } => {
                 match self.scripted_gizmo_handle(&target) {
                     Some(handle) => self.start_synthetic_gizmo_drag(handle, Some(delta)),
@@ -2706,7 +2716,7 @@ impl EditorWindow {
         let position = pill_core::math::Vector2f::new(x, y);
         self.shell_cursor = Some(position);
         self.shell_events.push(InputEvent::CursorMoved { position });
-        self.demand.input = true;
+        self.demand.input_arrived = true;
         info!(
             target: telemetry_target::EDITOR,
             x,
@@ -3685,6 +3695,7 @@ impl EditorWindow {
         &mut self,
         from: (f32, f32),
         to: (f32, f32),
+        is_held: bool,
     ) -> Result<(), String> {
         if self.scripted_drag.is_some() {
             return Err("a scripted drag is already in flight".to_string());
@@ -3693,6 +3704,7 @@ impl EditorWindow {
             from,
             to,
             stage: ScriptedDragStage::Press,
+            is_held,
         });
         info!(
             target: telemetry_target::EDITOR,

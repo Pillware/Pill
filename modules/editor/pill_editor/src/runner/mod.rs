@@ -40,7 +40,7 @@ use pill_editor_core::boundary::{
     frame_from_output, EditorShellFrame, EditorShellInput, EguiPopoutInputs, ShellBadge,
     ShellGizmoLabel, ShellMarquee, ShellRect, DEFAULT_SCENE_VIEWS,
 };
-use pill_editor_core::cadence::{Cadence, FrameDemand, FrameWake};
+use pill_editor_core::cadence::{FrameDemand, FrameWake, RedrawCadence};
 use pill_editor_core::camera::{
     self, CameraButton, CameraNavigation, FlyAxes, Modifiers, OrbitCamera,
 };
@@ -657,7 +657,7 @@ impl ApplicationHandler for EditorApplication {
                             match editor.next_wake() {
                                 FrameWake::Immediate if editor.occluded => {
                                     self.wake_timer
-                                        .schedule(pill_editor_core::cadence::IDLE_POLL);
+                                        .schedule(pill_editor_core::cadence::IDLE_POLL_INTERVAL);
                                 }
                                 FrameWake::Immediate => {
                                     self.wake_timer.clear();
@@ -684,7 +684,7 @@ impl ApplicationHandler for EditorApplication {
                 }
             }
             WindowEvent::Resized(size) => {
-                editor.demand.resized = true;
+                editor.demand.window_resized = true;
                 if let Some(view) = child_view {
                     editor.resize_scene(view, size.width, size.height);
                 } else if is_game {
@@ -699,7 +699,7 @@ impl ApplicationHandler for EditorApplication {
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
-                editor.demand.resized = true;
+                editor.demand.window_resized = true;
                 if is_main {
                     editor.scale_factor = editor.window.scale_factor() as f32;
                     let size = editor.window.inner_size();
@@ -781,7 +781,7 @@ impl ApplicationHandler for EditorApplication {
                     _ => {}
                 }
                 if handled {
-                    if editor.demand.any() {
+                    if editor.demand.has_any_reason() {
                         owe_frame(editor, &mut self.wake_timer, event_loop);
                     }
                     return;
@@ -902,12 +902,12 @@ impl ApplicationHandler for EditorApplication {
                 }
                 // Input is what wakes a waiting loop: the event asks for the
                 // frame that consumes it.
-                editor.demand.input = true;
+                editor.demand.input_arrived = true;
             }
         }
         // Step 4: Ask for the frame that consumes what happened. A redraw
         // request already is one.
-        if editor.demand.any() && !redraw_request {
+        if editor.demand.has_any_reason() && !redraw_request {
             owe_frame(editor, &mut self.wake_timer, event_loop);
         }
     }
@@ -2948,11 +2948,11 @@ impl EditorWindow {
             .get_resource::<EditorSnapshot>()
             .map(|previous| previous.changed_fields(&snapshot))
             .unwrap_or_default();
-        self.demand.snapshot = !changed_fields.is_empty();
+        self.demand.snapshot_changed = !changed_fields.is_empty();
         // The changed field names answer the question "why is the editor
         // drawing every frame?". One line per new combination keeps the log
         // useful without streaming a line every frame.
-        if self.demand.snapshot
+        if self.demand.snapshot_changed
             && self.snapshot_changed_field.as_deref() != Some(changed_fields.as_str())
         {
             self.snapshot_changed_field = Some(changed_fields.clone());
@@ -4334,7 +4334,7 @@ impl EditorWindow {
         }
         // A drag takes a frame of its own: the frame after it owes a redraw,
         // so the editor shows the result at once.
-        self.demand.input = true;
+        self.demand.input_arrived = true;
     }
 
     /// Fold the host's queued notices into the editor's notice resource.
@@ -4363,14 +4363,16 @@ impl EditorWindow {
             self.notices.push(build_host_notification(notice));
             match notice {
                 HostNotice::ModuleFailed { module, output } => {
-                    self.notices.problems.retain(|row| row.module != *module);
+                    self.notices
+                        .problems
+                        .retain(|row| row.reporter_name != *module);
                     let rows = problems_from_build_output(module, output);
                     // One line per parsed problem (bounded), so the log says
                     // what the panel holds and where each row would jump to.
                     for row in rows.iter().take(10) {
                         info!(
                             target: telemetry_target::EDITOR,
-                            module = row.module.as_str(),
+                            module = row.reporter_name.as_str(),
                             file = row.problem.file.as_deref().unwrap_or(""),
                             line = row.problem.line.unwrap_or(0),
                             text = row.problem.message.as_str(),
@@ -4380,7 +4382,9 @@ impl EditorWindow {
                     self.notices.problems.extend(rows);
                 }
                 HostNotice::Reloaded { module, .. } => {
-                    self.notices.problems.retain(|row| row.module != *module);
+                    self.notices
+                        .problems
+                        .retain(|row| row.reporter_name != *module);
                     // The swap means the old image is gone: its panels' draw
                     // functions and its hook callbacks are stale addresses.
                     // Dropping the marker makes both read "not loaded" until
@@ -4400,9 +4404,11 @@ impl EditorWindow {
                     self.theme_generation = self.theme_generation.wrapping_add(1);
                 }
                 HostNotice::PatchFailed { function, detail } => {
-                    self.notices.problems.retain(|row| row.module != *function);
+                    self.notices
+                        .problems
+                        .retain(|row| row.reporter_name != *function);
                     self.notices.problems.push(ProblemRow {
-                        module: function.clone(),
+                        reporter_name: function.clone(),
                         problem: problem_parser::Problem {
                             severity: Severity::Error,
                             message: detail.clone(),
@@ -4419,14 +4425,16 @@ impl EditorWindow {
                 } => {
                     // The running implementation no longer matches the sources
                     // until the next good edit, so the rollback is a warning.
-                    self.notices.problems.retain(|row| row.module != *function);
+                    self.notices
+                        .problems
+                        .retain(|row| row.reporter_name != *function);
                     let message = if *automatic {
                         format!("rolled back to generation {to_generation} after repeated panics")
                     } else {
                         format!("rolled back to generation {to_generation}")
                     };
                     self.notices.problems.push(ProblemRow {
-                        module: function.clone(),
+                        reporter_name: function.clone(),
                         problem: problem_parser::Problem {
                             severity: Severity::Warning,
                             message,
@@ -4992,7 +5000,7 @@ fn problems_from_build_output(module: &str, output: &str) -> Vec<ProblemRow> {
             .unwrap_or("build failed")
             .to_string();
         return vec![ProblemRow {
-            module: module.to_string(),
+            reporter_name: module.to_string(),
             problem: problem_parser::Problem {
                 severity: Severity::Error,
                 message,
@@ -5005,7 +5013,7 @@ fn problems_from_build_output(module: &str, output: &str) -> Vec<ProblemRow> {
     parsed
         .into_iter()
         .map(|problem| ProblemRow {
-            module: module.to_string(),
+            reporter_name: module.to_string(),
             problem,
         })
         .collect()

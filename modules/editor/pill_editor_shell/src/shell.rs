@@ -126,6 +126,9 @@ pub mod test_support;
 /// through the package path. The rule is the crate header's: everything a hot
 /// function's body names must be reachable from outside.
 pub struct EditorPanelViewer<'a> {
+    /// The front tab of every dock group but the focused one. Their titles
+    /// draw dimmed.
+    pub unfocused_front_tabs: Vec<EditorPanel>,
     /// The engine data the tabs read.
     pub snapshot: &'a EditorSnapshot,
     /// The shared selection the tabs read and write.
@@ -497,6 +500,9 @@ pub fn run_frame(
     // patch compiles this body in a crate of its own, where only the package's
     // public items exist (the crate header has the details).
     let mut viewer = pill_editor_shell::shell::EditorPanelViewer {
+        unfocused_front_tabs: pill_editor_core::layout::collect_unfocused_front_tabs(
+            dock.state_mut(),
+        ),
         snapshot,
         selection,
         ui_debugger,
@@ -859,6 +865,12 @@ pub fn panel_feed(snapshot: &EditorSnapshot, panels: &PanelRegistry) -> PanelFee
 /// its number.
 #[pill_hot_fn]
 pub fn panel_title(viewer: &mut EditorPanelViewer<'_>, tab: EditorPanel) -> egui::WidgetText {
+    // The front tab of a group without the focus keeps a readable label and a
+    // muted icon. Every other tab's icon follows its label.
+    let icon_color = viewer
+        .unfocused_front_tabs
+        .contains(&tab)
+        .then(style::text_muted);
     if let Some(slot) = tab.module_slot() {
         let title = viewer.panels.panel_title(slot);
         let label = if viewer.panel_budget.is_slow(slot) {
@@ -866,7 +878,7 @@ pub fn panel_title(viewer: &mut EditorPanelViewer<'_>, tab: EditorPanel) -> egui
         } else {
             title
         };
-        return build_panel_title(panel_icon(tab), &label);
+        return build_panel_title(panel_icon(tab), &label, icon_color);
     }
     // Every scene view's tab reads the same plain word. The numbered title
     // stays for the places that list the views side by side - the Window
@@ -876,16 +888,21 @@ pub fn panel_title(viewer: &mut EditorPanelViewer<'_>, tab: EditorPanel) -> egui
         EditorPanel::Scene(_) => EditorPanel::Scene(0).title(),
         _ => tab.title(),
     };
-    build_panel_title(panel_icon(tab), &tab_text)
+    build_panel_title(panel_icon(tab), &tab_text, icon_color)
 }
 
 /// Builds a dock tab's title: `icon`, `editor.panel_title.icon_gap`, then `label`,
 /// with `editor.panel_title.side_padding` on both sides. The letters are
 /// `editor.panel_title.text_size_decrease` points smaller than the theme's `button`
 /// size, the style the dock lays its titles out in, and the icon is
-/// `editor.panel_title.icon_size_increase` points larger than the letters. Both
-/// keep the tab's own text colour.
-pub fn build_panel_title(icon: icons::Icon, label: &str) -> egui::WidgetText {
+/// `editor.panel_title.icon_size_increase` points larger than the letters. The
+/// letters keep the tab's own text colour, and the icon does too while
+/// there is no `icon_color`.
+pub fn build_panel_title(
+    icon: icons::Icon,
+    label: &str,
+    icon_color: Option<egui::Color32>,
+) -> egui::WidgetText {
     let panel_title_metrics = style::editor_tokens().panel_title;
     let button_size =
         style::read_text_style_size("button").unwrap_or(panel_title_metrics.fallback_size);
@@ -896,6 +913,7 @@ pub fn build_panel_title(icon: icons::Icon, label: &str) -> egui::WidgetText {
         panel_title_metrics.icon_size_increase,
         panel_title_metrics.icon_gap,
         panel_title_metrics.side_padding,
+        icon_color,
     )
     .into()
 }
@@ -1030,9 +1048,12 @@ pub fn panel_body(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, tab: Ed
             viewer.clipboard,
             &mut viewer.overlay_regions,
         ),
-        EditorPanel::Problems => {
-            problems_panel(ui, viewer.snapshot, &mut viewer.requests.problem_open)
-        }
+        EditorPanel::Problems => problems_panel(
+            ui,
+            viewer.snapshot,
+            viewer.sections,
+            &mut viewer.requests.problem_open,
+        ),
         EditorPanel::Statistics => statistics_panel(
             ui,
             viewer.snapshot,
@@ -1129,21 +1150,20 @@ pub fn panel_context_menu(
     tab: EditorPanel,
     path: NodePath,
 ) {
+    // The dock opens this menu with its own style, so the editor's is written
+    // over it here.
+    style::apply_editor_menu_style(ui.style_mut());
     // Popping a tab out is offered wherever a tab is, docked or floating; the
     // window carries the way back.
-    if icons::add_icon_button(
-        ui,
-        icons::IconButton::new(icons::Icon::ArrowSquareOut, "Pop Out"),
-    )
-    .clicked()
-    {
+    let pop_out_row = MenuRow::new("Pop Out").with_icon(icons::Icon::ArrowSquareOut);
+    if add_menu_row(ui, pop_out_row).clicked() {
         viewer.deferred.panel_popout = Some(tab);
         ui.close();
     }
     if !path.surface.is_main()
-        && icons::add_icon_button(
+        && add_menu_row(
             ui,
-            icons::IconButton::new(icons::Icon::ArrowSquareIn, "Redock"),
+            MenuRow::new("Redock").with_icon(icons::Icon::ArrowSquareIn),
         )
         .clicked()
     {
@@ -1152,7 +1172,10 @@ pub fn panel_context_menu(
     }
     // The tab carries no close button, so the menu is the visible way to close
     // it; the dock's own Close row is off with `show_close_buttons`.
-    if icons::add_icon_button(ui, icons::IconButton::new(icons::Icon::X, "Close")).clicked() {
+    let close_row = MenuRow::new("Close")
+        .with_icon(icons::Icon::X)
+        .with_shortcut(Some("Middle click"));
+    if add_menu_row(ui, close_row).clicked() {
         viewer.deferred.panel_close = Some(tab);
         ui.close();
     }

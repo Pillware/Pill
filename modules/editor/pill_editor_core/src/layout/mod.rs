@@ -19,7 +19,8 @@ mod persistence;
 mod recovery;
 
 pub use dock::{
-    activate_panel, EditorDock, EditorPanel, BOTTOM_ROW_FRACTION, SIDE_COLUMN_FRACTION,
+    activate_panel, collect_unfocused_front_tabs, EditorDock, EditorPanel, BOTTOM_ROW_FRACTION,
+    SIDE_COLUMN_FRACTION,
 };
 pub use persistence::{
     layout_directory, load_or_default, save, LayoutError, LAYOUT_SCHEMA_VERSION,

@@ -237,6 +237,24 @@ impl Chord {
         }
     }
 
+    /// Formats the chord the way a person reads it: `Ctrl+Shift+P`. The files
+    /// keep the lowercase form [`std::fmt::Display`] writes.
+    pub fn format_for_display(&self) -> String {
+        let mut chord_text = String::new();
+        for (is_held, modifier_name) in [
+            (self.ctrl, "Ctrl+"),
+            (self.shift, "Shift+"),
+            (self.alt, "Alt+"),
+        ] {
+            if is_held {
+                chord_text.push_str(modifier_name);
+            }
+        }
+        // The variants are named after the keys, so their names are the text.
+        chord_text.push_str(&format!("{:?}", self.key));
+        chord_text
+    }
+
     /// Returns whether this chord matches a key press with these modifiers.
     pub fn matches(&self, key: pill_engine::KeyCode, modifiers: pill_engine::Modifiers) -> bool {
         KeyName::from_engine(key) == Some(self.key)
@@ -676,6 +694,10 @@ impl CommandRegistry {
                         separator_before: spec.separator_before,
                         owner: owner.clone(),
                         icon: spec.icon,
+                        shortcut: self
+                            .effective_chords(&spec.id)
+                            .first()
+                            .map(Chord::format_for_display),
                         placements,
                     }
                 })
@@ -704,6 +726,9 @@ pub struct CommandView {
     pub owner: String,
     /// The icon a place draws for the command, when it has one.
     pub icon: Option<crate::icons::Icon>,
+    /// The first chord the active keymap binds to the command, as a menu shows
+    /// it (`Ctrl+Shift+P`), or `None` when nothing is bound.
+    pub shortcut: Option<String>,
     /// Every place the command appears in, including the menu bar row its
     /// path produces.
     pub placements: Vec<crate::placements::UiSlot>,
@@ -718,6 +743,15 @@ impl CommandView {
     pub fn is_builtin(&self) -> bool {
         self.owner == BUILTIN_OWNER
     }
+}
+
+/// Returns the shortcut a menu shows for the command `command_id`, or `None`
+/// when no such command is registered or nothing is bound to it.
+pub fn find_command_shortcut<'a>(commands: &'a [CommandView], command_id: &str) -> Option<&'a str> {
+    commands
+        .iter()
+        .find(|command| command.id == command_id)
+        .and_then(|command| command.shortcut.as_deref())
 }
 
 /// One module's command set, as it queues it during `register`.
@@ -990,8 +1024,8 @@ fn builtin_commands() -> Vec<CommandSpec> {
         // quitting.
         CommandSpec::new("editor.asset_write_meta", "Write Asset Meta")
             .menu(&["File", "Write Asset Meta"]),
-        CommandSpec::new("editor.preferences_open", "Editor preferences")
-            .menu(&["File", "Editor preferences"])
+        CommandSpec::new("editor.preferences_open", "Editor Preferences")
+            .menu(&["File", "Editor Preferences"])
             .separator(),
         // Edit's row for the settings tab: every declared project and module
         // setting, with the file each value comes from.
@@ -2286,6 +2320,47 @@ mod tests {
         assert!(registry.command("gadget.snap").is_none());
         assert!(registry.command("editor.pause_toggle").is_some());
         assert!(!registry.owners().any(|owner| owner == "pill_gadget_editor"));
+    }
+
+    /// A menu row shows the active keymap's chord, so a preset change, a
+    /// rebinding and an unbinding each reach it.
+    #[test]
+    fn a_views_shortcut_follows_the_active_keymap() {
+        let shortcut_of = |registry: &CommandRegistry, command_id: &str| {
+            find_command_shortcut(&registry.views(), command_id).map(str::to_owned)
+        };
+        let mut registry = CommandRegistry::with_builtins();
+        registry.apply_file(&KeybindingsFile {
+            preset: Some(KeymapPreset::Unity),
+            overrides: BTreeMap::new(),
+        });
+        assert_eq!(
+            shortcut_of(&registry, "editor.command_palette").as_deref(),
+            Some("Ctrl+Shift+P")
+        );
+        assert_eq!(
+            shortcut_of(&registry, "editor.tool_translate").as_deref(),
+            Some("W")
+        );
+        assert_eq!(shortcut_of(&registry, "editor.entity_create"), None);
+        registry.apply_file(&KeybindingsFile {
+            preset: Some(KeymapPreset::Blender),
+            overrides: [
+                ("editor.undo".to_owned(), vec!["alt+f5".to_owned()]),
+                ("editor.redo".to_owned(), Vec::new()),
+            ]
+            .into_iter()
+            .collect(),
+        });
+        assert_eq!(
+            shortcut_of(&registry, "editor.tool_translate").as_deref(),
+            Some("G")
+        );
+        assert_eq!(
+            shortcut_of(&registry, "editor.undo").as_deref(),
+            Some("Alt+F5")
+        );
+        assert_eq!(shortcut_of(&registry, "editor.redo"), None);
     }
 
     #[test]

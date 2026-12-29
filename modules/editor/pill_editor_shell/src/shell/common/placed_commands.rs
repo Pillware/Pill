@@ -65,7 +65,7 @@ impl PlacementHost<'_> {
         if rows.is_empty() {
             return false;
         }
-        ui.separator();
+        add_menu_separator(ui);
         for command in &rows {
             self.draw_row(ui, command, slot, target);
         }
@@ -257,7 +257,7 @@ pub fn draw_placed_command(
             rect
         }
         None => {
-            let button_response = kit::tooltip::on_hover_text(
+            let button_response = tooltip::on_hover_text(
                 widgets::record_response(
                     ElementRole::Button,
                     Some(label.as_str()),
@@ -276,7 +276,7 @@ pub fn draw_placed_command(
 
 /// Draws one placed command as a menu row and reports a click on it.
 ///
-/// A row from data uses the icon button the menus already draw with; a command
+/// A row from data is the shared [`MenuRow`]; a command
 /// whose module registered a draw function for this place draws its own row
 /// instead. Returns whether a row was drawn, so a caller can add a separator
 /// only when something follows it.
@@ -311,13 +311,12 @@ pub fn draw_placed_menu_row(
         .unwrap_or_else(|| command.title.clone());
     let hover_text = format_placed_command_tooltip(state, &command.title);
     let icon = command.icon.unwrap_or(icons::Icon::Plus);
-    let checked = is_placed_command_checked(state);
-    let response = icons::add_icon_button_enabled(
-        ui,
-        enabled,
-        icons::IconButton::new(icon, label.as_str()).active(checked),
-    );
-    let response = kit::tooltip::on_hover_text(response, hover_text.as_str());
+    let row = MenuRow::new(&label)
+        .with_icon(icon)
+        .with_check(is_placed_command_checked(state))
+        .with_shortcut(command.shortcut.as_deref())
+        .with_enabled(enabled);
+    let response = tooltip::on_hover_text(add_menu_row(ui, row), hover_text.as_str());
     if response.clicked() && enabled {
         push_placed_invocation(invocations, &command.id, target);
         ui.close();
@@ -358,7 +357,7 @@ pub fn hover_with(response: egui::Response, enabled: bool, text: &str) -> egui::
     } else {
         response
     };
-    kit::tooltip::on_hover_text(response, text)
+    tooltip::on_hover_text(response, text)
 }
 
 /// Logs one placed command's button when it moved, so a suite can click it.
@@ -408,6 +407,7 @@ mod tests {
             separator_before: false,
             owner: "test_editor".to_string(),
             icon: Some(icons::Icon::CheckCircle),
+            shortcut: None,
             placements,
         }
     }
@@ -441,6 +441,7 @@ mod tests {
             separator_before: false,
             owner: "test_editor".to_string(),
             icon: Some(icons::Icon::CheckCircle),
+            shortcut: None,
             placements: vec![slot.clone()],
         };
         let states = CommandStates::default();
@@ -541,6 +542,7 @@ mod tests {
             separator_before: false,
             owner: "test_editor".to_string(),
             icon: Some(icons::Icon::CheckCircle),
+            shortcut: None,
             placements: vec![slot.clone()],
         };
         // A closure that touches only a static captures nothing, so it can be

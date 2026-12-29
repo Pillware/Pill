@@ -375,8 +375,8 @@ pub enum ElementRole {
     ControlColumn,
     /// An icon button.
     IconButton,
-    /// A two-state toggle button.
-    ToggleButton,
+    /// An on/off switch.
+    Switch,
     /// A vector field row.
     VectorRow,
     /// One asset-settings heading.
@@ -404,6 +404,8 @@ pub enum ElementRole {
     TextField,
     /// A checkbox.
     Checkbox,
+    /// A tag: a short state word in a pill.
+    Tag,
 }
 
 impl ElementRole {
@@ -416,7 +418,7 @@ impl ElementRole {
             Self::LabelCell => "label-cell",
             Self::ControlColumn => "control-column",
             Self::IconButton => "icon-button",
-            Self::ToggleButton => "toggle-button",
+            Self::Switch => "switch",
             Self::VectorRow => "vector-row",
             Self::SettingsHeading => "settings-heading",
             Self::SectionHeading => "section-heading",
@@ -430,6 +432,7 @@ impl ElementRole {
             Self::Slider => "slider",
             Self::TextField => "text-field",
             Self::Checkbox => "checkbox",
+            Self::Tag => "tag",
         }
     }
 }
@@ -867,7 +870,7 @@ mod tests {
     fn a_role_names_itself_for_the_log_and_the_tab() {
         assert_eq!(ElementRole::Row.name(), "row");
         assert_eq!(ElementRole::IconButton.name(), "icon-button");
-        assert_eq!(ElementRole::ToggleButton.name(), "toggle-button");
+        assert_eq!(ElementRole::Switch.name(), "switch");
         assert_eq!(ElementRole::PanelBody.name(), "panel-body");
     }
 

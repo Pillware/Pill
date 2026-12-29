@@ -481,7 +481,7 @@ STYLE_LITERAL_ALLOWLIST = (
     ),
     (
         "shell/window/toasts.rs",
-        "const TOAST_CLOCK_STEP_MAX",
+        "const TOAST_CLOCK_STEP_MAX_SECONDS",
         "a clock clamp",
     ),
     (

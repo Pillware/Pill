@@ -52,7 +52,7 @@ pub fn resource_section(
             // boolean and a drag value for every number kind. An enum field
             // edits too, because the resource's table stores it as a `U32`
             // discriminant.
-            if let Some(edited) = scalar_edit(ui, &field.value) {
+            if let Some(edited) = scalar_edit(ui, &field.value, None) {
                 queue_edit(pending, view, field, edited.value);
                 return;
             }

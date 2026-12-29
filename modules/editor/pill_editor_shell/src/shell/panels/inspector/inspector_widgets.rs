@@ -10,9 +10,9 @@
 //!   caller.
 //! - `Number`, `integer_edit` and `draw_float_field`: a field's number seen through
 //!   `f64`, drawn as a shared number field and turned back into its own kind.
-//! - `axis_slot` and `fixed_width_field`: a vector component's axis letter and
-//!   its editor. Both use a fixed width, so a long value is cropped inside its
-//!   field instead of widening the row.
+//! - `fixed_width_field`: a field, or one component of a vector, drawn at a
+//!   fixed width, so a long value is cropped inside its field instead of
+//!   widening the row.
 //! - `enum_edit`: a declared enum's variant dropdown.
 //! - `scalar_edit`: the plain editor for one scalar field.
 //! - The read-only row, which the inspector's rows and the asset settings rows
@@ -183,11 +183,13 @@ impl Number {
 ///
 /// A whole-number slider or floor runs through `f64` and is rounded back,
 /// which is exact for the 8- to 32-bit kinds and precise to the float mantissa
-/// above that.
+/// above that. `axis_index` names the vector component the field is, when it is
+/// one.
 pub fn scalar_edit_decorated(
     ui: &mut egui::Ui,
     value: &FieldValue,
     widget: &inspector::FieldWidget,
+    axis_index: Option<usize>,
 ) -> Option<FieldEditResponse> {
     use inspector::FieldWidget as Row;
     use value_field::NumberShape;
@@ -197,56 +199,48 @@ pub fn scalar_edit_decorated(
             f64::from(*current),
             &NumberShape::FRACTIONAL
                 .with_slider(f64::from(*min), f64::from(*max))
-                .with_max_decimals(4),
+                .with_max_decimals(4)
+                .with_axis_tab(axis_index),
             |edited| FieldValue::F32(edited as f32),
         ),
         (FieldValue::F32(current), Row::FloatDrag { min }) => draw_float_field(
             ui,
             f64::from(*current),
-            &SINGLE_PRECISION.with_bounds(Some(f64::from(*min)), None),
+            &SINGLE_PRECISION
+                .with_bounds(Some(f64::from(*min)), None)
+                .with_axis_tab(axis_index),
             |edited| FieldValue::F32(edited as f32),
         ),
         (FieldValue::F64(current), Row::FloatSlider { min, max }) => draw_float_field(
             ui,
             *current,
-            &NumberShape::FRACTIONAL.with_slider(f64::from(*min), f64::from(*max)),
+            &NumberShape::FRACTIONAL
+                .with_slider(f64::from(*min), f64::from(*max))
+                .with_axis_tab(axis_index),
             FieldValue::F64,
         ),
         (FieldValue::F64(current), Row::FloatDrag { min }) => draw_float_field(
             ui,
             *current,
-            &NumberShape::FRACTIONAL.with_bounds(Some(f64::from(*min)), None),
+            &NumberShape::FRACTIONAL
+                .with_bounds(Some(f64::from(*min)), None)
+                .with_axis_tab(axis_index),
             FieldValue::F64,
         ),
         // Every whole-number kind shares one editor. The decorator picks the
         // widget, and the kind supplies its own bounds.
-        (_, Row::IntegerSlider { min, max }) => {
-            integer_edit(ui, &Number::of(value)?, Some((*min, *max)), None)
+        (_, Row::IntegerSlider { min, max }) => integer_edit(
+            ui,
+            &Number::of(value)?,
+            Some((*min, *max)),
+            None,
+            axis_index,
+        ),
+        (_, Row::IntegerDrag { min }) => {
+            integer_edit(ui, &Number::of(value)?, None, Some(*min), axis_index)
         }
-        (_, Row::IntegerDrag { min }) => integer_edit(ui, &Number::of(value)?, None, Some(*min)),
-        _ => scalar_edit(ui, value),
+        _ => scalar_edit(ui, value, axis_index),
     }
-}
-
-/// Draws the axis letter of one vector component in its fixed-width slot. The
-/// slot keeps every component's editor the same width, whatever width its own
-/// glyph takes.
-pub fn axis_slot(ui: &mut egui::Ui, axis: usize) {
-    let inspector_metrics = style::editor_tokens().inspector;
-    ui.add_sized(
-        egui::vec2(
-            inspector_metrics.vector_label_width,
-            style::metrics().row_height,
-        ),
-        egui::Label::new(
-            egui::RichText::new(inspector::axis_label(axis))
-                .color(inspector::axis_color(axis))
-                .text_style(style::resolve_named_text_style(
-                    ui.style(),
-                    style::AXIS_LETTER_TEXT_STYLE,
-                )),
-        ),
-    );
 }
 
 /// Draws the editor for one vector component at the width left in its group.
@@ -258,12 +252,14 @@ pub fn axis_slot(ui: &mut egui::Ui, axis: usize) {
 /// The crop is the child `Ui`'s clip rectangle. It also limits where the child
 /// responds to the pointer, so a press past the field's edge never reaches
 /// this editor. `widget` is the decorator the row model chose, or `None` for
-/// the plain editor. The field's content starts at its left edge
+/// the plain editor, and `axis_index` names the vector component, whose tab
+/// the field then shows. The field's content starts at its left edge
 /// ([`control_layout`]).
 pub fn fixed_width_field(
     ui: &mut egui::Ui,
     value: &FieldValue,
     widget: Option<&inspector::FieldWidget>,
+    axis_index: Option<usize>,
 ) -> Option<FieldEditResponse> {
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), style::metrics().row_height),
@@ -276,8 +272,8 @@ pub fn fixed_width_field(
     );
     field.set_clip_rect(rect.intersect(ui.clip_rect()));
     match widget {
-        Some(widget) => scalar_edit_decorated(&mut field, value, widget),
-        None => scalar_edit(&mut field, value),
+        Some(widget) => scalar_edit_decorated(&mut field, value, widget, axis_index),
+        None => scalar_edit(&mut field, value, axis_index),
     }
 }
 
@@ -302,6 +298,7 @@ pub fn integer_edit(
     number: &Number,
     range: Option<(f32, f32)>,
     floor: Option<f32>,
+    axis_index: Option<usize>,
 ) -> Option<FieldEditResponse> {
     use value_field::NumberShape;
     let within_kind = |bound: f32| f64::from(bound).clamp(number.kind_min, number.kind_max);
@@ -317,7 +314,7 @@ pub fn integer_edit(
         }
     };
     let mut edited = number.current;
-    let phase = value_field::draw_number_field(ui, &mut edited, &shape);
+    let phase = value_field::draw_number_field(ui, &mut edited, &shape.with_axis_tab(axis_index));
     build_field_edit(phase, (number.rebuild)(edited.round()))
 }
 
@@ -325,7 +322,18 @@ pub fn integer_edit(
 /// value for a number (drag to scrub, click to type) and a dropdown for an
 /// enum. Returns `None` when the kind has no editor, and the caller then draws
 /// the value as read-only text.
-pub fn scalar_edit(ui: &mut egui::Ui, value: &FieldValue) -> Option<FieldEditResponse> {
+///
+/// `axis_index` names the vector component the field is, when it is one. A
+/// number shows the axis's tab inside its field; a checkbox and a dropdown get
+/// it before them.
+pub fn scalar_edit(
+    ui: &mut egui::Ui,
+    value: &FieldValue,
+    axis_index: Option<usize>,
+) -> Option<FieldEditResponse> {
+    if let (Some(axis_index), FieldValue::Bool(_) | FieldValue::Enum { .. }) = (axis_index, value) {
+        number_field::add_axis_tab_cell(ui, axis_index);
+    }
     match value {
         FieldValue::Bool(current) => {
             let mut edited = *current;
@@ -333,14 +341,15 @@ pub fn scalar_edit(ui: &mut egui::Ui, value: &FieldValue) -> Option<FieldEditRes
             build_field_edit(phase, FieldValue::Bool(edited))
         }
         FieldValue::F32(current) => {
-            draw_float_field(ui, f64::from(*current), &SINGLE_PRECISION, |edited| {
+            let shape = SINGLE_PRECISION.with_axis_tab(axis_index);
+            draw_float_field(ui, f64::from(*current), &shape, |edited| {
                 FieldValue::F32(edited as f32)
             })
         }
         FieldValue::F64(current) => draw_float_field(
             ui,
             *current,
-            &value_field::NumberShape::FRACTIONAL,
+            &value_field::NumberShape::FRACTIONAL.with_axis_tab(axis_index),
             FieldValue::F64,
         ),
         FieldValue::Enum {
@@ -349,7 +358,7 @@ pub fn scalar_edit(ui: &mut egui::Ui, value: &FieldValue) -> Option<FieldEditRes
         } => enum_edit(ui, type_tag, *discriminant).map(FieldEditResponse::committed),
         // Every whole-number kind shares one drag value here. A kind without a
         // numeric editor answers `None`.
-        other => integer_edit(ui, &Number::of(other)?, None, None),
+        other => integer_edit(ui, &Number::of(other)?, None, None, axis_index),
     }
 }
 
@@ -392,16 +401,42 @@ pub fn enum_edit(
 }
 
 /// Draws one read-only (name, value) row: the shared label column, then the
-/// value in the muted text colour, so it reads as a value nobody can edit.
+/// value in a read-only field ([`value_field::draw_read_only_field`]).
 ///
 /// The label is also its own tooltip, because the fixed label column truncates
-/// a long name. A value too long for the row is truncated with its own
-/// tooltip, so it never pushes the row wider.
+/// a long name.
 pub fn read_only_row(ui: &mut egui::Ui, label: &str, value: &str) {
     row(ui, label, Some(label), &mut |ui| {
-        let value_text = egui::RichText::new(value).color(style::text_muted());
-        kit::tooltip::on_hover_text(ui.add(egui::Label::new(value_text).truncate()), value);
+        value_field::draw_read_only_field(ui, value);
     });
+}
+
+/// Draws one (name, text) row that reports something instead of showing a
+/// value: the shared label column, then the text in the muted text colour.
+///
+/// The label is also its own tooltip, because the fixed label column truncates
+/// a long name. A text too long for the row is truncated with its own
+/// tooltip, so it never pushes the row wider.
+pub fn draw_text_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    row(ui, label, Some(label), &mut |ui| {
+        let value_text = egui::RichText::new(value).color(style::text_muted());
+        tooltip::on_hover_text(ui.add(egui::Label::new(value_text).truncate()), value);
+    });
+}
+
+/// Shows whether the field `response` drew takes the item dragged over it: the
+/// active border when `does_asset_fit` accepts the dragged asset's listing key,
+/// and the danger border for any other item.
+pub fn paint_asset_drop_border(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    does_asset_fit: &dyn Fn(&str) -> bool,
+) {
+    if let Some(dragged_asset) = response.dnd_hover_payload::<String>() {
+        outline::paint_drop_border(ui, response.rect, does_asset_fit(&dragged_asset));
+    } else if response.dnd_hover_payload::<DraggedEntity>().is_some() {
+        outline::paint_drop_border(ui, response.rect, false);
+    }
 }
 
 /// Draws the shared colour field (`value_field::draw_color_field`) and adds its open

@@ -1000,7 +1000,7 @@ impl EditorWindow {
         self.hot_badge = hot_badge;
         self.pressed_badge = pressed_badge;
         if badges_changed {
-            self.demand.badge = true;
+            self.demand.scene_badge_changed = true;
         }
         // Each scene viewport follows its dock rectangle, so the views track
         // the layout while a splitter is dragged, and a viewport whose tab is
@@ -1162,7 +1162,7 @@ impl EditorWindow {
                     _ => "-".to_string(),
                 };
                 (
-                    row.module.clone(),
+                    row.reporter_name.clone(),
                     location,
                     format!("{} {}", row.problem.severity.name(), row.problem.message),
                 )
@@ -1193,7 +1193,7 @@ impl EditorWindow {
                         });
                 }
                 ui.separator();
-                if pill_editor_core::kit::tooltip::on_hover_text(
+                if pill_editor_core::tooltip::on_hover_text(
                     ui.add(egui::Button::new("Retry")),
                     "rebuild and load the shell module",
                 )

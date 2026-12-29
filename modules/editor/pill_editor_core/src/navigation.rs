@@ -404,7 +404,7 @@ pub struct NavigationLayout {
     /// The balls, farthest first, so drawing them in order leaves the nearest on
     /// top.
     pub balls: Vec<NavigationBall>,
-    /// The rows under the figure, in the order they run left to right.
+    /// The rows under the figure, in the order they run top to bottom.
     pub rows: Vec<(NavigationRow, Rect)>,
     /// The circle's square: the part of the figure that hides a pointer from the
     /// scene.
@@ -431,17 +431,16 @@ impl NavigationLayout {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         hide_covered_balls(&mut balls);
-        // The rows sit in one horizontal line centred under the circle.
-        let row_span = NAVIGATION_ROW_COUNT as f32 * navigation_metrics.row_size
-            + (NAVIGATION_ROW_COUNT - 1) as f32 * navigation_metrics.row_gap;
-        let row_left = centre.x - row_span * 0.5;
-        let row_top = circle.bottom() + navigation_metrics.row_gap + navigation_metrics.row_drop;
+        // The rows run down one column centred under the circle.
+        let column_top = circle.bottom() + navigation_metrics.row_gap + navigation_metrics.row_drop;
+        let row_step = navigation_metrics.row_size + navigation_metrics.row_gap;
         let mut rows = Vec::with_capacity(NAVIGATION_ROW_COUNT);
         for (index, row) in NavigationRow::ALL.into_iter().enumerate() {
-            let left = row_left
-                + index as f32 * (navigation_metrics.row_size + navigation_metrics.row_gap);
             let rect = Rect::from_min_size(
-                Pos2::new(left, row_top),
+                Pos2::new(
+                    centre.x - navigation_metrics.row_size * 0.5,
+                    column_top + index as f32 * row_step,
+                ),
                 Vec2::splat(navigation_metrics.row_size),
             );
             rows.push((row, rect));

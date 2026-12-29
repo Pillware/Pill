@@ -209,14 +209,20 @@ token_group! {
         switch_on_hover: Rgba = Rgba::rgb(190, 190, 198),
         /// A toggle while it is on, under the pointer.
         selection_hover: Rgba = Rgba::rgb(74, 35, 40),
+        /// The X axis tab while its value is dragged.
+        axis_x: Rgba = Rgba::rgb(229, 72, 77),
         /// The X axis letter.
         axis_x_text: Rgba = Rgba::rgb(255, 138, 142),
         /// The fill behind the X axis letter.
         axis_x_fill: Rgba = Rgba::with_alpha(229, 72, 77, 46),
+        /// The Y axis tab while its value is dragged.
+        axis_y: Rgba = Rgba::rgb(111, 191, 115),
         /// The Y axis letter.
         axis_y_text: Rgba = Rgba::rgb(148, 219, 152),
         /// The fill behind the Y axis letter.
         axis_y_fill: Rgba = Rgba::with_alpha(111, 191, 115, 46),
+        /// The Z axis tab while its value is dragged.
+        axis_z: Rgba = Rgba::rgb(79, 139, 255),
         /// The Z axis letter, and the play tag's text.
         axis_z_text: Rgba = Rgba::rgb(147, 184, 255),
         /// The fill behind the Z axis letter.
@@ -257,6 +263,10 @@ token_group! {
         /// The height of a panel's tool row: the Assets count row and the
         /// UI debugger's switch row.
         tool_row_height: f32 = 30.0,
+        /// The length of one dash of a dashed outline.
+        dash_length: f32 = 3.0,
+        /// The space between two dashes of a dashed outline.
+        dash_gap: f32 = 3.0,
         /// The least space between a row's label and its control.
         row_label_gap: f32 = 8.0,
         /// The space before a row's label text, inside its label cell.
@@ -312,8 +322,8 @@ token_group! {
         toolbar: f32 = 15.0,
         /// The chevron of a combo button or a picker cell.
         combo_chevron: f32 = 9.0,
-        /// A mark beside a header's note, such as a system's play-only mark.
-        inline_mark: f32 = 12.0,
+        /// The severity icon of a row in the Problems tab.
+        problem: f32 = 14.0,
         /// The icon inside a tag pill.
         tag: f32 = 8.0,
         /// How much larger than its text an inline icon is drawn.
@@ -449,19 +459,56 @@ token_group! {
         height: f32 = 24.0,
         /// The space between two rows.
         gap: f32 = 2.0,
+        /// The text and icon of a row that cannot be used: the palette's
+        /// `line_hover`.
+        text_disabled: Rgba = Rgba::rgb(74, 74, 84),
+        /// The space before a menu row's leading slot.
+        left_padding: f32 = 6.0,
+        /// The space after a menu row's last part.
+        right_padding: f32 = 8.0,
+        /// The leading slot, which holds the row's icon or its check.
+        slot_size: f32 = 14.0,
+        /// The space between the slot and the label.
+        slot_gap: f32 = 6.0,
+        /// The least space between the label and the shortcut or chevron.
+        shortcut_gap: f32 = 20.0,
+        /// The shortcut's text size.
+        shortcut_text_size: f32 = 11.5,
+        /// The chevron of a row that opens a submenu.
+        chevron_size: f32 = 12.0,
+        /// The width of the line between two groups of rows.
+        separator_width: f32 = 1.0,
+        /// The space between that line's ends and the menu's sides.
+        separator_inset: f32 = 6.0,
+        /// The space above and below that line.
+        separator_margin: f32 = 3.0,
+    }
+}
+
+token_group! {
+    /// Tooltips.
+    TooltipMetrics, TooltipMetricsOverrides, "editor.tooltip" {
+        /// The space between the frame's sides and the text.
+        horizontal_padding: i8 = 8,
+        /// The space between the frame's top and bottom and the text.
+        vertical_padding: i8 = 5,
+        /// The text size.
+        text_size: f32 = 11.5,
+        /// The gap between the tooltip and its widget.
+        widget_gap: f32 = 4.0,
+        /// The gap between the words and the shortcut after them.
+        shortcut_gap: f32 = 6.0,
     }
 }
 
 token_group! {
     /// A section header's spacing.
     SectionMetrics, SectionMetricsOverrides, "editor.section" {
-        /// The space between a section's separator line and its header row.
-        line_gap: f32 = 3.0,
+        /// The space between a header row's ends and its contents.
+        side_padding: f32 = 4.0,
         /// The space under an open section's last row.
         bottom_gap: f32 = 6.0,
-        /// The space between a header's note and its mark icon.
-        mark_gap: f32 = 4.0,
-        /// The width of the separator line above a section header.
+        /// The width of the line along the top of a section header's band.
         separator_width: f32 = 1.0,
         /// The height of a header row; its contents are centred in it.
         header_height: f32 = 28.0,
@@ -472,10 +519,53 @@ token_group! {
 }
 
 token_group! {
-    /// The two-segment toggle button.
-    ToggleMetrics, ToggleMetricsOverrides, "editor.toggle" {
-        /// How far a segment sits inside the toggle's track.
-        segment_inset: f32 = 1.0,
+    /// The Problems tab's rows.
+    ProblemsMetrics, ProblemsMetricsOverrides, "editor.problems" {
+        /// The height of one problem's row.
+        row_height: f32 = 28.0,
+        /// The space before a row's severity icon.
+        left_padding: f32 = 12.0,
+        /// The space after a row's message.
+        right_padding: f32 = 10.0,
+        /// The space between the icon, the location and the message.
+        part_gap: f32 = 8.0,
+        /// The width of the location column.
+        location_width: f32 = 150.0,
+        /// The location's text size.
+        location_text_size: f32 = 12.0,
+        /// The space above and below a module's rows.
+        group_padding: f32 = 3.0,
+        /// The space between the check and the words of an empty panel.
+        empty_gap: f32 = 7.0,
+    }
+}
+
+token_group! {
+    /// Tags: short state words in a rounded pill.
+    TagMetrics, TagMetricsOverrides, "editor.tag" {
+        /// The pill's height; its ends are fully round.
+        height: f32 = 18.0,
+        /// The space between the pill's ends and its word.
+        side_padding: f32 = 8.0,
+        /// The space between the pill's left end and its icon.
+        icon_side_padding: f32 = 6.0,
+        /// The gap between the icon and the word.
+        icon_gap: f32 = 4.0,
+        /// The word's text size.
+        text_size: f32 = 11.0,
+    }
+}
+
+token_group! {
+    /// Switches: a knob that slides in a rounded track.
+    SwitchMetrics, SwitchMetricsOverrides, "editor.switch" {
+        /// The track's width.
+        track_width: f32 = 30.0,
+        /// The track's height; its ends are fully round.
+        track_height: f32 = 16.0,
+        /// The space between the knob and the track's edge. The knob fills the
+        /// height that is left.
+        knob_inset: f32 = 2.0,
     }
 }
 
@@ -749,16 +839,19 @@ token_group! {
     ToolbarMetrics, ToolbarMetricsOverrides, "editor.toolbar" {
         /// The space between the toolbar and the viewport's edges.
         margin: f32 = 4.0,
-        /// The space inside a group.
-        group_padding: f32 = 4.0,
-        /// The space between two cells.
-        item_gap: f32 = 2.0,
-        /// A cell's height.
+        /// The space between two pills of joined cells.
+        pill_gap: f32 = 4.0,
+        /// A cell's height, which is also its pill's.
         item_height: f32 = 24.0,
-        /// A button cell's width.
+        /// The width of a button cell between two others, and of a pill's only
+        /// cell.
         button_width: f32 = 24.0,
-        /// A chevron cell's width.
-        arrow_width: f32 = 16.0,
+        /// The width of a button cell at a pill's rounded end.
+        end_button_width: f32 = 28.0,
+        /// The width of a chevron cell, which always ends its pill.
+        arrow_width: f32 = 22.0,
+        /// The width of the line between two cells of a pill and around it.
+        line_width: f32 = 1.0,
         /// The width of a step picker's popup.
         popup_width: f32 = 190.0,
         /// The width of the viewport popup.
@@ -779,12 +872,13 @@ token_group! {
         ball_radius: f32 = 9.0,
         /// The least distance between two axis balls.
         min_separation: f32 = 6.0,
-        /// The side of one icon row below the circle.
-        row_size: f32 = 18.0,
-        /// The space between two icon rows.
-        row_gap: f32 = 3.0,
-        /// How far below the circle the first icon row sits.
-        row_drop: f32 = 16.0,
+        /// The diameter of one round button below the circle.
+        row_size: f32 = 24.0,
+        /// The space between two round buttons.
+        row_gap: f32 = 4.0,
+        /// The space below the circle that its axis balls reach into, before
+        /// the first button's own gap.
+        row_drop: f32 = 8.0,
         /// The opacity of a negative axis ball.
         negative_ball_alpha: f32 = 0.45,
         /// The width of the circle's outline.
@@ -820,8 +914,8 @@ token_group! {
         /// The space between the capture hint and the view's edges.
         capture_hint_margin: f32 = 10.0,
         /// The space inside the capture hint.
-        capture_hint_padding: f32 = 6.0,
-        /// The corner radius of the viewport overlays: the toolbar's groups,
+        capture_hint_padding: f32 = 8.0,
+        /// The corner radius of the viewport overlays: the toolbar's pills,
         /// the selection counter and the capture hint.
         overlay_corner_radius: u8 = 12,
     }
@@ -860,6 +954,15 @@ token_group! {
         tile_corner_radius: f32 = 4.0,
         /// The smallest a tile's icon gets, however narrow the tile.
         tile_icon_min_size: f32 = 8.0,
+        /// The height of the strip that names the folder a dropped file goes
+        /// into.
+        drop_strip_height: f32 = 28.0,
+        /// The drop strip's corner radius.
+        drop_strip_corner_radius: f32 = 4.0,
+        /// The drop strip's text size.
+        drop_strip_text_size: f32 = 11.0,
+        /// The space around the drop strip.
+        drop_strip_margin: f32 = 6.0,
     }
 }
 
@@ -868,14 +971,16 @@ token_group! {
     InspectorMetrics, InspectorMetricsOverrides, "editor.inspector" {
         /// The width of one value field in a vector row.
         vector_field_width: f32 = 58.0,
-        /// The width of a vector row's axis letter.
-        vector_label_width: f32 = 10.0,
-        /// The narrowest one slot of a vector row gets.
-        vector_slot_min_width: f32 = 46.0,
+        /// The width of the axis tab inside a vector component's field.
+        axis_tab_width: f32 = 16.0,
+        /// The space between the axis tab and the number.
+        axis_tab_gap: f32 = 6.0,
+        /// The narrowest one slot of a vector row gets beside its label.
+        vector_slot_min_width: f32 = 52.0,
         /// How far a vector row that wraps onto its own line is indented.
         vector_own_line_indent: f32 = 12.0,
         /// The space between two slots of a vector row.
-        vector_slot_gap: f32 = 2.0,
+        vector_slot_gap: f32 = 4.0,
         /// The side of a header action button.
         action_size: f32 = 16.0,
         /// How far a nested settings row is indented.
@@ -887,7 +992,7 @@ token_group! {
         /// The space below a `[Header]` decorator's title.
         header_gap_below: f32 = 2.0,
         /// The size of the Add Component button.
-        add_button_size: [f32; 2] = [24.0, 18.0],
+        add_button_size: [f32; 2] = [28.0, 28.0],
         /// The narrowest the Add Component popup gets.
         add_popup_min_width: f32 = 220.0,
         /// The tallest the Add Component popup's list grows before it scrolls.
@@ -896,6 +1001,40 @@ token_group! {
         read_only_gap: f32 = 4.0,
         /// The space after each component's section.
         component_gap: f32 = 6.0,
+    }
+}
+
+token_group! {
+    /// The Inspector's top header: the subject's icon tile, its name and the
+    /// line under it. The tile's fill is the palette's `control` and its
+    /// border the palette's `line`.
+    InspectorHeaderMetrics, InspectorHeaderMetricsOverrides, "editor.inspector_header" {
+        /// The side of the tile behind the icon.
+        tile_size: f32 = 30.0,
+        /// The tile's corner radius.
+        tile_corner_radius: f32 = 7.0,
+        /// The width of the tile's border.
+        tile_border_width: f32 = 1.0,
+        /// The side of the icon on the tile.
+        tile_icon_size: f32 = 17.0,
+        /// The space between the tile, the text and the buttons.
+        tile_gap: f32 = 10.0,
+        /// The space at the left and right of the header.
+        side_padding: f32 = 2.0,
+        /// The space above the header's content.
+        top_padding: f32 = 2.0,
+        /// The space below the header's content.
+        bottom_padding: f32 = 8.0,
+        /// The height of the name's line.
+        name_line_height: f32 = 18.0,
+        /// The height of a second line that holds text alone.
+        second_line_height: f32 = 15.0,
+        /// The second line's text size.
+        second_line_text_size: f32 = 11.0,
+        /// The space between the two lines.
+        line_gap: f32 = 1.0,
+        /// The space between the second line's text and a tag after it.
+        tag_gap: f32 = 6.0,
     }
 }
 
@@ -979,10 +1118,16 @@ editor_sections! {
     icon_button: IconButtonStyle / IconButtonStyleOverrides,
     /// Menu, dropdown and palette rows.
     menu_row: MenuRowStyle / MenuRowStyleOverrides,
+    /// Tooltips.
+    tooltip: TooltipMetrics / TooltipMetricsOverrides,
     /// Section headers.
     section: SectionMetrics / SectionMetricsOverrides,
-    /// The toggle button.
-    toggle: ToggleMetrics / ToggleMetricsOverrides,
+    /// The Problems tab's rows.
+    problems: ProblemsMetrics / ProblemsMetricsOverrides,
+    /// Tags.
+    tag: TagMetrics / TagMetricsOverrides,
+    /// Switches.
+    switch: SwitchMetrics / SwitchMetricsOverrides,
     /// The value slider.
     slider: SliderMetrics / SliderMetricsOverrides,
     /// The combo button.
@@ -1019,6 +1164,8 @@ editor_sections! {
     assets: AssetsMetrics / AssetsMetricsOverrides,
     /// The Inspector tab.
     inspector: InspectorMetrics / InspectorMetricsOverrides,
+    /// The Inspector's top header.
+    inspector_header: InspectorHeaderMetrics / InspectorHeaderMetricsOverrides,
     /// The Console tab.
     console: ConsoleMetrics / ConsoleMetricsOverrides,
     /// The editor UI debugger.

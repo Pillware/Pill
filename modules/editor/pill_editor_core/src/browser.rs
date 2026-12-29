@@ -103,6 +103,10 @@ pub struct ProjectBrowser {
     pub expanded: BTreeSet<String>,
     /// The tile size the grid draws, in points.
     pub tile_size: f32,
+    /// Whether a file from outside the editor is being dragged over one of its
+    /// windows. The executable sets it, because only the windows hear of the
+    /// drag; a drop then imports the file into [`Self::folder`].
+    pub is_file_hovering: bool,
     /// Each tile's last logged rectangle, keyed by the tile's path. A
     /// rectangle is logged once per placement, so a test suite can drag a
     /// tile without reading pixels.
@@ -121,6 +125,7 @@ impl Default for ProjectBrowser {
             folder: String::new(),
             expanded: BTreeSet::new(),
             tile_size: DEFAULT_TILE_SIZE,
+            is_file_hovering: false,
             tile_rects: LoggedRects::default(),
             tree_rects: LoggedRects::default(),
             pane_rect: LoggedRects::default(),

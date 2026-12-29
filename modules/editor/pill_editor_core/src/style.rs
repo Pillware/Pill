@@ -478,14 +478,20 @@ editor_color_roles! {
     switch_on_hover,
     /// A toggle while it is on, under the pointer.
     selection_hover,
+    /// The X axis tab while its value is dragged.
+    axis_x,
     /// The X axis letter.
     axis_x_text,
     /// The fill behind the X axis letter.
     axis_x_fill,
+    /// The Y axis tab while its value is dragged.
+    axis_y,
     /// The Y axis letter.
     axis_y_text,
     /// The fill behind the Y axis letter.
     axis_y_fill,
+    /// The Z axis tab while its value is dragged.
+    axis_z,
     /// The Z axis letter, and the play tag's text.
     axis_z_text,
     /// The fill behind the Z axis letter.
@@ -535,7 +541,12 @@ pub fn icon_metrics() -> IconMetrics {
 
 /// Writes a value field's look over `style`: the widget states egui draws a
 /// drag value, a text field and a dropdown's button with, the text field's
-/// fill, the border a focused text field draws and the field's least height.
+/// fill, the colour of selected text and the field's least height.
+///
+/// egui draws a focused text box's border with the stroke that also colours
+/// its selected text. That stroke is left without a width here, and
+/// [`draw_field_text_edit`] paints the focused border itself, so the two keep
+/// their own colours.
 ///
 /// A button keeps the theme's own widget states; a field is drawn with this
 /// look instead, so the two can differ although egui gives them one set of
@@ -569,7 +580,7 @@ pub fn apply_field_style(style: &mut egui::Style, field: &FieldStyle) {
         widget_state.corner_radius = egui::CornerRadius::same(field.corner_radius);
     }
     style.visuals.text_edit_bg_color = Some(to_egui_color(field.fill));
-    style.visuals.selection.stroke = build_border_stroke(field.border_width, field.border_focused);
+    style.visuals.selection.stroke = egui::Stroke::new(0.0, to_egui_color(field.text_hover));
     style.spacing.interact_size.y = field.height;
 }
 
@@ -663,14 +674,21 @@ pub fn draw_in_field_style<R>(
     draw_in_style(ui, |style| apply_field_style(style, &field), add_contents)
 }
 
+/// The border a value field draws while text is typed into it.
+pub fn build_field_focus_stroke() -> egui::Stroke {
+    let field = editor_tokens().field;
+    build_border_stroke(field.border_width, field.border_focused)
+}
+
 /// Adds `text_edit` with the value field's look and at least the field's
-/// height, its text centred in it.
+/// height, its text centred in it, and paints the focused border while text is
+/// typed into it.
 ///
 /// egui sizes a text box by its text alone, not by the interact height the
 /// field's look sets, so the height is given to the text box itself.
 pub fn draw_field_text_edit(ui: &mut egui::Ui, text_edit: egui::TextEdit<'_>) -> egui::Response {
     let field = editor_tokens().field;
-    draw_in_style(
+    let response = draw_in_style(
         ui,
         |style| apply_field_style(style, &field),
         |ui| {
@@ -680,7 +698,16 @@ pub fn draw_field_text_edit(ui: &mut egui::Ui, text_edit: egui::TextEdit<'_>) ->
                     .vertical_align(egui::Align::Center),
             )
         },
-    )
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            field.corner_radius,
+            build_field_focus_stroke(),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response
 }
 
 /// Runs `add_contents` with the check box's look ([`apply_check_box_style`])
@@ -953,8 +980,10 @@ pub fn default_theme() -> Theme {
 
     // The five widget states are the button's: the fill shows the state and
     // no state draws an outline. A button's fill is the weak fill
-    // (`control`, then `control_hover`); the strong fill is what egui's other
-    // widgets fill with, such as a scroll bar's handle and the tree guides.
+    // (`control`, then `control_hover`). The strong fill is the scroll bar
+    // handle's: `control_hover` at rest, `line_hover` under the pointer and
+    // `line_strong` while dragged. Few other egui widgets read it, and the
+    // editor's own fields, check boxes and sliders set their fills themselves.
     theme.widgets = WidgetStates {
         noninteractive: widget_style(
             Rgba::rgb(26, 26, 29),
@@ -963,19 +992,19 @@ pub fn default_theme() -> Theme {
             Rgba::rgb(201, 201, 208),
         ),
         inactive: widget_style(
-            Rgba::rgb(38, 38, 43),
+            theme.editor.palette.control_hover,
             Rgba::rgb(42, 42, 48),
             None,
             Rgba::rgb(201, 201, 208),
         ),
         hovered: widget_style(
-            Rgba::rgb(52, 52, 58),
+            theme.editor.palette.line_hover,
             Rgba::rgb(52, 52, 58),
             None,
             Rgba::rgb(240, 240, 244),
         ),
         active: widget_style(
-            Rgba::rgb(52, 52, 58),
+            theme.editor.palette.line_strong,
             Rgba::rgb(52, 52, 58),
             None,
             Rgba::rgb(240, 240, 244),
@@ -1008,6 +1037,7 @@ pub fn default_theme() -> Theme {
     theme.spacing.menu_spacing = 2.0;
     theme.spacing.scroll_bar_width = 8.0;
     theme.spacing.scroll_floating = true;
+    theme.spacing.scroll_handle_always_visible = true;
 
     // The four named styles are the design board's: field labels at 12, and
     // the SemiBold entity name, group headings and axis letters.
@@ -1577,6 +1607,23 @@ mod tests {
             )
         );
         assert_eq!(style.spacing.scroll.floating, theme.spacing.scroll_floating);
+        // The handle shows at rest, in the three line and control greys.
+        let scroll_style = style.spacing.scroll;
+        assert!(!scroll_style.foreground_color);
+        assert_eq!(scroll_style.dormant_handle_opacity, 1.0);
+        assert_eq!(scroll_style.active_handle_opacity, 1.0);
+        assert_eq!(scroll_style.interact_handle_opacity, 1.0);
+        let editor_palette = theme.editor.palette;
+        for (widget_state, handle_colour) in [
+            (
+                &style.visuals.widgets.inactive,
+                editor_palette.control_hover,
+            ),
+            (&style.visuals.widgets.hovered, editor_palette.line_hover),
+            (&style.visuals.widgets.active, editor_palette.line_strong),
+        ] {
+            assert_eq!(widget_state.bg_fill, to_egui_color(handle_colour));
+        }
         assert_eq!(
             style.spacing.scroll.bar_width,
             theme.spacing.scroll_bar_width
@@ -1943,7 +1990,6 @@ mod tests {
         assert_eq!(icons.caret, 12.0);
         assert_eq!(icons.toolbar, 15.0);
         assert_eq!(icons.combo_chevron, 9.0);
-        assert_eq!(icons.inline_mark, 12.0);
         assert_eq!(icons.tag, 8.0);
         let panel_title = &theme.editor.panel_title;
         let tab_title_size = theme.text_styles["button"].size - panel_title.text_size_decrease;
@@ -2045,8 +2091,8 @@ mod tests {
             Some(to_egui_color(field.fill))
         );
         assert_eq!(
-            field_style.visuals.selection.stroke.color,
-            to_egui_color(field.border_focused)
+            field_style.visuals.selection.stroke,
+            egui::Stroke::new(0.0, to_egui_color(field.text_hover))
         );
         assert_eq!(field_style.spacing.interact_size.y, field.height);
     }

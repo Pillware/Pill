@@ -301,7 +301,7 @@ pub fn draw_label_cell(
             .truncate(),
         );
     if let Some(tooltip) = tooltip {
-        label_response = kit::tooltip::on_hover_text(label_response, tooltip);
+        label_response = tooltip::on_hover_text(label_response, tooltip);
     }
     label_response
 }

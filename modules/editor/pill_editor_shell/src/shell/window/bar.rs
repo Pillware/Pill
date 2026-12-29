@@ -295,7 +295,11 @@ pub fn play_toolbar(
         .show(ui.ctx(), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = menu_bar_metrics.play_button_gap;
-                if play_button(ui, play_icon, menubar::play_title(run_mode), "Ctrl+P") {
+                let commands = &viewer.snapshot.commands;
+                let play_shortcut = find_command_shortcut(commands, "editor.play_toggle");
+                let pause_shortcut = find_command_shortcut(commands, "editor.pause_toggle");
+                let step_shortcut = find_command_shortcut(commands, "editor.step");
+                if play_button(ui, play_icon, menubar::play_title(run_mode), play_shortcut) {
                     let command = menubar::play_toggle_command(run_mode);
                     run_play_control("play", command, viewer);
                 }
@@ -303,12 +307,12 @@ pub fn play_toolbar(
                     ui,
                     pause_icon,
                     systems::pause_button_label(paused),
-                    "Ctrl+Alt+P",
+                    pause_shortcut,
                 ) {
                     let command = systems::pause_toggle_command(paused);
                     run_play_control("pause", command, viewer);
                 }
-                if play_button(ui, icons::Icon::SkipForward, "Step", "F10") {
+                if play_button(ui, icons::Icon::SkipForward, "Step", step_shortcut) {
                     run_play_control("step", EditorCommand::StepOnce, viewer);
                 }
                 // After the play controls, the commands modules placed here,
@@ -365,8 +369,14 @@ pub fn play_toolbar(
 /// The button shows only `icon`, centred, at one square size every play
 /// control shares, so the group stays put when a state swaps the icon. `label`
 /// is the action's word (`Play`, `Stop`, `Pause`, `Resume`, `Step`): the
-/// tooltip carries it with `shortcut`, and the editor UI debugger records it.
-pub fn play_button(ui: &mut egui::Ui, icon: icons::Icon, label: &str, shortcut: &str) -> bool {
+/// tooltip carries it with `shortcut`, when one is bound, and the editor UI
+/// debugger records it.
+pub fn play_button(
+    ui: &mut egui::Ui,
+    icon: icons::Icon,
+    label: &str,
+    shortcut: Option<&str>,
+) -> bool {
     let text_height = ui.text_style_height(&egui::TextStyle::Button);
     let padding = ui.spacing().button_padding;
     let side = (text_height + 2.0 * padding.y).max(ui.spacing().interact_size.y);
@@ -378,7 +388,11 @@ pub fn play_button(ui: &mut egui::Ui, icon: icons::Icon, label: &str, shortcut: 
             side,
         ))),
     );
-    kit::tooltip::on_hover_text(response, format!("{label} ({shortcut})")).clicked()
+    let response_with_tooltip = match shortcut {
+        Some(shortcut) => tooltip::on_hover_shortcut(response, label, shortcut),
+        None => tooltip::on_hover_text(response, label),
+    };
+    response_with_tooltip.clicked()
 }
 
 /// Queues one play control's command, unrecorded, and logs the press.
@@ -408,23 +422,23 @@ pub fn menu_body(
     };
     for entry in menubar::entries(menu, &view) {
         match entry {
-            menubar::MenuEntry::Separator => {
-                ui.separator();
-            }
+            menubar::MenuEntry::Separator => add_menu_separator(ui),
             menubar::MenuEntry::Action {
                 label,
                 action,
                 enabled,
                 checked,
+                shortcut,
+                is_destructive,
             } => {
-                let row_response = widgets::record_response(
-                    ElementRole::Button,
-                    Some(label.as_str()),
-                    ui.add_enabled(
-                        enabled,
-                        egui::Button::selectable(checked.unwrap_or(false), label.as_str()),
-                    ),
-                );
+                let mut row = MenuRow::new(&label)
+                    .with_check(checked.unwrap_or(false))
+                    .with_shortcut(shortcut.as_deref())
+                    .with_enabled(enabled);
+                if is_destructive {
+                    row = row.with_destructive_look();
+                }
+                let row_response = add_menu_row(ui, row);
                 let entry_key = format!("{}/{}", menu.name(), label);
                 if session.entries.remember_exact(entry_key, row_response.rect) {
                     pill_core::debug!(
@@ -727,6 +741,7 @@ mod tests {
                 let mut previews = pill_editor_core::session::PreviewStates::default();
                 let mut selection = EditorSelection::default();
                 let mut viewer = EditorPanelViewer {
+                    unfocused_front_tabs: Vec::new(),
                     snapshot,
                     selection: &mut selection,
                     ui_debugger: debugger,
@@ -857,6 +872,7 @@ mod tests {
         let mut previews = pill_editor_core::session::PreviewStates::default();
         let mut selection = EditorSelection::default();
         let mut viewer = EditorPanelViewer {
+            unfocused_front_tabs: Vec::new(),
             snapshot,
             selection: &mut selection,
             ui_debugger: &mut EditorUiDebugger::default(),

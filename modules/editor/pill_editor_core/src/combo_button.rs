@@ -44,6 +44,8 @@ pub struct ComboButton<'a> {
     arrow_hover_fill: Option<Color32>,
     arrow_active_fill: Option<Color32>,
     fixed_size: Option<Vec2>,
+    outer_corner_radius: Option<CornerRadius>,
+    end_shift: f32,
 }
 
 /// What each half of a [`ComboButton`] answered this pass.
@@ -72,6 +74,8 @@ impl<'a> ComboButton<'a> {
             arrow_hover_fill: None,
             arrow_active_fill: None,
             fixed_size: None,
+            outer_corner_radius: None,
+            end_shift: 0.0,
         }
     }
 
@@ -109,12 +113,27 @@ impl<'a> ComboButton<'a> {
         self
     }
 
+    /// Rounds the button's outer corners by `outer_corner_radius` instead of
+    /// the theme's button corners. The side the halves share stays square.
+    pub fn outer_corner_radius(mut self, outer_corner_radius: CornerRadius) -> Self {
+        self.outer_corner_radius = Some(outer_corner_radius);
+        self
+    }
+
+    /// Moves each half's icon `end_shift` points away from its rounded end.
+    pub fn end_shift(mut self, end_shift: f32) -> Self {
+        self.end_shift = end_shift;
+        self
+    }
+
     /// Draws both halves edge to edge from the cursor and answers each half's
     /// response.
     pub fn show(self, ui: &mut Ui) -> ComboButtonResponse {
         // Step 1: Split the theme's corners: the main half keeps the left
         // ones, the chevron half the right ones.
-        let theme_corners = ui.style().visuals.widgets.inactive.corner_radius;
+        let theme_corners = self
+            .outer_corner_radius
+            .unwrap_or(ui.style().visuals.widgets.inactive.corner_radius);
         let main_corners = CornerRadius {
             nw: theme_corners.nw,
             sw: theme_corners.sw,
@@ -127,7 +146,10 @@ impl<'a> ComboButton<'a> {
             ne: theme_corners.ne,
             se: theme_corners.se,
         };
-        let mut main_button = self.main_button.corner_radius(main_corners);
+        let mut main_button = self
+            .main_button
+            .corner_radius(main_corners)
+            .content_shift(self.end_shift);
         if let Some(fixed_size) = self.fixed_size {
             main_button = main_button.fixed_size(Vec2::new(
                 (fixed_size.x - self.arrow_width).max(0.0),
@@ -145,6 +167,7 @@ impl<'a> ComboButton<'a> {
                         .icon_size(crate::style::icon_metrics().combo_chevron)
                         .active(self.is_arrow_active)
                         .corner_radius(arrow_corners)
+                        .content_shift(-self.end_shift)
                         .fixed_size(Vec2::new(self.arrow_width, main.rect.height()));
                     if let Some(hover_fill) = self.arrow_hover_fill {
                         arrow_button = arrow_button.hover_fill(hover_fill);

@@ -168,8 +168,8 @@ pub fn draw_editor_ui_debugger_panel(
     if let Some(selected) = selected {
         ui.add_space(style::editor_tokens().ui_debugger.block_gap);
         ui.label(egui::RichText::new(format!("{} {}", selected.role, selected.name)).strong());
-        read_only_row(ui, "rect", format_rect(selected.rect).as_str());
-        read_only_row(ui, "size", format_size(selected.rect.size()).as_str());
+        draw_text_row(ui, "rect", format_rect(selected.rect).as_str());
+        draw_text_row(ui, "size", format_size(selected.rect.size()).as_str());
         let source = selected
             .source
             .as_ref()
@@ -195,15 +195,15 @@ pub fn draw_editor_ui_debugger_panel(
             );
         }
         if let Some((inner_margin, outer_margin)) = selected.frame_margins {
-            read_only_row(ui, "  inner margin", format_margin(inner_margin).as_str());
-            read_only_row(ui, "  outer margin", format_margin(outer_margin).as_str());
+            draw_text_row(ui, "  inner margin", format_margin(inner_margin).as_str());
+            draw_text_row(ui, "  outer margin", format_margin(outer_margin).as_str());
         }
     }
     if let Some(style_snapshot) = debugger.style.as_ref() {
         ui.add_space(style::editor_tokens().ui_debugger.block_gap);
         ui.label(egui::RichText::new("Style in effect").strong());
         for (label, text) in style_snapshot.summary() {
-            read_only_row(ui, label, text.as_str());
+            draw_text_row(ui, label, text.as_str());
         }
     }
 }

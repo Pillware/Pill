@@ -62,7 +62,9 @@ pub fn build_dock_style(
     // Tabs that do not fit scroll with the wheel over the strip, and the bar
     // the dock would draw under them is hidden, so the strip keeps its height.
     dock_style.tab_bar.show_scroll_bar_on_overflow = false;
-    dock_style.tab.active = build_raised_tab_face(palette.panel, palette.text_strong);
+    // Only the focused group's active tab is bright; the active tab of every
+    // other group keeps the block with the normal text.
+    dock_style.tab.active = build_raised_tab_face(palette.panel, palette.text);
     dock_style.tab.focused = build_raised_tab_face(palette.panel, palette.text_strong);
     dock_style.tab.active_with_kb_focus = build_raised_tab_face(palette.panel, palette.text_strong);
     dock_style.tab.inactive = build_flat_tab_face(egui::Color32::TRANSPARENT, palette.text_muted);
@@ -207,8 +209,9 @@ mod tests {
             "the active tab joins its body with no line along its top edge"
         );
         assert_eq!(dock_style.tab.active.bg_fill, palette.panel);
-        assert_eq!(dock_style.tab.active.text_color, palette.text_strong);
+        assert_eq!(dock_style.tab.active.text_color, palette.text);
         assert_eq!(dock_style.tab.focused.bg_fill, palette.panel);
+        assert_eq!(dock_style.tab.focused.text_color, palette.text_strong);
         assert_eq!(dock_style.tab.inactive.bg_fill, egui::Color32::TRANSPARENT);
         assert_eq!(dock_style.tab.inactive.text_color, palette.text_muted);
         assert_eq!(dock_style.tab.hovered.bg_fill, palette.panel);

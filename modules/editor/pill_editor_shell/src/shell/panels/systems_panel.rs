@@ -1,6 +1,6 @@
 //! The Systems tab: the Project and Engine sections of registered systems,
 //! each system in run order under its phase heading with a recorded, undoable
-//! toggle and its access lists behind a fold.
+//! switch and its access lists behind a fold.
 //!
 //! # Responsibilities
 //!
@@ -9,8 +9,8 @@
 //!   [`section`] header, with one row per system under the heading of the
 //!   phase it runs in.
 //! - Draw [`draw_system_row`]: one system's nested collapsible row - the name,
-//!   the owning module, the play mark of a system that runs only in play mode
-//!   and the `off`/`on` toggle in the header's actions space.
+//!   the owning module, the tags of a play-only or ambiguously named system
+//!   and the switch in the header's actions space.
 //! - Draw [`draw_system_access`]: the components and resources an expanded row
 //!   lists, each with a dim eye for a read or a dim pencil for a write, and
 //!   whether the system uses commands.
@@ -64,7 +64,6 @@ pub fn systems_panel(
             .weak(),
         );
     });
-    ui.separator();
     egui::ScrollArea::vertical().show(ui, |ui| {
         for system_section in systems::SystemSection::ALL {
             let phases = systems::collect_systems_by_phase(&snapshot.systems, system_section);
@@ -120,9 +119,9 @@ pub fn build_section_note(
 }
 
 /// Draws one system's row as a nested collapsible header: the caret, the
-/// system's title, its owning module as the note, the play mark when the
-/// system runs only in play mode, and the `off`/`on` toggle in the space the
-/// header reserved at its right end.
+/// system's name, its owning module as the note, its tags
+/// ([`systems::collect_system_tags`]) and its switch in the space
+/// the header reserved at its right end.
 ///
 /// Expanded, the row lists what the system touches (see
 /// [`draw_system_access`]). A click on the header folds or opens the row.
@@ -134,26 +133,19 @@ pub fn draw_system_row(
 ) {
     let row_key = systems::build_system_row_key(system.index);
     let is_collapsed = sections.is_row_collapsed(&row_key);
-    let title = systems::build_system_row_title(system);
-    // The right-facing play triangle marks a system that runs only while the
-    // game plays, not in edit mode.
-    let play_mark = (!system.run_in_edit_mode).then_some(icons::Icon::Play);
-    let actions_width = toggle::toggle_width(
-        ui,
-        systems::system_state_label(false),
-        systems::system_state_label(true),
-    );
+    let system_tags = systems::collect_system_tags(system);
+    let actions_width = switch::measure_switch_size().x;
     let header = section::draw_nested_section_header(
         ui,
         &row_key,
-        &title,
+        &system.name,
         Some(system.owner_label.as_str()),
-        play_mark,
+        &system_tags,
         is_collapsed,
         actions_width,
     );
     if let Some(actions_rect) = header.actions_rect {
-        draw_system_toggle(ui, actions_rect, system, pending);
+        draw_system_switch(ui, actions_rect, system, pending);
     }
     section::apply_row_click(&header, sections, &row_key);
     if !is_collapsed {
@@ -161,10 +153,9 @@ pub fn draw_system_row(
     }
 }
 
-/// Draws the system's `off`/`on` toggle in the space its row header reserved,
-/// queueing the recorded, undoable toggle when a clicked segment picks the
-/// other state.
-pub fn draw_system_toggle(
+/// Draws the system's switch in the space its row header reserved, and queues
+/// the recorded, undoable change when a click flips it.
+pub fn draw_system_switch(
     ui: &mut egui::Ui,
     actions_rect: egui::Rect,
     system: &SystemSummary,
@@ -172,20 +163,13 @@ pub fn draw_system_toggle(
 ) {
     // A child that allocates nothing in the parent, so the reserved space is
     // not counted twice in the row's layout.
-    let mut toggle_ui = ui.new_child(
+    let mut switch_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(actions_rect)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     let mut enabled = system.enabled;
-    let response = toggle::add_toggle_button(
-        &mut toggle_ui,
-        toggle::ToggleButton::new(
-            systems::system_state_label(false),
-            systems::system_state_label(true),
-            &mut enabled,
-        ),
-    );
+    let response = switch::add_switch(&mut switch_ui, &mut enabled);
     if response.changed() {
         let (command, label) = systems::system_toggle(system.index, enabled);
         pending.push_recorded(vec![command], label, None);
@@ -368,7 +352,7 @@ mod tests {
         let rows: Vec<String> = snapshot
             .systems
             .iter()
-            .map(systems::build_system_row_title)
+            .map(|system| system.name.clone())
             .collect();
         assert!(rows.iter().any(|row| row.contains("tick")), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("render")), "{rows:?}");
@@ -529,7 +513,7 @@ mod tests {
 
     /// A system row starts folded: its access lists appear when its header is
     /// clicked, with a dim eye before a read, a dim pencil before a write and
-    /// the commands line, and the play mark sits on a play-only system alone.
+    /// the commands line, and the play tag sits on a play-only system alone.
     #[test]
     fn a_system_row_opens_to_show_its_access() {
         let mut engine = engine_with_probe_system();
@@ -567,7 +551,7 @@ mod tests {
         assert_eq!(
             count_painted_icon(&folded, icons::Icon::Play),
             1,
-            "only the system that runs only in play mode carries the play mark"
+            "only the system that runs only in play mode carries the play tag"
         );
 
         let probe_row = debugger
@@ -679,12 +663,11 @@ mod tests {
         assert!(painted_texts.iter().any(|(text, _)| text == "0/0 enabled"));
     }
 
-    /// The Systems tab draws a system's state as a two-segment toggle: the
-    /// segment of the current state is filled, clicking the other segment queues
-    /// the recorded toggle for the picked state, and clicking the current segment
-    /// queues nothing. The click does not open the row it belongs to.
+    /// The Systems tab draws a system's state as a switch, and a click on it
+    /// queues the recorded change. The click does not open the row it belongs
+    /// to.
     #[test]
-    fn the_systems_toggle_queues_the_picked_state() {
+    fn the_systems_switch_queues_the_other_state() {
         let mut engine = Engine::new();
         engine.set_ecs_diagnostics_interval(None);
         engine.register_system("tick", || {});
@@ -712,31 +695,27 @@ mod tests {
         );
         end_pass(&mut debugger);
 
-        let toggle = debugger
+        let system_switch = debugger
             .elements
             .iter()
-            .find(|recorded_element| recorded_element.role == ElementRole::ToggleButton)
-            .expect("the systems row records its toggle");
+            .find(|recorded_element| recorded_element.role == ElementRole::Switch)
+            .expect("the systems row records its switch");
         assert_eq!(
-            toggle.label.as_deref(),
+            system_switch.label.as_deref(),
             Some(systems::system_state_label(system.enabled)),
-            "the toggle records the label of the state it shows"
+            "the switch records the label of the state it shows"
         );
         assert_eq!(
-            toggle.drawn_by.map(|origin| origin.name),
-            Some("add_toggle_button")
+            system_switch.drawn_by.map(|origin| origin.name),
+            Some("add_switch")
         );
 
-        let off_position = egui::pos2(
-            toggle.rect.left() + toggle.rect.width() * 0.25,
-            toggle.rect.center().y,
-        );
         draw_panel_pass(
             &egui_context,
             &snapshot,
             &mut pending,
             &mut sections,
-            click_at(off_position),
+            click_at(system_switch.rect.center()),
         );
         assert_eq!(pending.batches.len(), 1, "the click queues one batch");
         assert_eq!(
@@ -750,7 +729,7 @@ mod tests {
             pending.batches[0].label,
             format!("system {} off", system.index)
         );
-        let after_toggle = draw_panel_pass(
+        let after_click = draw_panel_pass(
             &egui_context,
             &snapshot,
             &mut pending,
@@ -758,27 +737,10 @@ mod tests {
             Vec::new(),
         );
         assert!(
-            !after_toggle
+            !after_click
                 .iter()
                 .any(|(text, _)| text == SYSTEMS_NO_ACCESS_LABEL),
-            "a toggle click leaves the row folded"
-        );
-
-        let on_position = egui::pos2(
-            toggle.rect.left() + toggle.rect.width() * 0.75,
-            toggle.rect.center().y,
-        );
-        draw_panel_pass(
-            &egui_context,
-            &snapshot,
-            &mut pending,
-            &mut sections,
-            click_at(on_position),
-        );
-        assert_eq!(
-            pending.batches.len(),
-            1,
-            "clicking the segment that is already current queues nothing"
+            "a click on the switch leaves the row folded"
         );
     }
 }

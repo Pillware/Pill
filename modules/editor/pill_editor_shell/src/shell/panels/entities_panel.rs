@@ -154,8 +154,13 @@ pub fn entity_menu_items(
     pending: &mut PendingEditorCommands,
     placements: &mut PlacementHost<'_>,
 ) {
-    if icons::add_icon_button(ui, icons::IconButton::new(icons::Icon::Plus, "New Entity")).clicked()
-    {
+    let create_row = MenuRow::new("New Entity")
+        .with_icon(icons::Icon::Plus)
+        .with_shortcut(find_command_shortcut(
+            placements.commands,
+            "editor.entity_create",
+        ));
+    if add_menu_row(ui, create_row).clicked() {
         let (command, label) = entities::entity_create();
         pending.push_recorded(vec![command], label, None);
         pill_core::debug!(
@@ -165,12 +170,15 @@ pub fn entity_menu_items(
         ui.close();
     }
     if let Some(entity) = entity {
-        if icons::add_icon_button(
-            ui,
-            icons::IconButton::new(icons::Icon::Trash, "Delete Entity"),
-        )
-        .clicked()
-        {
+        add_menu_separator(ui);
+        let delete_row = MenuRow::new("Delete Entity")
+            .with_icon(icons::Icon::Trash)
+            .with_shortcut(find_command_shortcut(
+                placements.commands,
+                "editor.entity_delete",
+            ))
+            .with_destructive_look();
+        if add_menu_row(ui, delete_row).clicked() {
             let (commands, delete_label) =
                 entities::entity_delete(entity, selection.asset().map(str::to_string));
             pending.push_recorded(commands, delete_label, None);

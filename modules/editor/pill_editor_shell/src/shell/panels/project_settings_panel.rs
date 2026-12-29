@@ -81,7 +81,7 @@ pub fn project_settings_panel(
                 project_settings::SettingProvenance::Target("the target".to_string()),
             ] {
                 ui.label(egui::RichText::new(provenance.icon()).weak());
-                kit::tooltip::on_hover_text(
+                tooltip::on_hover_text(
                     ui.label(
                         egui::RichText::new(provenance.glyph().glyph().to_string())
                             .family(egui::FontFamily::Name(icons::FAMILY.into()))
@@ -311,7 +311,7 @@ pub fn build_target_row(
                 .desired_width(style::metrics().short_text_field_width),
         );
         widgets::record_response(ElementRole::TextField, Some("target name"), rename_field);
-        if kit::tooltip::on_hover_text(
+        if tooltip::on_hover_text(
             widgets::record_response(
                 ElementRole::Button,
                 Some("rename"),
@@ -332,7 +332,7 @@ pub fn build_target_row(
             return;
         }
         ui.data_mut(|data| data.insert_temp(buffer_id, buffer));
-        if kit::tooltip::on_hover_text(
+        if tooltip::on_hover_text(
             widgets::record_response(
                 ElementRole::Button,
                 Some("delete"),
@@ -370,7 +370,7 @@ pub fn add_target_row(
                 .desired_width(style::metrics().short_text_field_width),
         );
         widgets::record_response(ElementRole::TextField, Some("new target"), add_field);
-        if kit::tooltip::on_hover_text(
+        if tooltip::on_hover_text(
             widgets::record_response(
                 ElementRole::Button,
                 Some("add"),
@@ -411,7 +411,7 @@ pub fn project_setting_row(
     let mut edit = None;
     let tooltip = row.tooltip();
     pill_editor_shell::shell::row(ui, row.label(), Some(tooltip.as_str()), &mut |ui| {
-        kit::tooltip::on_hover_text(
+        tooltip::on_hover_text(
             ui.label(
                 egui::RichText::new(row.provenance.glyph().glyph().to_string())
                     .family(egui::FontFamily::Name(icons::FAMILY.into()))
@@ -435,6 +435,7 @@ pub fn project_setting_row(
                 layer.block_text(),
                 layer.file.name()
             ),
+            None,
         );
     });
     match edit {

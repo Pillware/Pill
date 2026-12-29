@@ -2,21 +2,20 @@
 //!
 //! # Responsibilities
 //!
-//! - `viewport_toolbar`: the toolbar of one scene viewport. Its left group
-//!   holds the three built-in tools, the space toggle, the two snapping
-//!   toggles with their step popups and the editor-tool-mode toggle; its right
-//!   group holds the viewport popup, which carries the gizmos switch and the
+//! - [`draw_viewport_toolbar`]: the toolbar of one scene viewport, drawn as
+//!   pills of joined cells. The left side holds one pill for the three built-in
+//!   tools, one for the space, one for each snapping toggle with its step popup,
+//!   one for the component tools and one for the modules' placed commands. The right
+//!   side holds the viewport popup, which carries the gizmos switch and the
 //!   viewport's field of view, background colour, grid colour and grid line
-//!   width. The groups float
-//!   over the scene and the gaps between them stay scene.
+//!   width. The pills float over the scene and the gaps between them stay scene.
 //! - [`describe_toolbar_cell`]: the tooltip each icon-only button shows - the
 //!   tool's name, a toggle's state, what a popup holds. A module's placed
 //!   command shows its published tooltip or its title.
-//! - [`draw_toolbar_popup`]: the popup one group's arrow or button opens.
-//! - The group and cell geometry ([`build_toolbar_group`],
-//!   [`measure_group_width`]): one row of equal-height cells inside a rounded
-//!   group, with no gap before a combo button's chevron cell
-//!   ([`COMBO_ARROW_CELLS`]).
+//! - [`draw_toolbar_popup`]: the popup one pill's arrow or button opens.
+//! - The pill and cell geometry ([`build_toolbar_pill`],
+//!   [`build_toolbar_side`]): cells of one height that touch each other, wider
+//!   at a pill's rounded ends, and a circle for a pill of one cell.
 //! - [`draw_toolbar_combo_button`]: the two snapping toggles, each drawn as a
 //!   combo button over its toggle cell and its step chevron cell.
 //!
@@ -26,11 +25,11 @@
 //! file's top-level `use` lines, so a `super::`-relative glob would not
 //! resolve there.
 //!
-//! The toolbar draws inside the Scene tab's own ui. Each group's rectangle
-//! joins the frame's overlay regions and the gaps between groups do not, so a
-//! press on a group belongs to the UI and a press on a gap still reaches the
-//! scene. The groups and their cells are logged once per placement, and every
-//! click logs the cell that took it, which is what the scripted suite clicks.
+//! The toolbar draws inside the Scene tab's own ui. Each pill's rectangle joins
+//! the frame's overlay regions and the gaps between pills do not, so a press on
+//! a pill belongs to the UI and a press on a gap still reaches the scene. Each
+//! side's bounds and its cells are logged once per placement, and every click
+//! logs the cell that took it, which is what the scripted suite clicks.
 
 // Current crate
 use pill_editor_core::combo_button::{self, ComboButton, ComboButtonResponse};
@@ -45,150 +44,238 @@ use pill_editor_shell::shell::*;
 // Geometry
 // =============================================================================
 
-/// The chevron cells drawn as the right half of a combo button: no gap
-/// separates each from the toggle cell before it.
+/// The chevron cells drawn as the right half of a combo button over the toggle
+/// cell before them.
 pub const COMBO_ARROW_CELLS: [&str; 2] = ["snap_grid_steps", "snap_angle_steps"];
+
+/// The chevron cell that opens the component tool picker.
+pub const TOOL_PICKER_CELL: &str = "editor_tool_picker";
 
 /// Returns how far below the viewport's top edge the navigation gizmo starts:
 /// the toolbar's margin, its height and the gap under it, so the gizmo sits
-/// below the toolbar's right group and never under it.
+/// below the toolbar's right side and never under it.
 pub fn measure_navigation_top_inset() -> f32 {
     let toolbar_metrics = style::editor_tokens().toolbar;
-    toolbar_metrics.margin
-        + toolbar_metrics.item_height
-        + 2.0 * toolbar_metrics.group_padding
-        + toolbar_metrics.navigation_gizmo_gap
+    toolbar_metrics.margin + toolbar_metrics.item_height + toolbar_metrics.navigation_gizmo_gap
 }
 
-/// One cell the toolbar draws: its name, and its rectangle inside the group.
+/// One cell the toolbar draws: its name, its rectangle and what its place in
+/// the pill gives it.
 pub struct ToolbarCell<'a> {
     /// The cell's name, which is what the rect and click logs report it
     /// under.
     pub name: &'a str,
     /// The cell's rectangle, in logical points.
     pub rect: egui::Rect,
+    /// The corners the cell shares with its pill: round at the pill's ends,
+    /// square elsewhere.
+    pub corner_radius: egui::CornerRadius,
+    /// How far the icon sits right of the cell's centre, or left when negative:
+    /// away from the pill's rounded end.
+    pub icon_shift: f32,
 }
 
-/// Returns the gap the cell called `cell_name` leaves before itself when it is
-/// not a group's first cell: none for a combo button's chevron cell
-/// ([`COMBO_ARROW_CELLS`]), `editor.toolbar.item_gap` otherwise.
-pub fn measure_gap_before(cell_name: &str) -> f32 {
+/// One pill of the toolbar: its rectangle and its cells, left to right.
+pub struct ToolbarPill<'a> {
+    /// The pill's rectangle, in logical points.
+    pub rect: egui::Rect,
+    /// The cells, which touch each other and fill the pill.
+    pub cells: Vec<ToolbarCell<'a>>,
+}
+
+/// Returns the width of the cell called `cell_name`, which is wider where it
+/// `is_first` or `is_last` in its pill. A pill's only cell is as wide as it is
+/// tall, so the pill is a circle.
+pub fn measure_cell_width(cell_name: &str, is_first: bool, is_last: bool) -> f32 {
     let toolbar_metrics = style::editor_tokens().toolbar;
-    if COMBO_ARROW_CELLS.contains(&cell_name) {
-        0.0
-    } else {
-        toolbar_metrics.item_gap
+    let is_chevron = COMBO_ARROW_CELLS.contains(&cell_name) || cell_name == TOOL_PICKER_CELL;
+    match (is_chevron, is_first, is_last) {
+        (_, true, true) | (false, false, false) => toolbar_metrics.button_width,
+        (true, _, _) => toolbar_metrics.arrow_width,
+        (false, _, _) => toolbar_metrics.end_button_width,
     }
 }
 
-/// Returns the width one group of cells needs, padding and gaps included.
-pub fn measure_group_width(cells: &[(&str, f32)]) -> f32 {
-    let toolbar_metrics = style::editor_tokens().toolbar;
-    let cell_width: f32 = cells.iter().map(|(_, width)| *width).sum();
-    let cell_gap: f32 = cells
-        .iter()
-        .skip(1)
-        .map(|(name, _)| measure_gap_before(name))
-        .sum();
-    cell_width + cell_gap + 2.0 * toolbar_metrics.group_padding
+/// Builds one pill at `origin` from its cells' names: the cells run left to
+/// right with no space between or around them.
+pub fn build_toolbar_pill<'a>(origin: egui::Pos2, cell_names: &[&'a str]) -> ToolbarPill<'a> {
+    let editor_tokens = style::editor_tokens();
+    let toolbar_metrics = editor_tokens.toolbar;
+    let end_radius = editor_tokens.scene.overlay_corner_radius;
+    let end_shift = (toolbar_metrics.end_button_width - toolbar_metrics.button_width) * 0.5;
+    let mut cells = Vec::with_capacity(cell_names.len());
+    let mut cell_left = origin.x;
+    for (cell_index, cell_name) in cell_names.iter().enumerate() {
+        let is_first = cell_index == 0;
+        let is_last = cell_index + 1 == cell_names.len();
+        let left_radius = if is_first { end_radius } else { 0 };
+        let right_radius = if is_last { end_radius } else { 0 };
+        let cell_width = measure_cell_width(cell_name, is_first, is_last);
+        cells.push(ToolbarCell {
+            name: cell_name,
+            rect: egui::Rect::from_min_size(
+                egui::pos2(cell_left, origin.y),
+                egui::vec2(cell_width, toolbar_metrics.item_height),
+            ),
+            corner_radius: egui::CornerRadius {
+                nw: left_radius,
+                sw: left_radius,
+                ne: right_radius,
+                se: right_radius,
+            },
+            icon_shift: match (is_first, is_last) {
+                (true, false) => end_shift,
+                (false, true) => -end_shift,
+                _ => 0.0,
+            },
+        });
+        cell_left += cell_width;
+    }
+    ToolbarPill {
+        rect: egui::Rect::from_min_max(
+            origin,
+            egui::pos2(cell_left, origin.y + toolbar_metrics.item_height),
+        ),
+        cells,
+    }
 }
 
-/// Returns one group's rectangle and its cells' rectangles from `origin`:
-/// the cells run left to right inside the group's padding, each after the gap
-/// [`measure_gap_before`] gives it.
-pub fn build_toolbar_group<'a>(
+/// Builds one side of the toolbar from `origin`: a pill for each entry of
+/// `pill_cell_names`, `editor.toolbar.pill_gap` apart.
+pub fn build_toolbar_side<'a>(
     origin: egui::Pos2,
-    cells: &[(&'a str, f32)],
-) -> (egui::Rect, Vec<ToolbarCell<'a>>) {
-    let toolbar_metrics = style::editor_tokens().toolbar;
-    let mut placed_cells = Vec::with_capacity(cells.len());
-    let mut cursor_x = origin.x + toolbar_metrics.group_padding;
-    for (cell_index, (name, width)) in cells.iter().enumerate() {
-        if cell_index > 0 {
-            cursor_x += measure_gap_before(name);
-        }
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(cursor_x, origin.y + toolbar_metrics.group_padding),
-            egui::vec2(*width, toolbar_metrics.item_height),
-        );
-        placed_cells.push(ToolbarCell { name, rect });
-        cursor_x += width;
+    pill_cell_names: &[Vec<&'a str>],
+) -> Vec<ToolbarPill<'a>> {
+    let pill_gap = style::editor_tokens().toolbar.pill_gap;
+    let mut pill_origin = origin;
+    let mut pills = Vec::with_capacity(pill_cell_names.len());
+    for cell_names in pill_cell_names {
+        let pill = build_toolbar_pill(pill_origin, cell_names);
+        pill_origin.x = pill.rect.right() + pill_gap;
+        pills.push(pill);
     }
-    let group_height = toolbar_metrics.item_height + 2.0 * toolbar_metrics.group_padding;
-    let group_width = measure_group_width(cells);
-    (
-        egui::Rect::from_min_size(origin, egui::vec2(group_width, group_height)),
-        placed_cells,
-    )
+    pills
 }
 
-/// Returns the rectangle of the cell called `cell_name`, when the group drew
-/// one.
-pub fn find_cell(cells: &[ToolbarCell<'_>], cell_name: &str) -> Option<egui::Rect> {
-    cells
+/// Returns the rectangle around all of a side's pills, gaps included.
+pub fn measure_side_bounds(pills: &[ToolbarPill<'_>]) -> egui::Rect {
+    pills.iter().fold(egui::Rect::NOTHING, |side_bounds, pill| {
+        side_bounds.union(pill.rect)
+    })
+}
+
+/// Returns the rectangle of the cell called `cell_name`, when one of the pills
+/// drew it.
+pub fn find_cell(pills: &[ToolbarPill<'_>], cell_name: &str) -> Option<egui::Rect> {
+    pills
         .iter()
+        .flat_map(|pill| &pill.cells)
         .find(|cell| cell.name == cell_name)
         .map(|cell| cell.rect)
 }
 
-/// Returns the left group's cells and widths: the three built-in tools, the
-/// space toggle, the two snapping toggles with their step arrows, then the
-/// editor-tool-mode toggle - and its picker arrow - when `show_tool_toggle` is
-/// set and `show_tool_picker` names more than one offered tool.
-pub fn build_left_cell_layout(
-    show_tool_toggle: bool,
-    show_tool_picker: bool,
-) -> Vec<(&'static str, f32)> {
-    let toolbar_metrics = style::editor_tokens().toolbar;
-    let mut left_cell_widths: Vec<(&'static str, f32)> = vec![
-        ("translate", toolbar_metrics.button_width),
-        ("rotate", toolbar_metrics.button_width),
-        ("scale", toolbar_metrics.button_width),
-        ("space", toolbar_metrics.button_width),
-        ("snap_grid", toolbar_metrics.button_width),
-        ("snap_grid_steps", toolbar_metrics.arrow_width),
-        ("snap_angle", toolbar_metrics.button_width),
-        ("snap_angle_steps", toolbar_metrics.arrow_width),
-    ];
-    if show_tool_toggle {
-        left_cell_widths.push(("editor_tool", toolbar_metrics.button_width));
-        if show_tool_picker {
-            left_cell_widths.push(("editor_tool_picker", toolbar_metrics.arrow_width));
-        }
-    }
-    left_cell_widths
+/// Returns the rectangle of the pill that holds the cell called `cell_name`,
+/// which is what a popup the cell opens hangs from.
+pub fn find_pill_rect(pills: &[ToolbarPill<'_>], cell_name: &str) -> Option<egui::Rect> {
+    pills
+        .iter()
+        .find(|pill| pill.cells.iter().any(|cell| cell.name == cell_name))
+        .map(|pill| pill.rect)
 }
 
-/// Returns the right group's cells and widths: the viewport popup's anchor.
-pub fn build_right_cell_layout() -> Vec<(&'static str, f32)> {
-    let toolbar_metrics = style::editor_tokens().toolbar;
-    vec![("viewport", toolbar_metrics.button_width)]
+/// Returns the left side's pills as their cells' names: the three built-in
+/// tools, the space toggle, each snapping toggle with its step chevron, then
+/// the component tools and the modules' commands.
+///
+/// The component-tool pill is there when `show_tool_toggle` is set, with its
+/// picker when `show_tool_picker` is set too. The last pill holds
+/// `placed_cell_names` and is left out when there are none.
+pub fn build_left_pill_layout<'a>(
+    show_tool_toggle: bool,
+    show_tool_picker: bool,
+    placed_cell_names: &[&'a str],
+) -> Vec<Vec<&'a str>> {
+    let mut pill_cell_names: Vec<Vec<&'a str>> = vec![
+        vec!["translate", "rotate", "scale"],
+        vec!["space"],
+        vec!["snap_grid", "snap_grid_steps"],
+        vec!["snap_angle", "snap_angle_steps"],
+    ];
+    if show_tool_toggle {
+        let mut tool_cells = vec!["editor_tool"];
+        if show_tool_picker {
+            tool_cells.push(TOOL_PICKER_CELL);
+        }
+        pill_cell_names.push(tool_cells);
+    }
+    if !placed_cell_names.is_empty() {
+        pill_cell_names.push(placed_cell_names.to_vec());
+    }
+    pill_cell_names
+}
+
+/// Returns the right side's pills as their cells' names: the viewport popup's
+/// anchor.
+pub fn build_right_pill_layout() -> Vec<Vec<&'static str>> {
+    vec![vec!["viewport"]]
 }
 
 // =============================================================================
 // Shared helpers
 // =============================================================================
 
-/// Draws one toolbar button at `cell_rect`, with `cell_tooltip` shown while
+/// Paints one pill's background, under its cells.
+pub fn paint_pill_background(egui_ui: &egui::Ui, pill: &ToolbarPill<'_>) {
+    egui_ui.painter().rect_filled(
+        pill.rect,
+        egui::CornerRadius::same(style::editor_tokens().scene.overlay_corner_radius),
+        style::overlay(),
+    );
+}
+
+/// Paints one pill's outline and the line between each two of its cells, over
+/// the cells' own fills.
+pub fn paint_pill_lines(egui_ui: &egui::Ui, pill: &ToolbarPill<'_>) {
+    let editor_tokens = style::editor_tokens();
+    let line_stroke = egui::Stroke::new(editor_tokens.toolbar.line_width, style::overlay_border());
+    for cell in pill.cells.iter().skip(1) {
+        egui_ui.painter().vline(
+            cell.rect.left() + line_stroke.width * 0.5,
+            cell.rect.y_range().shrink(line_stroke.width),
+            line_stroke,
+        );
+    }
+    egui_ui.painter().rect_stroke(
+        pill.rect,
+        egui::CornerRadius::same(editor_tokens.scene.overlay_corner_radius),
+        line_stroke,
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Draws one toolbar button filling `cell`, with `cell_tooltip` shown while
 /// the pointer rests on it, and returns its response.
 ///
 /// The buttons show only an icon, so the tooltip is where a reader learns
 /// what a button does.
 pub fn draw_toolbar_button(
     egui_ui: &mut egui::Ui,
-    cell_rect: egui::Rect,
+    cell: &ToolbarCell<'_>,
     button: icons::IconButton<'_>,
     cell_tooltip: &str,
 ) -> egui::Response {
     egui_ui
-        .scope_builder(egui::UiBuilder::new().max_rect(cell_rect), |button_ui| {
+        .scope_builder(egui::UiBuilder::new().max_rect(cell.rect), |button_ui| {
             let response = icons::add_icon_button(
                 button_ui,
                 button
                     .hover_fill(style::overlay_hover())
-                    .fixed_size(cell_rect.size()),
+                    .rest_color(style::text())
+                    .corner_radius(cell.corner_radius)
+                    .content_shift(cell.icon_shift)
+                    .fixed_size(cell.rect.size()),
             );
-            kit::tooltip::on_hover_text(response, cell_tooltip)
+            tooltip::on_hover_text(response, cell_tooltip)
         })
         .inner
 }
@@ -209,12 +296,11 @@ pub fn draw_toolbar_combo_button(
                 combo_ui,
                 combo
                     .hover_fill(style::overlay_hover())
-                    .arrow_active_fill(style::overlay_open())
                     .fixed_size(combo_rect.size()),
             );
             ComboButtonResponse {
-                main: kit::tooltip::on_hover_text(response.main, main_tooltip),
-                arrow: kit::tooltip::on_hover_text(response.arrow, arrow_tooltip),
+                main: tooltip::on_hover_text(response.main, main_tooltip),
+                arrow: tooltip::on_hover_text(response.arrow, arrow_tooltip),
             }
         })
         .inner
@@ -263,7 +349,7 @@ pub fn describe_toolbar_cell(
                 None => "Component tool".to_owned(),
             },
         },
-        "editor_tool_picker" => "Choose a component tool".to_owned(),
+        TOOL_PICKER_CELL => "Choose a component tool".to_owned(),
         "viewport" => "Viewport settings".to_owned(),
         other => other.to_owned(),
     }
@@ -406,7 +492,10 @@ pub fn draw_viewport_toolbar(
 ) {
     let toolbar_metrics = style::editor_tokens().toolbar;
     // Step 1: Read the settings the controls show.
-    let viewport_bounds = egui_ui.max_rect();
+    // The view's picture fills the tab, padding included, so the toolbar's
+    // margin starts at the tab's edge.
+    let tab_padding = f32::from(style::editor_tokens().dock.tab_body_padding);
+    let viewport_bounds = egui_ui.max_rect().expand(tab_padding);
     let snapshot = viewer.snapshot;
     let gizmo = snapshot.gizmo;
     let toolbox_state = gizmo_controls::GizmoControlsState {
@@ -434,59 +523,59 @@ pub fn draw_viewport_toolbar(
     } else {
         None
     };
-    // Step 2: Lay the left group's cells out and the right group's from the
+    // Step 2: Lay the left side's pills out and the right side's from the
     // viewport's right edge.
     let command_target = CommandTarget::View(view as u8);
     let placed_commands =
         collect_viewport_toolbar_rows(&snapshot.commands, viewer.command_states, &command_target);
-    let mut left_cell_widths: Vec<(&str, f32)> =
-        build_left_cell_layout(show_tool_toggle, offered_tools.len() > 1);
-    for placed_command in &placed_commands {
-        left_cell_widths.push((placed_command.id.as_str(), toolbar_metrics.button_width));
-    }
-    let left_origin = egui::pos2(
-        viewport_bounds.left() + toolbar_metrics.margin,
-        viewport_bounds.top() + toolbar_metrics.margin,
+    let placed_cell_names: Vec<&str> = placed_commands
+        .iter()
+        .map(|placed_command| placed_command.id.as_str())
+        .collect();
+    let left_origin = viewport_bounds.left_top() + egui::Vec2::splat(toolbar_metrics.margin);
+    let left_pills = build_toolbar_side(
+        left_origin,
+        &build_left_pill_layout(
+            show_tool_toggle,
+            offered_tools.len() > 1,
+            &placed_cell_names,
+        ),
     );
-    let (left_group, left_cells) = build_toolbar_group(left_origin, &left_cell_widths);
-    let right_cell_widths = build_right_cell_layout();
-    let right_group_width = measure_group_width(&right_cell_widths);
+    let right_layout = build_right_pill_layout();
+    let right_width =
+        measure_side_bounds(&build_toolbar_side(egui::Pos2::ZERO, &right_layout)).width();
     let right_origin = egui::pos2(
-        viewport_bounds.right() - toolbar_metrics.margin - right_group_width,
-        viewport_bounds.top() + toolbar_metrics.margin,
+        viewport_bounds.right() - toolbar_metrics.margin - right_width,
+        left_origin.y,
     );
-    let (right_group, right_cells) = build_toolbar_group(right_origin, &right_cell_widths);
-    // Step 3: Paint the two group backgrounds and report their rectangles:
-    // the groups are overlay regions, the gap between them is not.
-    for (group_name, group_bounds) in [("left", left_group), ("right", right_group)] {
-        egui_ui.painter().rect(
-            group_bounds,
-            egui::CornerRadius::same(style::editor_tokens().scene.overlay_corner_radius),
-            style::overlay(),
-            egui::Stroke::new(1.0, style::overlay_border()),
-            egui::StrokeKind::Inside,
-        );
-        viewer
-            .overlay_regions
-            .push(ShellRect::from_rect(group_bounds));
+    let right_pills = build_toolbar_side(right_origin, &right_layout);
+    // Step 3: Paint the pills' backgrounds and report where they are: the pills
+    // are overlay regions, the gaps between them are not. The log names one
+    // rectangle for each side, around all of its pills.
+    for (side_name, side_pills) in [("left", &left_pills), ("right", &right_pills)] {
+        for pill in side_pills {
+            paint_pill_background(egui_ui, pill);
+            viewer.overlay_regions.push(ShellRect::from_rect(pill.rect));
+        }
+        let side_bounds = measure_side_bounds(side_pills);
         if viewer
             .viewport_toolbar
-            .remember_logged_group(view, group_name, group_bounds)
+            .remember_logged_group(view, side_name, side_bounds)
         {
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 view,
-                group = group_name,
-                x = group_bounds.min.x,
-                y = group_bounds.min.y,
-                width = group_bounds.width(),
-                height = group_bounds.height(),
+                group = side_name,
+                x = side_bounds.min.x,
+                y = side_bounds.min.y,
+                width = side_bounds.width(),
+                height = side_bounds.height(),
                 "viewport toolbar rect"
             );
         }
     }
-    // Step 4: Draw the left group's cells and queue what each click asks for.
-    for cell in &left_cells {
+    // Step 4: Draw the left side's cells and queue what each click asks for.
+    for cell in left_pills.iter().flat_map(|pill| &pill.cells) {
         let cell_rect = cell.rect;
         log_toolbar_cell(viewer, view, cell.name, cell_rect);
         if let Some(placed_command) = placed_commands
@@ -502,7 +591,7 @@ pub fn draw_viewport_toolbar(
                 .active(checked)
                 .icon_size(style::icon_metrics().toolbar);
             let placed_tooltip = format_placed_command_tooltip(published, &placed_command.title);
-            if draw_toolbar_button(egui_ui, cell_rect, placed_button, &placed_tooltip).clicked() {
+            if draw_toolbar_button(egui_ui, cell, placed_button, &placed_tooltip).clicked() {
                 push_placed_invocation(
                     &mut viewer.requests.invocations,
                     &placed_command.id,
@@ -530,14 +619,25 @@ pub fn draw_viewport_toolbar(
             _ => None,
         };
         if let Some((arrow_cell_name, snap_icon, is_snap_on, step_popup)) = snapping_combo {
-            let arrow_rect = find_cell(&left_cells, arrow_cell_name).unwrap_or(cell_rect);
-            let combo = ComboButton::new(
+            let arrow_rect = find_cell(&left_pills, arrow_cell_name).unwrap_or(cell_rect);
+            let is_popup_open = viewer.viewport_toolbar.get_popup(view) == Some(step_popup);
+            let mut combo = ComboButton::new(
                 icons::IconButton::new(snap_icon, "")
                     .active(is_snap_on)
+                    .rest_color(style::text())
                     .icon_size(style::icon_metrics().toolbar),
             )
+            .outer_corner_radius(egui::CornerRadius::same(
+                style::editor_tokens().scene.overlay_corner_radius,
+            ))
+            .end_shift(cell.icon_shift)
             .arrow_width(arrow_rect.width())
-            .arrow_active(viewer.viewport_toolbar.get_popup(view) == Some(step_popup));
+            .arrow_active(is_snap_on || is_popup_open);
+            // The chevron shares its toggle's tint while that is on, and shows
+            // its open popup in the overlay's own fill.
+            if is_popup_open {
+                combo = combo.arrow_active_fill(style::overlay_open());
+            }
             let main_tooltip = describe_toolbar_cell(cell.name, &toolbox_state, active_tool_label);
             let arrow_tooltip =
                 describe_toolbar_cell(arrow_cell_name, &toolbox_state, active_tool_label);
@@ -589,7 +689,7 @@ pub fn draw_viewport_toolbar(
             "editor_tool" => {
                 icons::IconButton::new(icons::Icon::PencilSimple, "").active(component_tool_active)
             }
-            "editor_tool_picker" => icons::IconButton::new(icons::Icon::CaretDown, "")
+            TOOL_PICKER_CELL => icons::IconButton::new(icons::Icon::CaretDown, "")
                 .active(
                     viewer.viewport_toolbar.get_popup(view)
                         == Some(ViewportToolbarPopup::ToolPicker),
@@ -600,7 +700,7 @@ pub fn draw_viewport_toolbar(
         // The picker cell is a chevron and takes the chevron's size; every
         // other cell's icon is the toolbar's.
         let icon_metrics = style::icon_metrics();
-        let cell_icon_size = if cell.name == "editor_tool_picker" {
+        let cell_icon_size = if cell.name == TOOL_PICKER_CELL {
             icon_metrics.combo_chevron
         } else {
             icon_metrics.toolbar
@@ -608,7 +708,7 @@ pub fn draw_viewport_toolbar(
         let cell_tooltip = describe_toolbar_cell(cell.name, &toolbox_state, active_tool_label);
         let response = draw_toolbar_button(
             egui_ui,
-            cell_rect,
+            cell,
             button.icon_size(cell_icon_size),
             &cell_tooltip,
         );
@@ -651,17 +751,16 @@ pub fn draw_viewport_toolbar(
                 }
                 log_toolbar_click(view, cell.name);
             }
-            "editor_tool_picker" => {
+            TOOL_PICKER_CELL => {
                 toggle_toolbar_popup(viewer, view, ViewportToolbarPopup::ToolPicker);
                 log_toolbar_click(view, cell.name);
             }
             _ => {}
         }
     }
-    // Step 5: Draw the right group's cell: the viewport popup's anchor.
-    for right_cell in &right_cells {
-        let right_cell_rect = right_cell.rect;
-        log_toolbar_cell(viewer, view, right_cell.name, right_cell_rect);
+    // Step 5: Draw the right side's cell: the viewport popup's anchor.
+    for right_cell in right_pills.iter().flat_map(|pill| &pill.cells) {
+        log_toolbar_cell(viewer, view, right_cell.name, right_cell.rect);
         let (right_button, right_popup) = match right_cell.name {
             "viewport" => (
                 icons::IconButton::new(icons::Icon::Eye, "")
@@ -677,19 +776,23 @@ pub fn draw_viewport_toolbar(
         };
         let cell_tooltip =
             describe_toolbar_cell(right_cell.name, &toolbox_state, active_tool_label);
-        if draw_toolbar_button(egui_ui, right_cell_rect, right_button, &cell_tooltip).clicked() {
+        if draw_toolbar_button(egui_ui, right_cell, right_button, &cell_tooltip).clicked() {
             toggle_toolbar_popup(viewer, view, right_popup);
             log_toolbar_click(view, right_cell.name);
         }
     }
-    // Step 6: Draw the view of any popup this view has open, under the cell
-    // that opened it.
+    // Step 6: Paint the pills' lines, over the fills of their cells.
+    for pill in left_pills.iter().chain(&right_pills) {
+        paint_pill_lines(egui_ui, pill);
+    }
+    // Step 7: Draw the popup this view has open, under the pill of the cell that
+    // opened it.
     if let Some(open_popup) = viewer.viewport_toolbar.get_popup(view) {
         let anchor = match open_popup {
-            ViewportToolbarPopup::GridSnapSteps => find_cell(&left_cells, "snap_grid_steps"),
-            ViewportToolbarPopup::AngleSnapSteps => find_cell(&left_cells, "snap_angle_steps"),
-            ViewportToolbarPopup::ToolPicker => find_cell(&left_cells, "editor_tool_picker"),
-            ViewportToolbarPopup::Viewport => find_cell(&right_cells, "viewport"),
+            ViewportToolbarPopup::GridSnapSteps => find_pill_rect(&left_pills, "snap_grid_steps"),
+            ViewportToolbarPopup::AngleSnapSteps => find_pill_rect(&left_pills, "snap_angle_steps"),
+            ViewportToolbarPopup::ToolPicker => find_pill_rect(&left_pills, TOOL_PICKER_CELL),
+            ViewportToolbarPopup::Viewport => find_pill_rect(&right_pills, "viewport"),
         };
         match anchor {
             Some(anchor_bounds) => {
@@ -801,7 +904,7 @@ pub fn draw_toolbar_popup(
                 viewer.pending.push(vec![EditorCommand::SetTool {
                     tool: Some(tool_name),
                 }]);
-                log_toolbar_click(view, "editor_tool_picker");
+                log_toolbar_click(view, TOOL_PICKER_CELL);
                 viewer.viewport_toolbar.set_popup(view, None);
             }
             tool_floating
@@ -913,7 +1016,8 @@ mod tests {
     use crate::shell::test_support::run_pass_with;
     use pill_editor_core::editor_state::ComponentToolRow;
 
-    /// The viewport rectangle every toolbar test draws over.
+    /// The viewport rectangle every toolbar test draws over: the whole tab body,
+    /// its padding included.
     fn viewport_bounds() -> egui::Rect {
         egui::Rect::from_min_size(egui::Pos2::new(40.0, 40.0), egui::vec2(900.0, 600.0))
     }
@@ -938,9 +1042,13 @@ mod tests {
         };
         let mut frame_output = egui_context.run_ui(raw_input, |ui| {
             ui.scope_builder(
-                egui::UiBuilder::new().max_rect(viewport_bounds()),
+                egui::UiBuilder::new().max_rect(
+                    viewport_bounds()
+                        .shrink(f32::from(style::editor_tokens().dock.tab_body_padding)),
+                ),
                 |toolbar_ui| {
                     let mut viewer = EditorPanelViewer {
+                        unfocused_front_tabs: Vec::new(),
                         snapshot,
                         selection: &mut EditorSelection::default(),
                         ui_debugger: &mut EditorUiDebugger::default(),
@@ -1008,24 +1116,21 @@ mod tests {
         ]
     }
 
-    /// The left group's cells for `snapshot`, as the toolbar lays them out.
-    fn build_left_cells_for(snapshot: &EditorSnapshot) -> Vec<ToolbarCell<'_>> {
+    /// The left side's pills for `snapshot`, as the toolbar lays them out.
+    fn build_left_pills_for(snapshot: &EditorSnapshot) -> Vec<ToolbarPill<'_>> {
         let toolbar_metrics = style::editor_tokens().toolbar;
         let show_tool_toggle = !snapshot.component_tools.is_empty()
             || snapshot
                 .active_tool
                 .as_deref()
                 .is_some_and(|tool_name| BuiltinTool::from_name(tool_name).is_none());
-        let left_cell_widths =
-            build_left_cell_layout(show_tool_toggle, snapshot.component_tools.len() > 1);
-        let origin = egui::pos2(
-            viewport_bounds().left() + toolbar_metrics.margin,
-            viewport_bounds().top() + toolbar_metrics.margin,
-        );
-        build_toolbar_group(origin, &left_cell_widths).1
+        build_toolbar_side(
+            viewport_bounds().left_top() + egui::Vec2::splat(toolbar_metrics.margin),
+            &build_left_pill_layout(show_tool_toggle, snapshot.component_tools.len() > 1, &[]),
+        )
     }
 
-    /// Clicks the centre of the left group's cell called `cell_name` after a
+    /// Clicks the centre of the left side's cell called `cell_name` after a
     /// warm-up pass, and returns the commands the click queued.
     fn run_left_cell_click(
         egui_context: &egui::Context,
@@ -1043,8 +1148,8 @@ mod tests {
             pending,
             &mut regions,
         );
-        let toolbar_cells = build_left_cells_for(snapshot);
-        let cell_center = find_cell(&toolbar_cells, cell_name)
+        let left_pills = build_left_pills_for(snapshot);
+        let cell_center = find_cell(&left_pills, cell_name)
             .unwrap_or_else(|| panic!("the {cell_name} cell drew"))
             .center();
         pending.batches.clear();
@@ -1075,38 +1180,97 @@ mod tests {
         snapshot
     }
 
+    /// Every pill keeps presses from the scene and no gap between two pills
+    /// does, so a click there still picks.
     #[test]
-    fn the_toolbar_groups_are_overlay_regions_and_the_gap_is_not() {
+    fn the_pills_are_overlay_regions_and_the_gaps_are_not() {
+        let toolbar_metrics = style::editor_tokens().toolbar;
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
         let engine = pill_engine::Engine::new();
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
-        let mut session = ViewportToolbarSession::default();
-        let mut pending = PendingEditorCommands::default();
         let mut regions = Vec::new();
         run_toolbar_pass(
             &egui_context,
             Vec::new(),
             &snapshot,
-            &mut session,
-            &mut pending,
+            &mut ViewportToolbarSession::default(),
+            &mut PendingEditorCommands::default(),
             &mut regions,
         );
+        assert_eq!(regions.len(), 5, "four pills on the left, one on the right");
+        for neighbours in regions[..4].windows(2) {
+            assert_eq!(
+                neighbours[1].x - (neighbours[0].x + neighbours[0].width),
+                toolbar_metrics.pill_gap,
+                "no region covers the gap between two pills"
+            );
+        }
+        for region in &regions {
+            assert_eq!(region.y, viewport_bounds().top() + toolbar_metrics.margin);
+            assert_eq!(region.height, toolbar_metrics.item_height);
+        }
         assert_eq!(
-            regions.len(),
-            2,
-            "the two groups are the toolbar's only overlay regions"
+            regions[0].x,
+            viewport_bounds().left() + toolbar_metrics.margin
         );
-        let left_group = regions[0];
-        let right_group = regions[1];
-        assert!(
-            left_group.x + left_group.width < right_group.x,
-            "the right group sits at the viewport's right edge, clear of the left group"
+        let right_pill = regions[4];
+        assert!(regions[3].x + regions[3].width < right_pill.x);
+        assert_eq!(
+            right_pill.x + right_pill.width,
+            viewport_bounds().right() - toolbar_metrics.margin
         );
-        assert!(
-            right_group.x + right_group.width <= 1432.0,
-            "the right group keeps its margin from the viewport's edge"
+    }
+
+    /// A pill's end cells are wider and round on the outside, and its only cell
+    /// is a circle.
+    #[test]
+    fn a_cell_takes_its_width_and_corners_from_its_place_in_the_pill() {
+        let editor_tokens = style::editor_tokens();
+        let toolbar_metrics = editor_tokens.toolbar;
+        let end_radius = editor_tokens.scene.overlay_corner_radius;
+        let tools_pill = build_toolbar_pill(egui::Pos2::ZERO, &["translate", "rotate", "scale"]);
+        let tool_widths: Vec<f32> = tools_pill
+            .cells
+            .iter()
+            .map(|cell| cell.rect.width())
+            .collect();
+        assert_eq!(
+            tool_widths,
+            [
+                toolbar_metrics.end_button_width,
+                toolbar_metrics.button_width,
+                toolbar_metrics.end_button_width
+            ]
         );
+        assert_eq!(tools_pill.rect.width(), tool_widths.iter().sum::<f32>());
+        assert_eq!(tools_pill.cells[0].corner_radius.nw, end_radius);
+        assert_eq!(tools_pill.cells[0].corner_radius.ne, 0);
+        assert_eq!(tools_pill.cells[1].corner_radius, egui::CornerRadius::ZERO);
+        assert_eq!(tools_pill.cells[2].corner_radius.se, end_radius);
+
+        let space_pill = build_toolbar_pill(egui::Pos2::ZERO, &["space"]);
+        assert_eq!(space_pill.rect.width(), space_pill.rect.height());
+        assert_eq!(
+            space_pill.cells[0].corner_radius,
+            egui::CornerRadius::same(end_radius)
+        );
+        assert_eq!(f32::from(end_radius) * 2.0, space_pill.rect.height());
+    }
+
+    /// The component tools and the modules' commands each add a pill of their
+    /// own, and only when there is something to show in it.
+    #[test]
+    fn component_tools_and_placed_commands_get_their_own_pills() {
+        let toolbar_metrics = style::editor_tokens().toolbar;
+        assert_eq!(build_left_pill_layout(false, false, &[]).len(), 4);
+        let pill_cell_names = build_left_pill_layout(true, true, &["probe.command"]);
+        assert_eq!(
+            pill_cell_names[4..],
+            [vec!["editor_tool", TOOL_PICKER_CELL], vec!["probe.command"]]
+        );
+        let tool_pill = build_toolbar_pill(egui::Pos2::ZERO, &pill_cell_names[4]);
+        assert_eq!(tool_pill.cells[1].rect.width(), toolbar_metrics.arrow_width);
     }
 
     /// Every built-in cell and popup anchor answers with words of its own
@@ -1123,15 +1287,8 @@ mod tests {
             component_tools: &component_tools,
             ..Default::default()
         };
-        let mut cell_names: Vec<&str> = build_left_cell_layout(true, true)
-            .into_iter()
-            .map(|(cell_name, _)| cell_name)
-            .collect();
-        cell_names.extend(
-            build_right_cell_layout()
-                .into_iter()
-                .map(|(cell_name, _)| cell_name),
-        );
+        let mut cell_names: Vec<&str> = build_left_pill_layout(true, true, &[]).concat();
+        cell_names.extend(build_right_pill_layout().concat());
         for cell_name in cell_names {
             let cell_tooltip = describe_toolbar_cell(cell_name, &toolbox_state, None);
             assert_ne!(
@@ -1203,30 +1360,30 @@ mod tests {
     }
 
     /// Each snapping toggle's step chevron sits against the toggle's right
-    /// edge, while every other pair of cells keeps the toolbar's gap.
+    /// edge, in a pill of its own.
     #[test]
     fn the_snapping_chevrons_join_their_toggles() {
         let toolbar_metrics = style::editor_tokens().toolbar;
         let engine = pill_engine::Engine::new();
         let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
-        let toolbar_cells = build_left_cells_for(&snapshot);
+        let left_pills = build_left_pills_for(&snapshot);
         for (toggle_name, arrow_name) in [
             ("snap_grid", "snap_grid_steps"),
             ("snap_angle", "snap_angle_steps"),
         ] {
-            let toggle_rect = find_cell(&toolbar_cells, toggle_name).expect("the toggle drew");
-            let arrow_rect = find_cell(&toolbar_cells, arrow_name).expect("the chevron drew");
+            let toggle_rect = find_cell(&left_pills, toggle_name).expect("the toggle drew");
+            let arrow_rect = find_cell(&left_pills, arrow_name).expect("the chevron drew");
             assert_eq!(
                 toggle_rect.right(),
                 arrow_rect.left(),
                 "{arrow_name} touches {toggle_name}"
             );
         }
-        let space_rect = find_cell(&toolbar_cells, "space").expect("the space cell drew");
-        let snap_grid_rect = find_cell(&toolbar_cells, "snap_grid").expect("the toggle drew");
+        let space_rect = find_cell(&left_pills, "space").expect("the space cell drew");
+        let snap_grid_rect = find_cell(&left_pills, "snap_grid").expect("the toggle drew");
         assert_eq!(
             snap_grid_rect.left() - space_rect.right(),
-            toolbar_metrics.item_gap
+            toolbar_metrics.pill_gap
         );
     }
 
@@ -1313,7 +1470,7 @@ mod tests {
             &mut pending,
             &mut regions,
         );
-        let plain_width = regions[0].width;
+        assert_eq!(regions.len(), 5, "no component tool is offered");
         snapshot.component_tools = offered_tool_snapshot().component_tools;
         run_toolbar_pass(
             &egui_context,
@@ -1323,9 +1480,10 @@ mod tests {
             &mut pending,
             &mut regions,
         );
-        assert!(
-            regions[0].width > plain_width,
-            "the toggle's cell joins the left group when a component tool is offered"
+        assert_eq!(
+            regions.len(),
+            6,
+            "the toggle's pill joins the left side when a component tool is offered"
         );
         snapshot.component_tools.clear();
         snapshot.active_tool = Some("probe".to_string());
@@ -1337,8 +1495,9 @@ mod tests {
             &mut pending,
             &mut regions,
         );
-        assert!(
-            regions[0].width > plain_width,
+        assert_eq!(
+            regions.len(),
+            6,
             "an active component tool keeps the toggle so it can be left"
         );
     }
@@ -1365,8 +1524,8 @@ mod tests {
                 &mut regions,
             );
         }
-        assert_eq!(regions.len(), 3, "the popup claims its own overlay region");
-        let popup_region = regions[2];
+        assert_eq!(regions.len(), 6, "the popup claims its own overlay region");
+        let popup_region = regions[5];
         let inside_press = egui::pos2(
             popup_region.x + popup_region.width * 0.5,
             popup_region.y + 10.0,

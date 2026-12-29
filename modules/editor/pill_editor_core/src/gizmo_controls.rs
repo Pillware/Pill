@@ -122,13 +122,13 @@ pub struct SpaceRow {
 pub const SPACE_ROWS: [SpaceRow; 2] = [
     SpaceRow {
         space: GizmoSpace::World,
-        menu: "World space",
+        menu: "World Space",
         short: "World",
         icon: Icon::GlobeHemisphereWest,
     },
     SpaceRow {
         space: GizmoSpace::Local,
-        menu: "Local space",
+        menu: "Local Space",
         short: "Local",
         icon: Icon::MapPin,
     },
@@ -181,6 +181,19 @@ impl GizmoControl {
             GizmoControl::Space => "Space",
             GizmoControl::Snap => "Snapping",
             other => other.label(controls),
+        }
+    }
+
+    /// Returns the id of the registered command that does what the row does,
+    /// which is where a menu looks up the row's shortcut.
+    pub fn command_id(self) -> &'static str {
+        match self {
+            GizmoControl::Translate => "editor.tool_translate",
+            GizmoControl::Rotate => "editor.tool_rotate",
+            GizmoControl::Scale => "editor.tool_scale",
+            GizmoControl::Space => "editor.tool_space_toggle",
+            GizmoControl::Snap => "editor.tool_snap_toggle",
+            GizmoControl::Grid => "editor.grid_toggle",
         }
     }
 

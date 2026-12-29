@@ -630,6 +630,7 @@ impl EditorWindow {
             return;
         }
         self.drop_preview = Some(path.to_path_buf());
+        self.set_file_hovering(true);
         let folder = self.drop_folder();
         let file_name = path
             .file_name()
@@ -648,11 +649,23 @@ impl EditorWindow {
 
     /// Clears the drop preview when the drag has left every window.
     pub(super) fn cancel_drop_preview(&mut self) {
+        self.set_file_hovering(false);
         if self.drop_preview.take().is_some() {
             debug!(
                 target: telemetry_target::EDITOR,
                 "drop preview cancelled"
             );
+        }
+    }
+
+    /// Tells the Assets tab whether a file from outside the editor is over one
+    /// of its windows, which is when the tab names the folder a drop goes into.
+    fn set_file_hovering(&mut self, is_file_hovering: bool) {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        if let Some(shell_state) =
+            world.get_resource_mut::<pill_editor_core::session::EditorShellState>()
+        {
+            shell_state.browser.is_file_hovering = is_file_hovering;
         }
     }
 
@@ -680,6 +693,7 @@ impl EditorWindow {
     /// again.
     pub(super) fn drop_files(&mut self, paths: Vec<std::path::PathBuf>) {
         self.drop_preview = None;
+        self.set_file_hovering(false);
         // Step 1: Work out where the files go, refusing the drop when the host
         // has no asset directory.
         let Some(asset_root) = self

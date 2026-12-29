@@ -567,6 +567,25 @@ pub fn activate_panel(dock: &mut DockState<EditorPanel>, tab: EditorPanel) -> bo
     true
 }
 
+/// Gives the focus to the first group when no group has it, as after the
+/// focused group closed, and returns the tab in front of every other group.
+///
+/// These are the tabs the dock draws dimmed: the one bright tab marks the
+/// group that the next opened tab joins.
+pub fn collect_unfocused_front_tabs(dock: &mut DockState<EditorPanel>) -> Vec<EditorPanel> {
+    if dock.focused_leaf().is_none() {
+        let first_group_path = dock.iter_leaves().next().map(|(path, _)| path);
+        if let Some(first_group_path) = first_group_path {
+            dock.set_focused_node_and_surface(first_group_path);
+        }
+    }
+    let focused_group_path = dock.focused_leaf();
+    dock.iter_leaves()
+        .filter(|(path, _)| Some(*path) != focused_group_path)
+        .filter_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).copied())
+        .collect()
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -707,6 +726,22 @@ mod tests {
         // Popping the same tab out twice changes nothing: it is already in
         // `popouts`, so the second call returns false straight away.
         assert!(!dock.pop_out(EditorPanel::Inspector));
+    }
+
+    /// Without a focused group the first one takes the focus, and the front
+    /// tab of every other group is reported.
+    #[test]
+    fn every_front_tab_but_the_focused_groups_is_reported() {
+        let mut dock = EditorDock::new();
+        let group_count = dock.state().iter_leaves().count();
+        assert!(group_count > 1, "the default layout has one group only");
+        let unfocused_front_tabs = collect_unfocused_front_tabs(dock.state_mut());
+        assert!(dock.state().focused_leaf().is_some());
+        assert_eq!(unfocused_front_tabs.len(), group_count - 1);
+        assert!(activate_panel(dock.state_mut(), EditorPanel::Inspector));
+        let tabs_beside_inspector = collect_unfocused_front_tabs(dock.state_mut());
+        assert_eq!(tabs_beside_inspector.len(), group_count - 1);
+        assert!(!tabs_beside_inspector.contains(&EditorPanel::Inspector));
     }
 
     #[test]

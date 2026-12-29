@@ -4,16 +4,20 @@
 //!
 //! # Responsibilities
 //!
-//! - [`draw_section_header`]: one section's header - a separator line across
-//!   the panel, the caret, the icon, the title and an optional note - with
+//! - [`draw_section_header`]: one section's header - a filled band across the
+//!   panel with the caret, the icon, the title and an optional note - with
 //!   space reserved at its right end for the caller's own buttons.
+//! - [`draw_counted_section_header`]: the same header with a grey tag that
+//!   counts the section's rows.
 //! - [`draw_section`]: a header and its body, folded by a click on the header,
 //!   with the fold state kept in a [`SectionSession`].
 //! - [`draw_nested_section_header`]: the same header for a row nested inside a
-//!   section - no separator line, an optional trailing mark, and the caller's
+//!   section - no band, tags after the title, and the caller's
 //!   buttons in the reserved actions space.
 //! - [`draw_section_heading`]: a small muted heading naming a group of rows
 //!   inside a section, such as a run phase.
+//! - [`expand_to_panel_width`] and [`build_panel_painter`]: how a band or a row
+//!   reaches the panel's edges past the tab's padding.
 //! - [`apply_section_click`] and [`apply_row_click`]: the fold flip and log a
 //!   click on either header causes.
 //! - [`SectionSession`]: which sections are folded, by key, kept in the shell's
@@ -23,19 +27,21 @@
 //!
 //! The Inspector's component sections, the Preferences tab's groups and the
 //! Project Settings tab's entries are the same element, so they look and fold
-//! alike. A header paints no fill: the separator line above it is what marks
-//! where one section ends and the next begins.
+//! alike. A header's band is what marks where one section ends and the next
+//! begins. The band covers the tab's padding as well, while its contents start
+//! inside it.
 
 // Standard library
 use std::collections::BTreeSet;
 
 // External crates
-use egui::{Rect, Response, Ui};
+use egui::{Painter, Rect, Response, Shape, Stroke, Ui};
 
 // Current crate
 use pill_core::telemetry::telemetry_target;
 
 use crate::icons::{paint_duotone, Icon};
+use crate::tag::{add_tag, Tag};
 use crate::ui_debugger::{record_element, show_frame, ElementRole, HelperOrigin};
 
 // =============================================================================
@@ -101,10 +107,26 @@ pub struct SectionHeader {
 // Free Functions
 // =============================================================================
 
-/// Draws one section's header: a separator line across the panel, then the
-/// foldout caret, `icon` when given, `title` (painted as capitalized words,
-/// [`crate::labels::format_display_label`]) and `note` (weak, after the
-/// title), with no fill behind them.
+/// Returns `row_rect` widened to the edges of the panel `ui` draws in, past the
+/// tab's padding.
+pub fn expand_to_panel_width(ui: &Ui, row_rect: Rect) -> Rect {
+    let tab_padding = f32::from(crate::style::editor_tokens().dock.tab_body_padding);
+    let panel_x_range = ui.max_rect().x_range().expand(tab_padding);
+    Rect::from_x_y_ranges(panel_x_range, row_rect.y_range())
+}
+
+/// Builds a painter that reaches the panel's side edges. A scroll area clips
+/// its contents to the tab's padding, which would cut a band short.
+pub fn build_panel_painter(ui: &Ui) -> Painter {
+    let tab_padding = f32::from(crate::style::editor_tokens().dock.tab_body_padding);
+    let clip_rect = ui.clip_rect().expand2(egui::vec2(tab_padding, 0.0));
+    ui.painter().with_clip_rect(clip_rect)
+}
+
+/// Draws one section's header: a filled band across the panel, brighter under
+/// the pointer, with the foldout caret, `icon` when given, `title` (painted as
+/// capitalized words, [`crate::labels::format_display_label`]) and `note`
+/// (weak, after the title).
 ///
 /// `actions_width` points are reserved at the header's right end when it is
 /// above zero; the caller draws its buttons there after this returns, so they
@@ -127,17 +149,43 @@ pub fn draw_section_header(
             title,
             note,
             icon,
-            mark: None,
+            tags: &[],
             is_collapsed,
             actions_width,
-            separator: true,
+            has_band: true,
+        },
+    )
+}
+
+/// Draws a section's header as [`draw_section_header`] does, with `row_count`
+/// in a grey tag after the title and no space for buttons.
+#[track_caller]
+pub fn draw_counted_section_header(
+    ui: &mut Ui,
+    section_key: &str,
+    title: &str,
+    row_count: usize,
+    icon: Option<Icon>,
+    is_collapsed: bool,
+) -> SectionHeader {
+    draw_header_bar(
+        ui,
+        SectionHeaderBar {
+            section_key,
+            title,
+            note: None,
+            icon,
+            tags: &[Tag::new(&row_count.to_string())],
+            is_collapsed,
+            actions_width: 0.0,
+            has_band: true,
         },
     )
 }
 
 /// Draws the header of a row nested inside a section: the foldout caret,
-/// `title`, `note` (weak, after the title) and `mark` (a small muted icon
-/// after the note), with no separator line above it.
+/// `title`, `note` (weak, after the title) and `tags` (after the note), with no
+/// band behind it.
 ///
 /// `actions_width` points are reserved at the right end exactly as
 /// [`draw_section_header`] reserves them, so a row can carry the switch that
@@ -149,7 +197,7 @@ pub fn draw_nested_section_header(
     section_key: &str,
     title: &str,
     note: Option<&str>,
-    mark: Option<Icon>,
+    tags: &[Tag<'_>],
     is_collapsed: bool,
     actions_width: f32,
 ) -> SectionHeader {
@@ -160,25 +208,25 @@ pub fn draw_nested_section_header(
             title,
             note,
             icon: None,
-            mark,
+            tags,
             is_collapsed,
             actions_width,
-            separator: false,
+            has_band: false,
         },
     )
 }
 
-/// What one header bar draws: its key, its text, its icons and whether the
-/// separator line above it draws.
+/// What one header bar draws: its key, its text, its icons and whether it has
+/// a band.
 struct SectionHeaderBar<'a> {
     section_key: &'a str,
     title: &'a str,
     note: Option<&'a str>,
     icon: Option<Icon>,
-    mark: Option<Icon>,
+    tags: &'a [Tag<'a>],
     is_collapsed: bool,
     actions_width: f32,
-    separator: bool,
+    has_band: bool,
 }
 
 /// Draws one header bar for [`draw_section_header`] and
@@ -189,25 +237,20 @@ fn draw_header_bar(ui: &mut Ui, bar: SectionHeaderBar<'_>) -> SectionHeader {
     let section_metrics = tokens.section;
     let caret_size = tokens.icons.caret;
     let icon_size = tokens.icons.header;
-    let mark_size = tokens.icons.inline_mark;
     let mut actions_rect = None;
     let caret = if bar.is_collapsed {
         Icon::CaretRight
     } else {
         Icon::CaretDown
     };
-    if bar.separator {
-        // The line separates this section from whatever is above it, across
-        // the whole panel.
-        let line_y = ui.cursor().top();
-        let panel_rect = ui.max_rect();
-        ui.painter().hline(
-            panel_rect.x_range(),
-            line_y,
-            egui::Stroke::new(section_metrics.separator_width, crate::style::line()),
-        );
-        ui.add_space(section_metrics.line_gap);
-    }
+    // The band lies behind the contents, but its colours depend on the pointer,
+    // which is known only once the header is laid out. Its place in the paint
+    // order is taken here and filled at the end.
+    let panel_painter = build_panel_painter(ui);
+    let band_shape_index = bar.has_band.then(|| {
+        ui.add_space(section_metrics.separator_width);
+        panel_painter.add(Shape::Noop)
+    });
     let frame = show_frame(
         ui,
         ElementRole::Section,
@@ -221,6 +264,9 @@ fn draw_header_bar(ui: &mut Ui, bar: SectionHeaderBar<'_>) -> SectionHeader {
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.set_min_height(section_metrics.header_height);
+                    if bar.has_band {
+                        ui.add_space(section_metrics.side_padding);
+                    }
                     let (caret_rect, _) = ui.allocate_exact_size(
                         egui::vec2(caret_size, caret_size),
                         egui::Sense::hover(),
@@ -233,19 +279,19 @@ fn draw_header_bar(ui: &mut Ui, bar: SectionHeaderBar<'_>) -> SectionHeader {
                         );
                         paint_duotone(ui.painter(), icon_rect, icon, ui.visuals().text_color());
                     }
-                    // The title and the note share what the mark and the reserved
+                    // The title and the note share what the tags and the reserved
                     // buttons leave, so a long title truncates instead of pushing
                     // the buttons past the panel's edge. The title paints as
                     // capitalized words; the section key keeps identifying it.
-                    let mark_width = if bar.mark.is_some() {
-                        section_metrics.mark_gap + mark_size
-                    } else {
-                        0.0
-                    };
                     let gap = ui.spacing().item_spacing.x;
-                    let text_width =
-                        (ui.available_width() - bar.actions_width - mark_width - gap * 2.0)
-                            .max(0.0);
+                    let tags_width: f32 = bar
+                        .tags
+                        .iter()
+                        .map(|tag| tag.measure_size(ui).x + gap)
+                        .sum();
+                    let reserved_width =
+                        bar.actions_width + section_metrics.side_padding + tags_width + gap * 2.0;
+                    let text_width = (ui.available_width() - reserved_width).max(0.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(text_width, ui.available_height()),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -266,18 +312,14 @@ fn draw_header_bar(ui: &mut Ui, bar: SectionHeaderBar<'_>) -> SectionHeader {
                             }
                         },
                     );
-                    if let Some(mark) = bar.mark {
-                        ui.add_space(section_metrics.mark_gap);
-                        let (mark_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(mark_size, mark_size),
-                            egui::Sense::hover(),
-                        );
-                        paint_duotone(ui.painter(), mark_rect, mark, crate::style::text_muted());
+                    for tag in bar.tags {
+                        add_tag(ui, *tag);
                     }
                     // The buttons' space is only reserved here; the caller draws
                     // them once the header's click area exists.
                     if bar.actions_width > 0.0 {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(section_metrics.side_padding);
                             let (reserved_rect, _) = ui.allocate_exact_size(
                                 egui::vec2(bar.actions_width, icon_size),
                                 egui::Sense::hover(),
@@ -296,9 +338,33 @@ fn draw_header_bar(ui: &mut Ui, bar: SectionHeaderBar<'_>) -> SectionHeader {
             egui::Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if let Some(band_shape_index) = band_shape_index {
+        let mut band_rect = expand_to_panel_width(ui, frame.response.rect);
+        band_rect.min.y -= section_metrics.separator_width;
+        let (fill_color, line_color) = select_band_colors(response.hovered());
+        let line_y = band_rect.top() + section_metrics.separator_width / 2.0;
+        let band_shape = Shape::Vec(vec![
+            Shape::rect_filled(band_rect, 0.0, fill_color),
+            Shape::hline(
+                band_rect.x_range(),
+                line_y,
+                Stroke::new(section_metrics.separator_width, line_color),
+            ),
+        ]);
+        panel_painter.set(band_shape_index, band_shape);
+    }
     SectionHeader {
         response,
         actions_rect,
+    }
+}
+
+/// Returns the fill and the top line's colour of a section header's band.
+fn select_band_colors(is_hovered: bool) -> (egui::Color32, egui::Color32) {
+    if is_hovered {
+        (crate::style::control(), crate::style::control_hover())
+    } else {
+        (crate::style::panel_raised(), crate::style::line())
     }
 }
 
@@ -519,6 +585,73 @@ mod tests {
             header_rect.height(),
             crate::style::editor_tokens().section.header_height
         );
+    }
+
+    /// The band covers the tab's padding on both sides and brightens under the
+    /// pointer.
+    #[test]
+    fn a_section_band_reaches_the_panel_edges_and_brightens_under_the_pointer() {
+        let egui_context = Context::default();
+        crate::style::apply(&egui_context);
+        let mut sections = SectionSession::default();
+        let tab_padding = f32::from(crate::style::editor_tokens().dock.tab_body_padding);
+        let mut find_band_fill = |pointer_position: egui::Pos2| {
+            let mut content_rect = Rect::NOTHING;
+            let mut band = None;
+            // The first pass lays the header out, so the second one knows what
+            // the pointer is over.
+            for _ in 0..2 {
+                let mut frame_output = egui_context.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            pos2(0.0, 0.0),
+                            Vec2::new(400.0, 200.0),
+                        )),
+                        events: vec![egui::Event::PointerMoved(pointer_position)],
+                        ..RawInput::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                content_rect = ui.max_rect();
+                                draw_section(
+                                    ui,
+                                    &mut sections,
+                                    "tests.band",
+                                    "Band",
+                                    None,
+                                    &mut |_| {},
+                                );
+                            });
+                        });
+                    },
+                );
+                frame_output.textures_delta.clear();
+                band = frame_output.shapes.iter().find_map(|clipped| {
+                    let Shape::Vec(shapes) = &clipped.shape else {
+                        return None;
+                    };
+                    let Some(Shape::Rect(band_shape)) = shapes.first() else {
+                        return None;
+                    };
+                    assert!(clipped.clip_rect.x_range().contains(band_shape.rect.left()));
+                    assert!(clipped
+                        .clip_rect
+                        .x_range()
+                        .contains(band_shape.rect.right()));
+                    Some((band_shape.rect, band_shape.fill))
+                });
+            }
+            let (band_rect, fill_color) = band.expect("the header paints a band");
+            assert_eq!(band_rect.left(), content_rect.left() - tab_padding);
+            assert_eq!(band_rect.right(), content_rect.right() + tab_padding);
+            fill_color
+        };
+        assert_eq!(
+            find_band_fill(pos2(200.0, 180.0)),
+            crate::style::panel_raised()
+        );
+        assert_eq!(find_band_fill(pos2(200.0, 20.0)), crate::style::control());
     }
 
     /// A heading that names a group of rows paints in capitals, in the

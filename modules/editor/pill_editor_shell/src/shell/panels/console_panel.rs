@@ -96,7 +96,8 @@ pub fn console_panel(
         .small()
         .color(style::text()),
     );
-    draw_rows(ui, view, session, clipboard, regions);
+    let copy_shortcut = find_command_shortcut(&snapshot.commands, "editor.copy");
+    draw_rows(ui, view, session, clipboard, regions, copy_shortcut);
 }
 
 /// Draws the filter row in one `editor.metrics.row_height` line: the four level toggles
@@ -132,7 +133,7 @@ pub fn draw_filter_row(
                     .count(view.level_counts.count(level)),
             ),
         );
-        if kit::tooltip::on_hover_text(level_button, format!("show {level_name} lines")).clicked() {
+        if tooltip::on_hover_text(level_button, format!("show {level_name} lines")).clicked() {
             filters.levels.toggle(level);
         }
     }
@@ -176,7 +177,7 @@ pub fn draw_filter_row(
             CONSOLE_CLEAR_LABEL,
         )),
     );
-    if kit::tooltip::on_hover_text(clear_button, "clear the console history").clicked() {
+    if tooltip::on_hover_text(clear_button, "clear the console history").clicked() {
         session.clear_requested = true;
         session.selection.clear();
     }
@@ -188,7 +189,7 @@ pub fn draw_filter_row(
                 .active(session.wrap),
         ),
     );
-    if kit::tooltip::on_hover_text(wrap_button, "wrap long lines").clicked() {
+    if tooltip::on_hover_text(wrap_button, "wrap long lines").clicked() {
         session.wrap = !session.wrap;
     }
 }
@@ -202,6 +203,7 @@ pub fn draw_rows(
     session: &mut ConsoleSession,
     clipboard: &mut EditorClipboard,
     regions: &mut Vec<ShellRect>,
+    copy_shortcut: Option<&str>,
 ) {
     let line_height = measure_console_line_height(ui);
     let mut pass = ConsoleRowPass {
@@ -210,6 +212,7 @@ pub fn draw_rows(
         clipboard,
         regions,
         line_height,
+        copy_shortcut,
     };
     if pass.session.wrap {
         draw_wrapped_rows(ui, &mut pass);
@@ -235,6 +238,8 @@ pub struct ConsoleRowPass<'a> {
     pub regions: &'a mut Vec<ShellRect>,
     /// The height of one text line, the monospace style's row height.
     pub line_height: f32,
+    /// The keys the row menu shows beside Copy.
+    pub copy_shortcut: Option<&'a str>,
 }
 
 /// Draws the rows wrapped at the panel's width, in a list that stays scrolled
@@ -388,14 +393,10 @@ pub fn apply_console_row_input(
     line: &ConsoleLine,
 ) {
     let mut copy_clicked = false;
+    let copy_shortcut = pass.copy_shortcut;
     context_menu("console", response, &mut *pass.regions, &mut |ui| {
-        if widgets::record_response(
-            ElementRole::Button,
-            Some(CONSOLE_COPY_LABEL),
-            ui.button(CONSOLE_COPY_LABEL),
-        )
-        .clicked()
-        {
+        let copy_row = MenuRow::new(CONSOLE_COPY_LABEL).with_shortcut(copy_shortcut);
+        if add_menu_row(ui, copy_row).clicked() {
             copy_clicked = true;
             ui.close();
         }

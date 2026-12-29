@@ -120,8 +120,8 @@ mod tests {
     fn spaced_words_keep_their_acronyms_and_brackets() {
         assert_eq!(format_display_label("undo memory MB"), "Undo Memory MB");
         assert_eq!(
-            format_display_label("continuous redraw (restart)"),
-            "Continuous Redraw (restart)"
+            format_display_label("fly speed (metres)"),
+            "Fly Speed (metres)"
         );
         assert_eq!(format_display_label("FOV"), "FOV");
         assert_eq!(format_display_label("[0]"), "[0]");

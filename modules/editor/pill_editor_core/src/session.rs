@@ -959,8 +959,8 @@ pub struct InspectorSession {
     /// The visible part of the tab's body, last logged: where the panel's
     /// rows can be on screen, and the edge the splitter under it sits on.
     pub body_rect: LoggedRects<()>,
-    /// The header row's last logged geometry: the circle and the entity's
-    /// name, with the sizes that drew them.
+    /// The header row's last logged geometry: the icon tile and the entity's
+    /// name as one rectangle, the icon's size and the name's text size.
     pub header_row: Option<(Rect, f32, f32)>,
     /// Whether the Add Component popup is open.
     pub add_open: bool,

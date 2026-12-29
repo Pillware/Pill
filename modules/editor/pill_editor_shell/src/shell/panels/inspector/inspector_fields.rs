@@ -200,13 +200,13 @@ pub fn inspector_field_row(
                     // widget decides first, so a value kind cannot draw an
                     // editor the model did not ask for.
                     if !has_editor {
-                        ui.label(inspector::value_text(value));
+                        value_field::draw_read_only_field(ui, &inspector::value_text(value));
                         return;
                     }
                     // The control takes exactly the width left and crops a
                     // long value inside it, so a narrow panel squashes the
                     // field instead of the row growing.
-                    if let Some(edited) = fixed_width_field(ui, value, Some(widget)) {
+                    if let Some(edited) = fixed_width_field(ui, value, Some(widget), None) {
                         queue_field_edit(
                             pending,
                             targets,
@@ -259,7 +259,9 @@ pub fn inspector_field_row(
                 tooltip.as_deref(),
                 (*elements).min(values.len()),
                 &mut |ui, element_index| {
-                    if let Some(edited) = fixed_width_field(ui, &values[element_index], None) {
+                    if let Some(edited) =
+                        fixed_width_field(ui, &values[element_index], None, Some(element_index))
+                    {
                         queue_element_edit(
                             pending,
                             targets,
@@ -293,17 +295,11 @@ pub fn inspector_field_row(
                 let Some(mut channels) = color_channels(&values) else {
                     // The picker only reads floats. A colour held as integers is
                     // drawn one channel at a time, so it can still be edited.
-                    for (axis_index, value) in values.iter().enumerate() {
-                        let axis_text_style = style::resolve_named_text_style(
-                            ui.style(),
-                            style::AXIS_LETTER_TEXT_STYLE,
-                        );
-                        ui.label(
-                            egui::RichText::new(inspector::axis_label(axis_index))
-                                .color(inspector::axis_color(axis_index))
-                                .text_style(axis_text_style),
-                        );
-                        if let Some(edited) = scalar_edit(ui, value) {
+                    vector_slots(ui, values.len(), &mut |ui, axis_index| {
+                        let channel_value = &values[axis_index];
+                        if let Some(edited) =
+                            fixed_width_field(ui, channel_value, None, Some(axis_index))
+                        {
                             let leaf = &leaves[axis_index];
                             match leaf.element {
                                 Some(element) => queue_element_edit(
@@ -327,7 +323,7 @@ pub fn inspector_field_row(
                                 ),
                             }
                         }
-                    }
+                    });
                     return;
                 };
                 // The field edits linear channels, and that is what the
@@ -383,7 +379,9 @@ pub fn inspector_field_row(
                     let Some(value) = component.values.get(leaf.index) else {
                         return;
                     };
-                    if let Some(edited) = fixed_width_field(ui, value, Some(widget)) {
+                    if let Some(edited) =
+                        fixed_width_field(ui, value, Some(widget), Some(axis_index))
+                    {
                         queue_field_edit(
                             pending,
                             targets,
@@ -627,19 +625,9 @@ pub fn inspector_asset_row(
                 candidates: &candidates,
                 side_button: None,
                 drop_handler: Some(&mut |ui, response| {
-                    if let Some(dragged) = response.dnd_hover_payload::<String>() {
-                        let stroke = if asset_drop_fits(&dragged, &row_input) {
-                            ui.visuals().selection.stroke
-                        } else {
-                            egui::Stroke::new(ui.visuals().selection.stroke.width, style::danger())
-                        };
-                        ui.painter().rect_stroke(
-                            response.rect,
-                            2.0,
-                            stroke,
-                            egui::StrokeKind::Inside,
-                        );
-                    }
+                    paint_asset_drop_border(ui, response, &|dragged| {
+                        asset_drop_fits(dragged, &row_input)
+                    });
                     if let Some(dragged) = response.dnd_release_payload::<String>() {
                         if asset_drop_fits(&dragged, &row_input) {
                             return Some((*dragged).clone());
@@ -787,7 +775,7 @@ pub fn inspector_entity_row(
                 allow_none: true,
                 candidates: &candidates,
                 side_button: Some(&mut |ui| {
-                    if kit::tooltip::on_hover_text(
+                    if tooltip::on_hover_text(
                         ui.add_sized(
                             egui::vec2(
                                 style::editor_tokens().reference_field.side_button_width,
@@ -804,12 +792,10 @@ pub fn inspector_entity_row(
                 }),
                 drop_handler: Some(&mut |ui, response| {
                     if response.dnd_hover_payload::<DraggedEntity>().is_some() {
-                        ui.painter().rect_stroke(
-                            response.rect,
-                            2.0,
-                            ui.visuals().selection.stroke,
-                            egui::StrokeKind::Inside,
-                        );
+                        outline::paint_drop_border(ui, response.rect, true);
+                    } else if response.dnd_hover_payload::<String>().is_some() {
+                        // An asset is no entity, so the field refuses it.
+                        outline::paint_drop_border(ui, response.rect, false);
                     }
                     response
                         .dnd_release_payload::<DraggedEntity>()
@@ -1097,28 +1083,23 @@ pub fn has_field_editor(value: &FieldValue) -> bool {
 /// Returns the width of one component's slot in a vector row: the control
 /// column left after the label, shared equally by `components` slots and the
 /// gaps between them. A narrow panel squashes every slot alike, down to the
-/// axis letter and `editor.metrics.control_min_width` of field, and the value is cropped
-/// inside its field.
+/// axis tab and `editor.metrics.control_min_width` for the number, and the
+/// value is cropped inside its field.
 pub fn vector_slot_width(ui: &egui::Ui, components: usize) -> f32 {
     let inspector_metrics = style::editor_tokens().inspector;
     let row_metrics = style::metrics();
-    slot_width_within(
-        ui.available_width(),
-        components,
-        ui.spacing().item_spacing.x,
-    )
-    .max(inspector_metrics.vector_label_width + row_metrics.control_min_width)
+    slot_width_within(ui.available_width(), components)
+        .max(inspector_metrics.axis_tab_width + row_metrics.control_min_width)
 }
 
-/// Draws a vector row: the label, then one axis letter and field per
-/// component, the components sharing the control column equally.
+/// Draws a vector row: the label, then one field per component, the components
+/// sharing the control column equally.
 ///
 /// When the control column is too narrow for every component to get
 /// `editor.inspector.vector_slot_min_width`, the components move to their own line under the
 /// label and share the panel's whole width there, the way Unity lays out a
 /// vector in a narrow Inspector. Nothing runs past the panel's edge either way.
-/// `draw_component` draws component `index`'s field in the slot after its
-/// letter.
+/// `draw_component` draws component `index`'s field in its slot.
 #[track_caller]
 pub fn vector_row(
     ui: &mut egui::Ui,
@@ -1142,8 +1123,8 @@ pub fn vector_row(
     let spacing = ui.spacing().item_spacing.x;
     let control_width =
         ui.available_width() - label_column_width(ui) - row_metrics.row_label_gap - spacing;
-    let beside_label = slot_width_within(control_width, components, spacing)
-        >= inspector_metrics.vector_slot_min_width;
+    let beside_label =
+        slot_width_within(control_width, components) >= inspector_metrics.vector_slot_min_width;
     if beside_label {
         let response = ui.horizontal(|ui| {
             draw_label_cell(ui, label_column_width(ui), label, tooltip, caller, drawn_by);
@@ -1166,9 +1147,8 @@ pub fn vector_row(
     );
 }
 
-/// Draws `components` slots across the width left in the row, each an axis
-/// letter and the field `draw_component` draws, with their content at the
-/// slot's left edge ([`control_layout`]).
+/// Draws `components` slots across the width left in the row, each holding the
+/// field `draw_component` draws at the slot's left edge ([`control_layout`]).
 pub fn vector_slots(
     ui: &mut egui::Ui,
     components: usize,
@@ -1176,26 +1156,25 @@ pub fn vector_slots(
 ) {
     let inspector_metrics = style::editor_tokens().inspector;
     let slot_width = vector_slot_width(ui, components);
+    // The gap between two slots is the token's alone.
+    ui.spacing_mut().item_spacing.x = inspector_metrics.vector_slot_gap;
     for component_index in 0..components {
         ui.allocate_ui_with_layout(
             egui::vec2(slot_width, style::metrics().row_height),
             control_layout(),
             |ui| {
-                axis_slot(ui, component_index);
                 draw_component(ui, component_index);
             },
         );
-        ui.add_space(inspector_metrics.vector_slot_gap);
     }
 }
 
-/// The width each of `components` slots gets in `width` points, after the gap
-/// that follows every slot (the row's own `editor.inspector.vector_slot_gap` plus egui's item
-/// `spacing`).
-pub fn slot_width_within(width: f32, components: usize, spacing: f32) -> f32 {
+/// The width each of `components` slots gets in `width` points, with
+/// `editor.inspector.vector_slot_gap` between two slots.
+pub fn slot_width_within(width: f32, components: usize) -> f32 {
     let inspector_metrics = style::editor_tokens().inspector;
-    let components = components.max(1) as f32;
-    (width - (inspector_metrics.vector_slot_gap + spacing) * components) / components
+    let component_count = components.max(1) as f32;
+    (width - inspector_metrics.vector_slot_gap * (component_count - 1.0)) / component_count
 }
 
 /// Returns whether a value has a widget kind of its own.
@@ -1462,8 +1441,7 @@ mod tests {
                             ),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                axis_slot(ui, 1);
-                                fixed_width_field(ui, value, None);
+                                fixed_width_field(ui, value, None, Some(1));
                             },
                         );
                     });
@@ -1490,8 +1468,7 @@ mod tests {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.set_max_width(360.0);
                 let row = ui.horizontal_wrapped(|ui| {
-                    axis_slot(ui, 1);
-                    scalar_edit(ui, &field_values[1]);
+                    scalar_edit(ui, &field_values[1], Some(1));
                 });
                 plain_width = row.response.rect.width();
             });
@@ -1504,9 +1481,13 @@ mod tests {
     }
 
     /// A vector row's component field fills its slot and keeps its number at the
-    /// slot's left edge, the same as a scalar row's control.
+    /// left, right after the axis tab.
     #[test]
-    fn a_vector_field_keeps_its_number_at_the_slots_left_edge() {
+    fn a_vector_field_keeps_its_number_beside_the_axis_tab() {
+        let inspector_metrics = style::editor_tokens().inspector;
+        let tab_right = style::editor_tokens().field.border_width
+            + inspector_metrics.axis_tab_width
+            + inspector_metrics.axis_tab_gap;
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
         let component_values = [
@@ -1523,7 +1504,7 @@ mod tests {
                             slot_ui.cursor().min,
                             egui::vec2(slot_ui.available_width(), style::metrics().row_height),
                         ));
-                        fixed_width_field(slot_ui, &component_values[axis], None);
+                        fixed_width_field(slot_ui, &component_values[axis], None, Some(axis));
                     });
                 });
             });
@@ -1541,11 +1522,11 @@ mod tests {
             let left_gap = number_rect.left() - field_rect.left();
             let right_gap = field_rect.right() - number_rect.right();
             assert!(
-                left_gap < 12.0,
+                (left_gap - tab_right).abs() <= 1.0,
                 "component {axis}'s number starts {left_gap} points from the field's left edge"
             );
             assert!(
-                right_gap > left_gap * 4.0,
+                right_gap > left_gap,
                 "component {axis}'s number sits left in the field: {left_gap} points on the left, {right_gap} on the right"
             );
         }
@@ -1576,7 +1557,7 @@ mod tests {
                     let scalar_row = ui.horizontal(|ui| {
                         label_cell(ui, "gravity_scale", None);
                         label_gap(ui);
-                        fixed_width_field(ui, &field_values[1], None);
+                        fixed_width_field(ui, &field_values[1], None, None);
                     });
                     row_rights.push(scalar_row.response.rect.right());
                     let vector_rows = ui.vertical(|ui| {
@@ -1586,7 +1567,7 @@ mod tests {
                             None,
                             field_values.len(),
                             &mut |ui, axis| {
-                                fixed_width_field(ui, &field_values[axis], None);
+                                fixed_width_field(ui, &field_values[axis], None, Some(axis));
                             },
                         );
                     });

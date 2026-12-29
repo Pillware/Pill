@@ -188,6 +188,11 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
     game_height = int(game.group(4))
     game_splitter_x = game_x + game_width * 0.5
     game_splitter_y = None
+    # The editor logs the cursor icon only when it changes, and an earlier area
+    # can leave the pointer on this splitter, so the pointer moves to the middle
+    # of the game view first.
+    session.send(f"hover ui {game_splitter_x:.0f} {game_y + game_height * 0.5:.0f}")
+    wait_for_frame_advance(session, "the frame after the pointer left the splitter")
     for offset_above_edge in SPLITTER_PROBE_OFFSETS:
         candidate_y = game_y + game_height - offset_above_edge
         hover_begin = session.length()

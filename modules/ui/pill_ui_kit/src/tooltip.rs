@@ -6,6 +6,8 @@
 //!   own tooltips, aimed above the widget.
 //! - [`TOOLTIP_ALIGN`]: the alignment they all ask for.
 //! - [`build_tooltip_frame`]: the frame they are drawn in.
+//! - [`build_aligned_tooltip`]: the same tooltip for a UI that brings its own
+//!   frame.
 //!
 //! # Design
 //!
@@ -53,7 +55,7 @@ pub fn on_hover_text(response: Response, text: impl Into<WidgetText>) -> Respons
 pub fn on_hover_ui(response: Response, add_contents: impl FnOnce(&mut Ui)) -> Response {
     build_aligned_tooltip(
         Tooltip::for_enabled(&response),
-        &response.ctx.global_style(),
+        build_tooltip_frame(&response.ctx.global_style()),
     )
     .show(add_contents);
     response
@@ -63,7 +65,7 @@ pub fn on_hover_ui(response: Response, add_contents: impl FnOnce(&mut Ui)) -> Re
 pub fn on_disabled_hover_text(response: Response, text: impl Into<WidgetText>) -> Response {
     build_aligned_tooltip(
         Tooltip::for_disabled(&response),
-        &response.ctx.global_style(),
+        build_tooltip_frame(&response.ctx.global_style()),
     )
     .show(|ui| {
         ui.set_max_width(ui.spacing().tooltip_width);
@@ -82,16 +84,13 @@ pub fn build_tooltip_frame(style: &Style) -> Frame {
 }
 
 /// The tooltip, aimed where this module's tooltips belong and drawn in
-/// [`build_tooltip_frame`] with `style`.
+/// `frame`.
 ///
 /// `Tooltip` hands out its popup as a public field and keeps the rest private,
 /// so the popup is moved out, re-aimed and put back.
-fn build_aligned_tooltip<'a>(tooltip: Tooltip<'a>, style: &Style) -> Tooltip<'a> {
+pub fn build_aligned_tooltip(tooltip: Tooltip<'_>, frame: Frame) -> Tooltip<'_> {
     let mut tooltip = tooltip;
-    let popup = tooltip
-        .popup
-        .align(TOOLTIP_ALIGN)
-        .frame(build_tooltip_frame(style));
+    let popup = tooltip.popup.align(TOOLTIP_ALIGN).frame(frame);
     tooltip.popup = popup;
     tooltip
 }

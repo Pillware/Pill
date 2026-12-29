@@ -188,8 +188,9 @@ pub fn build_style(theme: &Theme, base_style: &egui::Style) -> egui::Style {
     spacing.combo_height = theme.spacing.combo_height;
     spacing.text_edit_width = theme.spacing.text_edit_width;
     spacing.menu_spacing = theme.spacing.menu_spacing;
-    // The theme chooses the scrollbar's width and whether it floats. Every
-    // other scrollbar setting comes from egui's floating or solid preset.
+    // The theme chooses the scrollbar's width, whether it floats and whether a
+    // floating handle stays visible. Every other scrollbar setting comes from
+    // egui's floating or solid preset.
     spacing.scroll = if theme.spacing.scroll_floating {
         ScrollStyle {
             bar_width: theme.spacing.scroll_bar_width,
@@ -201,6 +202,12 @@ pub fn build_style(theme: &Theme, base_style: &egui::Style) -> egui::Style {
             ..ScrollStyle::solid()
         }
     };
+    if theme.spacing.scroll_floating && theme.spacing.scroll_handle_always_visible {
+        spacing.scroll.foreground_color = false;
+        spacing.scroll.dormant_handle_opacity = 1.0;
+        spacing.scroll.active_handle_opacity = 1.0;
+        spacing.scroll.interact_handle_opacity = 1.0;
+    }
 
     // Step 3: the text styles, each by name and family.
     let mut text_styles = style.text_styles.clone();
@@ -465,6 +472,22 @@ mod tests {
     fn override_text_color_stays_none() {
         let style = build_style(&Theme::brutalist(), &egui::Style::default());
         assert!(style.visuals.override_text_color.is_none());
+    }
+
+    /// A floating bar keeps egui's preset until the theme asks for a handle
+    /// that stays visible.
+    #[test]
+    fn a_floating_scroll_handle_shows_at_rest_only_when_the_theme_asks() {
+        let mut theme = Theme::fallback();
+        theme.spacing.scroll_floating = true;
+        let preset_scroll = build_style(&theme, &egui::Style::default()).spacing.scroll;
+        assert!(preset_scroll.foreground_color);
+        assert_eq!(preset_scroll.dormant_handle_opacity, 0.0);
+        theme.spacing.scroll_handle_always_visible = true;
+        let visible_scroll = build_style(&theme, &egui::Style::default()).spacing.scroll;
+        assert!(!visible_scroll.foreground_color);
+        assert_eq!(visible_scroll.dormant_handle_opacity, 1.0);
+        assert_eq!(visible_scroll.bar_width, preset_scroll.bar_width);
     }
 
     #[test]

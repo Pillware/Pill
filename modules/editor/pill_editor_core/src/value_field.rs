@@ -7,6 +7,7 @@
 //!   [`draw_color_field`]: one control per kind of value. Each one edits the value
 //!   in place and reports the [`FieldEditPhase`] of the edit it made, and the
 //!   caller decides what an edit writes.
+//! - [`draw_read_only_field`]: a value nobody can edit.
 //! - [`NumberShape`]: how a number is edited - whole or fractional, its
 //!   bounds, and whether it is a slider or a drag value.
 //! - [`ValueKind`] and [`draw_stored_value`]: a value a panel keeps as text
@@ -45,7 +46,9 @@ use egui::{Align, Layout, Response, Ui};
 // Current crate
 use crate::hooks::FieldEditPhase;
 use crate::icons::{Icon, IconButton};
+use crate::number_field::{add_axis_tab_cell, add_number_field};
 use crate::slider::ValueSlider;
+use crate::tag::{add_tag, Tag};
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 
 // =============================================================================
@@ -82,6 +85,9 @@ pub struct NumberShape {
     pub max_decimals: usize,
     /// How much the value moves per point the pointer drags.
     pub speed: f64,
+    /// The vector component the number is, counted from X. The field then
+    /// shows that axis's tab inside its left edge.
+    pub axis_index: Option<usize>,
 }
 
 impl NumberShape {
@@ -93,6 +99,7 @@ impl NumberShape {
         is_whole: false,
         max_decimals: 9,
         speed: 0.05,
+        axis_index: None,
     };
 
     /// A whole number with no bounds, dragged one step per point.
@@ -103,6 +110,7 @@ impl NumberShape {
         is_whole: true,
         max_decimals: 0,
         speed: 1.0,
+        axis_index: None,
     };
 
     /// Returns this shape as a slider from `minimum` to `maximum`. Bounds
@@ -140,6 +148,13 @@ impl NumberShape {
             max_decimals,
             ..self
         }
+    }
+
+    /// Returns this shape with the tab of the axis `axis_index`, or with no
+    /// tab for `None`.
+    #[must_use]
+    pub const fn with_axis_tab(self, axis_index: Option<usize>) -> Self {
+        Self { axis_index, ..self }
     }
 
     /// Returns `number` kept inside the shape's bounds.
@@ -261,8 +276,8 @@ pub fn draw_bool_field(ui: &mut Ui, is_checked: &mut bool) -> Option<FieldEditPh
     response.changed().then_some(FieldEditPhase::Committed)
 }
 
-/// Draws `number` as `shape` asks: a slider between its bounds, or a drag
-/// value that fills the column (drag to scrub, click to type), kept inside the
+/// Draws `number` as `shape` asks: a slider between its bounds, or a number
+/// field that fills the column (drag to scrub, click to type), kept inside the
 /// shape's bounds. A whole-number shape rounds what it writes.
 #[track_caller]
 pub fn draw_number_field(
@@ -275,7 +290,7 @@ pub fn draw_number_field(
     // reporting an edit until someone moves it.
     let mut edited = shape.clamp(*number);
     let slider_bounds = shape.minimum.zip(shape.maximum).filter(|_| shape.is_slider);
-    let field_response = match slider_bounds {
+    let phase = match slider_bounds {
         // The slider records itself through its own helper, so the editor UI
         // debugger names the slider wherever it is drawn from.
         Some((minimum, maximum)) => {
@@ -284,38 +299,31 @@ pub fn draw_number_field(
             } else {
                 shape.max_decimals
             };
-            crate::style::draw_in_field_style(ui, |ui| {
+            // A slider's fill starts at its left edge, so the tab stands
+            // before it instead of covering the fill.
+            if let Some(axis_index) = shape.axis_index {
+                add_axis_tab_cell(ui, axis_index);
+            }
+            let slider_response = crate::style::draw_in_field_style(ui, |ui| {
                 crate::slider::add_value_slider(
                     ui,
                     ValueSlider::new(&mut edited, minimum..=maximum).with_max_decimals(decimals),
                 )
-            })
+            });
+            read_continuous_phase(&slider_response)
         }
         None => {
-            let mut drag_value = egui::DragValue::new(&mut edited).speed(shape.speed);
-            drag_value = if shape.is_whole {
-                drag_value.fixed_decimals(0)
-            } else {
-                drag_value.max_decimals(shape.max_decimals)
-            };
-            if shape.minimum.is_some() || shape.maximum.is_some() {
-                drag_value = drag_value.range(
-                    shape.minimum.unwrap_or(f64::NEG_INFINITY)
-                        ..=shape.maximum.unwrap_or(f64::INFINITY),
-                );
-            }
-            let drag_response = add_stretched_drag_value(ui, drag_value);
+            let (field_response, field_phase) = add_number_field(ui, &mut edited, shape);
             record_element(
                 ElementRole::TextField,
                 Some(&shape.format(edited)),
-                drag_response.rect,
+                field_response.rect,
                 caller,
                 HelperOrigin::new("draw_number_field", file!(), line!()),
             );
-            drag_response
+            field_phase
         }
-    };
-    let phase = read_continuous_phase(&field_response)?;
+    }?;
     *number = if shape.is_whole {
         edited.round()
     } else {
@@ -373,6 +381,35 @@ pub fn draw_text_field(
     }
     *text = shown_text;
     Some(FieldEditPhase::Committed)
+}
+
+/// Draws `text` as a field nobody can edit: a dashed border, no fill and
+/// muted text, as wide as the column. A text that does not fit is cut, and the
+/// tooltip shows all of it.
+pub fn draw_read_only_field(ui: &mut Ui, text: &str) -> Response {
+    let field = crate::style::editor_tokens().field;
+    let (field_rect, field_response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), field.height),
+        egui::Sense::hover(),
+    );
+    crate::outline::paint_dashed_outline(
+        ui.painter(),
+        field_rect,
+        f32::from(field.corner_radius),
+        egui::Stroke::new(field.border_width, crate::style::control_hover()),
+    );
+    let side_padding = ui.spacing().button_padding.x;
+    let mut text_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(field_rect.shrink2(egui::vec2(side_padding, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    text_ui.add(
+        egui::Label::new(egui::RichText::new(text).color(crate::style::text_muted()))
+            .truncate()
+            .show_tooltip_when_elided(false),
+    );
+    crate::tooltip::on_hover_text(field_response, text)
 }
 
 /// Draws a dropdown showing `selected_text` and listing `option_labels`, as
@@ -489,7 +526,7 @@ fn draw_color_field_in_field_style(
         caller,
         HelperOrigin::new("draw_color_field", file!(), line!()),
     );
-    let swatch_response = crate::kit::tooltip::on_hover_text(
+    let swatch_response = crate::tooltip::on_hover_text(
         ui.interact(swatch_rect, field_id.with("swatch"), egui::Sense::click()),
         "Click to pick the colour",
     );
@@ -640,12 +677,12 @@ fn draw_color_field_in_field_style(
     }
 
     // Step 6: Paint the border in the state the field is in, the way a text
-    // field picks it: the selection's stroke while the hex code is typed in,
-    // the open state's while the picker shows, the hovered state's under the
+    // field picks it: the focused border while the hex code is typed in, the
+    // open state's while the picker shows, the hovered state's under the
     // pointer and the resting state's otherwise.
     let widget_visuals = &ui.visuals().widgets;
     let border_stroke = if hex_response.has_focus() {
-        ui.visuals().selection.stroke
+        crate::style::build_field_focus_stroke()
     } else if picker_rect.is_some() {
         widget_visuals.open.bg_stroke
     } else if ui.rect_contains_pointer(field_rect) {
@@ -854,6 +891,10 @@ pub fn draw_stored_value(
 /// The reset button removes the value so its default applies again; it is
 /// drawn disabled when `is_resettable` is false (nothing is stored), so every
 /// row's control keeps the same width. `reset_tooltip` says what a reset does.
+/// `tag` stands between the control and the button, such as `Restart` on a
+/// value read only at the start, and is left out of a column too narrow for it
+/// and the control.
+///
 /// The button is the shared [`IconButton`] with the reset arc icon, sized to
 /// the small "reset" button it replaced so the row keeps its layout.
 #[track_caller]
@@ -864,6 +905,7 @@ pub fn draw_stored_value_row(
     stored_text: &str,
     is_resettable: bool,
     reset_tooltip: &str,
+    tag: Option<Tag<'_>>,
 ) -> Option<StoredValueEdit> {
     let caller = Location::caller();
     let row_height = ui.spacing().interact_size.y;
@@ -881,7 +923,13 @@ pub fn draw_stored_value_row(
             caller,
             HelperOrigin::new("draw_stored_value_row", file!(), line!()),
         );
-        let is_reset = crate::kit::tooltip::on_hover_text(reset_response, reset_tooltip).clicked();
+        let is_reset = crate::tooltip::on_hover_text(reset_response, reset_tooltip).clicked();
+        // The least a control needs is a checkbox, which is as wide as the row
+        // is tall.
+        let room_for_tag = ui.available_width() - ui.spacing().item_spacing.x - row_height;
+        if let Some(tag) = tag.filter(|tag| tag.measure_size(ui).x <= room_for_tag) {
+            add_tag(ui, tag);
+        }
         let row_edit = ui
             .allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), row_height),
@@ -1034,6 +1082,7 @@ mod tests {
                                     stored_text,
                                     true,
                                     "reset",
+                                    None,
                                 );
                             },
                         );
@@ -1111,6 +1160,7 @@ mod tests {
                     stored_text,
                     true,
                     "reset",
+                    None,
                 );
             });
             assert_eq!(edit, None, "{kind:?} with {stored_text:?}");
@@ -1136,6 +1186,7 @@ mod tests {
                 "code",
                 true,
                 "remove the value",
+                None,
             );
             assert_eq!(edit, None, "an untouched row reported an edit");
             small_button_rect = ui.add(egui::Button::new("reset").small()).rect;
@@ -1153,6 +1204,37 @@ mod tests {
             (size - expected).length() < 0.05,
             "the reset button is {size:?}, the small reset button {expected:?}"
         );
+    }
+
+    /// A tag never covers the control: it shows in a column with room for both
+    /// and is left out of a narrower one.
+    #[test]
+    fn a_tag_is_left_out_of_a_column_too_narrow_for_it() {
+        let egui_context = Context::default();
+        crate::style::apply(&egui_context);
+        for (row_width, is_tag_expected) in [(COLUMN_WIDTH, true), (COLUMN_WIDTH * 0.5, false)] {
+            let mut debugger = EditorUiDebugger::default();
+            debugger.set_enabled(true);
+            begin_pass(&debugger);
+            draw_column_pass(&egui_context, &mut |ui| {
+                ui.set_max_width(row_width);
+                draw_stored_value_row(
+                    ui,
+                    egui::Id::new(("value_field_test_tag", is_tag_expected)),
+                    &ValueKind::Bool,
+                    "true",
+                    true,
+                    "remove the value",
+                    Some(Tag::new("Restart")),
+                );
+            });
+            end_pass(&mut debugger);
+            let is_tag_drawn = debugger
+                .elements
+                .iter()
+                .any(|recorded_element| recorded_element.role == ElementRole::Tag);
+            assert_eq!(is_tag_drawn, is_tag_expected, "in {row_width} points");
+        }
     }
 
     /// A click on the reset button reports a reset while a value is stored, and
@@ -1174,6 +1256,7 @@ mod tests {
                     "code",
                     is_resettable,
                     "remove the value",
+                    None,
                 );
             });
             end_pass(&mut debugger);
@@ -1218,6 +1301,7 @@ mod tests {
                                     "code",
                                     is_resettable,
                                     "remove the value",
+                                    None,
                                 );
                             },
                         );

@@ -368,7 +368,7 @@ pub(super) struct EditorWindow {
     /// A quit the scripted channel or the deadline asked for.
     pub(super) quit: bool,
     /// When the loop draws next.
-    pub(super) cadence: Cadence,
+    pub(super) cadence: RedrawCadence,
     /// What has asked for the next frame since the last one ran.
     pub(super) demand: FrameDemand,
     /// The decision the last frame left for the loop.
@@ -500,6 +500,9 @@ pub(super) struct ScriptedDrag {
     pub(super) to: (f32, f32),
     /// How far along the drag is.
     pub(super) stage: ScriptedDragStage,
+    /// Whether the button stays down after the move, until a scripted
+    /// `drag release` clears this.
+    pub(super) is_held: bool,
 }
 
 /// The stage a [`ScriptedDrag`] is waiting to inject, one per frame.
@@ -1063,8 +1066,8 @@ impl EditorWindow {
             test_seconds: test_channel::seconds_from_environment(),
             quit: false,
             cadence: {
-                let cadence = Cadence::new(super::startup_preferences().continuous_redraw);
-                if cadence.continuous() {
+                let cadence = RedrawCadence::new(super::startup_preferences().continuous_redraw);
+                if cadence.draws_every_frame() {
                     info!(
                         target: telemetry_target::EDITOR,
                         preference = pill_editor_core::preferences::CONTINUOUS_REDRAW_KEY,
@@ -1073,7 +1076,7 @@ impl EditorWindow {
                 } else {
                     info!(
                         target: telemetry_target::EDITOR,
-                        idle_poll_ms = pill_editor_core::cadence::IDLE_POLL.as_millis() as u64,
+                        idle_poll_ms = pill_editor_core::cadence::IDLE_POLL_INTERVAL.as_millis() as u64,
                         "redraw on demand"
                     );
                 }

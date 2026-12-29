@@ -190,18 +190,21 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
     PreferenceField {
         key: KEYMAP_PRESET_KEY,
         label: "keymap preset",
+        needs_restart: false,
         fallback: "blender",
         kind: ValueKind::Choice(KEYMAP_PRESET_NAMES),
     },
     PreferenceField {
         key: crate::previews::RENDER_PREVIEWS_KEY,
         label: "render asset previews",
+        needs_restart: false,
         fallback: "true",
         kind: ValueKind::Bool,
     },
     PreferenceField {
         key: GIZMO_HIT_RADIUS_KEY,
         label: "gizmo hit radius",
+        needs_restart: false,
         fallback: "0.07",
         kind: ValueKind::Number(
             NumberShape::FRACTIONAL
@@ -215,6 +218,7 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
     PreferenceField {
         key: GIZMO_SCALE_KEY,
         label: "gizmo scale",
+        needs_restart: false,
         fallback: "0.8",
         kind: ValueKind::Number(
             NumberShape::FRACTIONAL
@@ -225,6 +229,7 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
     PreferenceField {
         key: GIZMO_ICON_SIZE_KEY,
         label: "gizmo icon size",
+        needs_restart: false,
         // The fallback repeats `GIZMO_ICON_SIZE_DEFAULT`, so a file without the
         // key shows the size the badges are drawn with.
         fallback: "29",
@@ -236,6 +241,7 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
     PreferenceField {
         key: FLY_SPEED_KEY,
         label: "fly speed",
+        needs_restart: false,
         // The fallback repeats `FLY_SPEED_DEFAULT`, so a file without the key
         // shows the multiplier the flight starts with.
         fallback: "1",
@@ -248,30 +254,35 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
     PreferenceField {
         key: "code_editor_command",
         label: "code editor command",
+        needs_restart: false,
         fallback: "",
         kind: ValueKind::Text,
     },
     PreferenceField {
         key: "snapping_steps.translation",
         label: "snap translate step",
+        needs_restart: false,
         fallback: "0.5",
         kind: ValueKind::Number(NON_NEGATIVE_FRACTIONAL),
     },
     PreferenceField {
         key: "snapping_steps.rotation_degrees",
         label: "snap rotate degrees",
+        needs_restart: false,
         fallback: "15",
         kind: ValueKind::Number(NumberShape::FRACTIONAL.with_bounds(Some(0.0), Some(360.0))),
     },
     PreferenceField {
         key: "snapping_steps.scale",
         label: "snap scale step",
+        needs_restart: false,
         fallback: "0.1",
         kind: ValueKind::Number(NON_NEGATIVE_FRACTIONAL),
     },
     PreferenceField {
         key: "history_step_cap",
         label: "undo step cap",
+        needs_restart: false,
         // The history's own defaults, so a file without the key shows the
         // limit in force.
         fallback: "500",
@@ -280,12 +291,14 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
     PreferenceField {
         key: "history_memory_budget_mb",
         label: "undo memory MB",
+        needs_restart: false,
         fallback: "256",
         kind: ValueKind::Number(POSITIVE_WHOLE),
     },
     PreferenceField {
         key: THEME_PREFERENCE_KEY,
         label: "theme file",
+        needs_restart: false,
         fallback: "",
         kind: ValueKind::Text,
     },
@@ -293,19 +306,22 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
     // change takes effect at the next start.
     PreferenceField {
         key: CONTINUOUS_REDRAW_KEY,
-        label: "continuous redraw (restart)",
+        label: "continuous redraw",
+        needs_restart: true,
         fallback: "false",
         kind: ValueKind::Bool,
     },
     PreferenceField {
         key: UI_OVERLAY_KEY,
-        label: "UI overlay (restart)",
+        label: "UI overlay",
+        needs_restart: true,
         fallback: "true",
         kind: ValueKind::Bool,
     },
     PreferenceField {
         key: DETACHED_VIEWS_KEY,
-        label: "detached views (restart)",
+        label: "detached views",
+        needs_restart: true,
         fallback: "false",
         kind: ValueKind::Bool,
     },
@@ -378,6 +394,9 @@ pub struct PreferenceField {
     pub key: &'static str,
     /// The label the row shows.
     pub label: &'static str,
+    /// Whether a change takes effect only at the editor's next start; the row
+    /// then carries a `Restart` tag.
+    pub needs_restart: bool,
     /// The text the row shows when the file has no value for the key, which is
     /// the value the key's reader falls back to.
     pub fallback: &'static str,

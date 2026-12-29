@@ -213,6 +213,8 @@ pub struct SpacingOverrides {
     pub scroll_bar_width: Option<f32>,
     /// See [`Spacing::scroll_floating`](crate::theme::Spacing::scroll_floating).
     pub scroll_floating: Option<bool>,
+    /// See [`Spacing::scroll_handle_always_visible`](crate::theme::Spacing::scroll_handle_always_visible).
+    pub scroll_handle_always_visible: Option<bool>,
 }
 
 /// The shape values [`ThemeOverrides`] can change.

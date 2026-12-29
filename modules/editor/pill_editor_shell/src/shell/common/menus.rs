@@ -81,32 +81,36 @@ pub fn component_menu_items(
 ) {
     // Step 1: the Remove row, when the menu was opened on a component heading.
     if let Some(component) = current {
-        let label = format!("Remove {}", inspector::short_component_name(component));
-        if icons::add_icon_button(ui, icons::IconButton::new(icons::Icon::MinusCircle, &label))
-            .clicked()
-        {
+        let row_label = format!(
+            "Remove {}",
+            labels::format_display_label(inspector::component_label(component))
+        );
+        let menu_row = MenuRow::new(&row_label)
+            .with_icon(icons::Icon::MinusCircle)
+            .with_destructive_look();
+        if add_menu_row(ui, menu_row).clicked() {
             let (command, label) = inspector::component_remove(detail.entity, component);
             pending.push_recorded(vec![command], label, None);
             ui.close();
         }
-        ui.separator();
+        add_menu_separator(ui);
     }
     // Step 2: the Add Component submenu.
-    ui.menu_button(
-        icons::rich(icons::Icon::PlusCircle, "Add Component"),
-        |ui| {
+    add_submenu_row(
+        ui,
+        MenuRow::new("Add Component").with_icon(icons::Icon::PlusCircle),
+        &mut |ui| {
             // This is the same list the Inspector's Add popup shows. Both call
             // `addable_components`, so a single rule decides what can be added.
             // The menu and the popup cannot disagree about a component the
             // entity already carries.
             for type_name in addable_components(snapshot, detail) {
-                let short = inspector::short_component_name(type_name);
-                if icons::add_icon_button(
-                    ui,
-                    icons::IconButton::new(icons::Icon::PlusCircle, short),
-                )
-                .clicked()
-                {
+                let component_label =
+                    labels::format_display_label(inspector::component_label(type_name));
+                let menu_row = MenuRow::new(&component_label).with_icon(
+                    editor_icons::resolved_component_icon(&snapshot.icons, type_name),
+                );
+                if add_menu_row(ui, menu_row).clicked() {
                     let (command, label) = inspector::component_add(detail.entity, type_name);
                     pending.push_recorded(vec![command], label, None);
                     ui.close();
@@ -142,7 +146,8 @@ pub fn scene_context_menu(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui)
         frame: viewer.snapshot.gizmo_frame.as_deref(),
         component_tools: &viewer.snapshot.component_tools,
     };
-    let pending = &mut viewer.pending;
+    let pending = &mut *viewer.pending;
+    let commands = &viewer.snapshot.commands;
     let element_menu = viewer.snapshot.element_menu.clone();
     let response = ui.allocate_response(ui.available_size_before_wrap(), egui::Sense::click());
     context_menu("scene", &response, &mut viewer.overlay_regions, &mut |ui| {
@@ -157,12 +162,8 @@ pub fn scene_context_menu(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui)
                 // reads correctly for the tool rows a suite drives; a tool
                 // that wants its own face can grow one when the menu reports
                 // icons.
-                if icons::add_icon_button(
-                    ui,
-                    icons::IconButton::new(icons::Icon::PlusCircle, &entry.label),
-                )
-                .clicked()
-                {
+                let menu_row = MenuRow::new(&entry.label).with_icon(icons::Icon::PlusCircle);
+                if add_menu_row(ui, menu_row).clicked() {
                     pending.push_recorded(
                         vec![EditorCommand::RunElementMenu {
                             item: entry.id.clone(),
@@ -173,70 +174,58 @@ pub fn scene_context_menu(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui)
                     ui.close();
                 }
             }
-            ui.separator();
+            add_menu_separator(ui);
         }
         // Step 1: the three tool rows. They come from the shared control list,
-        // so a row here and on the panel share their icon, their active state
-        // and the command a click queues. Each label comes from `menu_label`,
+        // so a row here and on the panel share their active state and the
+        // command a click queues. Each label comes from `menu_label`,
         // which holds the menu's own wording where it differs.
+        let draw_control_row =
+            |ui: &mut egui::Ui,
+             pending: &mut PendingEditorCommands,
+             control: gizmo_controls::GizmoControl| {
+                let menu_row = MenuRow::new(control.menu_label(&controls))
+                    .with_check(control.active(&controls))
+                    .with_shortcut(find_command_shortcut(commands, control.command_id()));
+                if add_menu_row(ui, menu_row).clicked() {
+                    pending.push(vec![control.command(&controls)]);
+                    ui.close();
+                }
+            };
         for control in gizmo_controls::TOOL_ROWS {
-            let button =
-                icons::IconButton::new(control.icon(&controls), control.menu_label(&controls))
-                    .active(control.active(&controls));
-            if icons::add_icon_button(ui, button).clicked() {
-                pending.push(vec![control.command(&controls)]);
-                ui.close();
-            }
+            draw_control_row(ui, pending, control);
         }
-        ui.separator();
+        add_menu_separator(ui);
         // Step 2: the snapping row.
-        let snapping = icons::IconButton::new(
-            gizmo_controls::GizmoControl::Snap.icon(&controls),
-            gizmo_controls::GizmoControl::Snap.menu_label(&controls),
-        )
-        .active(gizmo_controls::GizmoControl::Snap.active(&controls));
-        if icons::add_icon_button(ui, snapping).clicked() {
-            pending.push(vec![gizmo_controls::GizmoControl::Snap.command(&controls)]);
-            ui.close();
-        }
+        draw_control_row(ui, pending, gizmo_controls::GizmoControl::Snap);
         // Step 3: the two space rows.
         for row in gizmo_controls::SPACE_ROWS {
-            let button =
-                icons::IconButton::new(row.icon, row.menu).active(settings.space == row.space);
-            if icons::add_icon_button(ui, button).clicked() {
+            let menu_row = MenuRow::new(row.menu).with_check(settings.space == row.space);
+            if add_menu_row(ui, menu_row).clicked() {
                 pending.push(vec![gizmo_controls::space_command(row.space)]);
                 ui.close();
             }
         }
-        ui.separator();
+        add_menu_separator(ui);
         // Step 4: the scene grid's switch.
-        let grid = icons::IconButton::new(
-            gizmo_controls::GizmoControl::Grid.icon(&controls),
-            gizmo_controls::GizmoControl::Grid.menu_label(&controls),
-        )
-        .active(gizmo_controls::GizmoControl::Grid.active(&controls));
-        if icons::add_icon_button(ui, grid).clicked() {
-            pending.push(vec![gizmo_controls::GizmoControl::Grid.command(&controls)]);
-            ui.close();
-        }
-        ui.separator();
+        draw_control_row(ui, pending, gizmo_controls::GizmoControl::Grid);
+        add_menu_separator(ui);
         // Step 5: the G-buffer debug channel submenu. The editor's scene
         // views show one channel at a time; Off returns the normal picture.
-        ui.menu_button("G-Buffer", |ui| {
+        add_submenu_row(ui, MenuRow::new("G-Buffer"), &mut |ui| {
             let mut choose =
                 |ui: &mut egui::Ui,
                  label: &str,
                  view: Option<pill_editor_core::GBufferDebugView>| {
-                    if widgets::record_response(ElementRole::Button, Some(label), ui.button(label))
-                        .clicked()
-                    {
+                    if add_menu_row(ui, MenuRow::new(label)).clicked() {
                         pending.push(vec![EditorCommand::SetGBufferDebugView { view }]);
                         ui.close();
                     }
                 };
             choose(ui, "Off", None);
             for view in pill_editor_core::GBufferDebugView::ALL {
-                choose(ui, view.name(), Some(view));
+                let row_label = labels::format_display_label(view.name());
+                choose(ui, &row_label, Some(view));
             }
         });
     });

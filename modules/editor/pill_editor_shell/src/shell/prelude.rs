@@ -24,7 +24,7 @@ pub use pill_editor_core::boundary::{
 };
 pub use pill_editor_core::browser::{self, ProjectBrowser};
 pub use pill_editor_core::commands::{
-    CommandInvocation, CommandTarget, CommandView, PendingEditorCommands,
+    find_command_shortcut, CommandInvocation, CommandTarget, CommandView, PendingEditorCommands,
 };
 pub use pill_editor_core::console::{
     self as console, ConsoleChannel, ConsoleChannels, ConsoleFilterSettings, ConsoleLevelCounts,
@@ -46,12 +46,14 @@ pub use pill_editor_core::gizmo::{GizmoMode, GizmoSpace};
 pub use pill_editor_core::gizmo_controls;
 pub use pill_editor_core::icons;
 pub use pill_editor_core::inspector;
-pub use pill_editor_core::kit;
 pub use pill_editor_core::labels;
 pub use pill_editor_core::layout::EditorPanel;
+pub use pill_editor_core::menu_row::{add_menu_row, add_menu_separator, add_submenu_row, MenuRow};
 pub use pill_editor_core::menubar;
 pub use pill_editor_core::navigation;
 pub use pill_editor_core::notices::{EditorNotices, Notice, NoticeLevel, Notification, ProblemRow};
+pub use pill_editor_core::number_field;
+pub use pill_editor_core::outline;
 pub use pill_editor_core::panels::{
     PanelCommand, PanelComponentValues, PanelContext, PanelDrawFn, PanelEntityDetail,
     PanelEntityRow, PanelFieldValue, PanelRegistry, PanelWindowRequest,
@@ -60,6 +62,7 @@ pub use pill_editor_core::placements::{
     CommandDrawContext, CommandDraws, CommandState, CommandStates, UiSlot,
 };
 pub use pill_editor_core::preferences;
+pub use pill_editor_core::problems;
 pub use pill_editor_core::project_settings;
 pub use pill_editor_core::reference_field;
 pub use pill_editor_core::requests::{HistoryRequest, ShellRequests, WindowControl, WindowEdge};
@@ -74,8 +77,10 @@ pub use pill_editor_core::session::{
 };
 pub use pill_editor_core::slider;
 pub use pill_editor_core::style;
+pub use pill_editor_core::switch;
 pub use pill_editor_core::systems;
-pub use pill_editor_core::toggle;
+pub use pill_editor_core::tag;
+pub use pill_editor_core::tooltip;
 pub use pill_editor_core::ui_debugger::{
     begin_container, begin_pass, end_container, end_pass, format_colour, format_margin,
     format_rect, format_size, is_recording, record_element, record_widget, set_pass_view,

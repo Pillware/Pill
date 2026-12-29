@@ -111,7 +111,60 @@ pub fn assets_panel(
     });
     egui::CentralPanel::default().show(ui, |ui| {
         assets_grid(ui, snapshot, browser, writes, reveal);
+        if browser.is_file_hovering && !assets::is_read_only_key(&snapshot.assets, &browser.folder)
+        {
+            paint_drop_strip(ui, &browser.folder);
+        }
     });
+}
+
+/// Paints the strip along the grid's bottom edge that names the folder a file
+/// dragged in from outside the editor goes into.
+///
+/// The strip lies over the tiles instead of taking space from them, so no tile
+/// moves when a drag starts.
+pub fn paint_drop_strip(ui: &egui::Ui, folder: &str) {
+    let assets_metrics = style::editor_tokens().assets;
+    let grid_rect = ui.max_rect().shrink(assets_metrics.drop_strip_margin);
+    let strip_rect = egui::Rect::from_min_max(
+        egui::pos2(
+            grid_rect.left(),
+            grid_rect.bottom() - assets_metrics.drop_strip_height,
+        ),
+        grid_rect.max,
+    );
+    ui.painter().rect_filled(
+        strip_rect,
+        assets_metrics.drop_strip_corner_radius,
+        style::panel(),
+    );
+    outline::paint_dashed_outline(
+        ui.painter(),
+        strip_rect,
+        assets_metrics.drop_strip_corner_radius,
+        egui::Stroke::new(
+            style::editor_tokens().field.border_width,
+            outline::select_drop_border_color(true),
+        ),
+    );
+    ui.painter().text(
+        strip_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format_drop_strip_text(folder),
+        egui::FontId::proportional(assets_metrics.drop_strip_text_size),
+        style::text(),
+    );
+}
+
+/// Returns the drop strip's text for the open `folder`: its own name, or the
+/// project's asset root for the empty path.
+pub fn format_drop_strip_text(folder: &str) -> String {
+    let folder_name = if folder.is_empty() {
+        "Assets"
+    } else {
+        browser::file_name(folder)
+    };
+    format!("Drop into {folder_name}")
 }
 
 /// Draws the Assets tab's folder tree: the panel's two roots - the project's
@@ -145,16 +198,18 @@ pub fn assets_tree(
                     let root_row = widgets::record_response(
                         ElementRole::ListRow,
                         Some(root.label),
-                        ui.selectable_label(
-                            browser.folder == root.key,
-                            icons::rich(icons::Icon::Folder, root.label),
-                        ),
+                        draw_folder_drop_row(ui, root.key, root.read_only, &mut |ui| {
+                            ui.selectable_label(
+                                browser.folder == root.key,
+                                icons::rich(icons::Icon::Folder, root.label),
+                            )
+                        }),
                     );
                     if root_row.clicked() {
                         browser.open(root.key);
                     }
                     accept_asset_drop(&root_row, root.key, root.read_only, pending);
-                    kit::tooltip::on_hover_text(
+                    tooltip::on_hover_text(
                         root_row,
                         if root.read_only {
                             "The extensions' resources: listed and inspected, never written"
@@ -253,10 +308,12 @@ pub fn folder_tree_rows(
             let label = widgets::record_response(
                 ElementRole::ListRow,
                 Some(folder_label),
-                ui.selectable_label(
-                    browser.folder == path,
-                    icons::rich(icons::Icon::Folder, folder_label),
-                ),
+                draw_folder_drop_row(ui, path, read_only, &mut |ui| {
+                    ui.selectable_label(
+                        browser.folder == path,
+                        icons::rich(icons::Icon::Folder, folder_label),
+                    )
+                }),
             );
             if label.clicked() {
                 row_clicked = true;
@@ -270,7 +327,7 @@ pub fn folder_tree_rows(
             // written into it.
             accept_asset_drop(&label, path, read_only, pending);
             let row_rect = label.rect;
-            kit::tooltip::on_hover_text(label, path);
+            tooltip::on_hover_text(label, path);
             remember_tree_row_rect(browser, path, row_rect);
         });
         if caret_clicked {
@@ -341,12 +398,12 @@ pub fn assets_zoom_bar(ui: &mut egui::Ui, assets: &[AssetListing], browser: &mut
                             ..=f64::from(*browser::TILE_SIZE_RANGE.end()),
                     )
                     .with_max_decimals(0)
-                    .show_value(false)
+                    .with_value_text_shown(false)
                     .with_width(ui.spacing().slider_width),
                 ),
             );
             browser.tile_size = tile_size as f32;
-            kit::tooltip::on_hover_text(tile_size_slider, "Tile size");
+            tooltip::on_hover_text(tile_size_slider, "Tile size");
         });
     });
 }
@@ -456,6 +513,12 @@ mod tests {
     use super::*;
     use crate::shell::test_support::*;
     use pill_engine::Engine;
+
+    #[test]
+    fn the_drop_strip_names_the_open_folder() {
+        assert_eq!(format_drop_strip_text(""), "Drop into Assets");
+        assert_eq!(format_drop_strip_text("models/nested"), "Drop into nested");
+    }
 
     /// The tree, the path bar and the grid agree on which folder is open.
     ///

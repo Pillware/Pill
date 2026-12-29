@@ -10,9 +10,6 @@
 //!   registered, drawn at the right end of their component's header bar.
 //! - `addable_components`: the components the Add popup and the component menu
 //!   offer.
-//! - The vector row metrics (`editor.inspector.vector_field_width`,
-//!   `editor.inspector.vector_label_width`) the field rows size each axis group with;
-//!   a vector field is the shared row height (`metrics.row_height`) tall.
 //!
 //! The globs below are absolute paths, so a patch crate resolves them too.
 
@@ -94,6 +91,9 @@ pub fn inspector_panel(
         session.subject = Some(subject.clone());
         session.row_models.clear();
         session.clear_geometry();
+        // The new subject's fields reuse the old one's egui ids, so a text
+        // still being typed would otherwise show up on the new subject.
+        number_field::clear_number_drafts(ui.ctx());
         pill_core::debug!(
             target: telemetry_target::EDITOR,
             state = state_name,
@@ -148,8 +148,9 @@ pub fn inspector_panel(
     }
 }
 
-/// Draws the asset subject: the asset's name, its kind and its import
-/// settings as editable rows.
+/// Draws the asset subject: the header with the asset's file name and type,
+/// then its import settings as editable rows. The header's tooltip holds the
+/// asset's whole path.
 ///
 /// A selection naming an asset the snapshot does not list - a path that left
 /// the listing - draws `asset {key} is not listed` instead of an empty tab.
@@ -169,19 +170,38 @@ pub fn asset_inspector(
         ui.label(format!("asset {key} is not listed"));
         return;
     };
-    // The asset is the panel's subject, as an entity is, so its name takes
-    // the same `entity_name` style as the entity header.
-    let name_text_style =
-        style::resolve_named_text_style(ui.style(), style::ENTITY_NAME_TEXT_STYLE);
-    ui.label(
-        egui::RichText::new(format!("asset {}", detail.key()))
-            .text_style(name_text_style)
-            .strong(),
+    let editor_tokens = style::editor_tokens();
+    let header_metrics = editor_tokens.inspector_header;
+    let asset_key = detail.key();
+    let file_name = asset_key.rsplit('/').next().unwrap_or(&asset_key);
+    let standalone_tag = detail.row.standalone.then(|| tag::Tag::new("Standalone"));
+    draw_subject_header(
+        ui,
+        SubjectHeader {
+            icon: asset_icon(&detail.row, &snapshot.icons),
+            name: file_name,
+            name_tooltip: Some(&asset_key),
+            second_line_height: if standalone_tag.is_some() {
+                editor_tokens.tag.height
+            } else {
+                header_metrics.second_line_height
+            },
+        },
+        &mut |ui| {
+            // The tag keeps its whole width, so a long type name is cut
+            // before it.
+            ui.spacing_mut().item_spacing.x = header_metrics.tag_gap;
+            let tag_width = standalone_tag.map_or(0.0, |standalone_tag| {
+                standalone_tag.measure_size(ui).x + header_metrics.tag_gap
+            });
+            let type_width = ui.available_width() - tag_width;
+            draw_second_line_text(ui, detail.row.kind.text(), type_width);
+            if let Some(standalone_tag) = standalone_tag {
+                tag::add_tag(ui, standalone_tag);
+            }
+        },
+        &mut |_ui| {},
     );
-    read_only_row(ui, "kind", detail.row.kind.text());
-    if detail.row.standalone {
-        read_only_row(ui, "standalone", "yes");
-    }
     // A module's resource is shown as it is. Every row only reads, and
     // nothing here can repoint it.
     if detail.row.read_only {
@@ -226,14 +246,10 @@ pub fn asset_inspector(
     }
 }
 
-/// Draws the Inspector's top row: the entity's circle icon and name, and the
-/// Add Component button aligned to the right. The button opens and closes the
-/// popup that lists the components it can attach.
-///
-/// The row is the panel's subject rather than one more row, so the name takes
-/// the theme's `entity_name` style - a project's `.theme` decides its size and
-/// face - and the circle is drawn at that size beside it, in the same duotone
-/// form the component sections use.
+/// Draws the Inspector's top row: the entity's icon tile, its name with the
+/// component count under it, and the Add Component button aligned to the
+/// right. The button opens and closes the popup that lists the components it
+/// can attach.
 pub fn inspector_header(
     ui: &mut egui::Ui,
     snapshot: &EditorSnapshot,
@@ -242,31 +258,21 @@ pub fn inspector_header(
     overlay_regions: &mut Vec<ShellRect>,
     session: &mut InspectorSession,
 ) {
-    let mut row_geometry = None;
-    ui.horizontal(|ui| {
-        // Step 1: the entity's mark, sized to the name so the two line up
-        // when a theme changes the name's style.
-        let name_text_style =
-            style::resolve_named_text_style(ui.style(), style::ENTITY_NAME_TEXT_STYLE);
-        let heading = name_text_style.resolve(ui.style());
-        let (icon_rect, _) =
-            ui.allocate_exact_size(egui::vec2(heading.size, heading.size), egui::Sense::hover());
-        icons::paint_duotone(
-            ui.painter(),
-            icon_rect,
-            icons::Icon::Circle,
-            ui.visuals().text_color(),
-        );
-        // Step 2: the name, in its own style and strong enough to read as the
-        // panel's title.
-        let name = ui.label(
-            egui::RichText::new(format!("entity {}", detail.entity))
-                .text_style(name_text_style)
-                .strong(),
-        );
-        row_geometry = Some((icon_rect.union(name.rect), icon_rect.width(), heading.size));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let button = kit::tooltip::on_hover_text(
+    let entity_name = format!("entity {}", detail.entity);
+    let component_count = format_component_count(detail.components.len());
+    let placement = draw_subject_header(
+        ui,
+        SubjectHeader {
+            icon: icons::Icon::Circle,
+            name: &entity_name,
+            name_tooltip: None,
+            second_line_height: style::editor_tokens().inspector_header.second_line_height,
+        },
+        &mut |ui| {
+            draw_second_line_text(ui, &component_count, ui.available_width());
+        },
+        &mut |ui| {
+            let button = tooltip::on_hover_text(
                 icons::add_icon_button(
                     ui,
                     icons::IconButton::new(icons::Icon::Plus, "")
@@ -297,31 +303,30 @@ pub fn inspector_header(
                     );
                 }
             }
-        });
-    });
-    // Step 3: report the row once per placement, so a suite can prove the
-    // heading drew the circle at its own size without reading pixels.
-    if let Some((rect, icon_width, font_size)) = row_geometry {
-        if session
-            .header_row
-            .is_none_or(|(logged, logged_icon, logged_font)| {
-                !LoggedRects::<String>::same_placement(logged, rect)
-                    || logged_icon != icon_width
-                    || logged_font != font_size
-            })
-        {
-            session.header_row = Some((rect, icon_width, font_size));
-            pill_core::debug!(
-                target: telemetry_target::EDITOR,
-                x = rect.min.x,
-                y = rect.min.y,
-                width = rect.width(),
-                height = rect.height(),
-                icon = icon_width,
-                font = font_size,
-                "inspector header"
-            );
-        }
+        },
+    );
+    // Report the row once per placement, so a suite can check the tile and the
+    // name without reading pixels.
+    let header_rect = placement.tile_rect.union(placement.name_rect);
+    if session
+        .header_row
+        .is_none_or(|(logged_rect, logged_icon_size, logged_text_size)| {
+            !LoggedRects::<String>::same_placement(logged_rect, header_rect)
+                || logged_icon_size != placement.icon_size
+                || logged_text_size != placement.name_text_size
+        })
+    {
+        session.header_row = Some((header_rect, placement.icon_size, placement.name_text_size));
+        pill_core::debug!(
+            target: telemetry_target::EDITOR,
+            x = header_rect.min.x,
+            y = header_rect.min.y,
+            width = header_rect.width(),
+            height = header_rect.height(),
+            icon = placement.icon_size,
+            font = placement.name_text_size,
+            "inspector header"
+        );
     }
     if session.add_open {
         inspector_add_popup(ui, snapshot, detail, pending, overlay_regions, session);
@@ -540,7 +545,7 @@ pub fn entity_inspector(
 }
 
 /// Draws one component section's header through the shared section header
-/// (`section::draw_section_header`): the separator line, the foldout caret, the
+/// (`section::draw_section_header`): the band, the foldout caret, the
 /// component's duotone icon and its label.
 ///
 /// Returns the header's response and, when `action_count` is above zero, the
@@ -803,7 +808,7 @@ mod tests {
         assert!(
             !painted_texts
                 .iter()
-                .any(|(text, _)| text.starts_with("asset ")),
+                .any(|(text, _)| text.as_str() == "rock.png"),
             "the entity state paints no asset section: {painted_texts:?}"
         );
         assert!(
@@ -831,8 +836,14 @@ mod tests {
         assert!(
             painted_texts
                 .iter()
-                .any(|(text, _)| text.as_str() == "asset textures/rock.png"),
-            "the asset state paints the asset section: {painted_texts:?}"
+                .any(|(text, _)| text.as_str() == "rock.png"),
+            "the asset state names the asset by its file: {painted_texts:?}"
+        );
+        assert!(
+            painted_texts
+                .iter()
+                .any(|(text, _)| text.as_str() == "file"),
+            "the asset state paints the asset's type: {painted_texts:?}"
         );
         assert!(
             !painted_texts

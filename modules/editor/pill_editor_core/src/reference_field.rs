@@ -36,9 +36,9 @@ use egui::{Response, Sense, Ui, Vec2};
 
 use crate::boundary::ShellRect;
 use crate::icons::{self, Icon};
-use crate::kit::tooltip;
 use crate::popup::draw_floating_popup;
 use crate::style;
+use crate::tooltip;
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 
 // =============================================================================
@@ -238,8 +238,19 @@ pub fn draw_reference_field<T: Clone>(
     } else {
         style::text()
     };
+    // egui reports no hover while an item is dragged, so the field finds out by
+    // itself whether one is over it and keeps its hover fill.
+    let expected_rect =
+        egui::Rect::from_min_size(ui.cursor().min, Vec2::new(field_width, display.row_height));
+    let is_drag_over = drop_handler.is_some()
+        && egui::DragAndDrop::has_any_payload(ui.ctx())
+        && ui.rect_contains_pointer(expected_rect);
     // The reference is a value, so its button is drawn as a field.
     let field_response = style::draw_in_field_style(ui, |ui| {
+        if is_drag_over {
+            let widgets = &mut ui.visuals_mut().widgets;
+            widgets.inactive.weak_bg_fill = widgets.hovered.weak_bg_fill;
+        }
         ui.add_sized(
             Vec2::new(field_width, display.row_height),
             egui::Button::new(icons::rich(display.icon, display.text).color(color)).truncate(),

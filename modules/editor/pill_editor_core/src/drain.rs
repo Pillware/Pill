@@ -796,13 +796,13 @@ mod tests {
             .get_resource::<crate::notices::EditorNotices>()
             .expect("the refusal pushes a notice");
         let refusal = notices
-            .events
+            .notices
             .iter()
             .find(|notice| notice.notification.title == "Play refused")
             .unwrap_or_else(|| {
                 panic!(
                     "a refused Play must show a toast, but the notices are {:?}",
-                    notices.events
+                    notices.notices
                 )
             });
         assert_eq!(

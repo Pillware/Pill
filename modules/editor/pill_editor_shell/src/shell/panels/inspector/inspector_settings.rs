@@ -122,7 +122,7 @@ pub fn settings_row_label(key: &str) -> String {
 #[track_caller]
 pub fn settings_heading(ui: &mut egui::Ui, key: &str) {
     let name = settings_row_label(key);
-    let response = kit::tooltip::on_hover_text(
+    let response = tooltip::on_hover_text(
         ui.label(egui::RichText::new(&name).color(style::text_muted())),
         key,
     );
@@ -243,7 +243,7 @@ pub fn reference_list_rows(
         let block = ui
             .scope(|ui| {
                 ui.separator();
-                kit::tooltip::on_hover_text(
+                tooltip::on_hover_text(
                     ui.label(
                         egui::RichText::new(format!("{family} ({})", entries.len()))
                             .color(style::text_muted()),
@@ -362,7 +362,7 @@ pub fn reference_list_entry_row(
                     )
                     .interact(egui::Sense::drag());
                 handle.dnd_set_drag_payload(drag.clone());
-                kit::tooltip::on_hover_text(handle, "Drag to reorder the list");
+                tooltip::on_hover_text(handle, "Drag to reorder the list");
                 label_gap(ui);
                 let button = ui.add_sized(
                     egui::vec2(picker_width, row_metrics.row_height),
@@ -374,6 +374,9 @@ pub fn reference_list_entry_row(
                 );
                 let button = button.interact(egui::Sense::click_and_drag());
                 button.dnd_set_drag_payload(drag);
+                paint_asset_drop_border(ui, &button, &|dragged| {
+                    texture_guid_for(walk.assets, dragged).is_some()
+                });
                 if let Some(dropped) = dropped_asset_path(&button) {
                     chosen = texture_guid_for(walk.assets, &dropped).map(Some);
                 }
@@ -388,7 +391,7 @@ pub fn reference_list_entry_row(
                     );
                 }
                 button_rect = Some(button.rect);
-                if kit::tooltip::on_hover_text(
+                if tooltip::on_hover_text(
                     ui.add_sized(
                         egui::vec2(inspector_metrics.list_remove_width, row_metrics.row_height),
                         egui::Button::new("x").small(),
@@ -459,6 +462,9 @@ pub fn list_append_row(
                 egui::vec2(picker_width, row_metrics.row_height),
                 egui::Button::new(icons::rich(icons::Icon::Plus, "Add")),
             );
+            paint_asset_drop_border(ui, &button, &|dragged| {
+                texture_guid_for(walk.assets, dragged).is_some()
+            });
             if let Some(dropped) = dropped_asset_path(&button) {
                 chosen = texture_guid_for(walk.assets, &dropped).map(Some);
             }
@@ -956,7 +962,10 @@ pub fn reference_row(
                 allow_none: reference_family(field).is_none(),
                 candidates: &candidates,
                 side_button: None,
-                drop_handler: Some(&mut |_ui, response| {
+                drop_handler: Some(&mut |ui, response| {
+                    paint_asset_drop_border(ui, response, &|dragged| {
+                        texture_guid_for(assets, dragged).is_some()
+                    });
                     dropped_asset_path(response)
                         .and_then(|dropped| texture_guid_for(assets, &dropped))
                 }),

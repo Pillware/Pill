@@ -255,37 +255,33 @@ fn each_row_draws_its_icon() {
 }
 
 #[test]
-fn the_rows_form_one_centred_row_below_the_circle() {
+fn the_rows_form_one_centred_column_below_the_circle() {
     let navigation_metrics = crate::style::editor_tokens().navigation;
     let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     assert_eq!(layout.rows.len(), NAVIGATION_ROW_COUNT);
-    let mut right_of_previous: Option<f32> = None;
+    let mut expected_top =
+        layout.circle.bottom() + navigation_metrics.row_gap + navigation_metrics.row_drop;
     for (row, rect) in &layout.rows {
         assert!(
-            (rect.min.y
-                - layout.circle.bottom()
-                - navigation_metrics.row_gap
-                - navigation_metrics.row_drop)
-                .abs()
-                < 0.001,
-            "{} is not one row gap and the row drop below the circle: {rect:?}",
+            (rect.min.y - expected_top).abs() < 0.001,
+            "{} is not one row gap below what is above it: {rect:?}",
             row.name()
         );
-        if let Some(previous_right) = right_of_previous {
-            assert!(
-                (rect.min.x - previous_right - navigation_metrics.row_gap).abs() < 0.001,
-                "{} is not one row gap right of the previous row: {rect:?}",
-                row.name()
-            );
-        }
-        right_of_previous = Some(rect.max.x);
+        assert!(
+            (rect.center().x - layout.centre.x).abs() < 0.001,
+            "{} is not centred under the circle: {rect:?}",
+            row.name()
+        );
+        assert_eq!(rect.size(), Vec2::splat(navigation_metrics.row_size));
+        expected_top = rect.max.y + navigation_metrics.row_gap;
     }
-    let leftmost = layout.rows[0].1.min.x;
-    let rightmost = layout.rows[layout.rows.len() - 1].1.max.x;
-    assert!(
-        ((leftmost + rightmost) * 0.5 - layout.centre.x).abs() < 0.001,
-        "the row of buttons is not centred under the circle"
-    );
+    for ball in layout.balls.iter().filter(|ball| ball.visible) {
+        assert!(
+            !layout.rows[0].1.intersects(layout.ball_rect(ball.axis)),
+            "the {} ball reaches into the first button",
+            ball.axis.name()
+        );
+    }
 }
 
 #[test]
