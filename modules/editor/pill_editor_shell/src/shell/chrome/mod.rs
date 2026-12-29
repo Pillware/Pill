@@ -3,8 +3,10 @@
 //!
 //! # Responsibilities
 //!
-//! - [`dock_chrome`]: a panel's icon, the focused tab's accent line and the
-//!   redock a panel menu asks for.
+//! - [`dock_chrome`]: a panel's icon and the redock a panel menu asks for.
+//! - [`dock_style`]: the dock's tab strip, tab faces and separators.
+//! - [`editor_theme`]: the shell's change to the merged theme before it is
+//!   installed.
 //! - [`overlay_regions`]: the rectangles the frame reports as the UI's.
 //! - [`selection`]: the selection moves the panels and the scene views make.
 //!
@@ -20,16 +22,27 @@ use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
 use pill_editor_shell::shell::*;
 
-/// The [`dock_chrome`] module: the dock's own chrome - the tab icons, the
-/// focused tab's accent line and the redock a tab menu asks for.
+/// The [`dock_chrome`] module: the dock's own chrome - the tab icons and the
+/// redock a tab menu asks for.
 pub mod dock_chrome;
 
 pub use dock_chrome::apply_panel_redock;
-pub use dock_chrome::build_panel_accent_corners;
-pub use dock_chrome::build_panel_accent_rect;
-pub use dock_chrome::paint_panel_accent_line;
 pub use dock_chrome::panel_icon;
-pub use dock_chrome::PANEL_ACCENT_LINE_ENABLED;
+
+/// The [`dock_style`] module: the `egui_dock` style built from the theme's
+/// palette and its `editor.dock` tokens.
+pub mod dock_style;
+
+pub use dock_style::build_dock_style;
+pub use dock_style::build_flat_tab_face;
+pub use dock_style::build_raised_tab_face;
+pub use dock_style::raised_tab_corners;
+
+/// The [`editor_theme`] module: the hook that changes the merged theme before
+/// the shell installs it.
+pub mod editor_theme;
+
+pub use editor_theme::adjust_editor_theme;
 
 /// The [`overlay_regions`] module: the rectangles the frame reports as the
 /// UI's, so a press on them is never a scene pick.

@@ -60,18 +60,13 @@ impl EditorWindow {
     /// reports the longest idle frame since the line before it.
     pub(super) fn begin_frame(&mut self, frame_started_at: Instant) {
         // Step 1: the frame rate heartbeat, for the person reading the log.
+        self.frame_delta_seconds = 0.0;
         if let Some(last_frame_time) = self.last_frame_time {
             let delta_seconds = frame_started_at
                 .duration_since(last_frame_time)
                 .as_secs_f32();
-            if delta_seconds > 0.0 {
-                let instantaneous_fps = 1.0 / delta_seconds;
-                self.fps = if self.fps > 0.0 {
-                    self.fps * (1.0 - FPS_SMOOTHING) + instantaneous_fps * FPS_SMOOTHING
-                } else {
-                    instantaneous_fps
-                };
-            }
+            self.frame_delta_seconds = delta_seconds;
+            self.fps = pill_editor_core::cadence::compute_smoothed_fps(self.fps, delta_seconds);
         }
         self.last_frame_time = Some(frame_started_at);
         if self.frame_index.is_multiple_of(FRAME_HEARTBEAT_FRAMES)
@@ -116,8 +111,10 @@ impl EditorWindow {
         for event in self.pending_events.drain(..) {
             self.host.host_mut().engine_mut().push_input_event(event);
         }
-        // Step 2a: any camera a navigation moved is published again, so the
-        // renderer draws the frame with the view the user just steered.
+        // Step 2a: any camera a navigation or a flight moved is published
+        // again, so the renderer draws the frame with the view the user just
+        // steered.
+        self.advance_camera_flight();
         self.publish_cameras();
         // Step 2b: a scripted drag in flight takes its next stage - the
         // press, the move and the release, one per frame.
@@ -209,8 +206,8 @@ impl EditorWindow {
     /// The queued [`EditorCommand`]s are applied here, at the frame boundary
     /// their contract names. The other pending work follows: camera requests,
     /// hook notices, the saved settings files, the console, the recovery
-    /// document, the module command sets and panels, the quit prompt and the
-    /// clipboard. All of it runs before the snapshot is taken, so the tabs draw
+    /// document, the module command sets and panels and the clipboard. All of
+    /// it runs before the snapshot is taken, so the tabs draw
     /// this frame's state and not a frame-old one.
     pub(super) fn service_editor_requests(&mut self) {
         // Step 3: publish the viewport state a module callback reads, before
@@ -258,9 +255,6 @@ impl EditorWindow {
         self.sync_commands();
         self.sync_panels();
         self.apply_panel_commands();
-        // The quit prompt's answer, and a save it started, after the panel
-        // commands so a module's save notices show before the editor quits.
-        self.drive_quit_prompt();
         // The clipboard request the shell queued in the last frame. The OS half
         // belongs to this executable, so it is applied here like every other
         // queued request.
@@ -467,7 +461,10 @@ impl EditorWindow {
     /// scripted drag still move something.
     pub(super) fn animating(&self) -> bool {
         let systems_running = !self.host.host().engine().systems_paused();
-        systems_running || self.camera_drag.is_some() || self.scripted_drag.is_some()
+        systems_running
+            || self.camera_drag.is_some()
+            || self.flight.as_ref().is_some_and(|flight| flight.flying)
+            || self.scripted_drag.is_some()
     }
 
     /// The wake the last frame left for the loop.

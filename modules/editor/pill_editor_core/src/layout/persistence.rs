@@ -82,20 +82,16 @@ pub fn load_or_default() -> EditorDock {
 ///
 /// An older document that [`migrate`] has a rule for is upgraded and written
 /// back before it is returned. Any other document this build cannot use - a
-/// schema it does not know, a file that does not parse - is replaced by the
-/// default layout, so the editor always opens.
+/// schema it does not know, a file that cannot be read or does not parse - is
+/// replaced by the default layout, so the editor always opens.
 ///
 /// A replacement is logged once, at info, as `[editor] layout reset`, with the
 /// reason in its own field: the message is the stable token a suite can match,
 /// and the reason is what a person reads.
 fn load_from_path(path: &Path) -> EditorDock {
-    // A missing file is the normal first-run state and stays silent.
-    let Ok(bytes) = std::fs::read(path) else {
-        return EditorDock::new();
-    };
-    match crate::editor_files::parse_yaml::<EditorDock>(&bytes) {
-        Ok(dock) if dock.is_current() => dock,
-        Ok(mut dock) => match migrate(&mut dock) {
+    match crate::editor_files::read_yaml::<EditorDock>(path) {
+        Ok(Some(dock)) if dock.is_current() => dock,
+        Ok(Some(mut dock)) => match migrate(&mut dock) {
             Some(previous_schema_version) => {
                 // A document this build can upgrade in place: keep the layout
                 // the user arranged and write it back with the current version.
@@ -121,8 +117,9 @@ fn load_from_path(path: &Path) -> EditorDock {
                 EditorDock::new()
             }
         },
-        Err(source) => {
-            reset_layout(path, &format!("unreadable document: {source}"));
+        Ok(None) => EditorDock::new(),
+        Err(error) => {
+            reset_layout(path, &format!("unreadable document: {}", error.message()));
             EditorDock::new()
         }
     }
@@ -298,6 +295,31 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("pill_layout_test_{label}"));
         std::fs::create_dir_all(&directory).expect("the temp directory is writable");
         directory
+    }
+
+    #[test]
+    fn a_missing_layout_loads_the_default_without_creating_a_file() {
+        let directory = scratch_directory("missing");
+        let path = directory.join(LAYOUT_FILE);
+
+        let dock = load_from_path(&path);
+
+        assert!(dock.is_current());
+        assert!(!path.exists(), "a missing layout stays missing");
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn an_unreadable_layout_is_replaced_by_the_default() {
+        let directory = scratch_directory("unreadable");
+        let path = directory.join(LAYOUT_FILE);
+        std::fs::create_dir_all(&path).expect("the layout path becomes a directory");
+
+        let dock = load_from_path(&path);
+
+        assert!(dock.is_current());
+        assert!(path.is_dir(), "the unreadable path is left as it was");
+        std::fs::remove_dir_all(&directory).ok();
     }
 
     #[test]

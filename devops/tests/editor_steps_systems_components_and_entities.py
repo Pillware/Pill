@@ -106,8 +106,8 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     # Step 4b: the Systems tab's data and controls - the dump lists the
     # registered systems with the state the tab draws, a scripted toggle
     # is a recorded undo step, and the pause and step commands reach the
-    # engine (the rows heartbeat carries the pause state the tab's
-    # button reads).
+    # engine (the rows heartbeat carries the pause state the menu bar's
+    # play toolbar button reads).
 
     def dump_systems_state() -> "tuple[dict[int, bool], bool, str]":
         """One `dump systems` round-trip: index -> enabled, the pause flag and the dump text."""
@@ -201,8 +201,8 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
     states, _, _ = dump_systems_state()
     assert states.get(first_index) is True, "the undo did not restore the system"
 
-    # Pause, step and resume: the commands the tab's header row queues;
-    # the rows heartbeat reports the pause flag the button's label
+    # Pause, step and resume: the commands the menu bar's play toolbar queues;
+    # the rows heartbeat reports the pause flag that toolbar's button
     # reads.
     begin = session.length()
     session.send("command editor.pause_toggle")

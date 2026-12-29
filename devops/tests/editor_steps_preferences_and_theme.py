@@ -15,6 +15,7 @@ from core.editor_log_tokens import (
     EDITOR_THEME_LEGACY_TOKEN,
     EDITOR_THEME_REFUSED_TOKEN,
     EDITOR_THEME_RESOLVED_TOKEN,
+    EDITOR_TOKENS_DUMP_TOKEN,
     EGUI_ROWS_TOKEN,
     ENGINE_COMMANDS_APPLIED_TOKEN,
     GIZMO_ANCHOR_TOKEN,
@@ -29,6 +30,8 @@ from core.editor_log_tokens import (
     PREFERENCES_DUMP_TOKEN,
     PREFERENCES_SAVED_TOKEN,
     PREFERENCE_EDIT_QUEUED_TOKEN,
+    PREFERENCE_PREVIEW_QUEUED_TOKEN,
+    PREFERENCE_PREVIEW_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
 from editor_step_support import (
@@ -105,6 +108,48 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     assert re.search(r'history_step_cap="400"', dump), dump[-600:]
     assert re.search(r'project="scene"', dump), dump[-600:]
     print_ok("the seeded preferences reached the tab's view")
+
+    # The defaults: a 29-point gizmo icon and a 1.0 fly-speed multiplier.
+    assert re.search(r'gizmo_icon_size="29"', dump), dump[-600:]
+    assert re.search(r'fly_speed="1"', dump), dump[-600:]
+    print_ok("the default gizmo icon size is 29 and the default fly speed is 1")
+
+    # A live preview reaches the running editor at once without writing the
+    # file, and when the preview stops arriving the reader goes back to the
+    # file's value with no preferences saved line.
+    saved_before_preview = occurrence_count(session, re.escape(PREFERENCES_SAVED_TOKEN))
+    begin = session.length()
+    session.send("preview preference editor.gizmo_scale 2")
+    session.wait(
+        re.escape(PREFERENCE_PREVIEW_QUEUED_TOKEN), 30, "the preview queued", begin
+    )
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(PREFERENCE_PREVIEW_TOKEN), r"\s+keys=1\s"),
+        30,
+        "the preview applied",
+        begin,
+    )
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(GIZMO_SCALE_TOKEN), r"\s+scale=2\.0\s"),
+        30,
+        "the gizmo scale previewed",
+        begin,
+    )
+    previewed_file = yaml.safe_load(preferences_path.read_text(encoding="utf-8")) or {}
+    assert (previewed_file.get("editor") or {}).get("gizmo_scale") != 2, (
+        "a preview wrote editor.gizmo_scale to the file: {}".format(previewed_file)
+    )
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(GIZMO_SCALE_TOKEN), r"\s+scale=0\.8"),
+        30,
+        "the preview dropped back to the file value",
+        begin,
+    )
+    assert (
+        occurrence_count(session, re.escape(PREFERENCES_SAVED_TOKEN))
+        == saved_before_preview
+    ), "a preview produced a preferences saved line"
+    print_ok("a live preview applied without writing the file and then dropped back")
 
     # One row through the scripted save: the file, the tab's view and
     # the live reader all follow.
@@ -268,7 +313,7 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     session.send(f"edit preference editor.gizmo_scale {GIZMO_SCALE_DEFAULT}")
     session.wait(
         log_layout.message_then_fields_pattern(
-            re.escape(GIZMO_SCALE_TOKEN), r"\s+scale=" + re.escape(str(GIZMO_SCALE_DEFAULT)) + r"\s"
+            re.escape(GIZMO_SCALE_TOKEN), r"\s+scale=" + re.escape(str(GIZMO_SCALE_DEFAULT))
         ),
         30,
         "the gizmo scale restored",
@@ -328,11 +373,20 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
     # the files a person would edit; `dump theme` reports the merge the
     # shell installs.
 
-    # 1. The user's file: an accent and a panel fill over the code default.
+    # 1. The user's file: an accent and a panel fill over the code default,
+    # one colour of the editor's own section and the gap inside a tab title.
+    # The gap widens only the tab buttons, so the rest of the area's
+    # rectangles stay where they are.
     user_theme_path = session.sandbox / "RustHybridEcs" / "theme_user.theme"
     user_theme_path.write_text(
         yaml.safe_dump(
-            {"palette": {"accent": "#ff488c", "panel": "#101820"}},
+            {
+                "palette": {"accent": "#ff488c", "panel": "#101820"},
+                "editor": {
+                    "palette": {"line_hover": "#123456"},
+                    "panel_title": {"icon_gap": 7.0},
+                },
+            },
             sort_keys=False,
             default_flow_style=False,
         ),
@@ -360,6 +414,19 @@ def run_preferences_and_theme_steps(state: StepState) -> None:
         "#101820",
         "the user file's accent and panel fill applied",
     )
+    editor_tokens_text = session.request(
+        "dump theme",
+        re.escape(EDITOR_TOKENS_DUMP_TOKEN) + r"[^\n]*line_hover=#123456",
+        30,
+        "the user file's editor colour applied",
+    )
+    # The user file leaves the row height alone, so the code default's shows.
+    assert "row_height=31" in editor_tokens_text, editor_tokens_text
+    print_ok("the user file's editor colour applied")
+    # The shell lays its tab titles out from the record it installed, so the
+    # installed gap is the one the next frame's titles use.
+    assert re.search(r"\binstalled_panel_title_icon_gap=7\b", editor_tokens_text), editor_tokens_text
+    print_ok("the user file's tab title gap installed live")
 
     # 2. The project's own file names only the accent: it wins over the
     # user's accent and leaves the user's panel fill alone.

@@ -35,7 +35,9 @@ extern crate self as pill_editor_shell;
 // External crates
 use pill_core::telemetry::telemetry_target;
 use pill_editor_core::boundary::{EditorShellFrame, EditorShellInput, EguiPopoutInputs};
-use pill_editor_core::commands::{ensure_command_resources, PendingEditorCommands};
+use pill_editor_core::commands::{
+    ensure_command_resources, ensure_resource, ensure_resource_with, PendingEditorCommands,
+};
 use pill_editor_core::editor_state::{EditorSelection, EditorSnapshot};
 use pill_editor_core::notices::EditorNotices;
 use pill_editor_core::panels::{PanelCommands, PanelRegistrations, PanelRegistry, PanelRequest};
@@ -80,52 +82,28 @@ pub fn register(engine: &mut Engine) -> u32 {
     // Step 2: the session - the egui context and the dock - built on the first
     // load only. Its type lives in `pill_editor_core`, so a reload of this
     // module finds the same resource and keeps the context alive.
-    world.register_resource::<EditorShellState>();
-    if world.get_resource::<EditorShellState>().is_none() {
-        world.insert_resource(EditorShellState::new());
-    }
+    ensure_resource_with(world, EditorShellState::new);
     // Step 3: the boundary resources, shared with the executable.
-    world.register_resource::<EditorShellInput>();
-    if world.get_resource::<EditorShellInput>().is_none() {
-        world.insert_resource(EditorShellInput::default());
-    }
-    world.register_resource::<EditorShellFrame>();
-    if world.get_resource::<EditorShellFrame>().is_none() {
-        world.insert_resource(EditorShellFrame::default());
-    }
+    ensure_resource::<EditorShellInput>(world);
+    ensure_resource::<EditorShellFrame>(world);
     // The popped-out windows' input: one record per tab. The frontend fills a
     // record, and the shell reads it when it runs that tab's pass.
-    world.register_resource::<EguiPopoutInputs>();
-    if world.get_resource::<EguiPopoutInputs>().is_none() {
-        world.insert_resource(EguiPopoutInputs::default());
-    }
+    ensure_resource::<EguiPopoutInputs>(world);
     // Step 4: what the tabs read and the selection they write, re-claimed so a
     // reload keeps which entity was selected. The executable refreshes the
     // snapshot every frame; without one the dock draws empty rather than
     // failing on a missing resource.
-    world.register_resource::<EditorSnapshot>();
-    if world.get_resource::<EditorSnapshot>().is_none() {
-        world.insert_resource(EditorSnapshot::default());
-    }
-    world.register_resource::<EditorSelection>();
-    if world.get_resource::<EditorSelection>().is_none() {
-        world.insert_resource(EditorSelection::default());
-    }
+    ensure_resource::<EditorSnapshot>(world);
+    ensure_resource::<EditorSelection>(world);
     // The host's notices: the executable replaces them whenever the host
     // reports a reload, a patch or a failure. The type is shared, so the shell
     // reads whatever the current generation wrote.
-    world.register_resource::<EditorNotices>();
-    if world.get_resource::<EditorNotices>().is_none() {
-        world.insert_resource(EditorNotices::default());
-    }
+    ensure_resource::<EditorNotices>(world);
     // Step 5: this module's own editor panels. Their requests are queued here
     // rather than registered: the executable ties each request to a liveness
     // marker that dies with this module's image, so the draw function of an
     // unloaded module is never called.
-    world.register_resource::<PanelRegistrations>();
-    if world.get_resource::<PanelRegistrations>().is_none() {
-        world.insert_resource(PanelRegistrations::default());
-    }
+    ensure_resource::<PanelRegistrations>(world);
     if let Some(registrations) = world.get_resource_mut::<PanelRegistrations>() {
         registrations.push(PanelRequest {
             id: "shell.demo",
@@ -207,13 +185,11 @@ pub fn editor_shell_update(
         // Each popped-out window's input.
         Res<EguiPopoutInputs>,
         // What the modules publish for the shell to draw: their Inspector
-        // header actions' states, the state of the commands they placed, the
-        // draw functions they registered, and the unsaved work the quit prompt
-        // and the Assets tab show.
+        // header actions' states, the state of the commands they placed, and
+        // the draw functions they registered.
         (
             Res<pill_editor_core::placements::CommandStates>,
             Res<pill_editor_core::placements::CommandDraws>,
-            ResMut<pill_editor_core::unsaved_work::UnsavedWork>,
         ),
     ),
 ) {
@@ -226,7 +202,7 @@ pub fn editor_shell_update(
         (editor_snapshot, mut editor_selection, editor_notices),
         (mut pending_commands, panel_registry, mut panel_commands, mut editor_clipboard),
         popout_window_inputs,
-        (command_states, command_draws, mut unsaved_work),
+        (command_states, command_draws),
     ) = resources;
     let (
         Some(mut shell_state),
@@ -240,7 +216,7 @@ pub fn editor_shell_update(
             Some(mut editor_clipboard),
         ),
         Some(popout_window_inputs),
-        (Some(command_states), Some(command_draws), Some(mut unsaved_work)),
+        (Some(command_states), Some(command_draws)),
     ) = (
         shell_state.get_mut(),
         shell_input.get_mut(),
@@ -257,11 +233,7 @@ pub fn editor_shell_update(
             editor_clipboard.get_mut(),
         ),
         popout_window_inputs.get(),
-        (
-            command_states.get(),
-            command_draws.get(),
-            unsaved_work.get_mut(),
-        ),
+        (command_states.get(), command_draws.get()),
     )
     else {
         return;
@@ -280,7 +252,6 @@ pub fn editor_shell_update(
         popout_window_inputs,
         command_states,
         command_draws,
-        &mut unsaved_work,
     );
 }
 

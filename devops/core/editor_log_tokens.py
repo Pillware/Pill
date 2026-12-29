@@ -361,6 +361,9 @@ REFERENCE_ROW_TOKEN = "inspector row kind=asset"
 REFERENCE_SET_TOKEN = "asset reference set"
 REFERENCE_TILE_RECT_TOKEN = "assets tile rect"
 REFERENCE_ROW_RECT_TOKEN = "inspector asset row rect"
+# The visible part of the Inspector's body, logged once per placement: its
+# bottom edge is the splitter between the Inspector and the panel below it.
+INSPECTOR_BODY_RECT_TOKEN = "inspector body rect"
 # An entity reference row and what it names: the row logs each
 # distinct reference once, the applied edit once, and the scene-pick arming
 # once per request.
@@ -420,6 +423,16 @@ PREFERENCES_DUMP_TOKEN = "[test] preferences"
 PREFERENCES_APPLIED_TOKEN = "preferences applied"
 PREFERENCES_SAVED_TOKEN = "preferences saved"
 PREFERENCE_EDIT_QUEUED_TOKEN = "preference edit queued"
+# The Preferences tab's live preview: the scripted line queued one, the
+# executable logged the preview when it changed, and the flight tokens the
+# scene viewport's RMB free-fly gesture reports.
+PREFERENCE_PREVIEW_QUEUED_TOKEN = "preference preview queued"
+PREFERENCE_PREVIEW_TOKEN = "preference preview"
+CAMERA_FLIGHT_PRESS_TOKEN = "camera flight press"
+CAMERA_FLIGHT_STARTED_TOKEN = "camera flight started"
+CAMERA_FLIGHT_ENDED_TOKEN = "camera flight ended"
+CAMERA_FLIGHT_SPEED_TOKEN = "camera flight speed"
+CAMERA_FLIGHT_SPEED_SAVED_TOKEN = "camera flight speed saved"
 # The editor's theme layers: the executable logs each
 # resolution, the shell logs each install, the dump reports what the shell
 # would install, and a refused or legacy layer says so. The refusal token
@@ -429,6 +442,8 @@ PREFERENCE_EDIT_QUEUED_TOKEN = "preference edit queued"
 EDITOR_THEME_RESOLVED_TOKEN = "theme resolved"
 EDITOR_THEME_APPLIED_TOKEN = "theme applied"
 EDITOR_THEME_DUMP_TOKEN = "[test] theme"
+# The editor section's tokens `dump theme` reports after the theme line.
+EDITOR_TOKENS_DUMP_TOKEN = "[test] editor tokens"
 EDITOR_THEME_REFUSED_TOKEN = "theme refused layer="
 EDITOR_THEME_LEGACY_TOKEN = "theme name"
 # The fonts a theme layer names: an install, a refusal.

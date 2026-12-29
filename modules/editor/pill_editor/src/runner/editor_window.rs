@@ -99,12 +99,17 @@ pub(super) struct EditorWindow {
     /// The viewport the last scene press activated. The gizmo, the camera
     /// shortcuts and the scripted viewport commands all address it.
     pub(super) active_view: usize,
-    /// Whether the left mouse button is down in each scene view, as the last
-    /// mouse event there reported. Nothing reads it today: the pick answer and
-    /// the gizmo drag keep their own state.
-    pub(super) left_down: Vec<bool>,
     /// The camera navigation drag in progress, when one is.
     pub(super) camera_drag: Option<CameraDrag>,
+    /// The RMB free-fly gesture in a scene view, from the press to its release.
+    pub(super) flight: Option<CameraFlight>,
+    /// The fly-speed multiplier the preferences file names, cached for the next
+    /// flight.
+    pub(super) fly_speed: f32,
+    /// Which free-fly movement keys are held.
+    pub(super) flight_keys: FlightKeys,
+    /// The previous frame's duration in seconds, for time-based flight motion.
+    pub(super) frame_delta_seconds: f32,
     /// The keyboard modifiers held, as last reported by a modifiers event.
     pub(super) modifiers: Modifiers,
     /// The keymap preset the preferences name. It decides which mouse chords
@@ -255,6 +260,11 @@ pub(super) struct EditorWindow {
     /// The parsed preferences document the snapshot's view and the scripted
     /// dump build on.
     pub(super) preferences_document: serde_json::Map<String, serde_json::Value>,
+    /// The preferences file's own document, before any live preview overlays
+    /// it.
+    pub(super) preferences_file_document: serde_json::Map<String, serde_json::Value>,
+    /// The live preference previews the Preferences tab sent this frame.
+    pub(super) preference_previews: std::collections::BTreeMap<String, String>,
     /// The scene viewport's settings, resolved from the preferences file: the
     /// camera's field of view, the background colour and the grid's colour.
     /// The camera bindings, the frame's background and the grid all read it.
@@ -411,6 +421,10 @@ pub(super) struct EditorWindow {
 /// the user's file, the project's `editor.theme` setting and the project's
 /// layer (through the asset store). Keeping what each read produced lets a
 /// poll skip the merge when nothing moved.
+/// How many font families a theme layer may name, in
+/// [`ThemeFonts`](pill_editor_core::kit::style::ThemeFonts) order.
+pub(super) const THEME_FONT_FAMILIES: usize = 4;
+
 #[derive(Default)]
 pub(super) struct ThemeWatch {
     /// The preference's value, as last resolved.
@@ -434,10 +448,10 @@ pub(super) struct ThemeWatch {
     /// The handle's content version when it was last merged.
     pub(super) project_version: Option<u64>,
     /// Where each family's font comes from, as last resolved (body, display,
-    /// monospace).
-    pub(super) font_sources: [Option<FontSource>; 3],
+    /// monospace, semibold).
+    pub(super) font_sources: [Option<FontSource>; THEME_FONT_FAMILIES],
     /// The resolved source files' metadata when they were last read.
-    pub(super) font_stamps: [FileStamp; 3],
+    pub(super) font_stamps: [FileStamp; THEME_FONT_FAMILIES],
     /// The font bytes the sources gave, as last installed.
     pub(super) fonts: pill_editor_core::kit::style::ThemeFonts,
     /// The refusal text last logged per input (a layer, a merge result or a
@@ -518,6 +532,90 @@ pub(super) struct MarqueeDrag {
     pub(super) to: (f32, f32),
     /// Whether the pointer has passed the drag threshold.
     pub(super) live: bool,
+}
+
+/// The RMB free-fly gesture in one scene view: the press that may start it,
+/// the pointer's last position and the transient speed multiplier the wheel
+/// tunes until release.
+pub(super) struct CameraFlight {
+    /// The scene view whose camera the gesture steers.
+    pub(super) view: usize,
+    /// Where the RMB press went down, in that view's own pixels.
+    pub(super) press_point: (f32, f32),
+    /// The last pointer position the look delta was measured from.
+    pub(super) last_point: (f32, f32),
+    /// Whether the pointer moved past the click distance and the flight is
+    /// steering the camera (and the cursor is confined).
+    pub(super) flying: bool,
+    /// The speed multiplier during this flight.
+    pub(super) fly_speed: f32,
+    /// Whether the wheel changed the multiplier during this flight.
+    pub(super) speed_changed: bool,
+}
+
+/// Which free-fly movement keys are held, as the keyboard events reported.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FlightKeys {
+    /// W held.
+    pub(super) forward_held: bool,
+    /// S held.
+    pub(super) back_held: bool,
+    /// D held.
+    pub(super) right_held: bool,
+    /// A held.
+    pub(super) left_held: bool,
+    /// E held.
+    pub(super) up_held: bool,
+    /// Q held.
+    pub(super) down_held: bool,
+}
+
+impl FlightKeys {
+    /// Records a movement key's press or release; any other key is ignored.
+    pub(super) fn set_key(&mut self, key: KeyCode, pressed: bool) {
+        match key {
+            KeyCode::KeyW => self.forward_held = pressed,
+            KeyCode::KeyS => self.back_held = pressed,
+            KeyCode::KeyD => self.right_held = pressed,
+            KeyCode::KeyA => self.left_held = pressed,
+            KeyCode::KeyE => self.up_held = pressed,
+            KeyCode::KeyQ => self.down_held = pressed,
+            _ => {}
+        }
+    }
+
+    /// Returns the flight axes the held keys mean.
+    pub(super) fn axes(&self) -> FlyAxes {
+        fn compute_axis(positive_held: bool, negative_held: bool) -> f32 {
+            if positive_held {
+                1.0
+            } else if negative_held {
+                -1.0
+            } else {
+                0.0
+            }
+        }
+        FlyAxes {
+            forward_axis: compute_axis(self.forward_held, self.back_held),
+            right_axis: compute_axis(self.right_held, self.left_held),
+            up_axis: compute_axis(self.up_held, self.down_held),
+        }
+    }
+
+    /// Sets the held keys from a signed set of axes, for the scripted channel.
+    pub(super) fn set_axes(&mut self, axes: FlyAxes) {
+        self.forward_held = axes.forward_axis > 0.0;
+        self.back_held = axes.forward_axis < 0.0;
+        self.right_held = axes.right_axis > 0.0;
+        self.left_held = axes.right_axis < 0.0;
+        self.up_held = axes.up_axis > 0.0;
+        self.down_held = axes.up_axis < 0.0;
+    }
+
+    /// Releases every movement key.
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 impl EditorWindow {
@@ -772,13 +870,10 @@ impl EditorWindow {
         // `SetGizmoTool` edits; the file's settings stand until one of them
         // changes something.
         let world = host.host_mut().engine_mut().world_mut();
-        world.register_resource::<GizmoState>();
-        if world.get_resource::<GizmoState>().is_none() {
-            world.insert_resource(GizmoState {
-                settings: gizmo_settings,
-                tool_frame: None,
-            });
-        }
+        ensure_resource_with(world, || GizmoState {
+            settings: gizmo_settings,
+            tool_frame: None,
+        });
         // The command resources the asset actions and the scripted channel
         // queue into: the registry, the inbox, the pending batches, the undo
         // history, the entity-pick request and the scene session. The shell
@@ -790,34 +885,19 @@ impl EditorWindow {
         pill_ui_theme::register(world);
         // The Console tab's history and filters, filled each frame from the
         // telemetry capture ring.
-        world.register_resource::<ConsoleState>();
-        if world.get_resource::<ConsoleState>().is_none() {
-            world.insert_resource(ConsoleState::default());
-        }
+        ensure_resource::<ConsoleState>(world);
         // The module panels: the registry, the queue modules register
         // through and the commands a panel asked for. All three exist before
         // the first frame, so a request a module queued at load has somewhere
         // to be bound and the shell has something to draw from.
-        world.register_resource::<PanelRegistry>();
-        if world.get_resource::<PanelRegistry>().is_none() {
-            world.insert_resource(PanelRegistry::default());
-        }
-        world.register_resource::<PanelRegistrations>();
-        if world.get_resource::<PanelRegistrations>().is_none() {
-            world.insert_resource(PanelRegistrations::default());
-        }
-        world.register_resource::<PanelCommands>();
-        if world.get_resource::<PanelCommands>().is_none() {
-            world.insert_resource(PanelCommands::default());
-        }
+        ensure_resource::<PanelRegistry>(world);
+        ensure_resource::<PanelRegistrations>(world);
+        ensure_resource::<PanelCommands>(world);
         // The shell's side of the OS clipboard: the shell queues a request
         // and the runner carries it out at the frame boundary, through the
         // Win32 clipboard on Windows and the session's clipboard tool
         // elsewhere.
-        world.register_resource::<EditorClipboard>();
-        if world.get_resource::<EditorClipboard>().is_none() {
-            world.insert_resource(EditorClipboard::default());
-        }
+        ensure_resource::<EditorClipboard>(world);
         // Step 5: the scene views' child windows and their renderer
         // surfaces, each with its own camera (navigation moves the active
         // viewport's). They start hidden: the first presented frame places the
@@ -844,16 +924,13 @@ impl EditorWindow {
         // The scene viewport's settings reach the renderer through the surface
         // camera resource: the grid starts on because its colour's alpha starts
         // above zero, and the viewport's background and grid colours come from
-        // the preferences file. The toolbox's grid row and the viewport menu
-        // toggle it by writing the grid colour's alpha.
+        // the preferences file. The View menu's Grid row and the viewport
+        // toolbar's grid colour field toggle it by writing the grid colour's
+        // alpha.
         {
             let world = host.host_mut().engine_mut().world_mut();
-            if world.get_resource::<SurfaceCameras>().is_none() {
-                world.insert_resource(SurfaceCameras::default());
-            }
-            if let Some(cameras) = world.get_resource_mut::<SurfaceCameras>() {
-                write_viewport_settings(cameras, &viewport_settings);
-            }
+            let surface_cameras = ensure_resource::<SurfaceCameras>(world);
+            write_viewport_settings(surface_cameras, &viewport_settings);
         }
         let mut editor = EditorWindow {
             window,
@@ -877,8 +954,11 @@ impl EditorWindow {
                 visible: true,
             },
             active_view: 0,
-            left_down: vec![false; DEFAULT_SCENE_VIEWS],
             camera_drag: None,
+            flight: None,
+            fly_speed: preferences::FLY_SPEED_DEFAULT,
+            flight_keys: FlightKeys::default(),
+            frame_delta_seconds: 0.0,
             modifiers: Modifiers::default(),
             keymap: KeymapPreset::default(),
             camera_dirty: vec![true; DEFAULT_SCENE_VIEWS],
@@ -942,6 +1022,8 @@ impl EditorWindow {
             keybindings_applied: false,
             log_buffer,
             preferences_document: serde_json::Map::new(),
+            preferences_file_document: serde_json::Map::new(),
+            preference_previews: std::collections::BTreeMap::new(),
             viewport_settings,
             // The code default until the first poll resolves the layers. The
             // generation matches what `EditorShellState::new` installed, so a
@@ -1009,7 +1091,7 @@ impl EditorWindow {
         };
         // A scripted run also gets the fixture tool the element framework's
         // suites drive. It is registered like any other tool, through the
-        // registry, and a person's editor never sees it in the toolbox.
+        // registry, and a person's editor never sees it in the viewport toolbar.
         if editor.test_channel.is_some() {
             let world = editor.host.host_mut().engine_mut().world_mut();
             tool_fixture::register(world);

@@ -15,9 +15,8 @@
 //! A prompt answers with the index of a button in its own list, not with a
 //! value of the caller's type: the shell declares no generic functions, so
 //! every one of them stays patchable by address, and each caller maps the
-//! index to its own answer (the quit prompt to a `QuitAnswer`, a panel modal
-//! to accepted or not). What an answer means, and the log line it leaves, stay
-//! with the caller.
+//! index to its own answer (a panel modal maps it to accepted or not). What an
+//! answer means, and the log line it leaves, stay with the caller.
 //!
 //! The globs below are absolute paths, so a patch crate resolves them too.
 
@@ -140,6 +139,7 @@ pub fn prompt_window(
     body: &mut dyn FnMut(&mut egui::Ui),
 ) -> Option<usize> {
     egui::Modal::new(prompt.id)
+        .backdrop_color(style::modal_backdrop())
         .show(context, |ui| {
             // Step 1: the question and what it is about.
             ui.set_width(prompt.width);

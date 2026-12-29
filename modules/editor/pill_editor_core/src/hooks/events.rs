@@ -169,27 +169,13 @@ pub(crate) unsafe fn apply_field_edit_before<T: ComponentFields>(
     context: &mut HookContext<'_>,
     view: &FieldEditView<'_>,
 ) -> HookVerdict {
-    if !component_matches::<T>(view.component) {
-        return HookVerdict::Keep;
-    }
-    let Some(field) = T::Field::from_name(view.field_name) else {
+    let Some(edit) = build_typed_field_edit::<T>(view) else {
         return HookVerdict::Keep;
     };
     // SAFETY: the caller's contract states that `callback` names a function
     // with exactly this signature for this `T`.
     let callback: fn(&mut HookContext<'_>, &FieldEdit<'_, T>) -> HookVerdict =
         unsafe { core::mem::transmute(callback) };
-    let edit = FieldEdit {
-        entity: view.entity,
-        field,
-        field_name: view.field_name,
-        index: view.index,
-        previous: view.previous.clone(),
-        current: view.current.clone(),
-        cause: view.cause,
-        phase: view.phase,
-        is_primary: view.is_primary,
-    };
     callback(context, &edit)
 }
 
@@ -205,17 +191,26 @@ pub(crate) unsafe fn apply_field_edit_after<T: ComponentFields>(
     context: &mut HookContext<'_>,
     view: &FieldEditView<'_>,
 ) {
-    if !component_matches::<T>(view.component) {
-        return;
-    }
-    let Some(field) = T::Field::from_name(view.field_name) else {
+    let Some(edit) = build_typed_field_edit::<T>(view) else {
         return;
     };
     // SAFETY: the caller's contract states that `callback` names a function
     // with exactly this signature for this `T`.
     let callback: fn(&mut HookContext<'_>, &FieldEdit<'_, T>) =
         unsafe { core::mem::transmute(callback) };
-    let edit = FieldEdit {
+    callback(context, &edit);
+}
+
+/// Builds the typed field edit a callback receives, or `None` when the view
+/// names another component or a field `T` does not have.
+fn build_typed_field_edit<'a, T: ComponentFields>(
+    view: &FieldEditView<'a>,
+) -> Option<FieldEdit<'a, T>> {
+    if !component_matches::<T>(view.component) {
+        return None;
+    }
+    let field = T::Field::from_name(view.field_name)?;
+    Some(FieldEdit {
         entity: view.entity,
         field,
         field_name: view.field_name,
@@ -225,8 +220,7 @@ pub(crate) unsafe fn apply_field_edit_after<T: ComponentFields>(
         cause: view.cause,
         phase: view.phase,
         is_primary: view.is_primary,
-    };
-    callback(context, &edit);
+    })
 }
 
 // =============================================================================

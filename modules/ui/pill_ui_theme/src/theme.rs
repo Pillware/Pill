@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 // Current crate
+use crate::editor_tokens::EditorTokens;
 use crate::overrides::{
     FontsOverrides, PaletteOverrides, ShadowOverride, ShapeOverrides, SpacingOverrides,
     StrokeOverride, TextStyleOverride, ThemeOverrides, WidgetStyleOverride, WidgetsOverrides,
@@ -154,11 +155,14 @@ pub enum FontFamilyName {
     Monospace,
     /// The display font family.
     Display,
+    /// The body font at a semibold weight, for the labels that need weight
+    /// without a second face.
+    Semibold,
 }
 
 impl FontFamilyName {
     /// Parse a family name: `proportional` (or `body`), `monospace` (or
-    /// `mono`) or `display`.
+    /// `mono`), `display` or `semibold`.
     ///
     /// # Errors
     ///
@@ -168,8 +172,9 @@ impl FontFamilyName {
             "proportional" | "body" => Ok(Self::Proportional),
             "monospace" | "mono" => Ok(Self::Monospace),
             "display" => Ok(Self::Display),
+            "semibold" => Ok(Self::Semibold),
             _ => Err(format!(
-                "`{text}` is not a font family (proportional, monospace or display)"
+                "`{text}` is not a font family (proportional, monospace, display or semibold)"
             )),
         }
     }
@@ -180,6 +185,7 @@ impl FontFamilyName {
             Self::Proportional => "proportional",
             Self::Monospace => "monospace",
             Self::Display => "display",
+            Self::Semibold => "semibold",
         }
     }
 }
@@ -213,6 +219,9 @@ pub struct ThemeFontPaths {
     pub display: Option<String>,
     /// The monospace font's path.
     pub monospace: Option<String>,
+    /// The semibold font's path. Without one, a consumer draws the semibold
+    /// family with its own semibold face.
+    pub semibold: Option<String>,
 }
 
 // =============================================================================
@@ -627,6 +636,9 @@ pub struct Theme {
     pub widgets: WidgetStates,
     /// The font paths a consumer resolves.
     pub fonts: ThemeFontPaths,
+    /// The tokens only the editor paints with. A game theme carries the
+    /// editor's defaults here and never reads them.
+    pub editor: EditorTokens,
 }
 
 impl Default for Theme {
@@ -650,6 +662,7 @@ impl Theme {
             shape: Shape::default(),
             widgets: WidgetStates::default(),
             fonts: ThemeFontPaths::default(),
+            editor: EditorTokens::default(),
         }
     }
 
@@ -719,6 +732,7 @@ impl Theme {
             },
             widgets: WidgetStates::brutalist(),
             fonts: ThemeFontPaths::default(),
+            editor: EditorTokens::default(),
         }
     }
 
@@ -742,6 +756,7 @@ impl Theme {
         merge_shape(&mut theme.shape, &overrides.shape)?;
         merge_widgets(&mut theme.widgets, &overrides.widgets)?;
         merge_fonts(&mut theme.fonts, &overrides.fonts);
+        theme.editor.merge_overrides(&overrides.editor)?;
         Ok(theme)
     }
 }
@@ -813,7 +828,7 @@ impl ThemeError {
 ///
 /// [`ThemeError::Item`] naming `item` and the reason [`Rgba::parse`] refused
 /// `text`.
-fn parse_color(item: &str, text: &str) -> Result<Rgba, ThemeError> {
+pub(crate) fn parse_color(item: &str, text: &str) -> Result<Rgba, ThemeError> {
     Rgba::parse(text).map_err(|detail| ThemeError::item(item, detail))
 }
 
@@ -824,7 +839,7 @@ fn parse_color(item: &str, text: &str) -> Result<Rgba, ThemeError> {
 ///
 /// [`ThemeError::Item`] naming `item` when `value` is negative, infinite or
 /// NaN.
-fn check_number(item: &str, value: f32) -> Result<f32, ThemeError> {
+pub(crate) fn check_number(item: &str, value: f32) -> Result<f32, ThemeError> {
     if value.is_finite() && value >= 0.0 {
         Ok(value)
     } else {
@@ -1151,6 +1166,9 @@ fn merge_fonts(fonts: &mut ThemeFontPaths, overrides: &FontsOverrides) {
     if let Some(path) = &overrides.monospace {
         fonts.monospace = Some(path.clone());
     }
+    if let Some(path) = &overrides.semibold {
+        fonts.semibold = Some(path.clone());
+    }
 }
 
 // =============================================================================
@@ -1184,6 +1202,58 @@ mod tests {
         let base = Theme::brutalist();
         let merged = base.merged_with(&ThemeOverrides::default()).unwrap();
         assert_eq!(merged, base);
+    }
+
+    /// A `.theme` document's `editor:` section changes the editor tokens it
+    /// names and keeps every other theme value.
+    #[test]
+    fn an_editor_section_changes_only_the_tokens_it_names() {
+        let overrides = ThemeOverrides::from_yaml_str(
+            "editor:\n  metrics:\n    row_height: 30\n  palette:\n    line_hover: \"#102030\"\n",
+        )
+        .unwrap();
+        let base = Theme::fallback();
+        let merged = base.merged_with(&overrides).unwrap();
+
+        assert_eq!(merged.editor.metrics.row_height, 30.0);
+        assert_eq!(
+            merged.editor.palette.line_hover,
+            Rgba::rgb(0x10, 0x20, 0x30)
+        );
+        let mut expected = base.clone();
+        expected.editor.metrics.row_height = 30.0;
+        expected.editor.palette.line_hover = merged.editor.palette.line_hover;
+        assert_eq!(merged, expected);
+    }
+
+    /// An unknown editor item is refused when the document is read, and a
+    /// refused value names its dotted path.
+    #[test]
+    fn a_wrong_editor_item_is_refused() {
+        let unknown = ThemeOverrides::from_yaml_str("editor:\n  metrics:\n    row_hight: 30\n");
+        let message = unknown.expect_err("an unknown item").to_string();
+        assert!(message.contains("row_hight"), "{message}");
+
+        let negative =
+            ThemeOverrides::from_yaml_str("editor:\n  dock:\n    tab_height: -1\n").unwrap();
+        let error = Theme::fallback().merged_with(&negative).unwrap_err();
+        assert!(
+            error.to_string().contains("editor.dock.tab_height"),
+            "{error}"
+        );
+    }
+
+    /// A document may name the semibold family's font and a text style in it.
+    #[test]
+    fn the_semibold_family_parses_and_merges() {
+        let overrides = ThemeOverrides::from_yaml_str(
+            "fonts:\n  semibold: fonts/semi.ttf\ntext_styles:\n  label:\n    size: 12\n    family: semibold\n",
+        )
+        .unwrap();
+        let merged = Theme::fallback().merged_with(&overrides).unwrap();
+        assert_eq!(merged.fonts.semibold.as_deref(), Some("fonts/semi.ttf"));
+        assert_eq!(merged.text_styles["label"].family, FontFamilyName::Semibold);
+        assert_eq!(FontFamilyName::Semibold.as_str(), "semibold");
     }
 
     /// A layer that names one family keeps the other two. Font paths merge per

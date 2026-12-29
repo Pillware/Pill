@@ -4,8 +4,8 @@
 //! # Responsibilities
 //!
 //! - [`SystemsCache`]: keeps the last built rows beside the light engine
-//!   snapshot and the extension names they were built from, and rebuilds only
-//!   when one of those changed.
+//!   snapshot they were built from, and rebuilds only when that snapshot
+//!   changed.
 //!
 //! # Design
 //!
@@ -31,23 +31,18 @@ use super::{build_system_summaries, SystemSummary};
 pub struct SystemsCache {
     /// The light snapshots the rows were built from.
     snapshots: Vec<pill_engine::SystemSnapshot>,
-    /// The extension names the owner labels were built with.
-    extension_names: Vec<String>,
-    /// The rows built from the two fields above.
+    /// The rows built from the snapshots above.
     summaries: Vec<SystemSummary>,
 }
 
 impl SystemsCache {
     /// Returns this frame's system tier, rebuilding it only when the
-    /// registered system list or the extension names changed.
-    pub fn refresh(&mut self, engine: &Engine, extension_names: &[String]) -> Vec<SystemSummary> {
+    /// registered system list changed.
+    pub fn refresh(&mut self, engine: &Engine) -> Vec<SystemSummary> {
         let snapshots = engine.system_snapshots();
-        let extension_names_changed = extension_names != self.extension_names.as_slice();
-        if snapshots != self.snapshots || extension_names_changed {
-            self.summaries =
-                build_system_summaries(&snapshots, &engine.system_details(), extension_names);
+        if snapshots != self.snapshots {
+            self.summaries = build_system_summaries(&snapshots, &engine.system_details());
             self.snapshots = snapshots;
-            self.extension_names = extension_names.to_vec();
         }
         self.summaries.clone()
     }
@@ -77,9 +72,9 @@ mod tests {
         engine.register_system("tick", |_budget: pill_engine::Res<Budget>| {});
 
         let mut cache = SystemsCache::default();
-        let first = cache.refresh(&engine, &[]);
+        let first = cache.refresh(&engine);
         assert_eq!(first.len(), 1);
-        let second = cache.refresh(&engine, &[]);
+        let second = cache.refresh(&engine);
         assert_eq!(second.len(), 1);
         assert!(
             Arc::ptr_eq(&first[0].resource_reads, &second[0].resource_reads),
@@ -87,7 +82,7 @@ mod tests {
         );
 
         engine.register_system("render", || {});
-        let after_registration = cache.refresh(&engine, &[]);
+        let after_registration = cache.refresh(&engine);
         assert_eq!(
             after_registration.len(),
             2,
@@ -102,7 +97,7 @@ mod tests {
         );
 
         assert!(engine.set_system_enabled("tick", false));
-        let after_toggle = cache.refresh(&engine, &[]);
+        let after_toggle = cache.refresh(&engine);
         assert!(!after_toggle[0].enabled, "a toggle rebuilds the rows");
     }
 }

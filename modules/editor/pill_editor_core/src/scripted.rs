@@ -190,6 +190,12 @@ pub enum ScriptedCommand {
     },
     /// `camera zoom <lines>` - wheel the active view.
     CameraZoom(f32),
+    /// `camera fly press|move|release|wheel|keys ...` - drive a scene view's
+    /// RMB free-fly gesture through the executable's own entry points.
+    CameraFlight {
+        /// The flight action to drive.
+        action: CameraFlightAction,
+    },
     /// `hover <view> <x> <y>` - move a view's scripted pointer.
     Hover {
         /// The scene view index.
@@ -275,9 +281,6 @@ pub enum ScriptedCommand {
     SceneSave(Option<String>),
     /// `dialog set name <text>` - type into the open asset dialog's name field.
     DialogSetName(String),
-    /// `dialog set type <type_name>` - choose the open create dialog's asset
-    /// type, as a click on its row does.
-    DialogSetType(String),
     /// `dialog submit` - press the open asset dialog's confirm button.
     DialogSubmit,
     /// `edit asset <action> ...` - queue one recorded asset-file edit.
@@ -353,6 +356,14 @@ pub enum ScriptedCommand {
         /// The new value, written as text.
         value: String,
     },
+    /// `preview preference <key> <value>` - one live preference preview,
+    /// queued without writing the preferences file.
+    PreviewPreference {
+        /// The preference's dotted key.
+        key: String,
+        /// The previewed value, written as text.
+        value: String,
+    },
     /// `edit setting <path> <value> [local]` - one project setting, written to
     /// `project_settings.yaml`, or to the local override when the line ends in
     /// `local`.
@@ -385,21 +396,6 @@ pub enum ScriptedCommand {
     Redo,
     /// `command editor.scene_new_view` - dock one more scene view.
     NewSceneView,
-    /// `reveal <path>` - ask the file manager to show one asset's file, the way
-    /// the Assets panel's row menu does. The path is the row's key, so a
-    /// module's resource carries its `extensions/<module>/` prefix.
-    Reveal(String),
-    /// `pick reference <asset> <key> <candidate>` - choose an asset in the
-    /// picker of one settings row, by the candidate's path, and queue the same
-    /// recorded edit the row's click queues.
-    PickReference {
-        /// The owning asset's path below the asset directory.
-        asset: String,
-        /// The settings key the row edits, such as `textures.color`.
-        key: String,
-        /// The candidate's path, as the Assets panel lists it.
-        candidate: String,
-    },
     /// `popout <panel>` - move a panel into its own OS window. Add `redock` to
     /// put the panel back in the dock instead.
     Popout {
@@ -446,6 +442,39 @@ pub enum ScriptedCommand {
     /// With no mouse button held the drag ends at once, which is what makes it
     /// safe to smoke-test from the scripted channel.
     DragOut(String),
+}
+
+/// One action of the scripted `camera fly` command.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CameraFlightAction {
+    /// `press <x> <y>` - an RMB press at a main-window point in physical
+    /// pixels.
+    Press {
+        /// The point's x in physical pixels.
+        x: f32,
+        /// The point's y in physical pixels.
+        y: f32,
+    },
+    /// `move <x> <y>` - a pointer move to a main-window point in physical
+    /// pixels.
+    Move {
+        /// The point's x in physical pixels.
+        x: f32,
+        /// The point's y in physical pixels.
+        y: f32,
+    },
+    /// `release` - release the flight's RMB.
+    Release,
+    /// `wheel <lines>` - tune the flight's speed by wheel lines.
+    Wheel {
+        /// The wheel's line count.
+        lines: f32,
+    },
+    /// `keys <forward> <right> <up>` - hold the movement axes, each -1, 0 or 1.
+    Keys {
+        /// The axes in forward, right, up order.
+        axes: [f32; 3],
+    },
 }
 
 /// What an `editor_ui_debugger` line asks of the editor UI debugger.
@@ -508,9 +537,6 @@ pub enum Dump {
     Play,
     /// `dump assets` - the asset listing's rows.
     Assets,
-    /// `dump engine-assets` - the assets the store holds that no file backs,
-    /// which a picker offers beside the listing's rows.
-    EngineAssets,
     /// `dump browser` - the project browser's open folder and open rows.
     Browser,
     /// `dump standalone-types` - the types the create dialog offers.
@@ -964,13 +990,6 @@ impl ScriptedCommand {
                 }
                 _ => Err(ParseError::new("problem needs `open <index>`")),
             },
-            // `reveal <path>` is the row menu's show-in-file-manager action,
-            // driven from the channel. The executable looks the file up and
-            // opens the file manager on it.
-            "reveal" => {
-                let path = cursor.text("reveal needs a path")?;
-                Ok(ScriptedCommand::Reveal(path))
-            }
             "panel" => match cursor.word() {
                 Some("unload") => {
                     let source = cursor
@@ -1108,6 +1127,19 @@ impl ScriptedCommand {
                 Ok(ScriptedCommand::Browser(folder))
             }
             "camera" => camera(&mut cursor),
+            "preview" => {
+                let preview_reason = "preview preference needs a key and a value";
+                match cursor.word() {
+                    Some("preference") => {
+                        let preview_key = cursor.word().ok_or_else(|| ParseError::new(preview_reason))?;
+                        let preview_text = cursor.text(preview_reason)?;
+                        Ok(ScriptedCommand::PreviewPreference {
+                            key: preview_key.to_string(), value: preview_text,
+                        })
+                    }
+                    _ => Err(ParseError::new(preview_reason)),
+                }
+            }
             "select" => match cursor.word() {
                 Some("asset") => {
                     let path = cursor.text("select asset needs a path")?;
@@ -1334,7 +1366,8 @@ fn gizmo(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     }
 }
 
-/// `camera orbit|pan <dx> <dy>`, `camera dolly <dy>`, `camera zoom <lines>`.
+/// `camera orbit|pan <dx> <dy>`, `camera dolly <dy>`, `camera zoom <lines>`,
+/// `camera fly press|move|release|wheel|keys ...`.
 ///
 /// # Errors
 ///
@@ -1343,7 +1376,7 @@ fn gizmo(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
 fn camera(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     let gesture_name = cursor
         .word()
-        .ok_or_else(|| ParseError::new("camera needs orbit, pan, dolly or zoom"))?;
+        .ok_or_else(|| ParseError::new("camera needs orbit, pan, dolly, zoom or fly"))?;
     match gesture_name {
         "orbit" | "pan" => {
             let delta = point(cursor, "camera orbit and pan need two pixel deltas")?;
@@ -1370,7 +1403,49 @@ fn camera(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
             cursor.finish("camera zoom")?;
             Ok(ScriptedCommand::CameraZoom(lines))
         }
-        _ => Err(ParseError::new("camera needs orbit, pan, dolly or zoom")),
+        "fly" => {
+            let action_word = cursor.word().ok_or_else(|| {
+                ParseError::new("camera fly needs press, move, release, wheel or keys")
+            })?;
+            let action = match action_word {
+                "press" => {
+                    let (press_x, press_y) = point(cursor, "camera fly press needs an x and a y")?;
+                    CameraFlightAction::Press {
+                        x: press_x,
+                        y: press_y,
+                    }
+                }
+                "move" => {
+                    let (move_x, move_y) = point(cursor, "camera fly move needs an x and a y")?;
+                    CameraFlightAction::Move {
+                        x: move_x,
+                        y: move_y,
+                    }
+                }
+                "release" => CameraFlightAction::Release,
+                "wheel" => CameraFlightAction::Wheel {
+                    lines: number(cursor, "camera fly wheel needs a line count")?,
+                },
+                "keys" => {
+                    let axes = [
+                        number(cursor, "camera fly keys needs forward, right and up")?,
+                        number(cursor, "camera fly keys needs forward, right and up")?,
+                        number(cursor, "camera fly keys needs forward, right and up")?,
+                    ];
+                    CameraFlightAction::Keys { axes }
+                }
+                other => {
+                    return Err(ParseError::new(format!(
+                        "unknown camera fly action '{other}'"
+                    )));
+                }
+            };
+            cursor.finish("camera fly")?;
+            Ok(ScriptedCommand::CameraFlight { action })
+        }
+        _ => Err(ParseError::new(
+            "camera needs orbit, pan, dolly, zoom or fly",
+        )),
     }
 }
 
@@ -1404,7 +1479,6 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
         "cameras" => Dump::Cameras,
         "play" => Dump::Play,
         "assets" => Dump::Assets,
-        "engine-assets" => Dump::EngineAssets,
         "browser" => Dump::Browser,
         "standalone-types" => Dump::StandaloneTypes,
         "systems" => Dump::Systems,
@@ -1442,12 +1516,12 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
     Ok(requested_dump)
 }
 
-/// `dialog set name <text>`, `dialog set type <type_name>` and `dialog submit`.
+/// `dialog set name <text>` and `dialog submit`.
 ///
 /// # Errors
 ///
 /// Returns an error when the action is neither `set` nor `submit`, when `set`
-/// names neither `name` nor `type`, and when the text after it is missing.
+/// does not name `name`, and when the text after it is missing.
 fn dialog(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     match cursor.word() {
         Some("set") => match cursor.word() {
@@ -1455,17 +1529,13 @@ fn dialog(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
                 let text = cursor.text("dialog set name needs the text")?;
                 Ok(ScriptedCommand::DialogSetName(text))
             }
-            Some("type") => {
-                let text = cursor.text("dialog set type needs the type name")?;
-                Ok(ScriptedCommand::DialogSetType(text))
-            }
-            _ => Err(ParseError::new("dialog set needs name or type")),
+            _ => Err(ParseError::new("dialog set needs `name`")),
         },
         Some("submit") => {
             cursor.finish("dialog submit")?;
             Ok(ScriptedCommand::DialogSubmit)
         }
-        _ => Err(ParseError::new("dialog needs open, set, submit or cancel")),
+        _ => Err(ParseError::new("dialog needs `set name` or `submit`")),
     }
 }
 
@@ -1474,8 +1544,8 @@ fn dialog(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
 ///
 /// # Errors
 ///
-/// Returns an error when the target is neither `entity` nor `reference`, and
-/// when one of the three arguments that follow is missing.
+/// Returns an error when the target is not `entity`, and when one of the three
+/// arguments that follow is missing.
 fn pick(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     match cursor.word() {
         Some("entity") => {
@@ -1490,20 +1560,7 @@ fn pick(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
                 field: field.to_string(),
             })
         }
-        // `pick reference <asset> <key> <candidate>` - the choice a picker row
-        // makes, by candidate path instead of by click.
-        Some("reference") => {
-            let reason = "pick reference needs an asset, a key and a candidate";
-            let asset = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let key = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let candidate = cursor.text("pick reference needs a candidate")?;
-            Ok(ScriptedCommand::PickReference {
-                asset: asset.to_string(),
-                key: key.to_string(),
-                candidate,
-            })
-        }
-        _ => Err(ParseError::new("pick needs entity or reference")),
+        _ => Err(ParseError::new("pick needs `entity`")),
     }
 }
 
@@ -2163,18 +2220,6 @@ mod tests {
                 command: ScriptedCommand::NewSceneView,
             },
             Accept {
-                line: "reveal models/cube.obj",
-                command: ScriptedCommand::Reveal("models/cube.obj".to_string()),
-            },
-            Accept {
-                line: "pick reference materials/a.material textures.color textures/rock.png",
-                command: ScriptedCommand::PickReference {
-                    asset: "materials/a.material".to_string(),
-                    key: "textures.color".to_string(),
-                    candidate: "textures/rock.png".to_string(),
-                },
-            },
-            Accept {
                 line: "popout inspector",
                 command: ScriptedCommand::Popout {
                     panel: EditorPanel::Inspector,
@@ -2357,10 +2402,6 @@ mod tests {
                 command: ScriptedCommand::Dump(Dump::Browser),
             },
             Accept {
-                line: "dump engine-assets",
-                command: ScriptedCommand::Dump(Dump::EngineAssets),
-            },
-            Accept {
                 line: "dump standalone-types",
                 command: ScriptedCommand::Dump(Dump::StandaloneTypes),
             },
@@ -2489,6 +2530,38 @@ mod tests {
                 command: ScriptedCommand::CameraZoom(2.5),
             },
             Accept {
+                line: "camera fly press 320 240",
+                command: ScriptedCommand::CameraFlight {
+                    action: CameraFlightAction::Press { x: 320.0, y: 240.0 },
+                },
+            },
+            Accept {
+                line: "camera fly move 360 250",
+                command: ScriptedCommand::CameraFlight {
+                    action: CameraFlightAction::Move { x: 360.0, y: 250.0 },
+                },
+            },
+            Accept {
+                line: "camera fly release",
+                command: ScriptedCommand::CameraFlight {
+                    action: CameraFlightAction::Release,
+                },
+            },
+            Accept {
+                line: "camera fly wheel 2",
+                command: ScriptedCommand::CameraFlight {
+                    action: CameraFlightAction::Wheel { lines: 2.0 },
+                },
+            },
+            Accept {
+                line: "camera fly keys 1 0 -1",
+                command: ScriptedCommand::CameraFlight {
+                    action: CameraFlightAction::Keys {
+                        axes: [1.0, 0.0, -1.0],
+                    },
+                },
+            },
+            Accept {
                 line: "hover 0 320 240",
                 command: ScriptedCommand::Hover {
                     view: 0,
@@ -2580,10 +2653,6 @@ mod tests {
             Accept {
                 line: "dialog set name two words",
                 command: ScriptedCommand::DialogSetName("two words".to_string()),
-            },
-            Accept {
-                line: "dialog set type pill_rendering::Material",
-                command: ScriptedCommand::DialogSetType("pill_rendering::Material".to_string()),
             },
             Accept {
                 line: "dialog submit",
@@ -2701,6 +2770,13 @@ mod tests {
                 command: ScriptedCommand::EditPreference {
                     key: "keymap".to_string(),
                     value: "blender".to_string(),
+                },
+            },
+            Accept {
+                line: "preview preference editor.gizmo_scale 2",
+                command: ScriptedCommand::PreviewPreference {
+                    key: "editor.gizmo_scale".to_string(),
+                    value: "2".to_string(),
                 },
             },
             Accept {
@@ -2897,7 +2973,23 @@ mod tests {
             },
             Refuse {
                 line: "dialog open create",
-                reason: "dialog needs open, set, submit or cancel",
+                reason: "dialog needs `set name` or `submit`",
+            },
+            Refuse {
+                line: "dialog set type pill_rendering::Material",
+                reason: "dialog set needs `name`",
+            },
+            Refuse {
+                line: "pick reference materials/a.material textures.color textures/rock.png",
+                reason: "pick needs `entity`",
+            },
+            Refuse {
+                line: "dump engine-assets",
+                reason: "unknown dump target",
+            },
+            Refuse {
+                line: "reveal models/cube.obj",
+                reason: "unknown verb 'reveal'",
             },
             Refuse {
                 line: "edit nothing",
@@ -2929,7 +3021,7 @@ mod tests {
             },
             Refuse {
                 line: "camera spin 1",
-                reason: "camera needs orbit, pan, dolly or zoom",
+                reason: "camera needs orbit, pan, dolly, zoom or fly",
             },
             Refuse {
                 line: "scene open",

@@ -46,7 +46,10 @@ use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_core::{error, info, warn};
 use pill_editor_core::boundary::{EditorShellFrame, EditorShellInput};
-use pill_editor_core::commands::{ensure_command_resources, PendingEditorCommands};
+use pill_editor_core::cadence::compute_smoothed_fps;
+use pill_editor_core::commands::{
+    ensure_command_resources, ensure_resource, PendingEditorCommands,
+};
 use pill_editor_core::drain::{self, HistoryDirection};
 use pill_editor_core::editor_state::{EditorCommand, EditorSelection, EditorSnapshot};
 use pill_editor_core::gizmo::{GizmoMode, GizmoSettings, GizmoSpace, GizmoState};
@@ -77,10 +80,6 @@ use crate::scripted::take_scripted_lines;
 // =============================================================================
 // Constants
 // =============================================================================
-
-/// How much of each new frame's rate goes into the displayed FPS; the rest
-/// keeps the running average. The native runner smooths the same way.
-const FPS_SMOOTHING: f32 = 0.1;
 
 /// Frames between console heartbeats, for the person reading the log.
 const FRAME_HEARTBEAT_FRAMES: u64 = 60;
@@ -335,15 +334,7 @@ impl WebEditorApplication {
         let now = Instant::now();
         if let Some(last) = self.last_frame_time {
             let delta_time = now.duration_since(last).as_secs_f32();
-            if delta_time > 0.0 {
-                let instant_frames_per_second = 1.0 / delta_time;
-                self.frames_per_second = if self.frames_per_second > 0.0 {
-                    self.frames_per_second * (1.0 - FPS_SMOOTHING)
-                        + instant_frames_per_second * FPS_SMOOTHING
-                } else {
-                    instant_frames_per_second
-                };
-            }
+            self.frames_per_second = compute_smoothed_fps(self.frames_per_second, delta_time);
         }
         self.last_frame_time = Some(now);
 
@@ -366,10 +357,7 @@ impl WebEditorApplication {
         {
             let world = driver.engine_mut().world_mut();
             ensure_command_resources(world);
-            world.register_resource::<GizmoState>();
-            if world.get_resource::<GizmoState>().is_none() {
-                world.insert_resource(GizmoState::default());
-            }
+            ensure_resource::<GizmoState>(world);
             // The page has one canvas and no scene viewport, so a callback
             // reads the documented empty posture instead of an absent
             // resource.
@@ -609,13 +597,9 @@ fn publish_hook_notices(engine: &mut pill_engine_core::Engine) {
         return;
     }
     let world = engine.world_mut();
-    if world.get_resource::<EditorNotices>().is_none() {
-        world.insert_resource(EditorNotices::default());
-    }
-    if let Some(editor_notices) = world.get_resource_mut::<EditorNotices>() {
-        for notification in notices {
-            editor_notices.push(notification);
-        }
+    let editor_notices = ensure_resource::<EditorNotices>(world);
+    for notification in notices {
+        editor_notices.push(notification);
     }
 }
 
@@ -706,7 +690,7 @@ fn run_scripted_command(
             let (entity, asset) = engine
                 .world()
                 .get_resource::<EditorSelection>()
-                .map(|selection| (selection.primary(), selection.asset.clone()))
+                .map(|selection| (selection.primary(), selection.asset().map(str::to_string)))
                 .unwrap_or((None, None));
             let Some(entity) = entity else {
                 info!(
@@ -790,7 +774,7 @@ fn run_scripted_command(
                 "web rows"
             );
         }
-        other => refuse_in_browser(line, &other),
+        _ => refuse_in_browser(line),
     }
 }
 
@@ -811,116 +795,15 @@ fn queue_play_command(engine: &mut pill_engine_core::Engine, command: EditorComm
 
 /// Refuse a command this posture cannot run, naming the line and its verb so
 /// the gap is visible in the page's console.
-fn refuse_in_browser(line: &str, command: &ScriptedCommand) {
-    let reason = format!(
-        "'{}' is not available in the browser editor yet",
-        scripted_name(command)
-    );
+fn refuse_in_browser(line: &str) {
+    let verb = line.split_whitespace().next().unwrap_or(line);
+    let reason = format!("'{verb}' is not available in the browser editor yet");
     warn!(
         target: telemetry_target::EDITOR,
         command = line,
         reason = reason.as_str(),
         "scripted command rejected"
     );
-}
-
-/// The name one parsed command is written with, for a refusal line.
-fn scripted_name(command: &ScriptedCommand) -> &'static str {
-    match command {
-        ScriptedCommand::Quit => "quit",
-        ScriptedCommand::Palette(_) => "palette",
-        ScriptedCommand::ConsoleFilter(_) => "console filter",
-        ScriptedCommand::ConsoleSearch(_) => "console search",
-        ScriptedCommand::ProblemOpen(_) => "problem open",
-        ScriptedCommand::SafeModeRetry => "safe_mode retry",
-        ScriptedCommand::PanelUnload(_) => "panel unload",
-        ScriptedCommand::PanelRestore(_) => "panel restore",
-        ScriptedCommand::PanelWindow { .. } => "panel window",
-        ScriptedCommand::PanelField { .. } => "panel field",
-        ScriptedCommand::Command { .. } => "command",
-        ScriptedCommand::Undock(_) => "undock",
-        ScriptedCommand::ActivatePanel(_) => "panel",
-        ScriptedCommand::Click { .. } => "click",
-        ScriptedCommand::RightClick { .. } => "rclick",
-        ScriptedCommand::Drag { .. } => "drag",
-        ScriptedCommand::GizmoDrag { .. } => "gizmo drag",
-        ScriptedCommand::GizmoPress { .. } => "gizmo press",
-        ScriptedCommand::GizmoRelease => "gizmo release",
-        ScriptedCommand::GizmoTool(_) => "gizmo",
-        ScriptedCommand::GBuffer(_) => "gbuffer",
-        // The page drives the gizmo from its own rows and loads no tool
-        // layer, so a named tool has nothing to activate here.
-        ScriptedCommand::Tool(_) => "tool",
-        ScriptedCommand::Extensions { .. } => "extensions",
-        ScriptedCommand::Key(_) => "key",
-        ScriptedCommand::Dump(_) => "dump",
-        ScriptedCommand::Browser(_) => "browser",
-        ScriptedCommand::Camera { .. } => "camera",
-        ScriptedCommand::CameraZoom(_) => "camera zoom",
-        ScriptedCommand::Hover { .. } => "hover",
-        ScriptedCommand::HoverUi { .. } => "hover ui",
-        ScriptedCommand::SelectAsset(_) => "select asset",
-        ScriptedCommand::SelectEntity(_) => "select entity",
-        ScriptedCommand::SelectAdd(_) => "select add",
-        ScriptedCommand::SelectRange(_) => "select range",
-        ScriptedCommand::SelectResource(_) => "select resource",
-        ScriptedCommand::UiDebugger(_) => "editor_ui_debugger",
-        // Element ids are the tool layer's own, and the page has no tool layer
-        // to hand them out.
-        ScriptedCommand::SelectElement { .. } => "select element",
-        ScriptedCommand::EditResource { .. } => "edit resource",
-        ScriptedCommand::EditSelection { .. } => "edit selection",
-        ScriptedCommand::Toolbar(_) => "toolbar",
-        ScriptedCommand::SceneNew => "scene new",
-        ScriptedCommand::SceneOpen(_) => "scene open",
-        ScriptedCommand::SceneSave(_) => "scene save",
-        ScriptedCommand::DialogSetName(_) => "dialog set name",
-        ScriptedCommand::DialogSetType(_) => "dialog set type",
-        ScriptedCommand::DialogSubmit => "dialog submit",
-        ScriptedCommand::EditAsset(_) => "edit asset",
-        ScriptedCommand::PickEntity { .. } => "pick entity",
-        ScriptedCommand::EditSet { .. } => "edit set",
-        ScriptedCommand::EditArray { .. } => "edit array",
-        ScriptedCommand::EditAssetSettings { .. } => "edit asset-settings",
-        ScriptedCommand::EditSystem { .. } => "edit system",
-        ScriptedCommand::EditPreference { .. } => "edit preference",
-        ScriptedCommand::EditComponent { .. } => "edit add/remove",
-        ScriptedCommand::Undo => "command editor.undo",
-        ScriptedCommand::Redo => "command editor.redo",
-        ScriptedCommand::PauseToggle => "command editor.pause_toggle",
-        ScriptedCommand::Play => "command editor.play",
-        ScriptedCommand::Stop => "command editor.stop",
-        ScriptedCommand::PlayToggle => "command editor.play_toggle",
-        ScriptedCommand::Step => "command editor.step",
-        ScriptedCommand::EntityCreate => "command editor.entity_create",
-        ScriptedCommand::EntityDelete => "command editor.entity_delete",
-        ScriptedCommand::SnapToggle => "command editor.tool_snap_toggle",
-        ScriptedCommand::SpaceToggle => "command editor.tool_space_toggle",
-        // The element verbs run in the desktop editor only: a page draws no
-        // element handles, so there is nothing to nudge and no tool menu to
-        // open here yet.
-        ScriptedCommand::DragElement { .. } => "drag element",
-        ScriptedCommand::ElementMenu { .. } => "element menu",
-        // The native-only verbs: a page has no OS clipboard, no OLE drag, a
-        // single fixed scene view and no second OS window to move a tab into,
-        // so these parse but cannot run here.
-        ScriptedCommand::Copy => "command editor.copy",
-        ScriptedCommand::Cut => "command editor.cut",
-        ScriptedCommand::Paste => "command editor.paste",
-        ScriptedCommand::NewSceneView => "command editor.scene_new_view",
-        ScriptedCommand::Popout { .. } => "popout",
-        ScriptedCommand::Drop(_) => "drop",
-        ScriptedCommand::HoverFile(_) => "hover file",
-        ScriptedCommand::DragOut(_) => "drag out",
-        // The browser has no file manager to reveal a file in and no asset
-        // picker for a settings row, so neither verb has anything to open.
-        ScriptedCommand::Reveal(_) => "reveal",
-        ScriptedCommand::PickReference { .. } => "pick reference",
-        // A page writes no project settings file: its project is a bundle it
-        // reads, so both settings verbs parse and are refused here.
-        ScriptedCommand::EditProjectSetting { .. } => "edit setting",
-        ScriptedCommand::ResetProjectSetting { .. } => "reset setting",
-    }
 }
 
 /// The gizmo settings held by the world, or the defaults when no state
@@ -960,26 +843,16 @@ fn queue_gizmo_tool(
 /// The entity, system and component tiers come from the world. The asset rows,
 /// the standalone types and the preferences document keep their defaults.
 fn publish_snapshot(engine: &mut pill_engine_core::Engine, revision: u64) {
-    // Step 1: read the entity selection the detail rows come from.
-    let selected_entity = engine
+    // Step 1: capture the engine-owned tiers and the selected entities' rows.
+    let (detail, selected_details) = engine
         .world()
         .get_resource::<EditorSelection>()
-        .and_then(|selection| selection.primary());
-    let selected_entities: Vec<pill_engine_core::Entity> = engine
-        .world()
-        .get_resource::<EditorSelection>()
-        .map(|selection| selection.entities().to_vec())
+        .map(|selection| EditorSnapshot::capture_selection_details(engine, selection))
         .unwrap_or_default();
-    // Step 2: capture the engine-owned tiers and the selected entities' rows.
-    let mut snapshot = EditorSnapshot::capture_engine_tiers(engine, revision, &[], Vec::new());
-    snapshot.detail =
-        selected_entity.and_then(|entity| EditorSnapshot::capture_detail(engine, entity));
-    snapshot.selected_details = selected_entities
-        .iter()
-        .take(pill_editor_core::editor_state::SELECTED_DETAILS_MAX)
-        .filter_map(|entity| EditorSnapshot::capture_detail(engine, *entity))
-        .collect();
-    // Step 3: publish the snapshot for the shell.
+    let mut snapshot = EditorSnapshot::capture_engine_tiers(engine, revision);
+    snapshot.detail = detail;
+    snapshot.selected_details = selected_details;
+    // Step 2: publish the snapshot for the shell.
     if let Some(resource) = engine.world_mut().get_resource_mut::<EditorSnapshot>() {
         *resource = snapshot;
     }

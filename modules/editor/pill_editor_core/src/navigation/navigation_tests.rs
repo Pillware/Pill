@@ -29,11 +29,20 @@ fn looking_forward() -> SceneCameraView {
 }
 
 #[test]
+fn the_default_view_reads_the_default_camera() {
+    let camera = OrbitCamera::default();
+    let view = SceneCameraView::default();
+    assert_eq!(view, SceneCameraView::from_camera(&camera));
+    assert_eq!(view.orthographic_height, camera.orthographic_height);
+}
+
+#[test]
 fn the_figure_sits_in_the_viewports_top_right_corner() {
+    let navigation_metrics = crate::style::editor_tokens().navigation;
     let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     let expected_centre = Pos2::new(
-        viewport().right() - NAVIGATION_MARGIN - NAVIGATION_RADIUS,
-        viewport().top() + NAVIGATION_MARGIN + NAVIGATION_RADIUS,
+        viewport().right() - navigation_metrics.margin - navigation_metrics.radius,
+        viewport().top() + navigation_metrics.margin + navigation_metrics.radius,
     );
     assert_eq!(layout.centre, expected_centre);
     assert!(viewport().contains_rect(layout.circle));
@@ -61,14 +70,23 @@ fn a_view_down_the_forward_axis_puts_that_axis_in_the_middle() {
 
 #[test]
 fn the_side_axes_land_on_the_sides_the_camera_puts_them() {
+    let navigation_metrics = crate::style::editor_tokens().navigation;
     let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     let x = layout.ball(NavigationAxis::PositiveX).expect("+X draws");
     let y = layout.ball(NavigationAxis::PositiveY).expect("+Y draws");
     // +X is to the camera's right, which is the viewport's right.
-    assert!(x.offset.x > NAVIGATION_RADIUS * 0.9, "{:?}", x.offset);
+    assert!(
+        x.offset.x > navigation_metrics.radius * 0.9,
+        "{:?}",
+        x.offset
+    );
     assert!(x.offset.y.abs() < 0.001, "{:?}", x.offset);
     // +Y is up in the world, and the viewport's y grows downward.
-    assert!(y.offset.y < -NAVIGATION_RADIUS * 0.9, "{:?}", y.offset);
+    assert!(
+        y.offset.y < -navigation_metrics.radius * 0.9,
+        "{:?}",
+        y.offset
+    );
     assert!(y.offset.x.abs() < 0.001, "{:?}", y.offset);
 }
 
@@ -91,6 +109,7 @@ fn a_quarter_turn_carries_the_axis_that_faced_the_viewer_to_the_centre() {
 
 #[test]
 fn looking_down_the_up_axis_keeps_the_other_two_on_their_sides() {
+    let navigation_metrics = crate::style::editor_tokens().navigation;
     let camera = SceneCameraView {
         yaw: 0.0,
         pitch: -std::f32::consts::FRAC_PI_2 + 0.001,
@@ -104,7 +123,7 @@ fn looking_down_the_up_axis_keeps_the_other_two_on_their_sides() {
     let x = layout.ball(NavigationAxis::PositiveX).expect("+X draws");
     let z = layout.ball(NavigationAxis::PositiveZ).expect("+Z draws");
     assert!(
-        (x.offset - z.offset).length() > NAVIGATION_RADIUS,
+        (x.offset - z.offset).length() > navigation_metrics.radius,
         "the two horizontal axes are apart: {:?} {:?}",
         x.offset,
         z.offset
@@ -113,6 +132,7 @@ fn looking_down_the_up_axis_keeps_the_other_two_on_their_sides() {
 
 #[test]
 fn a_point_over_a_ball_names_its_axis() {
+    let navigation_metrics = crate::style::editor_tokens().navigation;
     let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     let x = layout.ball(NavigationAxis::PositiveX).expect("+X draws");
     let point = layout.centre + x.offset;
@@ -121,7 +141,7 @@ fn a_point_over_a_ball_names_its_axis() {
         NavigationHit::Ball(NavigationAxis::PositiveX)
     );
     // Just outside the ball, and outside every other part, is nothing.
-    let outside = point + Vec2::new(NAVIGATION_BALL_RADIUS + 2.0, 0.0);
+    let outside = point + Vec2::new(navigation_metrics.ball_radius + 2.0, 0.0);
     if layout.hit(outside) == NavigationHit::Ball(NavigationAxis::PositiveX) {
         // The neighbouring axis may sit that way; a point clear of the whole
         // figure is the one that must name nothing.
@@ -236,19 +256,24 @@ fn each_row_draws_its_icon() {
 
 #[test]
 fn the_rows_form_one_centred_row_below_the_circle() {
+    let navigation_metrics = crate::style::editor_tokens().navigation;
     let layout = NavigationLayout::at(viewport(), &looking_forward(), 0.0);
     assert_eq!(layout.rows.len(), NAVIGATION_ROW_COUNT);
     let mut right_of_previous: Option<f32> = None;
     for (row, rect) in &layout.rows {
         assert!(
-            (rect.min.y - layout.circle.bottom() - NAVIGATION_ROW_GAP - NAVIGATION_ROW_DROP).abs()
+            (rect.min.y
+                - layout.circle.bottom()
+                - navigation_metrics.row_gap
+                - navigation_metrics.row_drop)
+                .abs()
                 < 0.001,
             "{} is not one row gap and the row drop below the circle: {rect:?}",
             row.name()
         );
         if let Some(previous_right) = right_of_previous {
             assert!(
-                (rect.min.x - previous_right - NAVIGATION_ROW_GAP).abs() < 0.001,
+                (rect.min.x - previous_right - navigation_metrics.row_gap).abs() < 0.001,
                 "{} is not one row gap right of the previous row: {rect:?}",
                 row.name()
             );

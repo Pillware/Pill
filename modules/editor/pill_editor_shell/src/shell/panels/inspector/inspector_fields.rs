@@ -20,8 +20,6 @@
 //! - `remember_asset_row_text`, `remember_asset_row_rect` and their entity
 //!   twins: a row's current text (logged when it changes) and its rectangle
 //!   (logged once per placement), which the editor suite waits on.
-//! - `record_row_placement`: the once-per-placement rule those rectangles share
-//!   with the asset-settings rows.
 //!
 //! The two globs below spell the whole path, so a patch crate resolves them
 //! too.
@@ -147,9 +145,10 @@ pub fn inspector_field_row(
                 "header",
                 text = text.as_str(),
             );
-            ui.add_space(6.0);
+            let inspector_metrics = style::editor_tokens().inspector;
+            ui.add_space(inspector_metrics.header_gap_above);
             ui.label(egui::RichText::new(text).strong());
-            ui.add_space(2.0);
+            ui.add_space(inspector_metrics.header_gap_below);
         }
         inspector::FieldRow::Space { pixels } => {
             log_row_once!(
@@ -190,72 +189,36 @@ pub fn inspector_field_row(
                 widget = field_widget_name(widget),
                 tooltip = tooltip.unwrap_or_default(),
             );
-            match value {
-                FieldValue::Text(current) => {
-                    let mut edited = current.clone();
-                    let lines = match widget {
-                        inspector::FieldWidget::MultilineText { lines } => Some(*lines),
-                        _ => None,
-                    };
-                    inspector_row(
-                        ui,
-                        &row_label(field, details, type_name, *index, value),
-                        tooltip,
-                        &mut |ui| {
-                            let text_field_id = egui::Id::new((
-                                "pill_editor_shell.text_field",
-                                type_name,
-                                field.as_str(),
-                            ));
-                            if value_field::draw_text_field(ui, text_field_id, &mut edited, lines)
-                                .is_some()
-                            {
-                                let committed = FieldValue::Text(edited.clone());
-                                queue_field_edit(
-                                    pending,
-                                    targets,
-                                    entity,
-                                    type_name,
-                                    field,
-                                    committed,
-                                    FieldEditPhase::Committed,
-                                );
-                            }
-                        },
-                    );
-                }
-                other => {
-                    inspector_row(
-                        ui,
-                        &row_label(field, details, type_name, *index, other),
-                        tooltip,
-                        &mut |ui| {
-                            // A field with an editor shows only the editor; its
-                            // answer of `None` means "not edited this frame",
-                            // not "no editor". Only a kind without one is shown
-                            // as text.
-                            if !has_field_editor(other) {
-                                ui.label(format_field_value(other));
-                                return;
-                            }
-                            // The control takes exactly the width left and
-                            // crops a long value inside it, so a narrow panel
-                            // squashes the field instead of the row growing.
-                            if let Some(edited) = fixed_width_field(ui, other, Some(widget)) {
-                                queue_field_edit(
-                                    pending,
-                                    targets,
-                                    entity,
-                                    type_name,
-                                    field,
-                                    edited.value,
-                                    edited.phase,
-                                );
-                            }
-                        },
-                    );
-                }
-            }
+            let has_editor =
+                !matches!(widget, inspector::FieldWidget::ReadOnly) && has_field_editor(value);
+            inspector_row(
+                ui,
+                &row_label(field, details, type_name, *index, value),
+                tooltip,
+                &mut |ui| {
+                    // A read-only row shows its text form. The row model's
+                    // widget decides first, so a value kind cannot draw an
+                    // editor the model did not ask for.
+                    if !has_editor {
+                        ui.label(inspector::value_text(value));
+                        return;
+                    }
+                    // The control takes exactly the width left and crops a
+                    // long value inside it, so a narrow panel squashes the
+                    // field instead of the row growing.
+                    if let Some(edited) = fixed_width_field(ui, value, Some(widget)) {
+                        queue_field_edit(
+                            pending,
+                            targets,
+                            entity,
+                            type_name,
+                            field,
+                            edited.value,
+                            edited.phase,
+                        );
+                    }
+                },
+            );
         }
         inspector::FieldRow::Vector {
             index,
@@ -331,10 +294,14 @@ pub fn inspector_field_row(
                     // The picker only reads floats. A colour held as integers is
                     // drawn one channel at a time, so it can still be edited.
                     for (axis_index, value) in values.iter().enumerate() {
+                        let axis_text_style = style::resolve_named_text_style(
+                            ui.style(),
+                            style::AXIS_LETTER_TEXT_STYLE,
+                        );
                         ui.label(
                             egui::RichText::new(inspector::axis_label(axis_index))
                                 .color(inspector::axis_color(axis_index))
-                                .small(),
+                                .text_style(axis_text_style),
                         );
                         if let Some(edited) = scalar_edit(ui, value) {
                             let leaf = &leaves[axis_index];
@@ -495,7 +462,7 @@ pub fn inspector_field_row(
                 tooltip = tooltip.as_deref().unwrap_or_default(),
             );
             inspector_row(ui, field, tooltip.as_deref(), &mut |ui| {
-                ui.label(egui::RichText::new(format_field_value(value)).weak());
+                ui.label(egui::RichText::new(inspector::value_text(value)).weak());
             });
         }
     }
@@ -581,6 +548,7 @@ pub fn inspector_asset_row(
     session: &mut InspectorSession,
     overlay_regions: &mut Vec<ShellRect>,
 ) {
+    let row_metrics = style::metrics();
     let type_name = row_input.component.type_name.as_str();
     let label = row_input
         .component
@@ -650,7 +618,7 @@ pub fn inspector_asset_row(
                     is_muted: !matches!(label, AssetReferenceLabel::Named(_)),
                     is_set: !matches!(label, AssetReferenceLabel::Unset),
                     is_clearable: true,
-                    row_height: ROW_HEIGHT,
+                    row_height: row_metrics.row_height,
                     focus: focus_key,
                 },
                 focus_icon: icons::Icon::FileMagnifyingGlass,
@@ -735,6 +703,7 @@ pub fn inspector_entity_row(
     session: &mut InspectorSession,
     overlay_regions: &mut Vec<ShellRect>,
 ) {
+    let row_metrics = style::metrics();
     let type_name = row_input.component.type_name.as_str();
     let label = row_input
         .component
@@ -807,7 +776,7 @@ pub fn inspector_entity_row(
                     is_muted: !matches!(label, EntityReferenceLabel::Live(_)),
                     is_set: !matches!(label, EntityReferenceLabel::Unset),
                     is_clearable: true,
-                    row_height: ROW_HEIGHT,
+                    row_height: row_metrics.row_height,
                     focus: match &label {
                         EntityReferenceLabel::Live(name) => Some(name.clone()),
                         _ => None,
@@ -820,7 +789,10 @@ pub fn inspector_entity_row(
                 side_button: Some(&mut |ui| {
                     if kit::tooltip::on_hover_text(
                         ui.add_sized(
-                            egui::vec2(reference_field::REFERENCE_SIDE_BUTTON_WIDTH, ROW_HEIGHT),
+                            egui::vec2(
+                                style::editor_tokens().reference_field.side_button_width,
+                                row_metrics.row_height,
+                            ),
                             egui::Button::new("+").small(),
                         ),
                         "Pick the reference by clicking it in the scene",
@@ -912,42 +884,24 @@ pub fn remember_entity_row_rect(
     if !visible {
         return;
     }
-    let Some(rect) = record_row_placement(&mut session.entity_row_rects, key, rect) else {
+    let Some(logged_rect) = log_rect_once(
+        &mut session.entity_row_rects,
+        session.log_rects,
+        key.to_owned(),
+        rect,
+        true,
+    ) else {
         return;
     };
-    if !session.log_rects {
-        return;
-    }
     pill_core::debug!(
         target: telemetry_target::EDITOR,
         row = key,
-        min_x = rect.min.x,
-        min_y = rect.min.y,
-        max_x = rect.max.x,
-        max_y = rect.max.y,
+        min_x = logged_rect.min.x,
+        min_y = logged_rect.min.y,
+        max_x = logged_rect.max.x,
+        max_y = logged_rect.max.y,
         "inspector entity row rect"
     );
-}
-
-/// Records `rect` as `key`'s placement and returns it when the log has not
-/// named that placement yet.
-///
-/// The comparison is [`LoggedRects::remember`]'s, which rounds to whole
-/// points, and the returned rectangle is rounded the same way. The numbers in
-/// the log are therefore the ones that were compared. A row that leaves the
-/// visible area keeps its last placement, so scrolling back to it does not log
-/// again.
-pub fn record_row_placement(
-    logged: &mut LoggedRects<String>,
-    key: &str,
-    rect: egui::Rect,
-) -> Option<egui::Rect> {
-    logged.remember(key.to_owned(), rect).then(|| {
-        egui::Rect::from_min_max(
-            egui::pos2(rect.min.x.round(), rect.min.y.round()),
-            egui::pos2(rect.max.x.round(), rect.max.y.round()),
-        )
-    })
 }
 
 /// Records the text an asset row draws and answers whether it changed since
@@ -975,19 +929,22 @@ pub fn remember_asset_row_rect(
     if !visible {
         return;
     }
-    let Some(rect) = record_row_placement(&mut session.asset_row_rects, key, rect) else {
+    let Some(logged_rect) = log_rect_once(
+        &mut session.asset_row_rects,
+        session.log_rects,
+        key.to_owned(),
+        rect,
+        true,
+    ) else {
         return;
     };
-    if !session.log_rects {
-        return;
-    }
     pill_core::debug!(
         target: telemetry_target::EDITOR,
         row = key,
-        min_x = rect.min.x,
-        min_y = rect.min.y,
-        max_x = rect.max.x,
-        max_y = rect.max.y,
+        min_x = logged_rect.min.x,
+        min_y = logged_rect.min.y,
+        max_x = logged_rect.max.x,
+        max_y = logged_rect.max.y,
         "inspector asset row rect"
     );
 }
@@ -1046,9 +1003,10 @@ pub fn row_label(
 /// Queues one field edit for **every** selected entity that carries the
 /// component, as one recorded step.
 ///
-/// `targets` is [`super::inspector_panel::inspector_targets`]'s answer: the
-/// primary entity first, then the other selected entities that carry the
-/// component. One batch is one undo step however many entities the row wrote,
+/// `targets` is the row model's cached answer
+/// ([`inspector::take_component_rows`]): the primary entity first, then the
+/// other selected entities that carry the component. One batch is one undo
+/// step however many entities the row wrote,
 /// and the coalesce key comes from the primary, so a drag across a
 /// multi-selection still collapses into a single step.
 pub fn queue_field_edit(
@@ -1108,13 +1066,11 @@ pub fn field_widget_name(widget: &inspector::FieldWidget) -> &'static str {
         inspector::FieldWidget::Checkbox => "checkbox",
         inspector::FieldWidget::Integer => "integer",
         inspector::FieldWidget::Float => "float",
-        inspector::FieldWidget::Text => "text",
         inspector::FieldWidget::ReadOnly => "read-only",
         inspector::FieldWidget::FloatSlider { .. } => "float-slider",
         inspector::FieldWidget::IntegerSlider { .. } => "integer-slider",
         inspector::FieldWidget::FloatDrag { .. } => "float-drag",
         inspector::FieldWidget::IntegerDrag { .. } => "integer-drag",
-        inspector::FieldWidget::MultilineText { .. } => "multiline",
         inspector::FieldWidget::Enum => "enum",
     }
 }
@@ -1141,22 +1097,24 @@ pub fn has_field_editor(value: &FieldValue) -> bool {
 /// Returns the width of one component's slot in a vector row: the control
 /// column left after the label, shared equally by `components` slots and the
 /// gaps between them. A narrow panel squashes every slot alike, down to the
-/// axis letter and [`CONTROL_MIN_WIDTH`] of field, and the value is cropped
+/// axis letter and `editor.metrics.control_min_width` of field, and the value is cropped
 /// inside its field.
 pub fn vector_slot_width(ui: &egui::Ui, components: usize) -> f32 {
+    let inspector_metrics = style::editor_tokens().inspector;
+    let row_metrics = style::metrics();
     slot_width_within(
         ui.available_width(),
         components,
         ui.spacing().item_spacing.x,
     )
-    .max(INSPECTOR_VECTOR_LABEL_WIDTH + CONTROL_MIN_WIDTH)
+    .max(inspector_metrics.vector_label_width + row_metrics.control_min_width)
 }
 
 /// Draws a vector row: the label, then one axis letter and field per
 /// component, the components sharing the control column equally.
 ///
 /// When the control column is too narrow for every component to get
-/// [`VECTOR_SLOT_MIN_WIDTH`], the components move to their own line under the
+/// `editor.inspector.vector_slot_min_width`, the components move to their own line under the
 /// label and share the panel's whole width there, the way Unity lays out a
 /// vector in a narrow Inspector. Nothing runs past the panel's edge either way.
 /// `draw_component` draws component `index`'s field in the slot after its
@@ -1169,6 +1127,8 @@ pub fn vector_row(
     components: usize,
     draw_component: &mut dyn FnMut(&mut egui::Ui, usize),
 ) {
+    let inspector_metrics = style::editor_tokens().inspector;
+    let row_metrics = style::metrics();
     let caller = std::panic::Location::caller();
     let drawn_by = HelperOrigin::new("vector_row", file!(), line!());
     let row_container = begin_container(|| {
@@ -1180,9 +1140,10 @@ pub fn vector_row(
         )
     });
     let spacing = ui.spacing().item_spacing.x;
-    let control_width = ui.available_width() - label_column_width(ui) - ROW_LABEL_GAP - spacing;
-    let beside_label =
-        slot_width_within(control_width, components, spacing) >= VECTOR_SLOT_MIN_WIDTH;
+    let control_width =
+        ui.available_width() - label_column_width(ui) - row_metrics.row_label_gap - spacing;
+    let beside_label = slot_width_within(control_width, components, spacing)
+        >= inspector_metrics.vector_slot_min_width;
     if beside_label {
         let response = ui.horizontal(|ui| {
             draw_label_cell(ui, label_column_width(ui), label, tooltip, caller, drawn_by);
@@ -1196,7 +1157,7 @@ pub fn vector_row(
         draw_label_cell(ui, label_column_width(ui), label, tooltip, caller, drawn_by);
     });
     let control_line = ui.horizontal(|ui| {
-        ui.add_space(VECTOR_OWN_LINE_INDENT);
+        ui.add_space(inspector_metrics.vector_own_line_indent);
         vector_slots(ui, components, draw_component);
     });
     end_container(
@@ -1213,26 +1174,28 @@ pub fn vector_slots(
     components: usize,
     draw_component: &mut dyn FnMut(&mut egui::Ui, usize),
 ) {
+    let inspector_metrics = style::editor_tokens().inspector;
     let slot_width = vector_slot_width(ui, components);
     for component_index in 0..components {
         ui.allocate_ui_with_layout(
-            egui::vec2(slot_width, INSPECTOR_VECTOR_FIELD_HEIGHT),
+            egui::vec2(slot_width, style::metrics().row_height),
             control_layout(),
             |ui| {
                 axis_slot(ui, component_index);
                 draw_component(ui, component_index);
             },
         );
-        ui.add_space(VECTOR_SLOT_GAP);
+        ui.add_space(inspector_metrics.vector_slot_gap);
     }
 }
 
 /// The width each of `components` slots gets in `width` points, after the gap
-/// that follows every slot (the row's own [`VECTOR_SLOT_GAP`] plus egui's item
+/// that follows every slot (the row's own `editor.inspector.vector_slot_gap` plus egui's item
 /// `spacing`).
 pub fn slot_width_within(width: f32, components: usize, spacing: f32) -> f32 {
+    let inspector_metrics = style::editor_tokens().inspector;
     let components = components.max(1) as f32;
-    (width - (VECTOR_SLOT_GAP + spacing) * components) / components
+    (width - (inspector_metrics.vector_slot_gap + spacing) * components) / components
 }
 
 /// Returns whether a value has a widget kind of its own.
@@ -1296,8 +1259,6 @@ mod tests {
                             overlay_regions: regions,
                             drag_out,
                             previews: &mut previews,
-                            unsaved_paths: &[],
-                            reveal: &mut RevealSession::default(),
                             placements: &mut PlacementHost {
                                 commands: &[],
                                 states: &pill_editor_core::placements::CommandStates::default(),
@@ -1305,7 +1266,13 @@ mod tests {
                                 invocations: &mut Vec::new(),
                             },
                         };
-                        assets_grid(ui, snapshot, browser, &mut writes);
+                        assets_grid(
+                            ui,
+                            snapshot,
+                            browser,
+                            &mut writes,
+                            &mut RevealSession::default(),
+                        );
                     });
                     inspector_fields::inspector_asset_row(
                         ui,
@@ -1331,7 +1298,7 @@ mod tests {
         }
 
         let engine = Engine::new();
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         snapshot.assets = vec![AssetListing {
             root: String::new(),
             path: "cube.obj".to_string(),
@@ -1382,14 +1349,7 @@ mod tests {
         );
         let tile = browser
             .tile_rects
-            .iter()
-            .find(|(path, _)| path == "cube.obj")
-            .map(|(_, corners)| {
-                egui::Rect::from_min_max(
-                    egui::pos2(corners[0], corners[1]),
-                    egui::pos2(corners[2], corners[3]),
-                )
-            })
+            .get(&"cube.obj".to_string())
             .expect("the tile drew");
         let row_rect = inspector_session
             .asset_row_rects
@@ -1459,16 +1419,19 @@ mod tests {
     fn a_rows_placement_is_logged_once_per_place() {
         let mut logged_rects = LoggedRects::default();
         let rect = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(110.0, 40.0));
-        assert!(inspector_fields::record_row_placement(&mut logged_rects, "row", rect).is_some());
-        assert!(inspector_fields::record_row_placement(&mut logged_rects, "row", rect).is_none());
+        let placement = |logged: &mut LoggedRects<String>, rect: egui::Rect| {
+            log_rect_once(logged, true, "row".to_owned(), rect, true)
+        };
+        assert!(placement(&mut logged_rects, rect).is_some());
+        assert!(placement(&mut logged_rects, rect).is_none());
         let jittered = rect.translate(egui::vec2(0.2, -0.3));
         assert!(
-            inspector_fields::record_row_placement(&mut logged_rects, "row", jittered).is_none(),
+            placement(&mut logged_rects, jittered).is_none(),
             "a fraction of a point is the same placement"
         );
         let moved = rect.translate(egui::vec2(0.0, 12.0));
         assert!(
-            inspector_fields::record_row_placement(&mut logged_rects, "row", moved).is_some(),
+            placement(&mut logged_rects, moved).is_some(),
             "a real move logs"
         );
     }
@@ -1478,6 +1441,7 @@ mod tests {
     /// beside it never move.
     #[test]
     fn a_vectors_components_keep_one_width() {
+        let inspector_metrics = style::editor_tokens().inspector;
         let field_values = [
             FieldValue::F32(1.0),
             FieldValue::F32(-123_456.75),
@@ -1492,7 +1456,10 @@ mod tests {
                 for value in &field_values {
                     let row = ui.horizontal_wrapped(|ui| {
                         ui.allocate_ui_with_layout(
-                            egui::vec2(INSPECTOR_VECTOR_FIELD_WIDTH, INSPECTOR_VECTOR_FIELD_HEIGHT),
+                            egui::vec2(
+                                inspector_metrics.vector_field_width,
+                                style::metrics().row_height,
+                            ),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 axis_slot(ui, 1);
@@ -1513,7 +1480,7 @@ mod tests {
             "a value with many decimals widens the row: {widths:?}"
         );
         assert!(
-            widths[0] <= INSPECTOR_VECTOR_FIELD_WIDTH + 8.0,
+            widths[0] <= inspector_metrics.vector_field_width + 8.0,
             "the row stays the width of its group: {widths:?}"
         );
         // The same value in a plain row does grow the row. That growth is what the
@@ -1554,7 +1521,7 @@ mod tests {
                     vector_row(ui, "Position", None, 3, &mut |slot_ui, axis| {
                         field_rects.push(egui::Rect::from_min_size(
                             slot_ui.cursor().min,
-                            egui::vec2(slot_ui.available_width(), INSPECTOR_VECTOR_FIELD_HEIGHT),
+                            egui::vec2(slot_ui.available_width(), style::metrics().row_height),
                         ));
                         fixed_width_field(slot_ui, &component_values[axis], None);
                     });
@@ -1589,6 +1556,7 @@ mod tests {
     /// both end inside the panel instead of running past its edge.
     #[test]
     fn a_narrow_panel_squashes_fields_and_keeps_labels() {
+        let row_metrics = style::metrics();
         const PANEL_WIDTH: f32 = 230.0;
         let context = egui::Context::default();
         style::apply(&context);
@@ -1627,7 +1595,7 @@ mod tests {
             });
         });
         assert_eq!(
-            label_width, LABEL_COLUMN_MIN_WIDTH,
+            label_width, row_metrics.label_column_min_width,
             "the labels keep their column"
         );
         for right in &row_rights {

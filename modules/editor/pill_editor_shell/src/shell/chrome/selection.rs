@@ -136,7 +136,7 @@ mod tests {
     fn an_asset_row_click_moves_the_asset_selection() {
         let mut selection = EditorSelection::default();
         assert!(select_asset(&mut selection, "textures/rock.png"));
-        assert_eq!(selection.asset.as_deref(), Some("textures/rock.png"));
+        assert_eq!(selection.asset(), Some("textures/rock.png"));
         // A second click on the selected row is not a change.
         assert!(!select_asset(&mut selection, "textures/rock.png"));
     }
@@ -156,7 +156,11 @@ mod tests {
         assert!(select_asset(&mut selection, "textures/rock.png"));
         assert!(select_entity(&mut selection, entity));
         assert_eq!(selection.inspector_state(), InspectorState::Entity(entity));
-        assert_eq!(selection.asset, None, "the entity click dropped the asset");
+        assert_eq!(
+            selection.asset(),
+            None,
+            "the entity click dropped the asset"
+        );
 
         assert!(select_asset(&mut selection, "textures/rock.png"));
         assert_eq!(
@@ -171,8 +175,12 @@ mod tests {
 
         // A stored selection naming both an entity and the same asset: clicking
         // the asset is a move because it drops the entity.
-        selection.select_only(entity);
-        selection.asset = Some("textures/rock.png".to_string());
+        assert!(selection.restore(
+            vec![entity],
+            Some("textures/rock.png".to_string()),
+            None,
+            Default::default(),
+        ));
         assert!(select_asset(&mut selection, "textures/rock.png"));
         assert!(selection.entities().is_empty());
     }

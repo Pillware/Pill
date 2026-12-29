@@ -430,10 +430,6 @@ pub struct CommandSpec {
     /// The default binding per preset; a preset that is absent leaves the
     /// command unbound in it.
     pub shortcuts: BTreeMap<KeymapPreset, Vec<Chord>>,
-    /// Whether the shortcut is marked global: a binding meant to fire even
-    /// while a text field has focus. No code reads this flag, so a global
-    /// binding behaves like any other.
-    pub global: bool,
     /// Whether a menu draws a rule above this command's row, grouping it
     /// with the rows after it.
     pub separator_before: bool,
@@ -454,7 +450,6 @@ impl CommandSpec {
             title: title.to_string(),
             menu_path: Vec::new(),
             shortcuts: BTreeMap::new(),
-            global: false,
             separator_before: false,
             icon: None,
             placements: Vec::new(),
@@ -499,13 +494,6 @@ impl CommandSpec {
         self.shortcuts.entry(preset).or_default().push(chord);
         self
     }
-
-    /// Marks the shortcut global, a binding meant to fire even while a text
-    /// field has focus. No code reads the mark, so it changes no behaviour.
-    pub fn global(mut self) -> Self {
-        self.global = true;
-        self
-    }
 }
 
 /// Every command every owner registered, plus the preset and the file
@@ -544,10 +532,7 @@ impl CommandRegistry {
     /// Registers the registry resource in `world` and inserts the built-ins
     /// when it is absent.
     pub fn ensure(world: &mut pill_engine::World) {
-        world.register_resource::<CommandRegistry>();
-        if world.get_resource::<CommandRegistry>().is_none() {
-            world.insert_resource(Self::with_builtins());
-        }
+        crate::commands::ensure_resource_with(world, Self::with_builtins);
     }
 
     /// Replaces `owner`'s registrations with `commands`.
@@ -780,10 +765,7 @@ impl CommandRegistrations {
 
     /// Registers the resource in `world` and inserts it when it is absent.
     pub fn ensure(world: &mut pill_engine::World) {
-        world.register_resource::<Self>();
-        if world.get_resource::<Self>().is_none() {
-            world.insert_resource(Self::default());
-        }
+        crate::commands::ensure_resource::<Self>(world);
     }
 }
 
@@ -854,22 +836,19 @@ fn builtin_commands() -> Vec<CommandSpec> {
             .bind(Blender, "f3")
             .bind(Unity, "ctrl+shift+p")
             .bind(Godot, "ctrl+shift+p")
-            .bind(Unreal, "ctrl+shift+p")
-            .global(),
+            .bind(Unreal, "ctrl+shift+p"),
         CommandSpec::new("editor.undo", "Undo")
             .menu(&["Edit", "Undo"])
             .bind(Blender, "ctrl+z")
             .bind(Unity, "ctrl+z")
             .bind(Godot, "ctrl+z")
-            .bind(Unreal, "ctrl+z")
-            .global(),
+            .bind(Unreal, "ctrl+z"),
         CommandSpec::new("editor.redo", "Redo")
             .menu(&["Edit", "Redo"])
             .bind(Blender, "ctrl+shift+z")
             .bind(Unity, "ctrl+y")
             .bind(Godot, "ctrl+shift+z")
-            .bind(Unreal, "ctrl+y")
-            .global(),
+            .bind(Unreal, "ctrl+y"),
         // The clipboard commands have no built-in action: a ctrl+c/x/v press
         // resolves to them and queues an invocation no module takes, so it
         // changes nothing in the world. A focused text field's own Edit
@@ -894,8 +873,8 @@ fn builtin_commands() -> Vec<CommandSpec> {
             .bind(Unreal, "ctrl+v"),
         // The transform tools: the chords are the ones Unity and
         // Unreal already use, and Blender's own grab/rotate/scale keys. The
-        // titles are the toolbox's row labels, so the View menu, the panel and
-        // the palette show the same word for a tool.
+        // titles are the viewport toolbar's row labels, so the View menu, the
+        // panel and the palette show the same word for a tool.
         CommandSpec::new("editor.tool_translate", "Translate")
             .menu(&["View", "Translate"])
             .bind(Blender, "g")
@@ -915,10 +894,10 @@ fn builtin_commands() -> Vec<CommandSpec> {
             .bind(Godot, "r")
             .bind(Unreal, "r"),
         // Unbound on purpose: the space toggle appears in the View menu, the
-        // palette and the toolbox, and no preset has a free chord that would
-        // also mean "local". The title names both spaces. The menu row shows
-        // the space the gizmo is in, so the menu model replaces the title with
-        // that label.
+        // palette and the viewport toolbar, and no preset has a free chord that
+        // would also mean "local". The title names both spaces. The menu row
+        // shows the space the gizmo is in, so the menu model replaces the title
+        // with that label.
         CommandSpec::new("editor.tool_space_toggle", "Local / World Space")
             .menu(&["View", "Local / World Space"])
             .separator(),
@@ -966,16 +945,15 @@ fn builtin_commands() -> Vec<CommandSpec> {
             .bind(Godot, "f1")
             .bind(Unreal, "f1"),
         // The editor UI debugger's toggle: a development tool, behind the
-        // simulation group's rule. F12 binds it in every preset and fires
-        // globally, so it works while a field has the keyboard focus.
+        // simulation group's rule. F12 binds it in every preset, and a bound
+        // chord runs whether or not a text field has focus.
         CommandSpec::new("editor.ui_debugger_toggle", "Editor UI Debugger")
             .menu(&["View", "Editor UI Debugger"])
             .separator()
             .bind(Blender, "f12")
             .bind(Unity, "f12")
             .bind(Godot, "f12")
-            .bind(Unreal, "f12")
-            .global(),
+            .bind(Unreal, "f12"),
         // The Entities tab's actions: creation makes one empty entity, and
         // deletion clears the selection in the same step. No chords: the menu,
         // the palette and the tab's context menu can all reach them.
@@ -1064,8 +1042,7 @@ pub struct KeybindingsFile {
 }
 
 /// The typed view of the preferences file: the theme layer, the gizmo entry,
-/// the snapping steps, the code editor command, the autosave interval and the
-/// history limits.
+/// the snapping steps, the code editor command and the history limits.
 ///
 /// The Preferences tab reads and writes the same document key by key through
 /// [`crate::preferences`]; the two owners only ever change their own keys.
@@ -1087,10 +1064,6 @@ pub struct EditorPreferences {
     /// The command that opens the user's code editor.
     #[serde(default)]
     pub code_editor_command: Option<String>,
-    /// Autosave interval for the editor state, in seconds, as the file
-    /// stores it.
-    #[serde(default)]
-    pub autosave_interval_seconds: Option<f64>,
     /// Maximum undo steps kept (absent uses the history default, 500).
     #[serde(default)]
     pub history_step_cap: Option<usize>,
@@ -1627,6 +1600,11 @@ pub struct PendingEditorCommands {
     /// executable takes them off this list the same way it takes the focus
     /// requests.
     pub scene_cameras: Vec<(u8, crate::navigation::SceneCameraRequest)>,
+    /// Preference-key previews the Preferences tab queued while a control is
+    /// dragged: one `(key, text)` pair per previewed row. The executable
+    /// applies them over the file document without writing the file and takes
+    /// the list each frame, so a preview that stops arriving disappears.
+    pub preference_previews: Vec<(String, String)>,
 }
 
 impl PendingEditorCommands {
@@ -1718,6 +1696,17 @@ impl PendingEditorCommands {
         std::mem::take(&mut self.scene_cameras)
     }
 
+    /// Queues a preference preview `(key, text)` for the running editor. The
+    /// pair is never written to the preferences file.
+    pub fn push_preference_preview(&mut self, key: String, text: String) {
+        self.preference_previews.push((key, text));
+    }
+
+    /// Takes the preference previews that are waiting for the executable.
+    pub fn take_preference_previews(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.preference_previews)
+    }
+
     /// Queues an edit the history should record as one undo step.
     ///
     /// `coalesce_key` merges continuous edits (a slider drag) that arrive
@@ -1786,26 +1775,53 @@ impl pill_engine::Resource for PendingEditorCommands {
     }
 }
 
+/// Registers `T` and inserts the value `build_initial_value` builds when the
+/// world holds none, then returns the stored value.
+///
+/// Registering the type is the half a reload depends on: a generation that
+/// finds the previous generation's value keeps it and still declares the type
+/// in the world's resource table. The insert happens only when nothing is
+/// stored, so a reload keeps the value the previous generation set.
+///
+/// # Panics
+///
+/// Panics when the world refuses the type's registration and stores no value.
+pub fn ensure_resource_with<T: pill_engine::Resource>(
+    world: &mut pill_engine::World,
+    build_initial_value: impl FnOnce() -> T,
+) -> &mut T {
+    world.register_resource::<T>();
+    if world.get_resource::<T>().is_none() {
+        world.insert_resource(build_initial_value());
+    }
+    world
+        .get_resource_mut::<T>()
+        .expect("the resource was registered and inserted just above")
+}
+
+/// Registers `T` and inserts its default when the world holds none, then
+/// returns the stored value.
+///
+/// The same two steps as [`ensure_resource_with`], for a resource whose
+/// initial value is its default.
+///
+/// # Panics
+///
+/// Panics when the world refuses the type's registration and stores no value.
+pub fn ensure_resource<T: pill_engine::Resource + Default>(
+    world: &mut pill_engine::World,
+) -> &mut T {
+    ensure_resource_with(world, T::default)
+}
+
 /// Inserts every command resource the editor relies on, keeping the values a
 /// previous generation set.
 pub fn ensure_command_resources(world: &mut pill_engine::World) {
     CommandRegistry::ensure(world);
-    world.register_resource::<CommandInbox>();
-    if world.get_resource::<CommandInbox>().is_none() {
-        world.insert_resource(CommandInbox::default());
-    }
+    ensure_resource::<CommandInbox>(world);
     CommandRegistrations::ensure(world);
-    world.register_resource::<PendingEditorCommands>();
-    if world.get_resource::<PendingEditorCommands>().is_none() {
-        world.insert_resource(PendingEditorCommands::default());
-    }
-    world.register_resource::<crate::editor_state::EntityPickRequest>();
-    if world
-        .get_resource::<crate::editor_state::EntityPickRequest>()
-        .is_none()
-    {
-        world.insert_resource(crate::editor_state::EntityPickRequest::default());
-    }
+    ensure_resource::<PendingEditorCommands>(world);
+    ensure_resource::<crate::editor_state::EntityPickRequest>(world);
     crate::history::CommandHistory::ensure(world);
     crate::scene_workflow::SceneSession::ensure(world);
     // The editor API's callbacks: the registry the executable binds requests
@@ -1818,11 +1834,7 @@ pub fn ensure_command_resources(world: &mut pill_engine::World) {
     crate::hooks::HookNotices::ensure(world);
     crate::hooks::HookWatch::ensure(world);
     crate::viewport::EditorViewportState::ensure(world);
-    // The resources editor extensions meet the editor through: replayed
-    // extension edits, the unsaved work the quit prompt asks about, and the
-    // state and draw functions module commands are drawn from.
-    crate::extension_edits::ExtensionEditInbox::ensure(world);
-    crate::unsaved_work::UnsavedWork::ensure(world);
+    // The state and draw functions module commands are drawn from.
     crate::placements::CommandStates::ensure(world);
     crate::placements::CommandDraws::ensure(world);
 }
@@ -2208,6 +2220,46 @@ mod tests {
             .is_none());
     }
 
+    /// The palette, undo, redo and UI debugger commands answer to their
+    /// preset's chord through [`CommandRegistry::resolve`].
+    #[test]
+    fn palette_undo_redo_and_ui_debugger_resolve_by_their_chords() {
+        let mut registry = CommandRegistry::with_builtins();
+        let command_ids = [
+            "editor.command_palette",
+            "editor.undo",
+            "editor.redo",
+            "editor.ui_debugger_toggle",
+        ];
+        for preset in ["blender", "unity", "godot", "unreal"] {
+            let keybindings: KeybindingsFile =
+                serde_json::from_str(&format!(r#"{{ "preset": "{preset}" }}"#)).unwrap();
+            assert!(registry.apply_file(&keybindings).is_empty());
+            for command_id in command_ids {
+                let chords = registry.effective_chords(command_id);
+                assert_eq!(chords.len(), 1, "{command_id} has one chord in {preset}");
+                let chord = chords[0];
+                let key_code = chord
+                    .key
+                    .engine_key()
+                    .expect("the chord names an engine key");
+                let modifiers = pill_engine::Modifiers {
+                    shift: chord.shift,
+                    control: chord.ctrl,
+                    alt: chord.alt,
+                    super_key: false,
+                };
+                assert_eq!(
+                    registry
+                        .resolve(key_code, modifiers)
+                        .map(|spec| spec.id.as_str()),
+                    Some(command_id),
+                    "{command_id} resolves by {chord} in {preset}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn views_carry_the_owner_and_a_forgotten_owner_loses_its_rows() {
         let mut registry = CommandRegistry::with_builtins();
@@ -2300,5 +2352,50 @@ mod tests {
         assert_eq!(pending.take_entity_focuses(), vec![entity]);
         assert!(pending.take_focuses().is_empty(), "a taken request is gone");
         assert!(pending.take_entity_focuses().is_empty());
+    }
+
+    /// One resource the ensure test creates, with a shared name so the
+    /// registration half is observable.
+    #[derive(Debug, Default, PartialEq)]
+    struct EnsureProbe {
+        /// A number that tells the stored copy apart from the default.
+        stored_number: u32,
+    }
+
+    impl pill_engine::Resource for EnsureProbe {
+        fn shared_name() -> Option<&'static str> {
+            Some("pill_editor_core::EnsureProbe")
+        }
+    }
+
+    /// Ensuring a resource inserts its default when absent, keeps the value a
+    /// previous generation stored, and registers the type both times.
+    #[test]
+    fn ensuring_a_resource_registers_it_and_keeps_the_stored_value() {
+        let mut world = pill_engine::World::new();
+        let first_registrations = world.resource_registration_sequence();
+        assert_eq!(
+            *ensure_resource::<EnsureProbe>(&mut world),
+            EnsureProbe::default()
+        );
+        assert!(
+            world.resource_registration_sequence() > first_registrations,
+            "the ensure registers the resource type"
+        );
+
+        world
+            .get_resource_mut::<EnsureProbe>()
+            .expect("the probe")
+            .stored_number = 7;
+        let second_registrations = world.resource_registration_sequence();
+        assert_eq!(
+            ensure_resource::<EnsureProbe>(&mut world).stored_number,
+            7,
+            "the stored value survives the second call"
+        );
+        assert!(
+            world.resource_registration_sequence() > second_registrations,
+            "the second ensure registers the type again"
+        );
     }
 }

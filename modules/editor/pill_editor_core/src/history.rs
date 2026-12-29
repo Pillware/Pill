@@ -14,12 +14,12 @@
 //! # Design
 //!
 //! The history is a world resource, so it survives reloads of the editor
-//! modules that write into it. An engine entry keeps two batches: the
-//! commands that made the edit and the commands that reverse it. Undo pops an
-//! entry and queues its inverse batch through the same frame-boundary
-//! application every edit uses, so an undo reaches the world the same way the
-//! edit did. A restore of a destroyed entity assigns a fresh handle; after it
-//! runs, the remaining entries are moved to that handle with
+//! modules that write into it. An entry keeps two batches: the commands that
+//! made the edit and the commands that reverse it. Undo pops an entry and
+//! queues its inverse batch through the same frame-boundary application every
+//! edit uses, so an undo reaches the world the same way the edit did. A
+//! restore of a destroyed entity assigns a fresh handle; after it runs, the
+//! remaining entries are moved to that handle with
 //! [`CommandHistory::remap_entity`].
 
 // Standard library
@@ -41,8 +41,10 @@ pub struct HistoryEntry {
     /// What the step is called in the history's log lines
     /// ("set PhysicsState.position_x").
     pub label: String,
-    /// What undoing and redoing this step does.
-    pub entry: HistoryEntryKind,
+    /// The commands the edit applied.
+    pub forward: Vec<EditorCommand>,
+    /// The commands that reverse it, in undo order.
+    pub inverse: Vec<EditorCommand>,
     /// Component and field identifiers the entry addresses.
     pub touched: Vec<String>,
     /// Approximate size the entry keeps alive, including the bytes of a file
@@ -54,28 +56,6 @@ pub struct HistoryEntry {
     pub coalesced_at_millis: u64,
 }
 
-/// The two kinds of undoable step.
-#[derive(Clone, Debug)]
-pub enum HistoryEntryKind {
-    /// An engine batch and the batch that reverses it.
-    Engine {
-        /// The commands the edit applied.
-        forward: Vec<EditorCommand>,
-        /// The commands that reverse it, in undo order.
-        inverse: Vec<EditorCommand>,
-    },
-    /// A selection change, carrying the selection on each side of it.
-    ///
-    /// A history walk queues no commands for this kind, so a step of this
-    /// kind only moves the step counts.
-    Selection {
-        /// The selection before the change.
-        before: Option<Entity>,
-        /// The selection after the change.
-        after: Option<Entity>,
-    },
-}
-
 impl HistoryEntry {
     /// Builds an entry from the commands an edit applied and the commands that
     /// reverse it.
@@ -84,28 +64,17 @@ impl HistoryEntry {
         forward: Vec<EditorCommand>,
         inverse: Vec<EditorCommand>,
     ) -> Self {
+        let memory_bytes = estimate_bytes(&forward) + estimate_bytes(&inverse);
         let touched = forward
             .iter()
             .flat_map(EditorCommand::touched_identifiers)
             .collect();
         Self {
             label: label.into(),
-            memory_bytes: estimate_bytes(&forward) + estimate_bytes(&inverse),
-            entry: HistoryEntryKind::Engine { forward, inverse },
+            forward,
+            inverse,
             touched,
-            coalesce_key: None,
-            coalesced_at_millis: 0,
-        }
-    }
-
-    /// Builds an entry for a selection change from the selection before and
-    /// after it.
-    pub fn selection(before: Option<Entity>, after: Option<Entity>) -> Self {
-        Self {
-            label: "select".to_string(),
-            entry: HistoryEntryKind::Selection { before, after },
-            touched: Vec::new(),
-            memory_bytes: 64,
+            memory_bytes,
             coalesce_key: None,
             coalesced_at_millis: 0,
         }
@@ -125,20 +94,8 @@ impl HistoryEntry {
     /// Replaces `previous` with `assigned` wherever this entry names an
     /// entity.
     pub fn remap_entity(&mut self, previous: Entity, assigned: Entity) {
-        match &mut self.entry {
-            HistoryEntryKind::Engine { forward, inverse } => {
-                for command in forward.iter_mut().chain(inverse.iter_mut()) {
-                    command.remap_entity(previous, assigned);
-                }
-            }
-            HistoryEntryKind::Selection { before, after } => {
-                if *before == Some(previous) {
-                    *before = Some(assigned);
-                }
-                if *after == Some(previous) {
-                    *after = Some(assigned);
-                }
-            }
+        for command in self.forward.iter_mut().chain(self.inverse.iter_mut()) {
+            command.remap_entity(previous, assigned);
         }
     }
 }
@@ -208,10 +165,7 @@ impl CommandHistory {
     /// Registers the history resource, inserting a default only when the world
     /// has none, so a reload keeps the live history.
     pub fn ensure(world: &mut pill_engine::World) {
-        world.register_resource::<CommandHistory>();
-        if world.get_resource::<CommandHistory>().is_none() {
-            world.insert_resource(Self::default());
-        }
+        crate::commands::ensure_resource::<Self>(world);
     }
 
     /// Drops every recorded step but keeps the configured limits.
@@ -268,33 +222,25 @@ impl CommandHistory {
             let is_within_window = now_millis.saturating_sub(newest_entry.coalesced_at_millis)
                 <= coalesce_window.as_millis() as u64;
             if newest_entry.coalesce_key.as_deref() == Some(key) && is_within_window {
-                if let (
-                    HistoryEntryKind::Engine { forward, .. },
-                    HistoryEntryKind::Engine {
-                        forward: new_forward,
-                        inverse: new_inverse,
-                    },
-                ) = (&mut newest_entry.entry, &mut incoming_entry.entry)
-                {
-                    // Keep the original inverse, which restores the value the
-                    // drag started from, and take the newest forward commands.
-                    let merged_bytes = estimate_bytes(new_forward) + estimate_bytes(new_inverse);
-                    self.memory_used_bytes = self
-                        .memory_used_bytes
-                        .saturating_sub(newest_entry.memory_bytes)
-                        .saturating_add(merged_bytes);
-                    newest_entry.memory_bytes = merged_bytes;
-                    *forward = std::mem::take(new_forward);
-                    for identifier in &incoming_entry.touched {
-                        if !newest_entry.touched.contains(identifier) {
-                            newest_entry.touched.push(identifier.clone());
-                        }
+                // Keep the original inverse, which restores the value the drag
+                // started from, and take the newest forward commands.
+                let merged_bytes = estimate_bytes(&incoming_entry.forward)
+                    + estimate_bytes(&incoming_entry.inverse);
+                self.memory_used_bytes = self
+                    .memory_used_bytes
+                    .saturating_sub(newest_entry.memory_bytes)
+                    .saturating_add(merged_bytes);
+                newest_entry.memory_bytes = merged_bytes;
+                newest_entry.forward = std::mem::take(&mut incoming_entry.forward);
+                for identifier in &incoming_entry.touched {
+                    if !newest_entry.touched.contains(identifier) {
+                        newest_entry.touched.push(identifier.clone());
                     }
-                    newest_entry.coalesced_at_millis = now_millis;
-                    outcome.coalesced = true;
-                    outcome.steps = self.entries.len();
-                    return outcome;
                 }
+                newest_entry.coalesced_at_millis = now_millis;
+                outcome.coalesced = true;
+                outcome.steps = self.entries.len();
+                return outcome;
             }
         }
         // Step 2: A new edit discards the redo tail the last undo left behind.
@@ -405,6 +351,15 @@ impl CommandHistory {
         }
     }
 
+    /// Returns whether the entries need checking against `registry_stamp`.
+    ///
+    /// The stamp identifies the registry the check runs against. An unchanged
+    /// stamp means no component or field was removed since the last check, so
+    /// the caller can skip building the identifier set.
+    pub fn needs_prune(&self, registry_stamp: u64) -> bool {
+        self.registry_stamp != registry_stamp
+    }
+
     /// Drops every entry that names an identifier `is_valid` rejects.
     ///
     /// `is_valid` is asked about `"component"` and `"component.field"`
@@ -418,7 +373,7 @@ impl CommandHistory {
     ///
     /// Returns how many entries were dropped.
     pub fn drop_stale(&mut self, is_valid: impl Fn(&str) -> bool, registry_stamp: u64) -> usize {
-        if self.registry_stamp == registry_stamp {
+        if !self.needs_prune(registry_stamp) {
             return 0;
         }
         self.registry_stamp = registry_stamp;
@@ -535,14 +490,6 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
                 kind.len() + elements.len() * std::mem::size_of::<u64>()
             }
             EditorCommand::RunElementMenu { item } => item.len(),
-            // An extension edit keeps both states alive: the one it applies and
-            // the one its inverse puts back.
-            EditorCommand::ExtensionEdit {
-                channel,
-                subject,
-                payload,
-                previous_payload,
-            } => channel.len() + subject.len() + payload.len() + previous_payload.len(),
             EditorCommand::SetPreferences { values } => values
                 .iter()
                 .map(|(key, text)| key.len() + text.len())
@@ -778,9 +725,9 @@ mod tests {
         // One step; the inverse still restores the drag's starting value.
         assert_eq!(history.steps(), 1);
         let entry = history.pop_undo().expect("drag step");
-        let HistoryEntryKind::Engine { forward, inverse } = entry.entry else {
-            panic!("engine entry expected");
-        };
+        let HistoryEntry {
+            forward, inverse, ..
+        } = entry;
         assert_eq!(
             forward,
             vec![EditorCommand::SetField {
@@ -862,8 +809,10 @@ mod tests {
         );
         history.push(field_entry("keep two", 3.0), 2000, COALESCE_WINDOW);
         history.pop_undo(); // "keep two" is now unapplied.
+        assert!(history.needs_prune(1));
         let dropped = history.drop_stale(|identifier| !identifier.starts_with("Gone"), 1);
         assert_eq!(dropped, 1);
+        assert!(!history.needs_prune(1));
         assert_eq!(history.steps(), 2);
         assert_eq!(history.undo_depth(), 1);
         assert_eq!(history.redo_depth(), 1);
@@ -899,37 +848,14 @@ mod tests {
         );
         history.remap_entity(previous_entity, assigned_entity);
         let entry = history.pop_undo().expect("entry");
-        let HistoryEntryKind::Engine { forward, inverse } = entry.entry else {
-            panic!("engine entry expected");
-        };
+        let HistoryEntry {
+            forward, inverse, ..
+        } = entry;
         for command in forward.iter().chain(inverse.iter()) {
             let EditorCommand::SetField { entity, .. } = command else {
                 panic!("set field expected");
             };
             assert_eq!(*entity, assigned_entity);
-        }
-    }
-
-    #[test]
-    fn selection_entries_round_trip() {
-        let mut history = CommandHistory::new(10, usize::MAX);
-        let before = Entity::default();
-        let after = Entity::default();
-        history.push(
-            HistoryEntry::selection(Some(before), Some(after)),
-            0,
-            COALESCE_WINDOW,
-        );
-        let entry = history.pop_undo().expect("selection step");
-        match entry.entry {
-            HistoryEntryKind::Selection {
-                before: carried_before,
-                after: carried_after,
-            } => {
-                assert_eq!(carried_before, Some(before));
-                assert_eq!(carried_after, Some(after));
-            }
-            HistoryEntryKind::Engine { .. } => panic!("selection entry expected"),
         }
     }
 

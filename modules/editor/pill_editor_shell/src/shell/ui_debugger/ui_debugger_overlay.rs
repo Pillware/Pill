@@ -275,7 +275,7 @@ pub fn draw_ui_debugger_blocker(
     debugger.pin(pinned, style_snapshot);
     log_ui_debugger_state(debugger);
     if wants_open {
-        requests.open_source = Some(source);
+        queue_open_location(&source, requests);
     }
 }
 
@@ -306,11 +306,12 @@ pub fn paint_ui_debugger_overlay(ui: &egui::Ui, debugger: &EditorUiDebugger, vie
             );
         }
         let window = ui.ctx().content_rect();
+        let ui_debugger_metrics = style::editor_tokens().ui_debugger;
         painter.text(
-            egui::pos2(window.min.x + 12.0, window.min.y + 36.0),
+            window.min + egui::Vec2::from(ui_debugger_metrics.hint_offset),
             egui::Align2::LEFT_TOP,
             "click to pin · Ctrl+click to open the line · Esc to cancel",
-            egui::FontId::proportional(13.0),
+            egui::FontId::proportional(ui_debugger_metrics.hint_text_size),
             style::text(),
         );
     }

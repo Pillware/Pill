@@ -29,9 +29,6 @@
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
-/// The point size of the provenance glyphs, in the panel's rows and legend.
-const SETTING_ICON_SIZE: f32 = 14.0;
-
 /// The section key of the Project Settings tab's build targets.
 pub const PROJECT_SETTINGS_TARGETS_SECTION: &str = "project_settings.build_targets";
 
@@ -45,10 +42,11 @@ pub fn project_settings_panel(
     pending: &mut PendingEditorCommands,
     sections: &mut section::SectionSession,
 ) {
+    let icon_metrics = style::icon_metrics();
     let view = &snapshot.project_settings;
     let Some(directory) = view.directory.clone() else {
         ui.vertical_centered(|ui| {
-            ui.add_space(12.0);
+            ui.add_space(style::metrics().empty_message_top);
             ui.strong("No project is open");
             ui.weak("A project's settings are listed once the editor runs one.");
         });
@@ -87,7 +85,7 @@ pub fn project_settings_panel(
                     ui.label(
                         egui::RichText::new(provenance.glyph().glyph().to_string())
                             .family(egui::FontFamily::Name(icons::FAMILY.into()))
-                            .size(SETTING_ICON_SIZE),
+                            .size(icon_metrics.setting),
                     ),
                     provenance.tooltip(pill_engine::ApplyTiming::Startup),
                 );
@@ -130,23 +128,28 @@ pub fn layer_picker(
     let mut picked = view.layers.get(selected).cloned().unwrap_or(project_layer);
     ui.horizontal(|ui| {
         ui.label("Layer");
-        egui::ComboBox::from_id_salt(("project_settings_layer_combo", directory))
-            .selected_text(picked.picker_label())
-            .show_ui(ui, |ui| {
-                for (index, layer) in view.layers.iter().enumerate() {
-                    let layer_label = layer.picker_label();
-                    if widgets::record_response(
-                        ElementRole::ListRow,
-                        Some(layer_label.as_str()),
-                        ui.selectable_label(index == selected, layer_label.as_str()),
-                    )
-                    .clicked()
-                    {
-                        selected = index;
-                        picked = layer.clone();
-                    }
-                }
-            });
+        // The picker's button is a field and its list's rows are menu rows.
+        style::draw_in_field_style(ui, |ui| {
+            egui::ComboBox::from_id_salt(("project_settings_layer_combo", directory))
+                .selected_text(picked.picker_label())
+                .show_ui(ui, |ui| {
+                    style::draw_in_menu_row_style(ui, |ui| {
+                        for (index, layer) in view.layers.iter().enumerate() {
+                            let layer_label = layer.picker_label();
+                            if widgets::record_response(
+                                ElementRole::ListRow,
+                                Some(layer_label.as_str()),
+                                ui.selectable_label(index == selected, layer_label.as_str()),
+                            )
+                            .clicked()
+                            {
+                                selected = index;
+                                picked = layer.clone();
+                            }
+                        }
+                    });
+                });
+        });
         ui.weak(format!(
             "An edit writes {} in {}.",
             picked.block_text(),
@@ -236,42 +239,47 @@ pub fn build_target_row(
                 .target_layer(layer.file, frontend, target)
                 .and_then(|layer| layer.embedded_device.clone());
             let mut chosen = current.clone();
-            egui::ComboBox::from_id_salt((
-                "target_embedded_device_config",
-                directory,
-                layer.file.name(),
-                frontend,
-                target,
-            ))
-            .selected_text(
-                current
-                    .clone()
-                    .unwrap_or_else(|| "no embedded device config".to_string()),
-            )
-            .show_ui(ui, |ui| {
-                if widgets::record_response(
-                    ElementRole::ListRow,
-                    Some("no embedded device config"),
-                    ui.selectable_label(current.is_none(), "no embedded device config"),
+            // The picker's button is a field and its list's rows are menu rows.
+            style::draw_in_field_style(ui, |ui| {
+                egui::ComboBox::from_id_salt((
+                    "target_embedded_device_config",
+                    directory,
+                    layer.file.name(),
+                    frontend,
+                    target,
+                ))
+                .selected_text(
+                    current
+                        .clone()
+                        .unwrap_or_else(|| "no embedded device config".to_string()),
                 )
-                .clicked()
-                {
-                    chosen = None;
-                }
-                for embedded_device in &view.embedded_device_configs {
-                    if widgets::record_response(
-                        ElementRole::ListRow,
-                        Some(embedded_device.as_str()),
-                        ui.selectable_label(
-                            current.as_deref() == Some(embedded_device.as_str()),
-                            embedded_device,
-                        ),
-                    )
-                    .clicked()
-                    {
-                        chosen = Some(embedded_device.clone());
-                    }
-                }
+                .show_ui(ui, |ui| {
+                    style::draw_in_menu_row_style(ui, |ui| {
+                        if widgets::record_response(
+                            ElementRole::ListRow,
+                            Some("no embedded device config"),
+                            ui.selectable_label(current.is_none(), "no embedded device config"),
+                        )
+                        .clicked()
+                        {
+                            chosen = None;
+                        }
+                        for embedded_device in &view.embedded_device_configs {
+                            if widgets::record_response(
+                                ElementRole::ListRow,
+                                Some(embedded_device.as_str()),
+                                ui.selectable_label(
+                                    current.as_deref() == Some(embedded_device.as_str()),
+                                    embedded_device,
+                                ),
+                            )
+                            .clicked()
+                            {
+                                chosen = Some(embedded_device.clone());
+                            }
+                        }
+                    });
+                });
             });
             if chosen != current {
                 pending.push(vec![EditorCommand::SetBuildTargetEmbeddedDeviceConfig {
@@ -297,7 +305,11 @@ pub fn build_target_row(
         ));
         let mut buffer =
             ui.data_mut(|data| data.get_temp_mut_or(buffer_id, target.to_string()).clone());
-        let rename_field = ui.add(egui::TextEdit::singleline(&mut buffer).desired_width(90.0));
+        let rename_field = style::draw_field_text_edit(
+            ui,
+            egui::TextEdit::singleline(&mut buffer)
+                .desired_width(style::metrics().short_text_field_width),
+        );
         widgets::record_response(ElementRole::TextField, Some("target name"), rename_field);
         if kit::tooltip::on_hover_text(
             widgets::record_response(
@@ -352,7 +364,11 @@ pub fn add_target_row(
     ui.horizontal(|ui| {
         ui.label("  new");
         let mut buffer = ui.data_mut(|data| data.get_temp_mut_or_default::<String>(buffer_id).clone());
-        let add_field = ui.add(egui::TextEdit::singleline(&mut buffer).desired_width(90.0));
+        let add_field = style::draw_field_text_edit(
+            ui,
+            egui::TextEdit::singleline(&mut buffer)
+                .desired_width(style::metrics().short_text_field_width),
+        );
         widgets::record_response(ElementRole::TextField, Some("new target"), add_field);
         if kit::tooltip::on_hover_text(
             widgets::record_response(
@@ -390,6 +406,7 @@ pub fn project_setting_row(
     layer: &project_settings::SettingsLayerChoice,
     pending: &mut PendingEditorCommands,
 ) {
+    let icon_metrics = style::icon_metrics();
     let kind = resolve_setting_value_kind(row);
     let mut edit = None;
     let tooltip = row.tooltip();
@@ -398,7 +415,7 @@ pub fn project_setting_row(
             ui.label(
                 egui::RichText::new(row.provenance.glyph().glyph().to_string())
                     .family(egui::FontFamily::Name(icons::FAMILY.into()))
-                    .size(SETTING_ICON_SIZE),
+                    .size(icon_metrics.setting),
             ),
             tooltip.as_str(),
         );
@@ -431,7 +448,9 @@ pub fn project_setting_row(
                 local: Some(layer.file == project_settings::SettingsFile::Local),
             }]);
         }
-        None => {}
+        // Project settings have no live preview; a held drag only shows its
+        // draft in the control until release writes it.
+        Some(value_field::StoredValueEdit::Preview(_)) | None => {}
     }
 }
 

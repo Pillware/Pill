@@ -377,7 +377,7 @@ impl EditorWindow {
             let world = self.host.host_mut().engine_mut().world_mut();
             world
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.asset.clone())
+                .and_then(|selection| selection.asset().map(str::to_string))
         };
         if !listing_changed && selected_asset == self.asset_detail_path {
             return;

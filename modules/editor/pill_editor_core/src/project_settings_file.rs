@@ -32,6 +32,7 @@
 use std::ops::Range;
 
 // External crates
+use pill_engine::settings::BUILD_TARGET_OVERRIDES_KEY;
 use serde_norway::Value;
 
 // =============================================================================
@@ -40,9 +41,6 @@ use serde_norway::Value;
 
 /// The indentation one nesting level adds, in spaces.
 const INDENT_STEP: usize = 2;
-
-/// The section a build's per-frontend overrides live under.
-const BUILD_TARGET_OVERRIDES_KEY: &str = "build_target_overrides";
 
 // =============================================================================
 // Line kinds
@@ -198,15 +196,20 @@ pub fn remove_setting(text: &str, dotted_path: &str) -> Result<String, String> {
 
 /// Where a settings file writes a target's embedded device config.
 pub fn target_embedded_device_config_path(frontend: &str, name: &str) -> String {
-    format!("build_target_overrides.{frontend}.targets.{name}.device.embedded_device")
+    format!("{BUILD_TARGET_OVERRIDES_KEY}.{frontend}.targets.{name}.device.embedded_device")
 }
 
 /// Where a settings file writes one setting of a named target.
 ///
-/// `setting` is the path a module's own settings file uses: `entry.path`, or
-/// `entry` for its `enabled` switch.
+/// `setting` is the resolved path a row names: `entry.path`, or `entry` for
+/// its `enabled` switch. A module's value sits under `modules:` and a host
+/// entry's at the top level, as [`crate::project_settings::base_write_path`]
+/// spells it.
 pub fn target_setting_path(frontend: &str, name: &str, setting: &str) -> String {
-    format!("build_target_overrides.{frontend}.targets.{name}.modules.{setting}")
+    format!(
+        "{BUILD_TARGET_OVERRIDES_KEY}.{frontend}.targets.{name}.{}",
+        crate::project_settings::base_write_path(setting)
+    )
 }
 
 /// The header line of the target `name` under `frontend`, when the file has it.
@@ -667,6 +670,11 @@ build_target_overrides:
 
     #[test]
     fn a_target_setting_lands_in_its_own_block() {
+        assert_eq!(
+            "build_target_overrides.embedded_device.targets.esp32_s3.engine.debug_draw",
+            target_setting_path("embedded_device", "esp32_s3", "engine.debug_draw"),
+            "a host entry keeps its top-level path"
+        );
         let path = target_setting_path(
             "embedded_device",
             "esp32_s3",

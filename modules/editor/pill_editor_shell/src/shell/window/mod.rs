@@ -40,13 +40,6 @@ pub use caption::edge_strip;
 pub use caption::paint_glyph;
 pub use caption::window_button;
 pub use caption::CaptionButton;
-pub use caption::CAPTION_ACCENT_HEIGHT;
-pub use caption::CAPTION_BUTTON_WIDTH;
-pub use caption::CAPTION_DRAG_ZONE_MIN;
-pub use caption::CAPTION_GLYPH_SIDE;
-pub use caption::CAPTION_RESIZE_BORDER;
-pub use caption::CAPTION_RESTORE_OFFSET;
-pub use caption::CAPTION_TITLE_GAP;
 
 /// The [`bar`] module: the menu bar's rows and the actions they run.
 pub mod bar;
@@ -61,9 +54,6 @@ pub use bar::play_button;
 pub use bar::play_toolbar;
 pub use bar::run_menu_action;
 pub use bar::run_play_control;
-pub use bar::MENU_TITLE_GAP;
-pub use bar::PLAY_BAND_PADDING;
-pub use bar::PLAY_BUTTON_GAP;
 
 /// The [`palette`] module: the searchable command popup.
 pub mod palette;

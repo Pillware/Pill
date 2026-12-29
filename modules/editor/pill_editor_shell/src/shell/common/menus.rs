@@ -45,7 +45,8 @@ pub fn log_context_menu(area: &str) {
 /// Entities rows and strip, the Inspector's headings and strip, the Assets
 /// rows, tiles and strip - so no panel can forget to mark its menu. The dock's
 /// tab bar is the exception: it logs through [`log_context_menu`] and marks the
-/// menu it draws itself.
+/// menu it draws itself. The menu and its submenus are drawn with the editor's
+/// menu style.
 pub fn context_menu(
     area: &str,
     response: &egui::Response,
@@ -57,7 +58,9 @@ pub fn context_menu(
     if response.secondary_clicked() {
         log_context_menu(area);
     }
-    let opened = response.context_menu(|ui| contents(ui));
+    let opened = egui::Popup::context_menu(response)
+        .style(style::apply_editor_menu_style)
+        .show(|ui| contents(ui));
     // Step 2: claim the open menu's rectangle for the UI.
     mark_menu_region(opened, regions);
 }
@@ -118,13 +121,9 @@ pub fn component_menu_items(
             component: Some(component.to_string()),
         };
         let slot = UiSlot::component_context_menu(component);
-        let rows = component_menu_rows(placements.commands, placements.states, component, &target);
-        if !rows.is_empty() {
-            ui.separator();
-        }
-        for command in &rows {
-            placements.draw_row(ui, command, &slot, &target);
-        }
+        placements.draw_menu_section(ui, &slot, &target, &|slot| {
+            matches!(slot, UiSlot::ComponentContextMenu { .. }) && slot.matches_component(component)
+        });
     }
 }
 
@@ -140,7 +139,6 @@ pub fn scene_context_menu(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui)
         gizmo: settings,
         grid: viewer.snapshot.viewport.is_grid_visible(),
         grid_colour: viewer.snapshot.viewport.grid_colour,
-        gizmos: viewer.snapshot.gizmos_enabled,
         frame: viewer.snapshot.gizmo_frame.as_deref(),
         component_tools: &viewer.snapshot.component_tools,
     };

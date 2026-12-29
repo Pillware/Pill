@@ -20,9 +20,9 @@
 //! The file is plain data and pure functions over [`GizmoControlsState`]. A row
 //! queues the same edit the shortcuts and the viewport toolbar queue:
 //! `SetGizmoTool` for a tool, the space toggle and snapping,
-//! `CycleGizmoSpace` for the space toggle, `SetPreferences` for the grid's
-//! switch - which writes the grid colour's alpha - and `SetGizmos` for the
-//! component gizmos' switch.
+//! `CycleGizmoSpace` for the space toggle and `SetPreferences` for the grid's
+//! switch - which writes the grid colour's alpha. The component gizmos'
+//! switch is the viewport toolbar's Visibility popup, which queues `SetGizmos`.
 
 // Current crate
 use crate::editor_state::{ComponentToolRow, EditorCommand};
@@ -45,8 +45,6 @@ pub struct GizmoControlsState<'a> {
     pub grid: bool,
     /// The scene grid's line colour; the grid switch writes its alpha.
     pub grid_colour: [f32; 4],
-    /// Whether the engine's component gizmos draw.
-    pub gizmos: bool,
     /// The name of the tool frame the gizmo is in, when the active tool offers
     /// one and the space row has reached it.
     pub frame: Option<&'a str>,
@@ -61,7 +59,6 @@ impl Default for GizmoControlsState<'_> {
             gizmo: GizmoSettings::default(),
             grid: false,
             grid_colour: crate::preferences::VIEWPORT_GRID_COLOUR_DEFAULT,
-            gizmos: false,
             frame: None,
             component_tools: &[],
         }

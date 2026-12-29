@@ -19,8 +19,15 @@ clicks need a scene view in front, which that area leaves there.
 
 import re
 
+import yaml
+
 from core import log_layout
 from core.editor_log_tokens import (
+    CAMERA_FLIGHT_ENDED_TOKEN,
+    CAMERA_FLIGHT_PRESS_TOKEN,
+    CAMERA_FLIGHT_SPEED_SAVED_TOKEN,
+    CAMERA_FLIGHT_SPEED_TOKEN,
+    CAMERA_FLIGHT_STARTED_TOKEN,
     CAMERA_PATTERN,
     CAMERAS_TOKEN,
     NAVIGATION_CLICK_TOKEN,
@@ -31,9 +38,16 @@ from core.editor_log_tokens import (
     NAVIGATION_SNAP_STARTED_TOKEN,
     NAVIGATION_ZOOM_TOKEN,
     PANEL_ACTIVATED_TOKEN,
+    PREFERENCES_SAVED_TOKEN,
+    SCENE_VIEW_RECT_TOKEN,
 )
 from editor_step_areas import StepArea, StepContext
-from editor_step_support import print_ok, StepState
+from editor_step_support import (
+    logged_scene_rect,
+    print_ok,
+    wait_for_frame_advance,
+    StepState,
+)
 
 # The tolerance the camera angles are compared with: a snap lands on the axis
 # exactly, and only the printed float is rounded.
@@ -270,6 +284,132 @@ def run_navigation_gizmo_steps(state: StepState) -> None:
     moved = sum(abs(left - right) for left, right in zip(before["pivot"], after["pivot"]))
     assert moved > 1e-4, "the pan row moved no pivot: {} then {}".format(before, after)
     print_ok("the pan row slid the view")
+
+    # Step 8: RMB free-fly. A press released without moving is a click and does
+    # not fly; holding RMB and moving starts a flight that turns the view in
+    # place, moves it with WASD/QE in its own space, tunes the speed from the
+    # wheel and saves editor.fly_speed once on release.
+    session.request(
+        "dump scenes",
+        re.escape(SCENE_VIEW_RECT_TOKEN),
+        30,
+        "the scene view rectangles",
+    )
+    scene_rect = logged_scene_rect(session, 0)
+    assert scene_rect[4], "view 0 is not visible for the flight step"
+    # Away from the centre chip, which belongs to the UI.
+    press_x = scene_rect[0] + scene_rect[2] * 0.3
+    press_y = scene_rect[1] + scene_rect[3] * 0.35
+    before = camera(session, 0)
+    begin = session.length()
+    session.send("camera fly press {:.0f} {:.0f}".format(press_x, press_y))
+    session.wait(
+        message_pattern(CAMERA_FLIGHT_PRESS_TOKEN, r"\s+view=0"),
+        30,
+        "the right-button press",
+        begin,
+    )
+    session.send("camera fly release")
+    wait_for_frame_advance(session, "the still click released")
+    assert camera(session, 0) == before, "a still RMB press flew the camera"
+    print_ok("a still RMB press stays a click and does not fly")
+
+    moved_x = press_x + DRAG_POINTS
+    begin = session.length()
+    session.send("camera fly press {:.0f} {:.0f}".format(press_x, press_y))
+    session.send("camera fly move {:.0f} {:.0f}".format(moved_x, press_y))
+    session.wait(
+        message_pattern(CAMERA_FLIGHT_STARTED_TOKEN, r"\s+view=0"),
+        30,
+        "the flight started",
+        begin,
+    )
+    after = camera(session, 0)
+    assert abs(after["yaw"] - before["yaw"]) > ANGLE_TOLERANCE, (
+        "holding RMB and moving turned no yaw: {} then {}".format(before, after)
+    )
+    assert after["orthographic"], "the flight left the orthographic projection"
+    assert abs(after["height"] - before["height"]) < ANGLE_TOLERANCE, (
+        "the flight changed the orthographic height: {} then {}".format(
+            before, after
+        )
+    )
+    assert abs(after["distance"] - before["distance"]) < ANGLE_TOLERANCE, (
+        "the flight changed the orbit distance: {} then {}".format(before, after)
+    )
+    print_ok("holding RMB and moving turned the orthographic view in place")
+
+    pivot_before = after["pivot"]
+    session.send("camera fly keys 1 0 0")
+    wait_for_frame_advance(session, "a frame of forward flight")
+    wait_for_frame_advance(session, "a second frame of forward flight")
+    session.send("camera fly keys 0 0 0")
+    wait_for_frame_advance(session, "a frame with the flight keys released")
+    after = camera(session, 0)
+    flown = sum(
+        abs(left - right) for left, right in zip(pivot_before, after["pivot"])
+    )
+    assert flown > 1e-4, "held forward moved no pivot: {} then {}".format(
+        pivot_before, after["pivot"]
+    )
+    assert after["orthographic"], "forward flight left the orthographic projection"
+    assert abs(after["height"] - before["height"]) < ANGLE_TOLERANCE, (
+        "forward flight changed the orthographic height: {}".format(after)
+    )
+    print_ok("held forward moved the flying camera {:.3f} units in its own space".format(flown))
+
+    preferences_path = session.sandbox / "RustHybridEcs" / "preferences.yaml"
+    before_tuning = yaml.safe_load(preferences_path.read_text(encoding="utf-8")) or {}
+    assert (before_tuning.get("editor") or {}).get("fly_speed") != 1.32, (
+        "a flight wrote editor.fly_speed before the release: {}".format(before_tuning)
+    )
+    begin = session.length()
+    session.send("camera fly wheel 2")
+    session.wait(
+        message_pattern(
+            CAMERA_FLIGHT_SPEED_TOKEN,
+            r"\s+view=0\s+lines=2\.0\s+fly_speed=[0-9.eE+]+",
+        ),
+        30,
+        "the wheel tuned the flight",
+        begin,
+    )
+    session.send("camera fly release")
+    session.wait(
+        message_pattern(CAMERA_FLIGHT_ENDED_TOKEN, r"\s+view=0"),
+        30,
+        "the flight ended",
+        begin,
+    )
+    session.wait(
+        message_pattern(CAMERA_FLIGHT_SPEED_SAVED_TOKEN, r"\s+fly_speed=[0-9.eE+]+"),
+        30,
+        "the tuned fly speed saved",
+        begin,
+    )
+    session.wait(re.escape(PREFERENCES_SAVED_TOKEN), 30, "the fly speed preference written", begin)
+    expected_fly_speed = round(1.15 ** 2, 2)
+
+    def read_written_fly_speed(_text):
+        try:
+            document = yaml.safe_load(preferences_path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError):
+            document = {}
+        stored = (document.get("editor") or {}).get("fly_speed")
+        return True if stored == expected_fly_speed else None
+
+    session.wait_until(
+        read_written_fly_speed,
+        30,
+        "the file did not store editor.fly_speed={}".format(expected_fly_speed),
+        label="the fly speed file value",
+        poll=0.2,
+    )
+    print_ok("the wheel tuned the flight speed and release saved editor.fly_speed")
+
+    begin = session.length()
+    session.send("edit preference editor.fly_speed 1")
+    session.wait(re.escape(PREFERENCES_SAVED_TOKEN), 30, "the fly speed restored", begin)
 
 
 def _area_entry(context: "StepContext") -> None:

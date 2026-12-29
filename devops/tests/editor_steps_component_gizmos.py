@@ -56,6 +56,9 @@ WITNESS_TYPE_SUFFIX = "ShowcaseReferenceComponent"
 # the rendering extension's editor part draws a directional light's figure.
 OVERRIDDEN_TYPE_SUFFIX = "DirectionalLightComponent"
 
+# The camera type the same editor part draws a frustum for.
+CAMERA_OVERRIDE_SUFFIX = "CameraComponent"
+
 
 def message_pattern(token: str, fields: str) -> str:
     """The one-line pattern for a token followed by `fields`."""
@@ -105,11 +108,11 @@ def drawn_count(session, description):
     return int(witness_row(rows, description).group(5))
 
 
-def override_row(session, description):
-    """The row of the override an editor crate registered for the light."""
+def override_row(session, description, suffix=OVERRIDDEN_TYPE_SUFFIX):
+    """The row of the override an editor crate registered for a type."""
     dump = session.request("dump gizmos", GIZMO_OVERRIDE_PATTERN, 30, description)
     for match in re.finditer(GIZMO_OVERRIDE_PATTERN, dump):
-        if match.group(1).endswith(OVERRIDDEN_TYPE_SUFFIX):
+        if match.group(1).endswith(suffix):
             return match
     return None
 
@@ -356,6 +359,87 @@ def run_component_gizmo_steps(state: StepState) -> None:
     if selected_before and selected_before != "none":
         select_entity(session, selected_before, "the earlier selection restored")
     print_ok("the light came off again and the earlier selection is back")
+
+    # Step 9: the camera frustum override draws for a selected camera entity
+    # only. The camera component is attached and taken off again, so the scene
+    # keeps what it had.
+    rows = read_entities(session)
+    camera_carrier = next(
+        (display for display, label in rows if CAMERA_OVERRIDE_SUFFIX not in label), None
+    )
+    assert camera_carrier, "no entity without a camera to attach one to"
+    selected_before = read_primary(session)
+    begin = session.length()
+    applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
+    session.send("edit add {} {}".format(camera_carrier, CAMERA_OVERRIDE_SUFFIX))
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(HISTORY_PUSH_TOKEN),
+            r'\s+label="add {}"'.format(CAMERA_OVERRIDE_SUFFIX),
+        ),
+        30,
+        "the camera attach recorded",
+        begin,
+    )
+    wait_applied(session, applied_before, "the camera attach applied")
+    select_entity(session, camera_carrier, "the entity carrying the camera selected")
+    wait_for_frame_advance(session, "a frame with the camera selected")
+    override = override_row(session, "the camera's override row", CAMERA_OVERRIDE_SUFFIX)
+    assert override, "no override was registered for {}".format(CAMERA_OVERRIDE_SUFFIX)
+    assert override.group(3) == "replace", (
+        "the camera override mode is {} rather than replace".format(override.group(3))
+    )
+    assert override.group(4) == "selected", (
+        "the camera override draws when={} rather than for the selection".format(
+            override.group(4)
+        )
+    )
+    assert override.group(7) == "false", (
+        "the camera type declares a gizmo of its own: {}".format(override.group(0))
+    )
+    drew_selected = int(override.group(6))
+    assert drew_selected >= 1, (
+        "the camera override drew nothing while the camera was selected: {}".format(
+            override.group(0)
+        )
+    )
+    other_handle = next(
+        (
+            display
+            for display, label in rows
+            if display != camera_carrier and CAMERA_OVERRIDE_SUFFIX not in label
+        ),
+        None,
+    )
+    assert other_handle, "the scene carries no entity without a camera to select instead"
+    select_entity(session, other_handle, "another entity selected instead")
+    wait_for_frame_advance(session, "a frame with another entity selected")
+    override = override_row(
+        session, "the camera's override row after the selection moved", CAMERA_OVERRIDE_SUFFIX
+    )
+    assert int(override.group(6)) == 0, (
+        "the camera override kept drawing once the selection moved: {}".format(
+            override.group(0)
+        )
+    )
+    print_ok("the camera frustum override draws for the selected camera only")
+
+    begin = session.length()
+    applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
+    session.send("edit remove {} {}".format(camera_carrier, CAMERA_OVERRIDE_SUFFIX))
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(HISTORY_PUSH_TOKEN),
+            r'\s+label="remove {}"'.format(CAMERA_OVERRIDE_SUFFIX),
+        ),
+        30,
+        "the camera detach recorded",
+        begin,
+    )
+    wait_applied(session, applied_before, "the camera detach applied")
+    if selected_before and selected_before != "none":
+        select_entity(session, selected_before, "the earlier selection restored")
+    print_ok("the camera came off again and the earlier selection is back")
 
 
 def _area_entry(context: "StepContext") -> None:

@@ -23,19 +23,6 @@
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
-/// How much of the axis colour a ball pointing away keeps, so the positive and
-/// the negative ball of one axis read apart.
-const NEGATIVE_BALL_ALPHA: f32 = 0.45;
-
-/// How wide the circle's outline draws, in points.
-const CIRCLE_STROKE: f32 = 1.2;
-
-/// How wide an axis line draws, in points.
-const AXIS_LINE_WIDTH: f32 = 2.0;
-
-/// How opaque a row's button is while the pointer is away from it.
-const ROW_BUTTON_IDLE_OPACITY: f32 = 0.4;
-
 /// Draws one scene view's navigation gizmo and queues what a press on it asked
 /// for.
 ///
@@ -47,6 +34,7 @@ const ROW_BUTTON_IDLE_OPACITY: f32 = 0.4;
 /// rectangles join the frame's overlay regions.
 #[pill_hot_fn]
 pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view: usize) {
+    let navigation_metrics = style::editor_tokens().navigation;
     // Step 1: The camera this view draws with, and the figure that follows from
     // it. A view the executable has not published yet draws the default camera.
     let camera = viewer
@@ -79,8 +67,8 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
     if let Some(ring_colour) = circle_colour {
         let _ = painter.circle_stroke(
             layout.centre,
-            navigation::NAVIGATION_RADIUS,
-            egui::Stroke::new(CIRCLE_STROKE, ring_colour),
+            navigation_metrics.radius,
+            egui::Stroke::new(navigation_metrics.circle_stroke_width, ring_colour),
         );
     }
     // Step 4: An axis line from the centre to each positive ball that draws,
@@ -90,7 +78,7 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
     let axis_ink = |axis: navigation::NavigationAxis| {
         let ink = inspector::axis_color(axis.color_index());
         if axis.is_negative() {
-            icons::with_alpha(ink, NEGATIVE_BALL_ALPHA)
+            icons::with_alpha(ink, navigation_metrics.negative_ball_alpha)
         } else {
             ink
         }
@@ -100,7 +88,7 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
             continue;
         }
         // The axis facing the viewer sits on the centre and has no line.
-        if ball.offset.length() <= navigation::NAVIGATION_BALL_RADIUS {
+        if ball.offset.length() <= navigation_metrics.ball_radius {
             continue;
         }
         // A ball pointing away is a dimmed click target with no line.
@@ -109,7 +97,7 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
         }
         painter.line_segment(
             [layout.centre, layout.centre + ball.offset],
-            egui::Stroke::new(AXIS_LINE_WIDTH, axis_ink(ball.axis)),
+            egui::Stroke::new(navigation_metrics.axis_line_width, axis_ink(ball.axis)),
         );
     }
     for drawn_ball in &layout.balls {
@@ -119,7 +107,7 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
         let centre = layout.centre + drawn_ball.offset;
         painter.circle_filled(
             centre,
-            navigation::NAVIGATION_BALL_RADIUS,
+            navigation_metrics.ball_radius,
             axis_ink(drawn_ball.axis),
         );
         if drawn_ball.axis.shows_letter() {
@@ -148,10 +136,11 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
             }
         }
     }
-    // Step 6: The three buttons in one row under the figure, filled with the
-    // theme's light gray: half transparent at rest and opaque while hovered or
-    // held. The projection button takes a click; the zoom and pan buttons are
-    // drag handles, so they take a drag and no click.
+    // Step 6: The three buttons in one row under the figure, in the viewport
+    // toolbar's look: the overlay's fill and border, its hover fill under the
+    // pointer and its open fill while held, the icon muted at rest and strong
+    // under the pointer. The projection button takes a click; the zoom and pan
+    // buttons are drag handles, so they take a drag and no click.
     let icon_side = ui.text_style_height(&egui::TextStyle::Button);
     for (row, rect) in &layout.rows {
         let sense = match row {
@@ -167,15 +156,23 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
                 sense,
             ),
         );
-        let opaque = button.hovered() || button.is_pointer_button_down_on() || button.dragged();
-        let opacity = if opaque { 1.0 } else { ROW_BUTTON_IDLE_OPACITY };
-        let fill = icons::with_alpha(style::text(), opacity);
-        let icon_colour = icons::with_alpha(style::frame(), opacity);
+        let is_held = button.is_pointer_button_down_on() || button.dragged();
+        let (fill, icon_colour) = if is_held {
+            (style::overlay_open(), style::text_strong())
+        } else if button.hovered() {
+            (style::overlay_hover(), style::text_strong())
+        } else {
+            (style::overlay(), style::text_muted())
+        };
+        let editor_tokens = style::editor_tokens();
         ui.painter().rect(
             *rect,
-            ui.style().visuals.widgets.inactive.corner_radius,
+            editor_tokens.scene.overlay_corner_radius,
             fill,
-            egui::Stroke::NONE,
+            egui::Stroke::new(
+                editor_tokens.floating_panel.border_width,
+                style::overlay_border(),
+            ),
             egui::StrokeKind::Inside,
         );
         icons::paint_duotone(
@@ -236,8 +233,8 @@ pub fn navigation_overlay(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui,
                 item = ball.axis.name(),
                 x = centre.x,
                 y = centre.y,
-                width = navigation::NAVIGATION_BALL_RADIUS * 2.0,
-                height = navigation::NAVIGATION_BALL_RADIUS * 2.0,
+                width = navigation_metrics.ball_radius * 2.0,
+                height = navigation_metrics.ball_radius * 2.0,
                 "navigation item"
             );
         }
@@ -298,7 +295,6 @@ mod tests {
                     pressed_badge: None,
                     pending: &mut pending,
                     viewport_toolbar: &mut ViewportToolbarSession::default(),
-                    label_columns: &mut LabelColumnSession::default(),
                     navigation: &mut navigation_session,
                     sections: &mut section::SectionSession::default(),
                     browser: &mut ProjectBrowser::default(),
@@ -308,7 +304,6 @@ mod tests {
                     game_rect: None,
                     overlay_regions: Vec::new(),
                     frames_per_second: 60.0,
-                    accent_panel: None,
                     deferred: &mut FrameRequests::default(),
                     console_filters: &mut ConsoleFilterSettings::default(),
                     console_session: &mut ConsoleSession::default(),
@@ -331,7 +326,6 @@ mod tests {
                     marquee: None,
                     gizmo_label: None,
                     game_capture: None,
-                    unsaved_asset_paths: &[],
                 };
                 let viewport = ui.max_rect();
                 navigation_overlay(&mut viewer, ui, 0);
@@ -358,48 +352,25 @@ mod tests {
         fn collect_lines(
             shapes: &[egui::epaint::ClippedShape],
         ) -> Vec<([egui::Pos2; 2], egui::Stroke)> {
-            fn walk(
-                shapes: &[egui::Shape],
-                found_segments: &mut Vec<([egui::Pos2; 2], egui::Stroke)>,
-            ) {
-                for shape in shapes {
-                    match shape {
-                        egui::Shape::LineSegment { points, stroke } => {
-                            found_segments.push((*points, *stroke))
-                        }
-                        egui::Shape::Vec(children) => walk(children, found_segments),
-                        _ => {}
-                    }
-                }
-            }
             let mut collected = Vec::new();
-            for clipped in shapes {
-                walk(std::slice::from_ref(&clipped.shape), &mut collected);
-            }
+            visit_painted_shapes(shapes, |shape| {
+                if let egui::Shape::LineSegment { points, stroke } = shape {
+                    collected.push((*points, *stroke));
+                }
+            });
             collected
         }
 
         fn collect_ball_fills(
             shapes: &[egui::epaint::ClippedShape],
         ) -> Vec<(egui::Pos2, f32, egui::Color32)> {
-            fn walk(
-                shapes: &[egui::Shape],
-                found_fills: &mut Vec<(egui::Pos2, f32, egui::Color32)>,
-            ) {
-                for shape in shapes {
-                    match shape {
-                        egui::Shape::Circle(circle) if circle.fill.a() > 0 => {
-                            found_fills.push((circle.center, circle.radius, circle.fill));
-                        }
-                        egui::Shape::Vec(children) => walk(children, found_fills),
-                        _ => {}
-                    }
-                }
-            }
             let mut collected = Vec::new();
-            for clipped in shapes {
-                walk(std::slice::from_ref(&clipped.shape), &mut collected);
-            }
+            visit_painted_shapes(shapes, |shape| match shape {
+                egui::Shape::Circle(circle) if circle.fill.a() > 0 => {
+                    collected.push((circle.center, circle.radius, circle.fill));
+                }
+                _ => {}
+            });
             collected
         }
 
@@ -435,7 +406,7 @@ mod tests {
                 (points[0] - layout.centre).length() < 0.01
                     && (points[1] - ball_centre).length() < 0.01
             });
-            if ball.offset.length() > navigation::NAVIGATION_BALL_RADIUS {
+            if ball.offset.length() > style::editor_tokens().navigation.ball_radius {
                 side_balls += 1;
                 if ball.axis.is_negative() {
                     assert!(
@@ -469,7 +440,7 @@ mod tests {
             }
             let fill_at_ball = ball_fills.iter().find(|(centre, radius, _fill)| {
                 (*centre - ball_centre).length() < 0.01
-                    && (*radius - navigation::NAVIGATION_BALL_RADIUS).abs() < 0.01
+                    && (*radius - style::editor_tokens().navigation.ball_radius).abs() < 0.01
             });
             let (_, _, fill) =
                 fill_at_ball.unwrap_or_else(|| panic!("{} has no filled ball", ball.axis.name()));
@@ -533,24 +504,17 @@ mod tests {
     #[test]
     fn the_navigation_circle_shows_only_on_hover_and_in_gray_while_held() {
         fn collect_circle_strokes(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Stroke> {
-            fn walk(shapes: &[egui::Shape], found_strokes: &mut Vec<egui::Stroke>) {
-                for shape in shapes {
-                    match shape {
-                        egui::Shape::Circle(circle)
-                            if circle.stroke.width > 0.0
-                                && (circle.radius - navigation::NAVIGATION_RADIUS).abs() < 0.01 =>
-                        {
-                            found_strokes.push(circle.stroke);
-                        }
-                        egui::Shape::Vec(children) => walk(children, found_strokes),
-                        _ => {}
-                    }
-                }
-            }
+            let navigation_metrics = style::editor_tokens().navigation;
             let mut collected = Vec::new();
-            for clipped in shapes {
-                walk(std::slice::from_ref(&clipped.shape), &mut collected);
-            }
+            visit_painted_shapes(shapes, |shape| match shape {
+                egui::Shape::Circle(circle)
+                    if circle.stroke.width > 0.0
+                        && (circle.radius - navigation_metrics.radius).abs() < 0.01 =>
+                {
+                    collected.push(circle.stroke);
+                }
+                _ => {}
+            });
             collected
         }
 
@@ -606,7 +570,10 @@ mod tests {
             "one circle draws while the pointer is over it"
         );
         assert_eq!(hover_strokes[0].color, style::text_muted());
-        assert_eq!(hover_strokes[0].width, CIRCLE_STROKE);
+        assert_eq!(
+            hover_strokes[0].width,
+            style::editor_tokens().navigation.circle_stroke_width
+        );
         let held_strokes = &strokes_per_pass[3];
         assert_eq!(
             held_strokes.len(),
@@ -625,27 +592,15 @@ mod tests {
             shapes: &[egui::epaint::ClippedShape],
             target: egui::Rect,
         ) -> Vec<egui::Color32> {
-            fn walk(
-                shapes: &[egui::Shape],
-                target: egui::Rect,
-                found_fills: &mut Vec<egui::Color32>,
-            ) {
-                for shape in shapes {
-                    match shape {
-                        egui::Shape::Rect(rect_shape)
-                            if rect_shape.rect == target && rect_shape.fill.a() > 0 =>
-                        {
-                            found_fills.push(rect_shape.fill);
-                        }
-                        egui::Shape::Vec(children) => walk(children, target, found_fills),
-                        _ => {}
-                    }
-                }
-            }
             let mut collected = Vec::new();
-            for clipped in shapes {
-                walk(std::slice::from_ref(&clipped.shape), target, &mut collected);
-            }
+            visit_painted_shapes(shapes, |shape| match shape {
+                egui::Shape::Rect(rect_shape)
+                    if rect_shape.rect == target && rect_shape.fill.a() > 0 =>
+                {
+                    collected.push(rect_shape.fill);
+                }
+                _ => {}
+            });
             collected
         }
 
@@ -696,18 +651,22 @@ mod tests {
         assert_eq!(idle_fills.len(), 1, "one button fill draws at rest");
         assert_eq!(
             idle_fills[0],
-            icons::with_alpha(style::text(), ROW_BUTTON_IDLE_OPACITY),
-            "the button at rest is dimmed to its idle opacity"
+            style::overlay(),
+            "the button at rest takes the overlay's fill"
         );
         let hover_fills = &fills_per_pass[2];
         assert_eq!(hover_fills.len(), 1, "one button fill draws on hover");
         assert_eq!(
             hover_fills[0],
-            style::text(),
-            "the hovered button is opaque"
+            style::overlay_hover(),
+            "the hovered button takes the overlay's hover fill"
         );
         let held_fills = &fills_per_pass[3];
         assert_eq!(held_fills.len(), 1, "one button fill draws while held");
-        assert_eq!(held_fills[0], style::text(), "the held button is opaque");
+        assert_eq!(
+            held_fills[0],
+            style::overlay_open(),
+            "the held button takes the overlay's open fill"
+        );
     }
 }

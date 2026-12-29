@@ -43,6 +43,8 @@ use pill_ui_theme::{FontFamilyName, Rgba, Stroke, Theme, WidgetStyle};
 
 /// The family name a theme's `display` font is registered under.
 pub const DISPLAY_FAMILY: &str = "display";
+/// The family name a theme's `semibold` font is registered under.
+pub const SEMIBOLD_FAMILY: &str = "semibold";
 
 /// The font-definition key a theme's body font is registered under.
 pub const THEME_BODY_KEY: &str = "theme.body";
@@ -50,6 +52,8 @@ pub const THEME_BODY_KEY: &str = "theme.body";
 pub const THEME_DISPLAY_KEY: &str = "theme.display";
 /// The font-definition key a theme's monospace font is registered under.
 pub const THEME_MONOSPACE_KEY: &str = "theme.monospace";
+/// The font-definition key a theme's semibold font is registered under.
+pub const THEME_SEMIBOLD_KEY: &str = "theme.semibold";
 
 /// Whether `font_key` names one of the theme's own fonts.
 ///
@@ -76,6 +80,8 @@ pub struct ThemeFonts {
     pub display: Option<Vec<u8>>,
     /// The monospace font's bytes.
     pub monospace: Option<Vec<u8>>,
+    /// The semibold font's bytes.
+    pub semibold: Option<Vec<u8>>,
 }
 
 /// The font set last installed, recorded by the caller.
@@ -88,10 +94,15 @@ pub struct ThemeFonts {
 pub struct FontSignature(Option<u64>);
 
 impl FontSignature {
-    /// Computes the signature of `fonts` from the bytes of all three families.
+    /// Computes the signature of `fonts` from the bytes of every family.
     pub fn of(fonts: &ThemeFonts) -> Self {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for bytes in [&fonts.body, &fonts.display, &fonts.monospace] {
+        for bytes in [
+            &fonts.body,
+            &fonts.display,
+            &fonts.monospace,
+            &fonts.semibold,
+        ] {
             match bytes {
                 Some(bytes) => {
                     1u8.hash(&mut hasher);
@@ -211,9 +222,12 @@ pub fn build_style(theme: &Theme, base_style: &egui::Style) -> egui::Style {
 /// proportional list (an icon font's fallback chain, for example) carries the
 /// theme's body font as well.
 ///
-/// The `display` family always exists, so a style can name it even when the
-/// theme ships no display font. In that case it holds whatever the proportional
-/// family holds.
+/// The `display` and `semibold` families always exist, so a style can name
+/// them even when the theme ships neither font. The `display` family then holds
+/// whatever the proportional family holds. The `semibold` family holds the
+/// theme's semibold font, then the semibold faces the caller registered under
+/// [`SEMIBOLD_FAMILY`], then the proportional family, so a glyph no semibold
+/// face has still draws in the body font.
 pub fn font_definitions(
     fonts: &ThemeFonts,
     append_builtin_fonts: impl FnOnce(&mut FontDefinitions),
@@ -260,10 +274,34 @@ pub fn font_definitions(
         );
         display_family.push(THEME_DISPLAY_KEY.to_owned());
     }
-    display_family.extend(proportional);
+    display_family.extend(proportional.iter().cloned());
     definitions
         .families
         .insert(FontFamily::Name(DISPLAY_FAMILY.into()), display_family);
+
+    // Step 4: the `semibold` family - the theme's semibold font, the caller's
+    // semibold faces, then the proportional family.
+    let semibold_key = FontFamily::Name(SEMIBOLD_FAMILY.into());
+    let mut semibold_family = Vec::new();
+    if let Some(bytes) = &fonts.semibold {
+        definitions.font_data.insert(
+            THEME_SEMIBOLD_KEY.to_owned(),
+            Arc::new(FontData::from_owned(bytes.clone())),
+        );
+        semibold_family.push(THEME_SEMIBOLD_KEY.to_owned());
+    }
+    semibold_family.extend(
+        definitions
+            .families
+            .remove(&semibold_key)
+            .unwrap_or_default(),
+    );
+    for font_key in proportional {
+        if !semibold_family.contains(&font_key) {
+            semibold_family.push(font_key);
+        }
+    }
+    definitions.families.insert(semibold_key, semibold_family);
     definitions
 }
 
@@ -318,12 +356,13 @@ fn text_style_key(style_name: &str) -> TextStyle {
 
 /// Returns the egui font family for a theme font family.
 ///
-/// `Display` maps to the named `display` family.
+/// `Display` and `Semibold` map to the named families of the same name.
 fn text_style_family(family: FontFamilyName) -> FontFamily {
     match family {
         FontFamilyName::Proportional => FontFamily::Proportional,
         FontFamilyName::Monospace => FontFamily::Monospace,
         FontFamilyName::Display => FontFamily::Name(DISPLAY_FAMILY.into()),
+        FontFamilyName::Semibold => FontFamily::Name(SEMIBOLD_FAMILY.into()),
     }
 }
 
@@ -478,6 +517,55 @@ mod tests {
             ui.label(text);
         });
         pass_output.textures_delta.clear();
+    }
+
+    /// The semibold family puts the theme's semibold font first, the caller's
+    /// semibold faces next and the proportional family last, each key once.
+    #[test]
+    fn the_semibold_family_orders_theme_caller_then_proportional() {
+        let fonts = ThemeFonts {
+            body: Some(vec![0, 1, 2, 3]),
+            semibold: Some(vec![4, 5, 6, 7]),
+            ..ThemeFonts::default()
+        };
+        let definitions = font_definitions(&fonts, |definitions| {
+            definitions.font_data.insert(
+                "builtin.semibold".to_owned(),
+                Arc::new(FontData::from_static(&[9, 9])),
+            );
+            definitions.families.insert(
+                FontFamily::Name(SEMIBOLD_FAMILY.into()),
+                vec!["builtin.semibold".to_owned()],
+            );
+        });
+
+        let semibold = definitions
+            .families
+            .get(&FontFamily::Name(SEMIBOLD_FAMILY.into()))
+            .expect("the semibold family");
+        assert_eq!(
+            semibold.first().map(String::as_str),
+            Some(THEME_SEMIBOLD_KEY)
+        );
+        assert_eq!(
+            semibold.get(1).map(String::as_str),
+            Some("builtin.semibold")
+        );
+        assert_eq!(semibold.get(2).map(String::as_str), Some(THEME_BODY_KEY));
+        let body_count = semibold.iter().filter(|key| *key == THEME_BODY_KEY).count();
+        assert_eq!(body_count, 1);
+    }
+
+    /// A text style that names `semibold` draws in the named family.
+    #[test]
+    fn a_semibold_text_style_maps_to_the_named_family() {
+        let theme = themed(r#"{"text_styles": {"label": {"size": 12, "family": "semibold"}}}"#);
+        let style = build_style(&theme, &egui::Style::default());
+        let label = style
+            .text_styles
+            .get(&TextStyle::Name("label".into()))
+            .expect("the label style");
+        assert_eq!(label.family, FontFamily::Name(SEMIBOLD_FAMILY.into()));
     }
 
     #[test]

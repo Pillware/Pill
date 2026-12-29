@@ -41,6 +41,10 @@ use std::time::Duration;
 /// loop sooner.
 pub const IDLE_POLL: Duration = Duration::from_millis(250);
 
+/// How much of each new frame's rate goes into the displayed FPS; the rest
+/// keeps the running average.
+const FPS_SMOOTHING: f32 = 0.1;
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -51,6 +55,10 @@ pub const IDLE_POLL: Duration = Duration::from_millis(250);
 /// and `resized`, the scripted channel sets `scripted`, and the frame itself
 /// sets `snapshot`, `animating` and `repaint_requested`. The whole demand is
 /// cleared at the end of the frame that honoured it.
+///
+/// Any flag asks for a frame at once. `animating` and `repaint_requested` are
+/// set again on each frame while something is moving or egui has asked to
+/// repaint, so the loop keeps drawing until both clear.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameDemand {
     /// Input arrived from a window - a pointer move or button, a key or text,
@@ -84,15 +92,6 @@ impl FrameDemand {
             || self.animating
             || self.repaint_requested
             || self.badge
-    }
-
-    /// Whether input, a scripted command, a changed snapshot, a resize or a
-    /// changed badge asked for the frame.
-    ///
-    /// The other two reasons - something moving and egui's repaint request -
-    /// are checked separately by [`Cadence::decide`].
-    pub fn urgent(&self) -> bool {
-        self.input || self.scripted || self.snapshot || self.resized || self.badge
     }
 }
 
@@ -166,11 +165,11 @@ impl Cadence {
 
     /// Decide when to draw next.
     ///
-    /// The loop draws at once when the cadence is continuous, when
-    /// [`FrameDemand::urgent`] is set, while something is moving, or when egui
-    /// asked for a repaint. Otherwise the frame sleeps for [`IDLE_POLL`].
+    /// The loop draws at once when the cadence is continuous or
+    /// [`FrameDemand::any`] reports a reason to draw, and sleeps for
+    /// [`IDLE_POLL`] otherwise.
     pub fn decide(&self, demand: FrameDemand) -> FrameWake {
-        if self.continuous || demand.urgent() || demand.animating || demand.repaint_requested {
+        if self.continuous || demand.any() {
             FrameWake::Immediate
         } else {
             FrameWake::After(IDLE_POLL)
@@ -185,12 +184,43 @@ impl Default for Cadence {
 }
 
 // =============================================================================
+// Free Functions
+// =============================================================================
+
+/// Computes the displayed frame rate after one frame.
+///
+/// `delta_seconds` is the frame's duration; a non-positive duration leaves
+/// `previous` unchanged. A non-positive `previous` seeds the average from the
+/// first frame's rate.
+pub fn compute_smoothed_fps(previous: f32, delta_seconds: f32) -> f32 {
+    if delta_seconds <= 0.0 {
+        return previous;
+    }
+    let instantaneous_fps = 1.0 / delta_seconds;
+    if previous > 0.0 {
+        previous * (1.0 - FPS_SMOOTHING) + instantaneous_fps * FPS_SMOOTHING
+    } else {
+        instantaneous_fps
+    }
+}
+
+// =============================================================================
 // Tests
 // =============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_smoothed_rate_seeds_from_the_first_frame_and_moves_by_one_weight() {
+        assert!((compute_smoothed_fps(0.0, 0.02) - 50.0).abs() < f32::EPSILON);
+        let smoothed_rate = compute_smoothed_fps(50.0, 0.04);
+        let expected = 50.0 * (1.0 - FPS_SMOOTHING) + 25.0 * FPS_SMOOTHING;
+        assert!((smoothed_rate - expected).abs() < 1e-4);
+        assert_eq!(compute_smoothed_fps(smoothed_rate, 0.0), smoothed_rate);
+        assert_eq!(compute_smoothed_fps(smoothed_rate, -1.0), smoothed_rate);
+    }
 
     #[test]
     fn a_continuous_cadence_always_draws_at_once() {

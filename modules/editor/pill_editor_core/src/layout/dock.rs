@@ -368,20 +368,6 @@ impl EditorDock {
         self.state.find_tab(&tab).is_some()
     }
 
-    /// The tab the shell's accent line marks: the active tab of the focused
-    /// leaf.
-    ///
-    /// A fresh dock has no focused leaf until a click or [`activate_panel`]
-    /// picks one, so the first leaf's active tab stands in until then and the
-    /// strip always shows one focused group.
-    pub fn focused_panel(&self) -> Option<EditorPanel> {
-        let leaf = match self.state.focused_leaf() {
-            Some(path) => self.state[path.surface][path.node].get_leaf()?,
-            None => self.state.iter_leaves().next().map(|(_path, leaf)| leaf)?,
-        };
-        leaf.tabs.get(leaf.active.0).copied()
-    }
-
     /// The tab a new scene view takes: one past the highest view index the
     /// dock holds today.
     ///
@@ -807,25 +793,6 @@ mod tests {
             .expect("the tab sits in a leaf");
         let active = leaf.tabs[leaf.active.0];
         assert_eq!(active, EditorPanel::Systems);
-    }
-
-    #[test]
-    fn the_focused_panel_is_the_active_tab_of_the_focused_leaf() {
-        let mut dock = EditorDock::new();
-        assert!(
-            dock.focused_panel().is_some(),
-            "a fresh dock still marks one tab before the first click"
-        );
-        // Bringing the Game tab forward focuses the centre group and marks
-        // it, not the group's first tab.
-        assert!(activate_panel(dock.state_mut(), EditorPanel::Game));
-        assert_eq!(dock.focused_panel(), Some(EditorPanel::Game));
-        // Another group's tab takes the mark over with its own leaf.
-        assert!(activate_panel(dock.state_mut(), EditorPanel::Inspector));
-        assert_eq!(dock.focused_panel(), Some(EditorPanel::Inspector));
-        // Within the focused group, the mark follows the active tab.
-        assert!(activate_panel(dock.state_mut(), EditorPanel::Systems));
-        assert_eq!(dock.focused_panel(), Some(EditorPanel::Systems));
     }
 
     #[test]

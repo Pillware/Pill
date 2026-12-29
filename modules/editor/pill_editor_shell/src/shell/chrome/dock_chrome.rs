@@ -1,15 +1,9 @@
-//! The dock's own chrome: the tab icons, the focused tab's accent line and the
-//! move that redocks a floating surface's tabs.
+//! The dock's own chrome: the tab icons and the move that redocks a floating
+//! surface's tabs.
 //!
 //! # Responsibilities
 //!
 //! - [`panel_icon`]: the icon a dock tab draws beside its title.
-//! - [`build_panel_accent_rect`] and [`build_panel_accent_corners`]: the
-//!   accent cap along the tab's top edge and the rounded top corners it
-//!   follows.
-//! - [`paint_panel_accent_line`]: the accent line on the focused tab's top
-//!   edge, which the dock does not draw itself, drawn only while
-//!   [`PANEL_ACCENT_LINE_ENABLED`] is on.
 //! - [`apply_panel_redock`]: puts a floating surface's tabs back into the dock.
 //!
 //! The globs below are absolute paths, so a patch crate resolves them too.
@@ -22,15 +16,6 @@
 use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
 use pill_editor_shell::shell::*;
-
-// =============================================================================
-// Constants
-// =============================================================================
-
-/// Whether the focused group's active tab draws the accent line along its top
-/// edge. While it is off, the raised block and the text colour alone mark the
-/// active tab; [`paint_panel_accent_line`] itself still works when called.
-pub const PANEL_ACCENT_LINE_ENABLED: bool = false;
 
 // =============================================================================
 // Free Functions
@@ -61,41 +46,6 @@ pub fn panel_icon(tab: EditorPanel) -> icons::Icon {
         // glyph for an extension, so the panel uses the four-cell grid.
         EditorPanel::Module(_) => icons::Icon::GridFour,
     }
-}
-
-/// Returns the accent cap along the active tab's top edge: the tab's whole
-/// width and as tall as the accent line is wide.
-pub fn build_panel_accent_rect(tab_rect: egui::Rect, line_width: f32) -> egui::Rect {
-    egui::Rect::from_min_size(tab_rect.min, egui::vec2(tab_rect.width(), line_width))
-}
-
-/// Returns the top corner radius of a raised dock tab for `radius`: the top
-/// two corners rounded, the bottom two square.
-pub fn build_panel_accent_corners(radius: u8) -> egui::CornerRadius {
-    egui::CornerRadius {
-        nw: radius,
-        ne: radius,
-        sw: 0,
-        se: 0,
-    }
-}
-
-/// Paints the theme's accent line along the focused tab's top edge.
-///
-/// The active tab is a raised block that joins its panel body; the dock draws
-/// one line colour for every tab, so the accent that marks the focused group's
-/// active tab is left to the shell. The line takes the theme's accent colour
-/// and underline width, and its top corners follow the block's radius.
-///
-/// Public because [`panel_button`]'s generated hot patch reaches it through the
-/// package path.
-pub fn paint_panel_accent_line(response: &egui::Response) {
-    let accent_rect = build_panel_accent_rect(response.rect, style::tab_underline_width());
-    response.ctx.layer_painter(response.layer_id).rect_filled(
-        accent_rect,
-        build_panel_accent_corners(style::DOCK_TAB_CORNER_RADIUS),
-        style::accent(),
-    );
 }
 
 /// Brings a floating surface's tabs back into the dock: the Redock item of a
@@ -143,48 +93,5 @@ mod tests {
                 icons::Icon::GridFour
             );
         }
-    }
-
-    /// The accent cap spans the tab's whole width and sits on its top edge.
-    #[test]
-    fn the_panel_accent_line_sits_on_the_tabs_top_edge() {
-        let tab_rect = egui::Rect::from_min_size(egui::pos2(40.0, 20.0), egui::vec2(120.0, 30.0));
-        let accent_rect = build_panel_accent_rect(tab_rect, 2.0);
-        assert_eq!(accent_rect.left(), tab_rect.left());
-        assert_eq!(accent_rect.right(), tab_rect.right());
-        assert_eq!(accent_rect.top(), tab_rect.top());
-        assert_eq!(accent_rect.height(), 2.0);
-    }
-
-    /// The painted line takes the theme's accent colour and underline width,
-    /// and its top corners follow the raised block's radius.
-    #[test]
-    fn painting_the_accent_line_fills_the_tabs_top_edge_in_the_accent() {
-        let egui_context = egui::Context::default();
-        let tab_rect = egui::Rect::from_min_size(egui::pos2(40.0, 20.0), egui::vec2(120.0, 30.0));
-        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
-            let response =
-                ui.interact(tab_rect, ui.id().with("tab"), egui::Sense::click_and_drag());
-            paint_panel_accent_line(&response);
-        });
-        frame_output.textures_delta.clear();
-        let accent_fills: Vec<&egui::epaint::RectShape> = frame_output
-            .shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(rect) if rect.fill == style::accent() => Some(rect),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(accent_fills.len(), 1, "one accent fill covers the tab");
-        let accent = accent_fills[0];
-        assert_eq!(
-            accent.rect,
-            build_panel_accent_rect(tab_rect, style::tab_underline_width())
-        );
-        assert_eq!(
-            accent.corner_radius,
-            build_panel_accent_corners(style::DOCK_TAB_CORNER_RADIUS)
-        );
     }
 }

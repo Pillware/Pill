@@ -94,10 +94,7 @@ impl EditorHookRequests {
     /// Registers the resource, inserting a default only when the world has
     /// none.
     pub fn ensure(world: &mut pill_engine::World) {
-        world.register_resource::<Self>();
-        if world.get_resource::<Self>().is_none() {
-            world.insert_resource(Self::default());
-        }
+        crate::commands::ensure_resource::<Self>(world);
     }
 }
 

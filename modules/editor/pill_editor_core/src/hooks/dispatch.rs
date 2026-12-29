@@ -401,22 +401,16 @@ impl HookSession {
     /// Compares the live selection and tool state with the last reported one
     /// and fires what changed.
     pub(crate) fn fire_diffs(&mut self, engine: &mut Engine) {
-        let (selection, active_tool, elements) = {
+        let (selection, active_tool) = {
             let world = engine.world();
             let selection = selection_copy(world);
-            (
-                watch::snapshot(&selection),
-                watch::active_tool(world),
-                watch::element_watch(&selection),
-            )
+            (watch::snapshot(&selection), watch::active_tool(world))
         };
-        if engine.world().get_resource::<HookWatch>().is_none() {
-            engine.world_mut().insert_resource(HookWatch::default());
-        }
+        HookWatch::ensure(engine.world_mut());
         let Some(changes) = engine
             .world_mut()
             .get_resource_mut::<HookWatch>()
-            .map(|watch| watch.apply(selection, active_tool, elements))
+            .map(|watch| watch.apply(selection, active_tool))
         else {
             return;
         };
@@ -454,7 +448,7 @@ impl HookSession {
     /// join: they become one recorded step labelled after the callback that
     /// queued them, `hook {source}`. Its controls (a tool, a space, snapping)
     /// never record, so they run as one unrecorded batch of their own, exactly
-    /// what the toolbox's rows queue.
+    /// what the viewport toolbar's rows queue.
     pub(crate) fn take_queued_batches(&mut self) -> Vec<PendingCommandBatch> {
         let mut batches = Vec::new();
         let controls = self.queue.take_controls();

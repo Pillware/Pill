@@ -3,9 +3,10 @@
 //!
 //! # Responsibilities
 //!
-//! - [`draw_editor_ui_debugger_panel`]: draws the debugger's state and its controls -
-//!   the On, Pick and Off buttons, the pinned element's parent containers as
-//!   selectable entries, and the details of the selected entry.
+//! - [`draw_editor_ui_debugger_panel`]: draws the debugger's state and its
+//!   controls - the Turn on and Turn off buttons, the Pick an element toggle
+//!   (Escape cancels) - the pinned element's parent containers as selectable
+//!   entries, and the details of the selected entry.
 //! - [`build_debugger_entries`]: the pinned element and its parent containers
 //!   as the tab's entries, each with the helper that drew it.
 //! - [`log_ui_debugger_state`]: the one `editor ui debugger` line every
@@ -67,6 +68,7 @@ pub fn draw_editor_ui_debugger_panel(
     debugger: &mut EditorUiDebugger,
     requests: &mut ShellRequests,
 ) {
+    let row_metrics = style::metrics();
     ui.heading("Editor UI Debugger");
     ui.label(
         egui::RichText::new(
@@ -74,7 +76,7 @@ pub fn draw_editor_ui_debugger_panel(
         )
         .weak(),
     );
-    ui.add_space(8.0);
+    ui.add_space(style::editor_tokens().ui_debugger.block_gap);
     if !debugger.enabled {
         ui.label(egui::RichText::new("The debugger is off.").weak());
         if ui.button("Turn on").clicked() {
@@ -83,7 +85,7 @@ pub fn draw_editor_ui_debugger_panel(
         }
         return;
     }
-    ui.horizontal(|ui| {
+    style::draw_tool_row(ui, |ui| {
         let pick_label = if debugger.picking {
             "Picking... (Esc cancels)"
         } else {
@@ -105,7 +107,7 @@ pub fn draw_editor_ui_debugger_panel(
             log_ui_debugger_state(debugger);
         }
     });
-    ui.add_space(8.0);
+    ui.add_space(style::editor_tokens().ui_debugger.block_gap);
     let Some(pinned) = debugger.pinned.clone() else {
         let hint = if debugger.picking {
             "Click any control in the editor to pin it. Ctrl+click opens its line."
@@ -123,7 +125,7 @@ pub fn draw_editor_ui_debugger_panel(
         ))
         .strong(),
     );
-    ui.add_space(8.0);
+    ui.add_space(style::editor_tokens().ui_debugger.block_gap);
     ui.label(egui::RichText::new("Element and containers").strong());
     let listed_rows = build_debugger_entries(&pinned);
     let mut clicked_entry = None;
@@ -142,14 +144,20 @@ pub fn draw_editor_ui_debugger_panel(
             drawn_by = listed.drawn_by.map_or("", |origin| origin.name),
             "ui debugger row"
         );
-        rows::row_in(ui, ROW_LABEL_WIDTH, listed.role.as_str(), None, &mut |ui| {
-            if ui
-                .selectable_label(index == debugger.selected, entry_text.as_str())
-                .clicked()
-            {
-                clicked_entry = Some(index);
-            }
-        });
+        rows::row_in(
+            ui,
+            row_metrics.row_label_width,
+            listed.role.as_str(),
+            None,
+            &mut |ui| {
+                if ui
+                    .selectable_label(index == debugger.selected, entry_text.as_str())
+                    .clicked()
+                {
+                    clicked_entry = Some(index);
+                }
+            },
+        );
     }
     if let Some(index) = clicked_entry {
         debugger.select_entry(index);
@@ -158,7 +166,7 @@ pub fn draw_editor_ui_debugger_panel(
         .get(debugger.selected)
         .or_else(|| listed_rows.first());
     if let Some(selected) = selected {
-        ui.add_space(8.0);
+        ui.add_space(style::editor_tokens().ui_debugger.block_gap);
         ui.label(egui::RichText::new(format!("{} {}", selected.role, selected.name)).strong());
         read_only_row(ui, "rect", format_rect(selected.rect).as_str());
         read_only_row(ui, "size", format_size(selected.rect.size()).as_str());
@@ -192,7 +200,7 @@ pub fn draw_editor_ui_debugger_panel(
         }
     }
     if let Some(style_snapshot) = debugger.style.as_ref() {
-        ui.add_space(8.0);
+        ui.add_space(style::editor_tokens().ui_debugger.block_gap);
         ui.label(egui::RichText::new("Style in effect").strong());
         for (label, text) in style_snapshot.summary() {
             read_only_row(ui, label, text.as_str());
@@ -258,9 +266,10 @@ pub fn draw_source_row(
     source: &SourceLocation,
     requests: &mut ShellRequests,
 ) {
+    let row_metrics = style::metrics();
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut open_requested = false;
-    rows::row_in(ui, ROW_LABEL_WIDTH, label, None, &mut |ui| {
+    rows::row_in(ui, row_metrics.row_label_width, label, None, &mut |ui| {
         if let Some(named) = named {
             ui.strong(named);
         }
@@ -293,15 +302,6 @@ pub fn queue_open_location(source: &SourceLocation, requests: &mut ShellRequests
     );
     requests.open_source = Some(source.clone());
     true
-}
-
-/// Queues the pinned element's source line for the executable to open in its
-/// configured code editor, and logs the request.
-///
-/// Returns `false` when the element resolved to no helper line, so there is
-/// nothing to open.
-pub fn queue_open_source(recorded: &RecordedElement, requests: &mut ShellRequests) -> bool {
-    queue_open_location(&recorded.source, requests)
 }
 
 /// Logs the `editor ui debugger` line for a control that flipped the state.
@@ -442,8 +442,8 @@ mod tests {
         );
         draw(&mut debugger, &mut requests);
         assert!(
-            !queue_open_source(
-                debugger.pinned.as_ref().expect("the pin is held"),
+            !queue_open_location(
+                &debugger.pinned.as_ref().expect("the pin is held").source,
                 &mut requests
             ),
             "a pin with no line has nothing to open"
@@ -455,7 +455,7 @@ mod tests {
     fn opening_a_pinned_element_queues_its_line() {
         let mut requests = ShellRequests::default();
         let recorded = build_pinned_element(source_location());
-        assert!(queue_open_source(&recorded, &mut requests));
+        assert!(queue_open_location(&recorded.source, &mut requests));
         assert_eq!(requests.open_source, Some(source_location()));
     }
 

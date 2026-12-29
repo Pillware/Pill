@@ -14,6 +14,8 @@
 //! - [`remember_tile_rect`], [`remember_tree_row_rect`] and
 //!   [`remember_pane_rect`]: the rectangles a test suite aims a drag or a
 //!   right-click at.
+//! - [`accept_asset_drop`]: queues the move a dropped tile asks for, unless
+//!   the target folder names a read-only tree.
 //! - [`AssetTileWrites`]: the handles a tile writes through.
 //! - The tile metrics: the cell padding, the name band, the icon inset, the
 //!   highlight's corner radius, the name's row count and the preview's badge.
@@ -31,29 +33,9 @@ use pill_editor_shell::shell::*;
 // Constants
 // =============================================================================
 
-/// The horizontal padding inside a tile's cell, in points.
-pub const ASSETS_TILE_GAP: f32 = 8.0;
-
-/// The band under a tile's icon that holds its name, in points.
-pub const ASSETS_TILE_LABEL_HEIGHT: f32 = 26.0;
-
-/// The gap between a tile's icon and its name, in points.
-pub const ASSETS_TILE_LABEL_GAP: f32 = 2.0;
-
-/// The inset between a tile's cell edge and its icon, in points.
-pub const ASSETS_TILE_ICON_INSET: f32 = 6.0;
-
-/// The corner radius of the highlight behind a selected or hovered tile, in
-/// points.
-pub const ASSETS_TILE_CORNER_RADIUS: f32 = 4.0;
-
 /// The rows a tile's name may wrap to before it gets an ellipsis; Unity's tiles
 /// use two.
 pub const ASSETS_TILE_LABEL_ROWS: usize = 2;
-
-/// The width and height of the type icon a finished preview keeps in its
-/// bottom-left corner, in points.
-pub const ASSETS_TILE_BADGE_SIZE: f32 = 14.0;
 
 // =============================================================================
 // Types
@@ -80,22 +62,9 @@ pub struct AssetTileWrites<'a> {
     /// and its type icon otherwise, and records itself as drawn so the
     /// executable asks only for the previews that are on screen.
     pub previews: &'a mut pill_editor_core::session::PreviewStates,
-    /// The asset files (relative to `res`) whose module work is unsaved; their
-    /// tiles carry a dot.
-    pub unsaved_paths: &'a [String],
     /// The commands modules placed in an asset file's menu.
     pub placements: &'a mut PlacementHost<'a>,
-    /// The reveal in progress: the tile it names is scrolled to once and
-    /// outlined while the flash runs.
-    pub reveal: &'a mut RevealSession,
 }
-
-/// The radius of the dot that marks a tile with unsaved module work, in
-/// points.
-pub const ASSETS_TILE_UNSAVED_DOT_RADIUS: f32 = 3.5;
-
-/// The width of the outline a reveal paints around a tile, in points.
-pub const ASSETS_TILE_REVEAL_STROKE_WIDTH: f32 = 2.0;
 
 // =============================================================================
 // Free Functions
@@ -105,26 +74,18 @@ pub const ASSETS_TILE_REVEAL_STROKE_WIDTH: f32 = 2.0;
 /// onto a drop target (an Inspector asset row, a folder) without reading
 /// pixels.
 pub fn remember_tile_rect(browser: &mut ProjectBrowser, path: &str, rect: egui::Rect) {
-    let corners = [rect.min.x, rect.min.y, rect.max.x, rect.max.y];
-    if let Some((_, logged)) = browser
-        .tile_rects
-        .iter_mut()
-        .find(|(logged_path, _)| logged_path == path)
-    {
-        if *logged == corners {
-            return;
-        }
-        *logged = corners;
-    } else {
-        browser.tile_rects.push((path.to_owned(), corners));
-    }
+    let Some(logged_rect) =
+        log_rect_once(&mut browser.tile_rects, true, path.to_owned(), rect, false)
+    else {
+        return;
+    };
     pill_core::debug!(
         target: telemetry_target::EDITOR,
         path,
-        min_x = rect.min.x,
-        min_y = rect.min.y,
-        max_x = rect.max.x,
-        max_y = rect.max.y,
+        min_x = logged_rect.min.x,
+        min_y = logged_rect.min.y,
+        max_x = logged_rect.max.x,
+        max_y = logged_rect.max.y,
         "assets tile rect"
     );
 }
@@ -132,26 +93,18 @@ pub fn remember_tile_rect(browser: &mut ProjectBrowser, path: &str, rect: egui::
 /// Logs a folder tree row's rectangle each time it moves, keyed by the folder,
 /// so a test suite can right-click the row without reading pixels.
 pub fn remember_tree_row_rect(browser: &mut ProjectBrowser, path: &str, rect: egui::Rect) {
-    let corners = [rect.min.x, rect.min.y, rect.max.x, rect.max.y];
-    if let Some((_, logged)) = browser
-        .tree_rects
-        .iter_mut()
-        .find(|(logged_path, _)| logged_path == path)
-    {
-        if *logged == corners {
-            return;
-        }
-        *logged = corners;
-    } else {
-        browser.tree_rects.push((path.to_owned(), corners));
-    }
+    let Some(logged_rect) =
+        log_rect_once(&mut browser.tree_rects, true, path.to_owned(), rect, false)
+    else {
+        return;
+    };
     pill_core::debug!(
         target: telemetry_target::EDITOR,
         path,
-        min_x = rect.min.x,
-        min_y = rect.min.y,
-        max_x = rect.max.x,
-        max_y = rect.max.y,
+        min_x = logged_rect.min.x,
+        min_y = logged_rect.min.y,
+        max_x = logged_rect.max.x,
+        max_y = logged_rect.max.y,
         "assets tree row rect"
     );
 }
@@ -159,19 +112,46 @@ pub fn remember_tree_row_rect(browser: &mut ProjectBrowser, path: &str, rect: eg
 /// Logs the grid pane's rectangle each time it moves: the area where a
 /// right-click on empty space opens the container menu.
 pub fn remember_pane_rect(browser: &mut ProjectBrowser, rect: egui::Rect) {
-    let corners = [rect.min.x, rect.min.y, rect.max.x, rect.max.y];
-    if browser.pane_rect == Some(corners) {
+    let Some(logged_rect) = log_rect_once(&mut browser.pane_rect, true, (), rect, false) else {
         return;
-    }
-    browser.pane_rect = Some(corners);
+    };
     pill_core::debug!(
         target: telemetry_target::EDITOR,
-        min_x = rect.min.x,
-        min_y = rect.min.y,
-        max_x = rect.max.x,
-        max_y = rect.max.y,
+        min_x = logged_rect.min.x,
+        min_y = logged_rect.min.y,
+        max_x = logged_rect.max.x,
+        max_y = logged_rect.max.y,
         "assets pane rect"
     );
+}
+
+/// Queues the move a tile dropped on `response` asks for, unless `folder`
+/// names a read-only tree.
+pub fn accept_asset_drop(
+    response: &egui::Response,
+    folder: &str,
+    read_only: bool,
+    pending: &mut PendingEditorCommands,
+) {
+    if let Some(dragged_asset) = response.dnd_release_payload::<String>() {
+        accept_dropped_asset(&dragged_asset, folder, read_only, pending);
+    }
+}
+
+/// Queues the move of `dragged_asset` into `folder`, unless the folder is
+/// read-only or the asset already lives there.
+pub fn accept_dropped_asset(
+    dragged_asset: &str,
+    folder: &str,
+    read_only: bool,
+    pending: &mut PendingEditorCommands,
+) {
+    if read_only {
+        return;
+    }
+    if let Some(to) = assets::drop_destination(dragged_asset, folder) {
+        assets::queue_move(pending, dragged_asset, &to);
+    }
 }
 
 /// Draws one grid tile: its preview or type icon, its wrapped name, the
@@ -184,7 +164,10 @@ pub fn asset_tile(
     browser: &mut ProjectBrowser,
     snapshot: &EditorSnapshot,
     writes: &mut AssetTileWrites<'_>,
+    flash: Option<(&mut RevealFlash, f32)>,
 ) {
+    let icon_metrics = style::icon_metrics();
+    let assets_metrics = style::editor_tokens().assets;
     // Step 1: claim the cell, remember its rectangle, and paint the highlight
     // a selected or hovered tile gets.
     let (rect, tile_response) = ui.allocate_exact_size(cell, egui::Sense::click_and_drag());
@@ -196,7 +179,7 @@ pub fn asset_tile(
     );
     remember_tile_rect(browser, &key, rect);
     let visuals = ui.visuals().clone();
-    let selected = writes.selection.asset.as_deref() == Some(key.as_str());
+    let selected = writes.selection.asset() == Some(key.as_str());
     if selected || response.hovered() {
         let fill = if selected {
             visuals.selection.bg_fill
@@ -204,29 +187,16 @@ pub fn asset_tile(
             visuals.widgets.hovered.weak_bg_fill
         };
         ui.painter()
-            .rect_filled(rect, ASSETS_TILE_CORNER_RADIUS, fill);
-    }
-    // A file a module changed in memory but has not written carries a dot in
-    // its tile's corner, like an unsaved tab.
-    if writes.unsaved_paths.contains(&row.path) {
-        let dot_center = egui::pos2(
-            rect.max.x - ASSETS_TILE_UNSAVED_DOT_RADIUS * 2.0,
-            rect.min.y + ASSETS_TILE_UNSAVED_DOT_RADIUS * 2.0,
-        );
-        ui.painter()
-            .circle_filled(dot_center, ASSETS_TILE_UNSAVED_DOT_RADIUS, style::warning());
-        kit::tooltip::on_hover_text(
-            response.clone(),
-            "Unsaved changes in memory (not written to the file yet)",
-        );
+            .rect_filled(rect, assets_metrics.tile_corner_radius, fill);
     }
     // Step 2: draw the preview image, or the type icon alone, then the name
     // under it.
-    let icon_side = (cell.x - ASSETS_TILE_GAP - ASSETS_TILE_ICON_INSET * 2.0).max(8.0);
+    let icon_side = (cell.x - assets_metrics.tile_gap - assets_metrics.tile_icon_inset * 2.0)
+        .max(assets_metrics.tile_icon_min_size);
     let icon_rect = egui::Rect::from_min_size(
         egui::pos2(
             rect.center().x - icon_side * 0.5,
-            rect.min.y + ASSETS_TILE_ICON_INSET,
+            rect.min.y + assets_metrics.tile_icon_inset,
         ),
         egui::vec2(icon_side, icon_side),
     );
@@ -252,8 +222,8 @@ pub fn asset_tile(
                 egui::Color32::WHITE,
             );
             let badge = egui::Rect::from_min_size(
-                egui::pos2(drawn.min.x, drawn.max.y - ASSETS_TILE_BADGE_SIZE),
-                egui::Vec2::splat(ASSETS_TILE_BADGE_SIZE),
+                egui::pos2(drawn.min.x, drawn.max.y - icon_metrics.asset_badge),
+                egui::Vec2::splat(icon_metrics.asset_badge),
             );
             icons::paint_duotone(ui.painter(), badge, asset_icon(row, &snapshot.icons), tint);
         }
@@ -269,42 +239,29 @@ pub fn asset_tile(
         browser::file_name(&key),
         &font,
         visuals.text_color(),
-        cell.x - ASSETS_TILE_GAP,
+        cell.x - assets_metrics.tile_gap,
     );
     let label = ui.painter().layout_job(job);
     let label_origin = egui::pos2(
         rect.center().x - label.size().x * 0.5,
-        icon_rect.max.y + ASSETS_TILE_LABEL_GAP,
+        icon_rect.max.y + assets_metrics.tile_label_gap,
     );
     ui.painter()
         .galley(label_origin, label, visuals.text_color());
     // A reveal flashes the tile a focus request named: it is scrolled into
     // view once and outlined in the selection colour, faded as the flash runs
     // out. The selection stays where it was.
-    if let Some((flash, part_left)) = writes
-        .reveal
-        .poll_flash(pill_core::platform::Instant::now())
-    {
-        if let RevealTarget::Asset(target) = &flash.target {
-            if *target == key {
-                if !flash.has_scrolled {
-                    response.scroll_to_me(Some(egui::Align::Center));
-                    flash.has_scrolled = true;
-                }
-                let stroke = egui::Stroke::new(
-                    ASSETS_TILE_REVEAL_STROKE_WIDTH,
-                    icons::with_alpha(visuals.selection.stroke.color, part_left),
-                );
-                ui.painter().rect_stroke(
-                    rect,
-                    ASSETS_TILE_CORNER_RADIUS,
-                    stroke,
-                    egui::StrokeKind::Inside,
-                );
-            }
+    if let Some((flash, part_left)) = flash {
+        if matches!(&flash.target, RevealTarget::Asset(target) if *target == key) {
+            paint_reveal_flash(
+                ui,
+                &response,
+                flash,
+                part_left,
+                rect,
+                assets_metrics.tile_corner_radius.into(),
+            );
         }
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(REVEAL_REPAINT_MILLIS));
     }
     // Step 3: answer the clicks - select the row, open a folder, open a scene.
     if response.clicked() {
@@ -365,13 +322,7 @@ pub fn asset_tile(
     // folder. A module's folder takes no drop, because nothing may be written
     // into it.
     if browser::is_folder(row) {
-        if let Some(dragged) = response.dnd_release_payload::<String>() {
-            if !row.read_only {
-                if let Some(to) = assets::drop_destination(&dragged, &key) {
-                    assets::queue_move(writes.pending, &dragged, &to);
-                }
-            }
-        }
+        accept_asset_drop(&response, &key, row.read_only, writes.pending);
     }
     // A module's file is not a drag source either: the payload would name a
     // path that no file command may change.
@@ -493,7 +444,7 @@ pub fn asset_menu_items(
     }
     // The commands modules placed in a file's menu, for the extension of the
     // file this menu belongs to.
-    let Some(key) = selection.asset.as_deref() else {
+    let Some(key) = selection.asset() else {
         return;
     };
     let Some(extension) = std::path::Path::new(key)
@@ -505,14 +456,9 @@ pub fn asset_menu_items(
     };
     let target = CommandTarget::Asset(key.to_string());
     let slot = UiSlot::asset_context_menu(&extension);
-    let rows = asset_menu_rows(placements.commands, placements.states, &extension, &target);
-    if rows.is_empty() {
-        return;
-    }
-    ui.separator();
-    for command in &rows {
-        placements.draw_row(ui, command, &slot, &target);
-    }
+    placements.draw_menu_section(ui, &slot, &target, &|slot| {
+        slot.matches_extension(&extension)
+    });
 }
 
 /// Draws the menu a container offers: the grid's empty strip and a folder tile.
@@ -675,7 +621,9 @@ pub fn asset_dialog_window(
                         let keep_checkbox = widgets::record_response(
                             ElementRole::Checkbox,
                             Some("Keep the existing guid"),
-                            ui.checkbox(&mut keep, "Keep the existing guid"),
+                            style::draw_in_check_box_style(ui, keep, |ui| {
+                                ui.checkbox(&mut keep, "Keep the existing guid")
+                            }),
                         );
                         if kit::tooltip::on_hover_text(
                             keep_checkbox,
@@ -856,5 +804,35 @@ mod tests {
             icons::Icon::File
         );
         assert_eq!(asset_type_icon(&icons_declared, ""), icons::Icon::File);
+    }
+
+    #[test]
+    fn a_drop_into_a_writable_folder_queues_one_move_and_a_read_only_one_queues_nothing() {
+        let mut pending = PendingEditorCommands::default();
+        accept_dropped_asset("textures/rock.png", "models", false, &mut pending);
+        assert_eq!(pending.batches.len(), 1);
+        assert_eq!(
+            pending.batches[0].commands,
+            vec![EditorCommand::MoveAssetFile {
+                from: "textures/rock.png".to_string(),
+                to: "models/rock.png".to_string(),
+            }]
+        );
+        let mut read_only_pending = PendingEditorCommands::default();
+        accept_dropped_asset(
+            "textures/rock.png",
+            "extensions/pill_demo",
+            true,
+            &mut read_only_pending,
+        );
+        assert!(
+            read_only_pending.batches.is_empty(),
+            "a read-only tree takes no drops"
+        );
+        accept_dropped_asset("models/rock.png", "models", false, &mut read_only_pending);
+        assert!(
+            read_only_pending.batches.is_empty(),
+            "a drop into the file's own folder queues nothing"
+        );
     }
 }

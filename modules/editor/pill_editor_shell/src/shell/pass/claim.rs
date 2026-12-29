@@ -6,8 +6,6 @@
 //!   before its pass. It applies the once-per-generation rule kept in this
 //!   file, and gets the actual clearing from the session that owns the
 //!   contexts.
-//! - [`claim_context_once`]: the same rule for a single context, with the
-//!   flag passed in instead of read from this file's static.
 //!
 //! # Design
 //!
@@ -85,32 +83,6 @@ pub fn claim_shell_context(
     Some(context_claim)
 }
 
-/// Applies the once-per-generation rule to one context.
-///
-/// The flag is a parameter so a test can pass its own. Two tests sharing one
-/// process-wide static would make each other's expectations depend on the
-/// order they run in. Returns `true` when this call did the clearing and
-/// `false` when the flag was already set.
-pub fn claim_context_once(claimed: &AtomicBool, context: &egui::Context) -> bool {
-    if claimed.swap(true, Ordering::AcqRel) {
-        return false;
-    }
-    // Read the count and clear the map in one borrow of egui's memory, so
-    // the count is exactly what was cleared and nothing can be added in
-    // between.
-    let entry_count = context.memory_mut(|memory| {
-        let entry_count_before_clear = memory.data.len();
-        memory.data.clear();
-        entry_count_before_clear
-    });
-    pill_core::info!(
-        target: telemetry_target::EDITOR,
-        entries = entry_count,
-        "shell context claimed"
-    );
-    true
-}
-
 // =============================================================================
 // Tests
 // =============================================================================
@@ -122,75 +94,63 @@ mod tests {
     /// A value a previous generation could have left in the map. It is
     /// defined here so its drop code belongs to this test's image.
     #[derive(Clone)]
-    struct StaleRow {
-        /// The text the row carries.
-        label: String,
-    }
+    struct StaleRow;
 
-    /// The first claim of a generation drops what the previous one left, and
-    /// a later frame of that same generation leaves the map alone.
+    /// The first claim of a generation drops what the previous one left in
+    /// the main context and in every popped-out window's context.
     #[test]
-    fn a_previous_generations_value_is_cleared_on_the_first_claim() {
-        let context = egui::Context::default();
+    fn a_previous_generations_value_is_cleared_from_every_context() {
+        let mut session = pill_editor_core::session::EditorShellState::new();
+        let main_context = session.context.clone();
+        let popout_context = egui::Context::default();
+        session
+            .popout_contexts
+            .insert(EditorPanel::Inspector, popout_context.clone());
+        let main_entries_before = main_context.memory(|memory| memory.data.len());
         let id = egui::Id::new("stale-row");
-        // Store a value the way a previous generation would have.
-        context.memory_mut(|memory| {
-            // egui-state-ok: the previous generation's value
-            memory.data.insert_temp(
-                id,
-                StaleRow {
-                    label: "from the old image".to_string(),
-                },
-            );
-        });
-        let claimed = AtomicBool::new(false);
+        for stale_context in [&main_context, &popout_context] {
+            // Store a value the way a previous generation would have.
+            stale_context.memory_mut(|memory| {
+                // egui-state-ok: the previous generation's value
+                memory.data.insert_temp(id, StaleRow);
+            });
+        }
 
-        assert!(
-            claim_context_once(&claimed, &context),
-            "the first claim of a generation runs"
+        let claimed = session.claim_generation();
+        assert_eq!(
+            claimed.main_entries,
+            main_entries_before + 1,
+            "the main context held the previous generation's value"
         );
         assert_eq!(
-            context.memory(|memory| memory.data.count::<StaleRow>()),
-            0,
-            "the previous generation's value is gone"
+            claimed.popout_windows, 1,
+            "the popped-out context held the previous generation's value"
         );
-
-        // The new generation stores its own value. The next frame's claim
-        // must not throw it away.
-        context.memory_mut(|memory| {
-            // egui-state-ok: the value the run must keep
-            memory.data.insert_temp(
-                id,
-                StaleRow {
-                    label: "from the new image".to_string(),
-                },
+        for cleared_context in [&main_context, &popout_context] {
+            assert_eq!(
+                cleared_context.memory(|memory| memory.data.count::<StaleRow>()),
+                0,
+                "the previous generation's value is gone"
             );
-        });
-        assert!(
-            !claim_context_once(&claimed, &context),
-            "a later frame of the same generation does not claim again"
-        );
-        let kept_row = context
-            // egui-state-ok: the value the claim kept
-            .memory_mut(|memory| memory.data.get_temp::<StaleRow>(id))
-            .expect("the generation's own value survives");
-        assert_eq!(kept_row.label, "from the new image");
+        }
     }
 
-    /// A fresh context holds nothing to clear, and the claim still marks the
-    /// generation.
+    /// A fresh session reports nothing to clear, and its context is empty
+    /// once the claim has run.
     #[test]
-    fn claiming_an_empty_context_still_marks_the_generation() {
-        let context = egui::Context::default();
-        let claimed = AtomicBool::new(false);
-        // An empty map is still claimed, so the generation gets marked, and
-        // the map holds nothing before the claim and nothing after it.
-        let entry_count_before_claim = context.memory(|memory| memory.data.len());
-        assert!(claim_context_once(&claimed, &context));
+    fn claiming_a_fresh_session_clears_nothing() {
+        let mut session = pill_editor_core::session::EditorShellState::new();
+        let main_context = session.context.clone();
+        let entry_count_before_claim = main_context.memory(|memory| memory.data.len());
+        let claimed = session.claim_generation();
         assert_eq!(
-            entry_count_before_claim, 0,
-            "a fresh context holds no temporary data"
+            claimed.main_entries, entry_count_before_claim,
+            "the claim reports the entries the main context held"
         );
-        assert!(context.memory(|memory| memory.data.is_empty()));
+        assert_eq!(
+            claimed.popout_windows, 0,
+            "a fresh session has no popped-out windows to clear"
+        );
+        assert!(main_context.memory(|memory| memory.data.is_empty()));
     }
 }

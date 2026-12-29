@@ -3,7 +3,7 @@
 //! # Responsibilities
 //!
 //! - Model a placement ([`UiSlot`]): the menu bar, the top toolbar, the
-//!   viewport toolbox, one component's Inspector header, the three context
+//!   viewport toolbar, one component's Inspector header, the three context
 //!   menus, and the asset menu's extension filter.
 //! - Model the state a module publishes for a command, and optionally for one
 //!   target ([`CommandState`], [`CommandStates`]): whether the row shows, can
@@ -29,15 +29,13 @@
 //! them.
 
 // Standard library
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
-
-// External crates
-use pill_engine::Entity;
 
 // Current crate
 use crate::commands::CommandInvocation;
 use crate::panels::ModuleLiveness;
+use crate::type_names::names_same_declared_type;
 
 // =============================================================================
 // Placements
@@ -58,7 +56,7 @@ pub enum UiSlot {
     },
     /// A button in the toolbar beside Play, Pause and Step.
     Toolbar,
-    /// A row in the floating viewport toolbox, for the view it is drawn over.
+    /// A row in the viewport toolbar, for the view it is drawn over.
     ViewportToolbox,
     /// A button at the right end of one component's Inspector header.
     InspectorComponentHeader {
@@ -78,9 +76,6 @@ pub enum UiSlot {
         /// (`.scene`).
         extension: String,
     },
-    /// The command palette, which offers every registered command and needs
-    /// no registration.
-    Palette,
 }
 
 impl UiSlot {
@@ -147,7 +142,6 @@ impl UiSlot {
             Self::ComponentContextMenu { .. } => "component_context_menu",
             Self::EntityContextMenu => "entity_context_menu",
             Self::AssetContextMenu { .. } => "asset_context_menu",
-            Self::Palette => "palette",
         }
     }
 }
@@ -155,13 +149,12 @@ impl UiSlot {
 /// Whether `type_name` names the component `wanted` the placement was
 /// registered for.
 ///
-/// The whole name matches, or its end after a `::`, so `ModuleTest` matches
-/// `pill_test::ModuleTest` and nothing else.
+/// The whole name matches, or the short name the placement declares behind a
+/// `::`, so `ModuleTest` matches `pill_test::ModuleTest` and nothing else. A
+/// stored name written before type names dropped their module path matches
+/// too.
 pub fn matches_component(type_name: &str, wanted: &str) -> bool {
-    type_name == wanted
-        || type_name
-            .strip_suffix(wanted)
-            .is_some_and(|prefix| prefix.ends_with("::"))
+    names_same_declared_type(wanted, type_name)
 }
 
 // =============================================================================
@@ -290,10 +283,7 @@ impl CommandStates {
 
     /// Inserts the resource into `world` when it holds none.
     pub fn ensure(world: &mut pill_engine::World) {
-        world.register_resource::<Self>();
-        if world.get_resource::<Self>().is_none() {
-            world.insert_resource(Self::default());
-        }
+        crate::commands::ensure_resource::<Self>(world);
     }
 }
 
@@ -446,10 +436,7 @@ impl CommandDraws {
 
     /// Inserts the resource into `world` when it holds none.
     pub fn ensure(world: &mut pill_engine::World) {
-        world.register_resource::<Self>();
-        if world.get_resource::<Self>().is_none() {
-            world.insert_resource(Self::default());
-        }
+        crate::commands::ensure_resource::<Self>(world);
     }
 }
 
@@ -458,46 +445,6 @@ impl pill_engine::Resource for CommandDraws {
     /// Stop does not restore it.
     fn play_state() -> pill_engine::resource::PlayState {
         pill_engine::resource::PlayState::Keep
-    }
-}
-
-// =============================================================================
-// The places a command appears in
-// =============================================================================
-
-/// The commands a set of views places in `slot`, in registration order.
-///
-/// `slot` matches the placement exactly or, for a per-component or
-/// per-extension placement, by its filter.
-pub fn commands_in<'a>(
-    commands: &'a [crate::commands::CommandView],
-    matches: impl Fn(&UiSlot) -> bool + 'a,
-) -> impl Iterator<Item = &'a crate::commands::CommandView> + 'a {
-    commands
-        .iter()
-        .filter(move |command| command.placements.iter().any(&matches))
-}
-
-/// The distinct placements one command set asks for, for the registry's log
-/// and for a place that wants to know what it will draw.
-pub fn slots_used(commands: &[crate::commands::CommandView]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut names = Vec::new();
-    for command in commands {
-        for slot in &command.placements {
-            if seen.insert(slot.name()) {
-                names.push(slot.name().to_string());
-            }
-        }
-    }
-    names
-}
-
-/// Returns the entity a target names, when it names one.
-pub fn target_entity(target: &CommandTargetKey) -> Option<Entity> {
-    match target {
-        CommandTargetKey::Entity { entity, .. } => Some(*entity),
-        _ => None,
     }
 }
 
@@ -514,6 +461,10 @@ mod tests {
         assert!(slot.matches_component("pill_rendering::MeshRendererComponent"));
         assert!(!slot.matches_component("OtherMeshRendererComponent"));
         assert!(!slot.matches_component("MeshRenderer"));
+        // A stored name that still carries its module path matches the
+        // crate-qualified declaration.
+        let qualified = UiSlot::inspector_component_header("pill_rendering::MeshRendererComponent");
+        assert!(qualified.matches_component("pill_rendering::component::MeshRendererComponent"));
         // An extension filter ignores case and is written with its dot.
         let assets = UiSlot::asset_context_menu(".Scene");
         assert!(assets.matches_extension(".scene"));

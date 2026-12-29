@@ -39,22 +39,6 @@ use crate::icons::{paint_duotone, Icon};
 use crate::ui_debugger::{record_element, show_frame, ElementRole, HelperOrigin};
 
 // =============================================================================
-// Constants
-// =============================================================================
-
-/// The gap between a section's separator line and its header row, in points.
-pub const SECTION_LINE_GAP: f32 = 3.0;
-
-/// The side of a section header's foldout caret, in points.
-pub const SECTION_CARET_SIZE: f32 = 12.0;
-
-/// The side of a section header's icon, in points.
-pub const SECTION_ICON_SIZE: f32 = 14.0;
-
-/// The space left below an open section's last row, in points.
-pub const SECTION_BOTTOM_GAP: f32 = 6.0;
-
-// =============================================================================
 // Types
 // =============================================================================
 
@@ -197,13 +181,15 @@ struct SectionHeaderBar<'a> {
     separator: bool,
 }
 
-/// The gap between a header's note and its mark icon, in points.
-const SECTION_MARK_GAP: f32 = 4.0;
-
 /// Draws one header bar for [`draw_section_header`] and
 /// [`draw_nested_section_header`].
 #[track_caller]
 fn draw_header_bar(ui: &mut Ui, bar: SectionHeaderBar<'_>) -> SectionHeader {
+    let tokens = crate::style::editor_tokens();
+    let section_metrics = tokens.section;
+    let caret_size = tokens.icons.caret;
+    let icon_size = tokens.icons.header;
+    let mark_size = tokens.icons.inline_mark;
     let mut actions_rect = None;
     let caret = if bar.is_collapsed {
         Icon::CaretRight
@@ -218,78 +204,89 @@ fn draw_header_bar(ui: &mut Ui, bar: SectionHeaderBar<'_>) -> SectionHeader {
         ui.painter().hline(
             panel_rect.x_range(),
             line_y,
-            egui::Stroke::new(1.0, crate::style::line()),
+            egui::Stroke::new(section_metrics.separator_width, crate::style::line()),
         );
-        ui.add_space(SECTION_LINE_GAP);
+        ui.add_space(section_metrics.line_gap);
     }
     let frame = show_frame(
         ui,
         ElementRole::Section,
         bar.section_key,
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 2)),
+        egui::Frame::new(),
         |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (caret_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(SECTION_CARET_SIZE, SECTION_CARET_SIZE),
-                    egui::Sense::hover(),
-                );
-                paint_duotone(ui.painter(), caret_rect, caret, crate::style::text_muted());
-                if let Some(icon) = bar.icon {
-                    let (icon_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(SECTION_ICON_SIZE, SECTION_ICON_SIZE),
+            let header_size = egui::vec2(ui.available_width(), section_metrics.header_height);
+            ui.allocate_ui_with_layout(
+                header_size,
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_height(section_metrics.header_height);
+                    let (caret_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(caret_size, caret_size),
                         egui::Sense::hover(),
                     );
-                    paint_duotone(ui.painter(), icon_rect, icon, ui.visuals().text_color());
-                }
-                // The title and the note share what the mark and the reserved
-                // buttons leave, so a long title truncates instead of pushing
-                // the buttons past the panel's edge. The title paints as
-                // capitalized words; the section key keeps identifying it.
-                let mark_width = if bar.mark.is_some() {
-                    SECTION_MARK_GAP + SECTION_ICON_SIZE
-                } else {
-                    0.0
-                };
-                let gap = ui.spacing().item_spacing.x;
-                let text_width =
-                    (ui.available_width() - bar.actions_width - mark_width - gap * 2.0).max(0.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(text_width, ui.available_height()),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(crate::labels::format_display_label(bar.title))
-                                    .strong(),
-                            )
-                            .truncate(),
-                        );
-                        if let Some(note) = bar.note {
-                            ui.add(egui::Label::new(egui::RichText::new(note).weak()).truncate());
-                        }
-                    },
-                );
-                if let Some(mark) = bar.mark {
-                    ui.add_space(SECTION_MARK_GAP);
-                    let (mark_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(SECTION_ICON_SIZE, SECTION_ICON_SIZE),
-                        egui::Sense::hover(),
-                    );
-                    paint_duotone(ui.painter(), mark_rect, mark, crate::style::text_muted());
-                }
-                // The buttons' space is only reserved here; the caller draws
-                // them once the header's click area exists.
-                if bar.actions_width > 0.0 {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (reserved_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(bar.actions_width, SECTION_ICON_SIZE),
+                    paint_duotone(ui.painter(), caret_rect, caret, crate::style::text_muted());
+                    if let Some(icon) = bar.icon {
+                        let (icon_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(icon_size, icon_size),
                             egui::Sense::hover(),
                         );
-                        actions_rect = Some(reserved_rect);
-                    });
-                }
-            });
+                        paint_duotone(ui.painter(), icon_rect, icon, ui.visuals().text_color());
+                    }
+                    // The title and the note share what the mark and the reserved
+                    // buttons leave, so a long title truncates instead of pushing
+                    // the buttons past the panel's edge. The title paints as
+                    // capitalized words; the section key keeps identifying it.
+                    let mark_width = if bar.mark.is_some() {
+                        section_metrics.mark_gap + mark_size
+                    } else {
+                        0.0
+                    };
+                    let gap = ui.spacing().item_spacing.x;
+                    let text_width =
+                        (ui.available_width() - bar.actions_width - mark_width - gap * 2.0)
+                            .max(0.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(text_width, ui.available_height()),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(crate::labels::format_display_label(
+                                        bar.title,
+                                    ))
+                                    .strong(),
+                                )
+                                .truncate(),
+                            );
+                            if let Some(note) = bar.note {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(note).weak()).truncate(),
+                                );
+                            }
+                        },
+                    );
+                    if let Some(mark) = bar.mark {
+                        ui.add_space(section_metrics.mark_gap);
+                        let (mark_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(mark_size, mark_size),
+                            egui::Sense::hover(),
+                        );
+                        paint_duotone(ui.painter(), mark_rect, mark, crate::style::text_muted());
+                    }
+                    // The buttons' space is only reserved here; the caller draws
+                    // them once the header's click area exists.
+                    if bar.actions_width > 0.0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (reserved_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(bar.actions_width, icon_size),
+                                egui::Sense::hover(),
+                            );
+                            actions_rect = Some(reserved_rect);
+                        });
+                    }
+                },
+            );
         },
     );
     let response = ui
@@ -343,9 +340,22 @@ fn log_section_toggle(section_key: &str, collapsed: bool) {
 
 /// Draws a small muted heading that names a group of rows inside a section,
 /// such as the run phases of the Systems tab. A heading does not fold.
+///
+/// The heading is drawn in capitals and spaced by
+/// `editor.section.heading_letter_spacing`; the UI debugger records it as
+/// given.
 #[track_caller]
 pub fn draw_section_heading(ui: &mut Ui, heading: &str) {
-    let response = ui.label(egui::RichText::new(heading).color(crate::style::text_muted()));
+    let heading_text_style = crate::style::resolve_named_text_style(
+        ui.style(),
+        crate::style::SECTION_HEADING_TEXT_STYLE,
+    );
+    let response = ui.label(
+        egui::RichText::new(heading.to_uppercase())
+            .text_style(heading_text_style)
+            .extra_letter_spacing(crate::style::editor_tokens().section.heading_letter_spacing)
+            .color(crate::style::text_muted()),
+    );
     record_element(
         ElementRole::SectionHeading,
         Some(heading),
@@ -390,7 +400,7 @@ pub fn draw_section_with_note(
     apply_section_click(&header, sections, section_key);
     if !is_collapsed {
         add_contents(ui);
-        ui.add_space(SECTION_BOTTOM_GAP);
+        ui.add_space(crate::style::editor_tokens().section.bottom_gap);
     }
     header.response
 }
@@ -474,6 +484,68 @@ mod tests {
             "a row toggle leaves the section fold state alone"
         );
         assert!(!sections.is_row_collapsed("preferences.editor"));
+    }
+
+    /// A section header is `editor.section.header_height` tall, whatever its
+    /// contents measure.
+    #[test]
+    fn a_section_header_is_the_header_height() {
+        let egui_context = Context::default();
+        crate::style::apply(&egui_context);
+        let mut header_rect = Rect::NOTHING;
+        let mut frame_output = egui_context.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(400.0, 200.0))),
+                ..RawInput::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    header_rect = draw_section_header(
+                        ui,
+                        "tests.header",
+                        "Header",
+                        None,
+                        Some(Icon::Gear),
+                        false,
+                        0.0,
+                    )
+                    .response
+                    .rect;
+                });
+            },
+        );
+        frame_output.textures_delta.clear();
+        assert_eq!(
+            header_rect.height(),
+            crate::style::editor_tokens().section.header_height
+        );
+    }
+
+    /// A heading that names a group of rows paints in capitals, in the
+    /// SemiBold family.
+    #[test]
+    fn a_section_heading_draws_in_the_semibold_family() {
+        let egui_context = Context::default();
+        crate::style::apply(&egui_context);
+        let mut frame_output = egui_context.run_ui(RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw_section_heading(ui, "Pre-project");
+            });
+        });
+        frame_output.textures_delta.clear();
+        let heading_family = frame_output.shapes.iter().find_map(|clipped| {
+            let egui::Shape::Text(text) = &clipped.shape else {
+                return None;
+            };
+            (text.galley.text() == "PRE-PROJECT")
+                .then(|| text.galley.job.sections[0].format.font_id.family.clone())
+        });
+        assert_eq!(
+            heading_family,
+            Some(egui::FontFamily::Name(
+                crate::kit::style::SEMIBOLD_FAMILY.into()
+            ))
+        );
     }
 
     /// An open section draws its body and a folded one does not.

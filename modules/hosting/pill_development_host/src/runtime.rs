@@ -392,17 +392,6 @@ impl DevHost {
         );
     }
 
-    /// Names of the loaded extensions, in `SystemOwner` order.
-    ///
-    /// `SystemOwner::extension(i)` is `i + 1`, so index `i` of this
-    /// vector labels owner `i + 1`; owner `0` is the project.
-    pub fn extension_names(&self) -> Vec<String> {
-        self.extensions
-            .iter()
-            .map(|slot| slot.name().to_string())
-            .collect()
-    }
-
     /// Every subject this host registers systems for, with its owner: the
     /// loaded extensions, the project's editor crate when it has one, the
     /// modules whose first load failed and wait for a retry, and the project.

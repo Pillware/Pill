@@ -41,14 +41,16 @@ use pill_editor_core::boundary::{
     ShellGizmoLabel, ShellMarquee, ShellRect, DEFAULT_SCENE_VIEWS,
 };
 use pill_editor_core::cadence::{Cadence, FrameDemand, FrameWake};
-use pill_editor_core::camera::{self, CameraButton, CameraNavigation, Modifiers, OrbitCamera};
+use pill_editor_core::camera::{
+    self, CameraButton, CameraNavigation, FlyAxes, Modifiers, OrbitCamera,
+};
 use pill_editor_core::clipboard::{self, ClipboardAction, ClipboardRequest, EditorClipboard};
 use pill_editor_core::commands::{
-    ensure_command_resources, read_gizmo_settings, read_viewport_settings,
-    write_gizmo_hidden_types, write_gizmo_preferences, CommandInbox, CommandInvocation,
-    CommandRegistrations, CommandRegistry, CommandTarget, EditorPreferences, KeybindingsFile,
-    KeymapPreset, PendingEditorCommands, ViewportSettings, BUILTIN_OWNER, KEYBINDINGS_FILE,
-    PREFERENCES_FILE,
+    ensure_command_resources, ensure_resource, ensure_resource_with, read_gizmo_settings,
+    read_viewport_settings, write_gizmo_hidden_types, write_gizmo_preferences, CommandInbox,
+    CommandInvocation, CommandRegistrations, CommandRegistry, CommandTarget, EditorPreferences,
+    KeybindingsFile, KeymapPreset, PendingEditorCommands, ViewportSettings, BUILTIN_OWNER,
+    KEYBINDINGS_FILE, PREFERENCES_FILE,
 };
 use pill_editor_core::console::{ConsoleChannel, ConsoleLine, ConsoleState};
 use pill_editor_core::drain::{self, HistoryDirection};
@@ -80,8 +82,8 @@ use pill_editor_core::problems::{self as problem_parser, Severity};
 use pill_editor_core::project_settings::{ProjectSettingsView, SettingProvenance};
 use pill_editor_core::requests::{HistoryRequest, WindowControl, WindowEdge};
 use pill_editor_core::scripted::{
-    AssetEdit, Dump, KeyChord, PaletteRequest, ScriptedCommand, ScriptedTarget, ToolbarAction,
-    UiDebuggerRequest,
+    AssetEdit, CameraFlightAction, Dump, KeyChord, PaletteRequest, ScriptedCommand, ScriptedTarget,
+    ToolbarAction, UiDebuggerRequest,
 };
 use pill_editor_core::session::{EditorShellState, RevealTarget};
 use pill_editor_core::state_watch::StateFileWatch;
@@ -90,7 +92,6 @@ use pill_editor_core::style::{
 };
 use pill_editor_core::systems;
 use pill_editor_core::tools;
-use pill_editor_core::unsaved_work::{QuitAnswer, QuitPromptState, UnsavedWork};
 use pill_editor_core::viewport::EditorViewportState;
 use pill_engine_core::common_components::TRANSFORM_SHARED_NAME;
 use pill_engine_core::input::{ButtonState, KeyCode, Modifiers as EngineModifiers, MouseButton};
@@ -116,7 +117,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 #[cfg(windows)]
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::raw_window_handle::HasWindowHandle;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 // Current crate
 use crate::frontend::EditorError;
@@ -130,7 +131,10 @@ use crate::overlay::OverlaySurface;
 use crate::test_channel::{self, TestChannel};
 // The window's state and the helper types its methods take, imported here so
 // the method modules read them through `use super::*`.
-use editor_window::{EditorWindow, FontSource, MarqueeDrag, ScriptedDrag, ScriptedDragStage};
+use editor_window::{
+    CameraFlight, EditorWindow, FontSource, MarqueeDrag, ScriptedDrag, ScriptedDragStage,
+    THEME_FONT_FAMILIES,
+};
 
 // Each module below owns one concern. The window's state itself stays in this
 // file.
@@ -168,10 +172,6 @@ pub const WAYLAND_ENV: &str = "PILL_EDITOR_WAYLAND";
 /// The shell module's crate name. It is the editor module under `editor/` that
 /// draws the docked UI.
 const SHELL_MODULE_NAME: &str = "pill_editor_shell";
-
-/// How many frames the quit prompt's save waits for the modules before it
-/// gives up and keeps the editor open (about five seconds at 60 frames).
-const QUIT_SAVE_WAIT_FRAMES: u32 = 300;
 
 /// The code-editor command the Problems rows and the Editor UI Debugger run
 /// when the `code_editor_command` preference is empty: VS Code's command line,
@@ -214,10 +214,6 @@ const SCENE_DEFAULT_MARGIN: f64 = 4.0;
 /// the UI, so there the extra margin covers the tab bar and the panels beside
 /// the view, which is what a view that is "too large" looks like.
 const COMPOSITION_VIEW_OVERSHOOT: f64 = 16.0;
-
-/// How much of each new frame goes into the displayed FPS. The rest is the
-/// running average, so the number moves smoothly.
-const FPS_SMOOTHING: f32 = 0.1;
 
 /// The gizmo's handle length as a fraction of the camera distance. This keeps
 /// the handles the same size on screen at any distance.
@@ -639,14 +635,11 @@ impl ApplicationHandler for EditorApplication {
         let redraw_request = matches!(event, WindowEvent::RedrawRequested);
         match event {
             WindowEvent::CloseRequested => {
-                // A module's unsaved work holds the close back and opens the
-                // quit prompt; the prompt's answer quits through the frame.
-                //
                 // The window is not closed here. The quit flag ends the next
                 // frame, and `about_to_wait` runs the shutdown while the loop is
                 // still turning. Closing the window straight away would destroy
                 // the surface the closing splash draws the release into.
-                if is_main && !editor.hold_quit_for_unsaved_work() {
+                if is_main {
                     editor.quit = true;
                 }
             }
@@ -761,6 +754,11 @@ impl ApplicationHandler for EditorApplication {
                     WindowEvent::KeyboardInput { event, .. } => editor.gizmo_shortcut(event),
                     _ => None,
                 };
+                // The held movement keys of a free-fly flight follow every key
+                // event, so WASD/QE move the camera while its tools stand down.
+                if let WindowEvent::KeyboardInput { event, .. } = &other {
+                    editor.track_flight_key(event);
+                }
                 // A file dragged in from the OS. Every editor window reports
                 // it, so the scene views cannot hide the drop, and the
                 // executable turns it into an import. These events carry no
@@ -794,12 +792,14 @@ impl ApplicationHandler for EditorApplication {
                 // capture is not available on every platform, so the release is
                 // accepted whichever window it comes through.
                 if let WindowEvent::MouseInput { state, button, .. } = &other {
-                    if is_main
-                        && *button == winit::event::MouseButton::Left
-                        && *state == winit::event::ElementState::Released
-                    {
-                        editor.release_scene(editor.active_view);
-                        editor.end_camera_navigation();
+                    if is_main && *state == winit::event::ElementState::Released {
+                        if *button == winit::event::MouseButton::Left {
+                            editor.release_scene(editor.active_view);
+                            editor.end_camera_navigation();
+                        }
+                        if *button == winit::event::MouseButton::Right {
+                            editor.finish_flight();
+                        }
                     }
                 }
                 if let Some(view) = child_view {
@@ -1230,6 +1230,208 @@ impl EditorWindow {
         );
     }
 
+    /// Records an RMB press in a scene view as a free-fly candidate.
+    fn begin_flight_press(&mut self, view: usize, point: (f32, f32)) {
+        if self.flight.is_some()
+            || self.gizmo_drag.is_some()
+            || self.camera_drag.is_some()
+            || self.marquee.is_some()
+        {
+            return;
+        }
+        self.flight = Some(CameraFlight {
+            view,
+            press_point: point,
+            last_point: point,
+            flying: false,
+            fly_speed: self.fly_speed,
+            speed_changed: false,
+        });
+        self.flight_keys.clear();
+        debug!(
+            target: telemetry_target::EDITOR,
+            view, "camera flight press"
+        );
+    }
+
+    /// Feeds one pointer move to the RMB flight in `view`, returning whether
+    /// the flight took the move.
+    fn update_flight_pointer(&mut self, view: usize, point: (f32, f32)) -> bool {
+        let Some(flight) = self.flight.as_ref() else {
+            return false;
+        };
+        if flight.view != view {
+            return false;
+        }
+        let starting = !flight.flying;
+        if starting
+            && !has_flight_started(
+                flight.press_point,
+                point,
+                compute_flight_start_distance(self.scale_factor),
+            )
+        {
+            return false;
+        }
+        if starting {
+            if let Some(flight) = self.flight.as_mut() {
+                flight.flying = true;
+            }
+            self.set_flight_cursor(view, true);
+            debug!(
+                target: telemetry_target::EDITOR,
+                view, "camera flight started"
+            );
+        }
+        let Some(active_flight) = self.flight.as_mut() else {
+            return false;
+        };
+        let delta_x = point.0 - active_flight.last_point.0;
+        let delta_y = point.1 - active_flight.last_point.1;
+        active_flight.last_point = point;
+        self.cameras[view].change_view_in_flight(delta_x, delta_y);
+        self.camera_dirty[view] = true;
+        true
+    }
+
+    /// Confines or frees a scene view's cursor for a flight, and hides or
+    /// shows it.
+    fn set_flight_cursor(&self, view: usize, flying: bool) {
+        let Some(window) = self
+            .views
+            .get(view)
+            .and_then(|scene| scene.as_ref())
+            .map(|scene| Arc::clone(&scene.window.window))
+        else {
+            return;
+        };
+        let grab_mode = if flying {
+            CursorGrabMode::Confined
+        } else {
+            CursorGrabMode::None
+        };
+        if let Err(error) = window.set_cursor_grab(grab_mode) {
+            warn!(
+                target: telemetry_target::EDITOR,
+                view,
+                confined = flying,
+                %error,
+                "camera flight cursor grab refused"
+            );
+        }
+        window.set_cursor_visible(!flying);
+    }
+
+    /// Tunes the speed multiplier of the flight in `view` by a wheel's line
+    /// count, returning whether a flight took the wheel.
+    fn change_flight_speed(&mut self, view: usize, lines: f32) -> bool {
+        let Some(flight) = self.flight.as_mut() else {
+            return false;
+        };
+        if flight.view != view {
+            return false;
+        }
+        flight.fly_speed = camera::compute_tuned_fly_speed(flight.fly_speed, lines);
+        flight.speed_changed = true;
+        let fly_speed = flight.fly_speed;
+        debug!(
+            target: telemetry_target::EDITOR,
+            view, lines, fly_speed, "camera flight speed"
+        );
+        true
+    }
+
+    /// Ends the RMB free-fly gesture: restores the view's cursor and writes a
+    /// wheel-tuned speed multiplier once.
+    fn finish_flight(&mut self) {
+        let Some(flight) = self.flight.take() else {
+            return;
+        };
+        self.flight_keys.clear();
+        if flight.flying {
+            self.set_flight_cursor(flight.view, false);
+            debug!(
+                target: telemetry_target::EDITOR,
+                view = flight.view,
+                "camera flight ended"
+            );
+        }
+        if flight.speed_changed {
+            self.fly_speed = flight.fly_speed;
+            self.save_fly_speed(flight.fly_speed);
+        }
+    }
+
+    /// Drops a free-fly gesture without saving anything, because no release is
+    /// coming.
+    fn cancel_flight(&mut self, reason: &str) {
+        let Some(flight) = self.flight.take() else {
+            return;
+        };
+        self.flight_keys.clear();
+        if flight.flying {
+            self.set_flight_cursor(flight.view, false);
+            debug!(
+                target: telemetry_target::EDITOR,
+                view = flight.view,
+                reason,
+                "camera flight canceled"
+            );
+        }
+    }
+
+    /// Queues one preferences write for the fly-speed multiplier the wheel set
+    /// during a flight.
+    fn save_fly_speed(&mut self, fly_speed: f32) {
+        let text = preferences::format_fly_speed(fly_speed);
+        let world = self.host.host_mut().engine_mut().world_mut();
+        if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
+            pending.push(vec![EditorCommand::SetPreferences {
+                values: vec![(preferences::FLY_SPEED_KEY.to_string(), text)],
+            }]);
+        }
+        debug!(
+            target: telemetry_target::EDITOR,
+            fly_speed, "camera flight speed saved"
+        );
+    }
+
+    /// Tracks a movement key while an RMB flight is held, so WASD/QE fly the
+    /// camera and the tool shortcuts stand down.
+    pub(super) fn track_flight_key(&mut self, event: &winit::event::KeyEvent) {
+        if self.flight.is_none() {
+            return;
+        }
+        let winit::keyboard::PhysicalKey::Code(code) = event.physical_key else {
+            return;
+        };
+        let Some(key) = pill_input::winit_events::key_code(code) else {
+            return;
+        };
+        let pressed = event.state == winit::event::ElementState::Pressed;
+        self.flight_keys.set_key(key, pressed);
+    }
+
+    /// Moves the camera of a flying view by its held keys this frame.
+    fn advance_camera_flight(&mut self) {
+        let Some((view, flight_speed)) = self
+            .flight
+            .as_ref()
+            .filter(|flight| flight.flying)
+            .map(|flight| (flight.view, flight.fly_speed))
+        else {
+            return;
+        };
+        let axes = self.flight_keys.axes();
+        if axes == FlyAxes::default() {
+            return;
+        }
+        let fly_speed = camera::apply_shift_boost(flight_speed, self.modifiers.shift);
+        let delta_seconds = self.frame_delta_seconds;
+        self.cameras[view].move_in_flight(axes, delta_seconds, fly_speed);
+        self.camera_dirty[view] = true;
+    }
+
     /// Update the hovered handle from the pointer's ray, tested against the
     /// handles the last frame drew. The radius follows the handle length, so it
     /// matches the drawn line rather than a fixed world distance, and the
@@ -1321,18 +1523,6 @@ impl EditorWindow {
         }
     }
 
-    /// Whether the shell's own drawing covers `point`, in the shell's logical
-    /// points.
-    ///
-    /// The regions are what the shell claimed for the UI this frame: overlay
-    /// chips, open menus and the windows it draws over the dock. A press on one
-    /// of them belongs to the UI, never to the scene or the game behind it.
-    fn point_is_ui(&self, point: (f32, f32)) -> bool {
-        self.overlay_regions
-            .iter()
-            .any(|region| region.contains(point.0, point.1))
-    }
-
     /// Whether the shell's pointer is over the shell's own drawing.
     ///
     /// The pointer is kept in the main window's physical pixels, and the
@@ -1342,45 +1532,63 @@ impl EditorWindow {
         let Some(cursor) = self.shell_cursor else {
             return false;
         };
-        let scale = self.scale_factor;
-        self.point_is_ui((cursor.x / scale, cursor.y / scale))
+        is_shell_ui_point(
+            (cursor.x, cursor.y),
+            self.scale_factor,
+            None,
+            &self.overlay_regions,
+        )
+    }
+
+    /// Finds the logical body rectangle of a scene view whose window is a
+    /// docked child the composition overlay grows past that body.
+    fn find_docked_scene_body(&self, view: usize) -> Option<ShellRect> {
+        let scene = self.views.get(view)?.as_ref()?;
+        if scene.popped || scene.window.detached {
+            return None;
+        }
+        scene.body_rect
+    }
+
+    /// Finds the logical body rectangle of the game window when it is a
+    /// docked child the composition overlay grows past that body.
+    fn find_docked_game_body(&self) -> Option<ShellRect> {
+        let docked_child = self
+            .game_surface
+            .as_ref()
+            .is_some_and(|game| !game.detached);
+        self.game_body_rect.filter(|_| docked_child)
     }
 
     /// Whether a scene view's pointer is over the shell's own UI rather than
     /// the viewport: one of the overlay's chips, or the margin the composition
     /// overlay grows the view's window by, where the shell draws the tab bar
-    /// and the splitters. The pointer's child-local pixels are mapped into the
-    /// main window's logical points, because that is where the shell reported
-    /// both.
+    /// and the splitters. The pointer's child-local pixels are offset by the
+    /// view's origin into the main window's physical pixels.
     fn scene_point_is_ui(&self, view: usize) -> bool {
         let Some((x, y)) = self.scene_cursor[view] else {
             return false;
         };
         let (origin_x, origin_y) = self.view_origin(view);
-        let logical_x = (origin_x + x) / self.scale_factor;
-        let logical_y = (origin_y + y) / self.scale_factor;
         // The window under the pointer may be the scene's while the shell's
         // chrome is drawn over it: the composition overlay grows each view's
         // window past the viewport so no seam shows, and a splitter or the tab
         // bar sits in that margin. A press there belongs to the UI, or
         // starting a resize would also ask the scene what it hit and clear the
         // selection.
-        if let Some(Some(scene)) = self.views.get(view) {
-            let docked_child = !scene.popped && !scene.window.detached;
-            if let Some(body) = scene.body_rect.filter(|_| docked_child) {
-                if point_is_outside_view_body((x, y), (origin_x, origin_y), self.scale_factor, body)
-                {
-                    return true;
-                }
-            }
-        }
-        self.point_is_ui((logical_x, logical_y))
+        is_shell_ui_point(
+            (origin_x + x, origin_y + y),
+            self.scale_factor,
+            self.find_docked_scene_body(view),
+            &self.overlay_regions,
+        )
     }
 
     /// Whether the game viewport's pointer is over the shell's own UI rather
     /// than the project view: one of the overlay's chips, or the margin the
     /// composition overlay grows the game window by, where the shell draws the
-    /// tab bar and the splitters around the viewport.
+    /// tab bar and the splitters around the viewport. While the game holds the
+    /// input the shell claims nothing over its window.
     ///
     /// The pointer is the main window's client pixels, which is the space the
     /// game window's events are offset into; the body rectangle is in the
@@ -1389,23 +1597,23 @@ impl EditorWindow {
         let Some(cursor) = self.shell_cursor else {
             return false;
         };
-        let docked_child = self
-            .game_surface
-            .as_ref()
-            .is_some_and(|game| !game.detached);
-        let game_body = self.game_body_rect.filter(|_| docked_child);
         is_game_pointer_ui(
             (cursor.x, cursor.y),
             self.scale_factor,
-            game_body,
+            self.find_docked_game_body(),
             self.game_capture,
             &self.overlay_regions,
         )
     }
 
-    /// The scene view whose window holds a main-window physical point, if
-    /// one does: a scripted click inside it is a scene click.
-    fn scene_view_at(&self, x: f32, y: f32) -> Option<usize> {
+    /// The scene view a scripted point in the main window falls in, when the
+    /// shell's own UI does not own the point.
+    ///
+    /// A point over an overlay region, or in the margin the composition
+    /// overlay grows a view's window by, belongs to the shell just as it does
+    /// for a real pointer, so a scripted click or drag there is not a scene
+    /// gesture.
+    fn find_scene_view_at(&self, point: (f32, f32)) -> Option<usize> {
         for view in 0..self.views.len() {
             let Some(scene) = &self.views[view] else {
                 continue;
@@ -1421,9 +1629,16 @@ impl EditorWindow {
                 width: width as f32,
                 height: height as f32,
             };
-            if bounds.contains(x, y) {
-                return Some(view);
+            if !bounds.contains(point.0, point.1) {
+                continue;
             }
+            return (!is_shell_ui_point(
+                point,
+                self.scale_factor,
+                self.find_docked_scene_body(view),
+                &self.overlay_regions,
+            ))
+            .then_some(view);
         }
         None
     }
@@ -1434,10 +1649,7 @@ impl EditorWindow {
     fn queue_scene_pick_at(&mut self, view: usize, x: u32, y: u32) -> Option<u64> {
         let (width, height) = self.views.get(view)?.as_ref()?.window.size();
         let world = self.host.host_mut().engine_mut().world_mut();
-        if world.get_resource::<PickRequests>().is_none() {
-            world.insert_resource(PickRequests::default());
-        }
-        let requests = world.get_resource_mut::<PickRequests>()?;
+        let requests = ensure_resource::<PickRequests>(world);
         Some(requests.request(scene_surface(view), width, height, x, y))
     }
 
@@ -1475,19 +1687,18 @@ impl EditorWindow {
                         .get_resource_mut::<EntityPickRequest>()
                         .and_then(|request| request.take());
                     if let Some(armed_request) = armed_request {
-                        let (edit, label) = inspector::entity_edit(
+                        let recorded = inspector::entity_write(
                             armed_request.entity,
                             &armed_request.component,
                             &armed_request.field,
                             Some(entity),
                         );
-                        let coalesce = inspector::field_coalesce_key(
-                            armed_request.entity,
-                            &armed_request.component,
-                            &armed_request.field,
-                        );
                         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-                            pending.push_recorded(vec![edit], label, Some(coalesce));
+                            pending.push_recorded(
+                                recorded.commands,
+                                recorded.label,
+                                Some(recorded.coalesce),
+                            );
                         }
                         debug!(
                             target: telemetry_target::EDITOR,
@@ -1846,10 +2057,7 @@ impl EditorWindow {
         } else if let Some(asset) = recovered.asset.clone() {
             selection.select_asset(asset);
         } else {
-            selection.set_entities(Vec::new());
-            selection.asset = None;
-            selection.resource = None;
-            selection.clear_elements();
+            selection.clear_all();
         }
         if let Some(resource) = world.get_resource_mut::<EditorSelection>() {
             *resource = selection;
@@ -1889,7 +2097,7 @@ impl EditorWindow {
                 .map(|entity| entity.to_string())
                 .collect::<Vec<String>>()
                 .join(","),
-            selection.asset.as_deref().unwrap_or("")
+            selection.asset().unwrap_or("")
         );
         if self.last_recovery_key.as_deref() == Some(recovery_key.as_str()) {
             return;
@@ -1914,12 +2122,8 @@ impl EditorWindow {
             return;
         }
         self.outlined_entities = selected.clone();
-        if world.get_resource::<SelectionOutlines>().is_none() {
-            world.insert_resource(SelectionOutlines::default());
-        }
-        if let Some(outlines) = world.get_resource_mut::<SelectionOutlines>() {
-            outlines.entities = selected.clone();
-        }
+        let outlines = ensure_resource::<SelectionOutlines>(world);
+        outlines.entities = selected.clone();
         match selected.last() {
             Some(entity) => debug!(
                 target: telemetry_target::EDITOR,
@@ -1944,15 +2148,10 @@ impl EditorWindow {
             .get_resource::<EditorSelection>()
             .map(|selection| selection.entities().to_vec())
             .unwrap_or_default();
-        if world.get_resource::<GizmoSelection>().is_none() {
-            world.insert_resource(GizmoSelection::default());
-        }
         // The pointer's entity is never published, so a gizmo sees no hovered
         // entity: the pass takes `None` for it.
-        let selection_changed = world
-            .get_resource_mut::<GizmoSelection>()
-            .map(|selection| selection.replace(selected.clone(), None))
-            .unwrap_or(false);
+        let gizmo_selection = ensure_resource::<GizmoSelection>(world);
+        let selection_changed = gizmo_selection.replace(selected.clone(), None);
         if selection_changed {
             debug!(
                 target: telemetry_target::EDITOR,
@@ -2127,65 +2326,6 @@ impl EditorWindow {
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(vec![edit], label, Some(coalesce));
         }
-    }
-
-    /// Queue the edit a picker row's choice makes: the chosen guid, written in
-    /// the shape the field's document uses.
-    ///
-    /// The row decides the shape - the object form for a named reference, a
-    /// bare guid for a texture slot - so a scripted pick and a click cannot
-    /// write different documents.
-    fn pick_reference(&mut self, path: &str, key: &str, guid: &str) {
-        let Some(document) = self.read_asset_settings(path) else {
-            warn!(
-                target: telemetry_target::EDITOR,
-                path,
-                "asset settings edit refused"
-            );
-            return;
-        };
-        let asset_kind = self
-            .asset_entries
-            .iter()
-            .find(|row| row.path == path || row.key() == path)
-            .map(|row| row.kind.text().to_string())
-            .unwrap_or_default();
-        let is_nested = self
-            .asset_reference_fields(&asset_kind, &Some(document.clone()))
-            .into_iter()
-            .find(|field| field.key == key)
-            .map(|field| field.nested)
-            // A slot the shader has not declared yet (its shader reference
-            // still points at another shader) still writes the texture-slot
-            // shape. Otherwise the document would gain an object the renderer
-            // does not read.
-            .unwrap_or_else(|| !key.starts_with("textures."));
-        let reference_value = if is_nested {
-            serde_json::json!({ "guid": guid })
-        } else {
-            serde_json::Value::String(guid.to_owned())
-        };
-        let Ok(key_path) = inspector::parse_settings_key_path(key) else {
-            warn!(
-                target: telemetry_target::EDITOR,
-                key,
-                "asset settings edit refused"
-            );
-            return;
-        };
-        let mut patched = document;
-        if let Err(message) =
-            inspector::patch_settings_inserting(&mut patched, &key_path, reference_value)
-        {
-            warn!(
-                target: telemetry_target::EDITOR,
-                key,
-                error = message.as_str(),
-                "asset settings edit refused"
-            );
-            return;
-        }
-        self.queue_settings_value(path, key, patched);
     }
 
     /// Apply the command sets the loaded modules queued.
@@ -2366,23 +2506,33 @@ impl EditorWindow {
             return;
         };
         match request {
-            ClipboardRequest::Write(text) => match crate::clipboard::write(&text) {
-                Ok(()) => debug!(
+            ClipboardRequest::Write(text) => self.write_os_clipboard(&text, true),
+            ClipboardRequest::Read => self.apply_paste(),
+        }
+    }
+
+    /// Puts `text` on the OS clipboard and reports the outcome.
+    ///
+    /// A failed write warns with the reason and, when `report_failure` is
+    /// true, raises a toast for the person.
+    fn write_os_clipboard(&mut self, text: &str, report_failure: bool) {
+        match crate::clipboard::write(text) {
+            Ok(()) => debug!(
+                target: telemetry_target::EDITOR,
+                bytes = text.len(),
+                writer = crate::clipboard::process_id(),
+                "clipboard written"
+            ),
+            Err(message) => {
+                warn!(
                     target: telemetry_target::EDITOR,
-                    bytes = text.len(),
-                    writer = crate::clipboard::process_id(),
-                    "clipboard written"
-                ),
-                Err(message) => {
-                    warn!(
-                        target: telemetry_target::EDITOR,
-                        error = message.as_str(),
-                        "clipboard write failed"
-                    );
+                    error = message.as_str(),
+                    "clipboard write failed"
+                );
+                if report_failure {
                     self.push_toast(Notification::warning("Clipboard").with_detail(message));
                 }
-            },
-            ClipboardRequest::Read => self.apply_paste(),
+            }
         }
     }
 
@@ -2729,34 +2879,21 @@ impl EditorWindow {
         if engine.world().get_resource::<EditorSnapshot>().is_none() {
             return;
         }
-        let selected = engine
+        let (detail, selected_details) = engine
             .world()
             .get_resource::<EditorSelection>()
-            .and_then(|selection| selection.primary());
-        let selected_entities: Vec<Entity> = engine
-            .world()
-            .get_resource::<EditorSelection>()
-            .map(|selection| selection.entities().to_vec())
+            .map(|selection| EditorSnapshot::capture_selection_details(engine, selection))
             .unwrap_or_default();
         // The Systems tab's rows, rebuilt only when the registered system list
         // moved since the last frame.
-        let systems = self.systems_cache.refresh(engine, &[]);
-        let mut snapshot = EditorSnapshot::capture_engine_tiers_with_systems(
-            engine,
-            self.frame_index,
-            Vec::new(),
-            systems,
-        );
-        snapshot.detail =
-            selected.and_then(|entity| EditorSnapshot::capture_detail(engine, entity));
+        let systems = self.systems_cache.refresh(engine);
+        let mut snapshot =
+            EditorSnapshot::capture_engine_tiers_with_systems(engine, self.frame_index, systems);
+        snapshot.detail = detail;
         // Every selected entity's detail: a shared-field edit
         // writes only the entities a component exists on, and a row's mixed
         // marker reads them.
-        snapshot.selected_details = selected_entities
-            .iter()
-            .take(pill_editor_core::editor_state::SELECTED_DETAILS_MAX)
-            .filter_map(|entity| EditorSnapshot::capture_detail(engine, *entity))
-            .collect();
+        snapshot.selected_details = selected_details;
         snapshot.assets = self.asset_entries.clone();
         snapshot.engine_assets = engine_asset_rows(engine.world(), &self.asset_entries);
         snapshot.standalone_types = self.standalone_types.clone();
@@ -2767,10 +2904,11 @@ impl EditorWindow {
         snapshot.scene_view_cameras = self
             .cameras
             .iter()
-            .map(crate::runner::scene_view_of)
+            .map(navigation::SceneCameraView::from_camera)
             .collect();
-        snapshot.preferences = PreferencesView::from_document(
+        snapshot.preferences = PreferencesView::from_document_with_stored(
             &self.preferences_document,
+            &self.preferences_file_document,
             self.gizmo_project.as_deref(),
         );
         snapshot.viewport = self.viewport_settings;
@@ -3175,12 +3313,14 @@ impl EditorWindow {
     }
 
     /// Read the preferences file and apply its settings whenever its text
-    /// changes.
+    /// changes, and apply the Preferences tab's live previews over the file's
+    /// document without writing it.
     ///
     /// The applied settings are the camera keymap, the gizmo's scale and hit
     /// radius, snapping steps and hidden component types, the asset previews and the
-    /// history limits. The parsed document that the snapshot's preferences view
-    /// and the dump read is refreshed here too.
+    /// history limits. The parsed document that the snapshot's preferences view,
+    /// the live settings readers and the dump read is the effective document:
+    /// the file's own document with this frame's previews over it.
     ///
     /// The file is read when its metadata moved, and once per
     /// [`STATE_FILE_POLL_FRAMES`] regardless, so a coarse or unchanged
@@ -3189,47 +3329,75 @@ impl EditorWindow {
     /// the stale copy a persisting write leaves behind never moves the live
     /// tool. The snapping steps come from the file, one set for every project.
     fn watch_preferences(&mut self) {
-        if self.preferences.poll(self.frame_index).is_none() {
+        let file_update = self.preferences.poll(self.frame_index);
+        let previews: std::collections::BTreeMap<String, String> = {
+            let world = self.host.host_mut().engine_mut().world_mut();
+            world
+                .get_resource_mut::<PendingEditorCommands>()
+                .map(PendingEditorCommands::take_preference_previews)
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        };
+        let previews_changed = previews != self.preference_previews;
+        if file_update.is_none() && !previews_changed {
             return;
         }
-        // Step 1: Read the file's text and parse the document the panels and
-        // the dump read.
-        let preferences_text = self.preferences.text().map(str::to_string);
+        let file_changed = file_update.is_some();
+        // Step 1: Parse the file's document when its text moved. It is the
+        // base the live previews are overlaid on.
+        if file_changed {
+            let preferences_text = self.preferences.text().map(str::to_string);
+            self.preferences_file_document = match preferences_text.as_deref() {
+                Some(text) => match preferences::parse_document(text) {
+                    Ok(document) => document,
+                    Err(message) => {
+                        // A file the editor cannot parse is shown as the
+                        // defaults and said out loud; folding it into an empty
+                        // document silently is how a corrupt file goes
+                        // unnoticed.
+                        warn!(
+                            target: telemetry_target::EDITOR,
+                            error = message.as_str(),
+                            "preferences refused"
+                        );
+                        serde_json::Map::new()
+                    }
+                },
+                None => serde_json::Map::new(),
+            };
+        }
+        if previews_changed {
+            debug!(
+                target: telemetry_target::EDITOR,
+                keys = previews.len(),
+                "preference preview"
+            );
+        }
+        self.preference_previews = previews;
+        let overlaid_document = preferences::merge_preference_previews(
+            &self.preferences_file_document,
+            &self.preference_previews,
+        );
         // A typed read that fails leaves every typed setting at its default:
         // the viewport's, the snapping steps and the history limits. It is
         // logged as a warning, because a file whose values all stop applying at
         // once otherwise looks like controls that do nothing.
-        let file_preferences = match preferences_text.as_deref() {
-            Some(text) => match editor_files::parse_yaml::<EditorPreferences>(text.as_bytes()) {
-                Ok(file_preferences) => file_preferences,
-                Err(error) => {
-                    warn!(
-                        target: telemetry_target::EDITOR,
-                        error = error.as_str(),
-                        "preferences settings refused"
-                    );
-                    EditorPreferences::default()
-                }
-            },
-            None => EditorPreferences::default(),
+        let file_preferences = match serde_json::from_value::<EditorPreferences>(
+            serde_json::Value::Object(overlaid_document.clone()),
+        ) {
+            Ok(file_preferences) => file_preferences,
+            Err(error) => {
+                let message = error.to_string();
+                warn!(
+                    target: telemetry_target::EDITOR,
+                    error = message.as_str(),
+                    "preferences settings refused"
+                );
+                EditorPreferences::default()
+            }
         };
-        self.preferences_document = match preferences_text.as_deref() {
-            Some(text) => match preferences::parse_document(text) {
-                Ok(document) => document,
-                Err(message) => {
-                    // A file the editor cannot parse is shown as the defaults
-                    // and said out loud; folding it into an empty document
-                    // silently is how a corrupt file goes unnoticed.
-                    warn!(
-                        target: telemetry_target::EDITOR,
-                        error = message.as_str(),
-                        "preferences refused"
-                    );
-                    serde_json::Map::new()
-                }
-            },
-            None => serde_json::Map::new(),
-        };
+        self.preferences_document = overlaid_document;
         // Step 2: Apply the settings that change while the editor runs. The
         // keymap preset the file names drives the viewport navigation chords;
         // Blender's table stands until the file says otherwise.
@@ -3263,6 +3431,16 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 scale = gizmo_scale,
                 "gizmo scale"
+            );
+        }
+        // The free-fly speed multiplier is cached for the next flight, and a
+        // wheel-tuned flight writes it back on release.
+        let fly_speed = preferences::read_fly_speed(&self.preferences_document);
+        if (fly_speed - self.fly_speed).abs() > f32::EPSILON {
+            self.fly_speed = fly_speed;
+            debug!(
+                target: telemetry_target::EDITOR,
+                fly_speed, "camera fly speed"
             );
         }
         // Asset previews are the preference's to switch:
@@ -3310,12 +3488,14 @@ impl EditorWindow {
             .unwrap_or(CommandHistory::DEFAULT_MEMORY_BUDGET_BYTES / (1024 * 1024));
         if let Some(history) = world.get_resource_mut::<CommandHistory>() {
             let trim_outcome = history.set_limits(step_cap, memory_mb * 1024 * 1024);
-            info!(
-                target: telemetry_target::EDITOR,
-                step_cap,
-                memory_mb,
-                "preferences applied"
-            );
+            if file_changed {
+                info!(
+                    target: telemetry_target::EDITOR,
+                    step_cap,
+                    memory_mb,
+                    "preferences applied"
+                );
+            }
             if trim_outcome.trimmed > 0 {
                 info!(
                     target: telemetry_target::EDITOR,
@@ -3689,7 +3869,7 @@ impl EditorWindow {
         project_overrides: Option<&ThemeOverrides>,
         user_directory: Option<&std::path::Path>,
     ) {
-        let families: [(&Option<String>, Option<&String>, Option<&String>); 3] = [
+        let families: [(&Option<String>, Option<&String>, Option<&String>); THEME_FONT_FAMILIES] = [
             (
                 &theme.fonts.body,
                 user_overrides.and_then(|overrides| overrides.fonts.body.as_ref()),
@@ -3705,9 +3885,14 @@ impl EditorWindow {
                 user_overrides.and_then(|overrides| overrides.fonts.monospace.as_ref()),
                 project_overrides.and_then(|overrides| overrides.fonts.monospace.as_ref()),
             ),
+            (
+                &theme.fonts.semibold,
+                user_overrides.and_then(|overrides| overrides.fonts.semibold.as_ref()),
+                project_overrides.and_then(|overrides| overrides.fonts.semibold.as_ref()),
+            ),
         ];
         let mut fonts = pill_editor_core::kit::style::ThemeFonts::default();
-        let mut sources: [Option<FontSource>; 3] = [None, None, None];
+        let mut sources: [Option<FontSource>; THEME_FONT_FAMILIES] = Default::default();
         for (index, (merged, user_path, project_path)) in families.into_iter().enumerate() {
             let Some(path) = merged.as_deref() else {
                 continue;
@@ -3732,7 +3917,8 @@ impl EditorWindow {
             match index {
                 0 => fonts.body = bytes,
                 1 => fonts.display = bytes,
-                _ => fonts.monospace = bytes,
+                2 => fonts.monospace = bytes,
+                _ => fonts.semibold = bytes,
             }
         }
         self.theme_watch.font_sources = sources;
@@ -3935,9 +4121,9 @@ impl EditorWindow {
     /// it at once so a suite's wait cannot race the spawn.
     ///
     /// The `code_editor_command` preference names the program and its flags.
-    /// The row's `file:line` is appended as one argument, which is the form VS
-    /// Code, CLion and every other editor's command line accepts. A missing
-    /// or empty preference falls back to `code`.
+    /// The row's `file:line` is appended as one argument, which the command's
+    /// `--goto`-style flag reads. A missing or empty preference falls back to
+    /// [`DEFAULT_CODE_EDITOR_COMMAND`].
     fn open_problem(&mut self, index: usize) {
         debug!(
             target: telemetry_target::EDITOR,
@@ -4066,7 +4252,8 @@ impl EditorWindow {
     /// The title is recomputed every frame from the session resource and
     /// logged only when it changed, so the log names each state the document
     /// went through - which is what the editor suite waits for. The window's
-    /// own title is fixed (`Pill`), so nothing here touches it.
+    /// own title names the project and is set when the window opens, so nothing
+    /// here touches it.
     fn report_scene_title(&mut self) {
         let title = {
             let world = self.host.host_mut().engine_mut().world_mut();
@@ -4154,8 +4341,10 @@ impl EditorWindow {
     ///
     /// Every notice becomes a toast line; a failure also becomes Problems rows
     /// for its module, and a clean reload clears the rows its module left
-    /// behind. The resource is rewritten only when something arrived, so the
-    /// shell's read stays cheap.
+    /// behind. A reload or an applied patch also moves the theme's generation,
+    /// so the shell runs its theme hook again with the code now loaded. The
+    /// resource is rewritten only when something arrived, so the shell's read
+    /// stays cheap.
     fn fold_host_notices(&mut self) {
         // Step 1: Take the notices the host queued; there is nothing to do
         // when it queued none.
@@ -4196,15 +4385,6 @@ impl EditorWindow {
                     // functions and its hook callbacks are stale addresses.
                     // Dropping the marker makes both read "not loaded" until
                     // the new generation's requests arrive this same frame.
-                    // The arriving generation reports its unsaved work again
-                    // on its first update; a module that stopped reporting
-                    // leaves nothing behind.
-                    {
-                        let world = self.host.host_mut().engine_mut().world_mut();
-                        if let Some(unsaved_work) = world.get_resource_mut::<UnsavedWork>() {
-                            unsaved_work.forget(module);
-                        }
-                    }
                     if self.module_markers.remove(module).is_some() {
                         info!(
                             target: telemetry_target::EDITOR,
@@ -4215,6 +4395,9 @@ impl EditorWindow {
                     // A swapping module must not hold the keyboard and mouse:
                     // the input goes back to the editor for the reload.
                     self.release_game_input("reload");
+                    // A reloaded shell brings its own theme hook, and the next
+                    // install runs it.
+                    self.theme_generation = self.theme_generation.wrapping_add(1);
                 }
                 HostNotice::PatchFailed { function, detail } => {
                     self.notices.problems.retain(|row| row.module != *function);
@@ -4253,10 +4436,20 @@ impl EditorWindow {
                         },
                     });
                 }
-                HostNotice::PatchApplied { .. } => {}
+                // A patched body may be the shell's theme hook: the next
+                // install runs whatever body is now loaded.
+                HostNotice::PatchApplied { .. } => {
+                    self.theme_generation = self.theme_generation.wrapping_add(1);
+                }
             }
         }
         // Step 3: Publish the updated list to the shell.
+        self.publish_notices();
+    }
+
+    /// Bumps the notice revision and replaces the world's [`EditorNotices`]
+    /// with the current list, so the shell redraws from the new revision.
+    fn publish_notices(&mut self) {
         self.notices.revision = self.notices.revision.wrapping_add(1);
         let world = self.host.host_mut().engine_mut().world_mut();
         match world.get_resource_mut::<EditorNotices>() {
@@ -4277,15 +4470,7 @@ impl EditorWindow {
     /// world resource on its own, or the stack would only ever show reloads.
     fn push_toast(&mut self, notification: Notification) {
         self.notices.push(notification);
-        self.notices.revision = self.notices.revision.wrapping_add(1);
-        let world = self.host.host_mut().engine_mut().world_mut();
-        match world.get_resource_mut::<EditorNotices>() {
-            Some(resource) => *resource = self.notices.clone(),
-            None => warn!(
-                target: telemetry_target::EDITOR,
-                "notices resource missing"
-            ),
-        }
+        self.publish_notices();
     }
 
     /// Float a dock tab into its own egui window, through the shell's state.
@@ -4349,27 +4534,26 @@ impl EditorWindow {
                 panel = tab.name(),
                 "module panel docked"
             );
-        } else if tab.scene_view().is_some() {
-            // A scene view's tab is docked the moment it is asked for: a view
-            // the person added has no other way in.
-            state.dock.state_mut().push_to_focused_leaf(tab);
-            pill_editor_core::layout::activate_panel(state.dock.state_mut(), tab);
-            debug!(
-                target: telemetry_target::EDITOR,
-                panel = tab.name(),
-                "scene panel docked"
-            );
         } else {
-            // The menu named a tab the dock no longer holds: a panel the
-            // person closed. Naming it is a request to show it again, so it
-            // comes back to the focused leaf instead of being dropped.
+            // A scene view's tab is docked the moment it is asked for, and the
+            // menu naming a tab the dock no longer holds is a request to show
+            // it again: both come back to the focused leaf instead of being
+            // dropped.
             state.dock.state_mut().push_to_focused_leaf(tab);
             pill_editor_core::layout::activate_panel(state.dock.state_mut(), tab);
-            debug!(
-                target: telemetry_target::EDITOR,
-                panel = tab.name(),
-                "panel docked"
-            );
+            if tab.scene_view().is_some() {
+                debug!(
+                    target: telemetry_target::EDITOR,
+                    panel = tab.name(),
+                    "scene panel docked"
+                );
+            } else {
+                debug!(
+                    target: telemetry_target::EDITOR,
+                    panel = tab.name(),
+                    "panel docked"
+                );
+            }
         }
     }
 
@@ -4424,9 +4608,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 "quit requested"
             );
-            if !self.hold_quit_for_unsaved_work() {
-                self.request_quit();
-            }
+            self.request_quit();
         }
     }
 
@@ -4439,9 +4621,6 @@ impl EditorWindow {
     /// until the button is released. A resize starts a drag that the frame loop
     /// steps instead, so the UI keeps drawing while the window changes size. The
     /// three buttons minimize the window, maximize or restore it, or close it.
-    ///
-    /// Close takes the same path as File > Quit Editor: unsaved module work
-    /// opens the quit prompt instead of ending the session.
     fn apply_window_controls(&mut self, controls: &[WindowControl]) {
         // The platform's move loop takes the pointer until it is released, so
         // only the first drag of a frame can be applied. A second one would
@@ -4491,110 +4670,9 @@ impl EditorWindow {
                         control = "close",
                         "window control"
                     );
-                    if !self.hold_quit_for_unsaved_work() {
-                        self.request_quit();
-                    }
-                }
-            }
-        }
-    }
-
-    /// Opens the quit prompt instead of quitting while a module reports
-    /// unsaved work. Returns whether the quit was held back.
-    ///
-    /// Only a quit the person asked for comes here - the File menu and the
-    /// main window's close button. The scripted channel and the test deadline
-    /// quit without asking.
-    pub(super) fn hold_quit_for_unsaved_work(&mut self) -> bool {
-        let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(unsaved_work) = world.get_resource_mut::<UnsavedWork>() else {
-            return false;
-        };
-        if !unsaved_work.has_unsaved() {
-            return false;
-        }
-        if unsaved_work.prompt() == QuitPromptState::Closed {
-            unsaved_work.set_prompt(QuitPromptState::Asking);
-            info!(
-                target: telemetry_target::EDITOR,
-                items = unsaved_work.items().len(),
-                "quit held for unsaved work"
-            );
-        }
-        true
-    }
-
-    /// Acts on the quit prompt: the answer the shell recorded, and a save the
-    /// prompt started, which quits once no module reports unsaved work.
-    pub(super) fn drive_quit_prompt(&mut self) {
-        let (answer, prompt, has_unsaved, unsaved_labels) = {
-            let world = self.host.host_mut().engine_mut().world_mut();
-            let Some(unsaved_work) = world.get_resource_mut::<UnsavedWork>() else {
-                return;
-            };
-            let labels: Vec<String> = unsaved_work
-                .items()
-                .iter()
-                .map(|item| item.label.clone())
-                .collect();
-            (
-                unsaved_work.take_answer(),
-                unsaved_work.prompt(),
-                unsaved_work.has_unsaved(),
-                labels,
-            )
-        };
-        // Step 1: the answer the person gave this frame.
-        let next_prompt = match (answer, prompt) {
-            (Some(QuitAnswer::Cancel), _) => {
-                info!(target: telemetry_target::EDITOR, "quit cancelled");
-                QuitPromptState::Closed
-            }
-            (Some(QuitAnswer::QuitWithoutSaving), _) => {
-                info!(
-                    target: telemetry_target::EDITOR,
-                    items = unsaved_labels.len(),
-                    "quit without saving"
-                );
-                self.request_quit();
-                QuitPromptState::Closed
-            }
-            (Some(QuitAnswer::SaveAndQuit), _) => {
-                info!(
-                    target: telemetry_target::EDITOR,
-                    items = unsaved_labels.len(),
-                    "saving before quit"
-                );
-                let world = self.host.host_mut().engine_mut().world_mut();
-                if let Some(unsaved_work) = world.get_resource_mut::<UnsavedWork>() {
-                    unsaved_work.request_save();
-                }
-                QuitPromptState::Saving { frames_waited: 0 }
-            }
-            // Step 2: a save in progress quits once nothing is unsaved, and
-            // gives up with a toast when the modules do not finish.
-            (None, QuitPromptState::Saving { frames_waited }) => {
-                if !has_unsaved {
-                    info!(target: telemetry_target::EDITOR, "saved; quitting");
                     self.request_quit();
-                    QuitPromptState::Closed
-                } else if frames_waited >= QUIT_SAVE_WAIT_FRAMES {
-                    self.push_toast(
-                        Notification::warning("Not saved, so the editor stays open")
-                            .with_detail(unsaved_labels.join(", ")),
-                    );
-                    QuitPromptState::Closed
-                } else {
-                    QuitPromptState::Saving {
-                        frames_waited: frames_waited + 1,
-                    }
                 }
             }
-            (None, unchanged) => unchanged,
-        };
-        let world = self.host.host_mut().engine_mut().world_mut();
-        if let Some(unsaved_work) = world.get_resource_mut::<UnsavedWork>() {
-            unsaved_work.set_prompt(next_prompt);
         }
     }
 
@@ -4672,16 +4750,17 @@ const PRESSED_BADGE_BRIGHTNESS: f32 = 1.25;
 /// The style one badge is drawn in: the colour of its mark, and how much of
 /// that colour it keeps.
 ///
-/// A selected entity keeps the theme's danger colour whatever the pointer does.
-/// Otherwise a press takes the accent colour, a hover the strong text colour and
-/// the rest the ordinary one. The brightness carries the rest of the state: an
-/// idle mark is the faintest, a hovered one full and a pressed one stronger
-/// still, so the pointer's answer still reads where two of those colours are
-/// close. The covered pass dims whichever it is.
+/// A selected entity keeps the scene's selection orange whatever the pointer
+/// does. Otherwise a press takes the accent colour, a hover the strong text
+/// colour and the rest the ordinary one. The brightness carries the rest of the
+/// state: an idle mark is the faintest, a hovered one full and a pressed one
+/// stronger still, so the pointer's answer still reads where two of those
+/// colours are close. The covered pass dims whichever it is.
 fn badge_style(badge_state: &BadgeState, entity: Entity, selected: bool) -> ([f32; 4], f32) {
-    let (colour, brightness) = if selected {
-        (pill_editor_core::style::danger(), 1.0)
-    } else if badge_state.pressed == Some(entity) {
+    if selected {
+        return (pill_renderer_api::editor::SELECTION_COLOR, 1.0);
+    }
+    let (colour, brightness) = if badge_state.pressed == Some(entity) {
         (pill_editor_core::style::accent(), PRESSED_BADGE_BRIGHTNESS)
     } else if badge_state.hot == Some(entity) {
         (
@@ -4843,9 +4922,10 @@ fn scene_surface(view: usize) -> SurfaceId {
 
 /// Whether one frame's shell events carry a paste chord.
 ///
-/// The clipboard commands stay un-global while a widget holds the focus, so
-/// this is what makes Ctrl+V reach a text field. The chord is recognised here,
-/// and the OS clipboard's text travels in the frame's input.
+/// Every bound chord runs whether or not a text field has focus, and the
+/// clipboard commands have no action of their own: a focused field's own Edit
+/// handling carries the key. The chord is recognised here so the OS clipboard's
+/// text travels in the frame's input.
 fn paste_chord(events: &[InputEvent]) -> bool {
     events.iter().any(|event| match event {
         InputEvent::Key { key, state } => *key == KeyCode::KeyV && *state == ButtonState::Pressed,
@@ -5181,23 +5261,27 @@ impl SurfaceWindow {
     }
 }
 
-/// Whether one scene view's child-local pixel lies outside the viewport body
-/// the shell reported, once the child window's origin and the display scale
-/// have been applied.
+/// Whether the shell's own drawing, rather than a viewport, owns a point in
+/// the main window's physical pixels.
 ///
-/// The composition overlay grows each view's window past the viewport body so
-/// no seam shows under the UI, and the shell's chrome - the tab bar above the
-/// viewport, the splitters beside it - is drawn over that margin. A press in
-/// the margin belongs to the UI, not the scene.
-fn point_is_outside_view_body(
+/// The point belongs to the shell when it lies in one of the frame's overlay
+/// regions or outside the logical body of a docked viewport window whose
+/// composition overlay grows past that body: the shell draws the tab bar and
+/// the splitters in that margin, so a press there never reaches the scene or
+/// the game behind it. `viewport_body` is the docked viewport window's body
+/// rectangle, or `None` when the point came through the shell's own window or
+/// the viewport has no grown margin.
+fn is_shell_ui_point(
     point: (f32, f32),
-    origin: (f32, f32),
     scale_factor: f32,
-    body: ShellRect,
+    viewport_body: Option<ShellRect>,
+    overlay_regions: &[ShellRect],
 ) -> bool {
-    let logical_x = (origin.0 + point.0) / scale_factor;
-    let logical_y = (origin.1 + point.1) / scale_factor;
-    !body.contains(logical_x, logical_y)
+    let logical_point = (point.0 / scale_factor, point.1 / scale_factor);
+    overlay_regions
+        .iter()
+        .any(|region| region.contains(logical_point.0, logical_point.1))
+        || viewport_body.is_some_and(|body| !body.contains(logical_point.0, logical_point.1))
 }
 
 /// Returns `rect` grown by `overshoot` on every side, except where another
@@ -5294,17 +5378,7 @@ fn is_game_pointer_ui(
     game_capture: bool,
     overlay_regions: &[ShellRect],
 ) -> bool {
-    if game_capture {
-        return false;
-    }
-    let point = (cursor.0 / scale_factor, cursor.1 / scale_factor);
-    if overlay_regions
-        .iter()
-        .any(|region| region.contains(point.0, point.1))
-    {
-        return true;
-    }
-    game_body.is_some_and(|body| !body.contains(point.0, point.1))
+    !game_capture && is_shell_ui_point(cursor, scale_factor, game_body, overlay_regions)
 }
 
 /// The focus rule in one place: the game's window feeds the game, every
@@ -5414,16 +5488,6 @@ fn camera_binding(camera: &OrbitCamera, vertical_fov: f32) -> CameraBinding {
     }
 }
 
-/// One orbit camera as the navigation gizmo reads it.
-fn scene_view_of(camera: &OrbitCamera) -> navigation::SceneCameraView {
-    navigation::SceneCameraView {
-        yaw: camera.yaw,
-        pitch: camera.pitch,
-        orthographic: camera.orthographic,
-        orthographic_height: camera.orthographic_height,
-    }
-}
-
 /// The Hamilton product of two `[x, y, z, w]` quaternions.
 ///
 /// A drag composes its turn onto the orientation the object had at the press,
@@ -5441,6 +5505,27 @@ struct CameraDrag {
     /// The last pointer position, in the view's physical pixels: every move
     /// applies its delta since this one.
     last_point: (f32, f32),
+}
+
+/// The pointer travel, in logical points, past which a held RMB press becomes
+/// a free-fly flight instead of a still click.
+///
+/// It is wider than egui's click distance, so a still press still reaches the
+/// shell as a secondary click and opens the scene context menu.
+pub const FLIGHT_START_DISTANCE_POINTS: f32 = 8.0;
+
+/// Returns the pointer travel in physical pixels that starts a flight at
+/// `scale_factor`.
+pub fn compute_flight_start_distance(scale_factor: f32) -> f32 {
+    FLIGHT_START_DISTANCE_POINTS * scale_factor
+}
+
+/// Returns whether a pointer move from `press_point` to `point` has travelled
+/// far enough from an RMB press to start a flight.
+pub fn has_flight_started(press_point: (f32, f32), point: (f32, f32), start_distance: f32) -> bool {
+    let delta_x = point.0 - press_point.0;
+    let delta_y = point.1 - press_point.1;
+    delta_x * delta_x + delta_y * delta_y >= start_distance * start_distance
 }
 
 /// The display name of a camera navigation gesture.
@@ -6365,6 +6450,23 @@ mod tests {
         );
     }
 
+    /// A still RMB press stays a click, and the pointer must travel past the
+    /// click distance before the flight starts.
+    #[test]
+    fn a_flight_starts_only_after_enough_pointer_travel() {
+        assert!(!has_flight_started(
+            (10.0, 10.0),
+            (12.0, 10.0),
+            compute_flight_start_distance(1.0)
+        ));
+        assert!(has_flight_started(
+            (10.0, 10.0),
+            (10.0 + compute_flight_start_distance(1.0), 10.0),
+            compute_flight_start_distance(1.0)
+        ));
+        assert!(compute_flight_start_distance(2.0) > compute_flight_start_distance(1.0));
+    }
+
     /// A pointer over the shell's own drawing belongs to the shell even when
     /// the game's window reported it: the shell draws its dialog over that
     /// window, and the window underneath would otherwise take the press.
@@ -6609,7 +6711,8 @@ mod tests {
     /// A press in the margin the composition overlay grows a viewport window
     /// by belongs to the shell's chrome - the tab bar or a splitter - so it
     /// must not reach the scene. A press inside the body does, at every
-    /// display scale.
+    /// display scale, and a scripted point in the same main-window pixels
+    /// resolves the same way.
     #[test]
     fn a_press_in_the_grown_margin_is_ui() {
         let body = ShellRect {
@@ -6623,21 +6726,31 @@ mod tests {
         for scale in [1.0_f32, 1.25, 1.5, 2.0] {
             let origin = (grown_origin.0 * scale, grown_origin.1 * scale);
             // 8 points into the margin, beside and above the body's corner.
-            let in_margin = (8.0 * scale, 8.0 * scale);
+            let in_margin = (origin.0 + 8.0 * scale, origin.1 + 8.0 * scale);
             assert!(
-                point_is_outside_view_body(in_margin, origin, scale, body),
+                is_shell_ui_point(in_margin, scale, Some(body), &[]),
                 "a press in the margin at scale {scale} is the UI's"
             );
+            assert_eq!(
+                (!is_shell_ui_point(in_margin, scale, Some(body), &[])).then_some(0),
+                None,
+                "a scripted point in the margin at scale {scale} is not in the view"
+            );
             // 24 points in: past the margin, inside the body.
-            let in_body = (24.0 * scale, 24.0 * scale);
+            let in_body = (origin.0 + 24.0 * scale, origin.1 + 24.0 * scale);
             assert!(
-                !point_is_outside_view_body(in_body, origin, scale, body),
+                !is_shell_ui_point(in_body, scale, Some(body), &[]),
                 "a press in the body at scale {scale} is the scene's"
             );
+            assert_eq!(
+                (!is_shell_ui_point(in_body, scale, Some(body), &[])).then_some(0),
+                Some(0),
+                "a scripted point in the body at scale {scale} is in the view"
+            );
             // Above the body but horizontally inside it: still the tab bar.
-            let above = (160.0 * scale, 8.0 * scale);
+            let in_tab_bar = (origin.0 + 160.0 * scale, origin.1 + 8.0 * scale);
             assert!(
-                point_is_outside_view_body(above, origin, scale, body),
+                is_shell_ui_point(in_tab_bar, scale, Some(body), &[]),
                 "a press in the tab bar at scale {scale} is the UI's"
             );
         }
@@ -6811,10 +6924,7 @@ mod tests {
             true,
         );
         assert_eq!(selected, selected_pressed, "the selected style wins");
-        assert_eq!(
-            selected.0,
-            pill_editor_core::style::linear(pill_editor_core::style::danger())
-        );
+        assert_eq!(selected.0, pill_renderer_api::editor::SELECTION_COLOR);
 
         // A cleared hover returns the mark to the idle style.
         assert_eq!(badge_style(&BadgeState::default(), entity, false), idle);

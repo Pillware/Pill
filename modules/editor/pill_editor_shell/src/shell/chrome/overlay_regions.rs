@@ -33,22 +33,17 @@ pub use pill_editor_core::popup::{draw_floating_popup, FloatingPopup};
 /// Returns the size of the empty strip under a panel's rows, where the panel's
 /// own context menu opens away from any row.
 pub fn empty_area(ui: &egui::Ui) -> egui::Vec2 {
-    egui::Vec2::new(ui.available_width(), 32.0)
+    egui::Vec2::new(ui.available_width(), style::metrics().empty_area_height)
 }
 
 /// Claims one floating surface's rectangle for the UI.
 ///
 /// The create and rename dialog, the About window, a picker popup under a
 /// field and an open menu push their rectangle through here, so a press inside
-/// them is the UI's and never a scene pick. One helper keeps the conversion
-/// from an egui rectangle to a [`ShellRect`] in one place.
+/// them is the UI's and never a scene pick. The conversion is
+/// [`ShellRect::from_rect`].
 pub fn claim_pointer(rect: egui::Rect, regions: &mut Vec<ShellRect>) {
-    regions.push(ShellRect {
-        x: rect.min.x,
-        y: rect.min.y,
-        width: rect.width(),
-        height: rect.height(),
-    });
+    regions.push(ShellRect::from_rect(rect));
 }
 
 /// Adds an open context menu's rectangle to the frame's overlay regions.

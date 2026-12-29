@@ -4,6 +4,8 @@
 //!
 //! - [`run_pass`] and [`run_pass_with`]: one egui pass over no input or over a
 //!   fixed screen with events, clearing the texture deltas epaint would drop.
+//! - [`visit_painted_shapes`]: every leaf shape a pass painted, at every
+//!   nesting depth.
 //! - [`collect_painted_text_rects`] and [`collect_painted_texts`]: the text
 //!   shapes a pass painted and their rectangles.
 //! - [`collect_painted_fills`]: the rectangles a pass filled, with each fill.
@@ -66,31 +68,38 @@ pub fn run_pass_with(
     frame_output.textures_delta.clear();
 }
 
+/// Visits every leaf shape a pass painted, at every nesting depth.
+///
+/// A painted group is a [`egui::Shape::Vec`]; the visitor sees its children in
+/// order and never the group itself.
+#[cfg(test)]
+pub fn visit_painted_shapes(
+    shapes: &[egui::epaint::ClippedShape],
+    mut visit: impl FnMut(&egui::Shape),
+) {
+    fn visit_nested(nested_shapes: &[egui::Shape], visit: &mut impl FnMut(&egui::Shape)) {
+        for shape in nested_shapes {
+            match shape {
+                egui::Shape::Vec(children) => visit_nested(children, visit),
+                leaf => visit(leaf),
+            }
+        }
+    }
+    for clipped in shapes {
+        visit_nested(std::slice::from_ref(&clipped.shape), &mut visit);
+    }
+}
+
 /// The bounding rectangles of the text shapes a pass painted, at every
 /// nesting depth. A test reads from these where a control's text landed.
 #[cfg(test)]
 pub fn collect_painted_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
-    fn collect_nested(
-        nested_shapes: &[egui::epaint::Shape],
-        collected_rects: &mut Vec<egui::Rect>,
-    ) {
-        for shape in nested_shapes {
-            match shape {
-                egui::Shape::Text(text) => {
-                    collected_rects.push(text.visual_bounding_rect());
-                }
-                egui::Shape::Vec(children) => collect_nested(children, collected_rects),
-                _ => {}
-            }
-        }
-    }
     let mut painted_text_rects = Vec::new();
-    for clipped in shapes {
-        collect_nested(
-            std::slice::from_ref(&clipped.shape),
-            &mut painted_text_rects,
-        );
-    }
+    visit_painted_shapes(shapes, |shape| {
+        if let egui::Shape::Text(text) = shape {
+            painted_text_rects.push(text.visual_bounding_rect());
+        }
+    });
     painted_text_rects
 }
 
@@ -98,25 +107,12 @@ pub fn collect_painted_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<
 /// nesting depth. A test reads from these what the tab wrote and where.
 #[cfg(test)]
 pub fn collect_painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
-    fn collect_nested(
-        nested_shapes: &[egui::epaint::Shape],
-        collected_texts: &mut Vec<(String, egui::Rect)>,
-    ) {
-        for shape in nested_shapes {
-            match shape {
-                egui::Shape::Text(text) => {
-                    collected_texts
-                        .push((text.galley.text().to_string(), text.visual_bounding_rect()));
-                }
-                egui::Shape::Vec(children) => collect_nested(children, collected_texts),
-                _ => {}
-            }
-        }
-    }
     let mut painted_texts = Vec::new();
-    for clipped in shapes {
-        collect_nested(std::slice::from_ref(&clipped.shape), &mut painted_texts);
-    }
+    visit_painted_shapes(shapes, |shape| {
+        if let egui::Shape::Text(text) = shape {
+            painted_texts.push((text.galley.text().to_string(), text.visual_bounding_rect()));
+        }
+    });
     painted_texts
 }
 
@@ -127,24 +123,13 @@ pub fn collect_painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Stri
 pub fn collect_painted_fills(
     shapes: &[egui::epaint::ClippedShape],
 ) -> Vec<(egui::Rect, egui::Color32)> {
-    fn collect_nested(
-        nested_shapes: &[egui::Shape],
-        collected_fills: &mut Vec<(egui::Rect, egui::Color32)>,
-    ) {
-        for shape in nested_shapes {
-            match shape {
-                egui::Shape::Rect(rect) if rect.fill.a() > 0 => {
-                    collected_fills.push((rect.rect, rect.fill));
-                }
-                egui::Shape::Vec(children) => collect_nested(children, collected_fills),
-                _ => {}
-            }
-        }
-    }
     let mut painted_fills = Vec::new();
-    for clipped in shapes {
-        collect_nested(std::slice::from_ref(&clipped.shape), &mut painted_fills);
-    }
+    visit_painted_shapes(shapes, |shape| match shape {
+        egui::Shape::Rect(rect) if rect.fill.a() > 0 => {
+            painted_fills.push((rect.rect, rect.fill));
+        }
+        _ => {}
+    });
     painted_fills
 }
 
@@ -154,24 +139,13 @@ pub fn collect_painted_fills(
 pub fn collect_painted_stroke_rects(
     shapes: &[egui::epaint::ClippedShape],
 ) -> Vec<(egui::Rect, f32)> {
-    fn collect_nested(
-        nested_shapes: &[egui::epaint::Shape],
-        collected_strokes: &mut Vec<(egui::Rect, f32)>,
-    ) {
-        for shape in nested_shapes {
-            match shape {
-                egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => {
-                    collected_strokes.push((rect.rect, rect.stroke.width));
-                }
-                egui::Shape::Vec(children) => collect_nested(children, collected_strokes),
-                _ => {}
-            }
-        }
-    }
     let mut painted_strokes = Vec::new();
-    for clipped in shapes {
-        collect_nested(std::slice::from_ref(&clipped.shape), &mut painted_strokes);
-    }
+    visit_painted_shapes(shapes, |shape| match shape {
+        egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => {
+            painted_strokes.push((rect.rect, rect.stroke.width));
+        }
+        _ => {}
+    });
     painted_strokes
 }
 

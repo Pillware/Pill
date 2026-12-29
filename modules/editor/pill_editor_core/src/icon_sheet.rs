@@ -13,12 +13,12 @@
 //!
 //! A renderer draws the scene badges, so the glyphs have to leave this crate as
 //! pixels: a renderer reads no font and never names an editor icon. One image
-//! carries what the shell's `paint_duotone` draws as three passes, as three
-//! independent channels in one pixel:
+//! carries the fill and line art the shell's [`icons::paint_duotone`] draws,
+//! and the shadow the shell never draws, as independent channels in one pixel:
 //!
 //! - `R` - the duotone fill's coverage,
 //! - `G` - the line art's coverage,
-//! - `B` - the shadow, already blurred and at its final strength,
+//! - `B` - the shadow, already blurred and at [`SHADOW_ALPHA`],
 //! - `A` - opaque, since the composition happens in the shader.
 //!
 //! Keeping the layers apart is what lets a renderer tint the mark at any
@@ -29,9 +29,9 @@
 //! so its revision is a constant: a newly declared icon changes which cell a
 //! badge reads, never the image, and no cache has to watch the icon registry.
 //!
-//! Rasterizing is a one-off of some tens of milliseconds (42 icons, two glyphs
-//! each, `4 × 4` samples per texel), so it runs once per process, on the first
-//! frame a badge exists.
+//! Rasterizing is a one-off of some tens of milliseconds (one cell per entry
+//! in [`Icon::ALL`], two glyphs each, `4 × 4` samples per texel), so it runs
+//! once per process, on the first frame a badge exists.
 
 // Standard library
 use std::sync::Arc;
@@ -74,8 +74,9 @@ pub const SHADOW_OFFSET_PIXELS: u32 = 2;
 
 /// How much of its full strength the shadow keeps.
 ///
-/// The shell stacks nine samples of the mark at `0.22` each; this is the
-/// strength those samples add up to over a solid area.
+/// This is the opacity the sheet bakes into the `B` channel, which a renderer
+/// composites under the mark; the shell's `paint_duotone` draws only the fill
+/// and the line art.
 pub const SHADOW_ALPHA: f32 = 0.55;
 
 /// The size the glyph outlines are collected at, before the cell fit.

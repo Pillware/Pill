@@ -45,10 +45,7 @@ impl EditorViewportState {
     /// Registers the resource, inserting the empty posture only when the world
     /// has none.
     pub fn ensure(world: &mut World) {
-        world.register_resource::<Self>();
-        if world.get_resource::<Self>().is_none() {
-            world.insert_resource(Self::default());
-        }
+        crate::commands::ensure_resource::<Self>(world);
     }
 }
 

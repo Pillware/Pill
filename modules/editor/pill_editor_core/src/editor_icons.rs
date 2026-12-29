@@ -34,6 +34,7 @@ use pill_engine::World;
 // Current crate
 pub use crate::icons::Icon;
 use crate::inspector;
+use crate::type_names::names_same_declared_type;
 
 /// The name [`IconRegistry`] registers under.
 pub const RESOURCE_NAME: &str = "pill_editor_core::IconRegistry";
@@ -133,22 +134,6 @@ impl IconRegistry {
     }
 }
 
-/// Returns whether `declared` and `stored` name the same type.
-///
-/// The two match in full, or the stored name ends in the declared one behind a
-/// `::`. This is the rule every declaration that names a type follows: one
-/// crate names its own type without spelling the crate path, and a name that
-/// matches nothing is simply absent.
-fn names_same_declared_type(declared: &str, stored: &str) -> bool {
-    if pill_engine::type_names::names_same_type(declared, stored) {
-        return true;
-    }
-    match stored.strip_suffix(declared) {
-        Some(prefix) => prefix.ends_with("::"),
-        None => false,
-    }
-}
-
 impl pill_engine::Resource for IconRegistry {
     /// Infrastructure, not game state: Play leaves this value alone and Stop
     /// does not restore it.
@@ -177,18 +162,14 @@ impl fmt::Display for IconRegistry {
     }
 }
 
-/// Returns the icon registry, inserting an empty one when the world has none.
+/// Returns the icon registry, registering its type and inserting an empty one
+/// when the world has none.
 ///
 /// An editor module's `register` writes through this, so it runs once per
 /// generation: the declarations of the arriving image replace the ones the
 /// previous image made.
 pub fn icon_registry_mut(world: &mut World) -> &mut IconRegistry {
-    if world.get_resource::<IconRegistry>().is_none() {
-        world.insert_resource(IconRegistry::default());
-    }
-    world
-        .get_resource_mut::<IconRegistry>()
-        .expect("the registry was inserted just above")
+    crate::commands::ensure_resource::<IconRegistry>(world)
 }
 
 /// Returns the icon registry, or `None` when nothing has declared an icon yet.

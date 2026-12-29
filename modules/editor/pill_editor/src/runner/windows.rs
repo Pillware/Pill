@@ -310,7 +310,6 @@ impl EditorWindow {
         while self.views.len() < wanted_view_count {
             let view_index = self.views.len();
             self.cameras.push(OrbitCamera::default());
-            self.left_down.push(false);
             self.camera_dirty.push(true);
             self.scene_cursor.push(None);
             let opened_scene = SceneView::open(event_loop, &self.window, view_index);
@@ -568,9 +567,6 @@ impl EditorWindow {
                     winit::event::MouseButton::Right => CameraButton::Right,
                     _ => return,
                 };
-                if button == CameraButton::Left {
-                    self.left_down[view] = pressed;
-                }
                 if !pressed {
                     if button == CameraButton::Left {
                         self.release_scene(view);
@@ -581,6 +577,14 @@ impl EditorWindow {
                         .is_some_and(|drag| drag.view == view)
                     {
                         self.end_camera_navigation();
+                    }
+                    if button == CameraButton::Right
+                        && self
+                            .flight
+                            .as_ref()
+                            .is_some_and(|flight| flight.view == view)
+                    {
+                        self.finish_flight();
                     }
                     return;
                 }
@@ -599,6 +603,8 @@ impl EditorWindow {
                 }
                 if button == CameraButton::Left {
                     self.press_scene(view, point.0, point.1);
+                } else if button == CameraButton::Right {
+                    self.begin_flight_press(view, point);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -611,9 +617,12 @@ impl EditorWindow {
                 if lines == 0.0 {
                     return;
                 }
-                // The wheel zooms the viewport it arrived over but does not
-                // make it the active one: only a click activates.
-                self.zoom_camera(view, lines);
+                // While RMB is held the wheel tunes the free-fly speed; the
+                // wheel otherwise zooms the viewport it arrived over without
+                // making it the active one: only a click activates.
+                if !self.change_flight_speed(view, lines) {
+                    self.zoom_camera(view, lines);
+                }
             }
             _ => {}
         }
@@ -629,6 +638,9 @@ impl EditorWindow {
     /// same methods, so a drag that crosses the viewport's edge carries on.
     pub(super) fn scene_pointer_moved(&mut self, view: usize, point: (f32, f32)) {
         self.scene_cursor[view] = Some(point);
+        if self.update_flight_pointer(view, point) {
+            return;
+        }
         if let Some(drag) = &self.camera_drag {
             if drag.view == view {
                 self.update_camera_navigation(point);
@@ -1066,18 +1078,7 @@ impl EditorWindow {
         if let Some(text) = clipboard_text {
             // egui's own copy (a text field's selection) goes through the
             // same clipboard writer the editor's structured copy uses.
-            match crate::clipboard::write(&text) {
-                Ok(()) => debug!(
-                    target: telemetry_target::EDITOR,
-                    bytes = text.len(),
-                    "clipboard written"
-                ),
-                Err(message) => warn!(
-                    target: telemetry_target::EDITOR,
-                    error = message.as_str(),
-                    "clipboard write failed"
-                ),
-            }
+            self.write_os_clipboard(&text, false);
         }
         // Step 2b: the popped-out windows - create the ones the shell reported
         // for the first time, close the ones it stopped reporting, and paint

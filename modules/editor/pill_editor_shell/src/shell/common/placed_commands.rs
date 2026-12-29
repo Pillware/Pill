@@ -1,7 +1,9 @@
-//! The button every place draws a placed command with.
+//! The commands a place offers and the button every place draws them with.
 //!
 //! # Responsibilities
 //!
+//! - Collect the commands a place offers, and draw a menu section from them
+//!   with its separator.
 //! - Draw one command a module placed in a surface whose look no data
 //!   describes: an icon button from the command's title, icon and the state
 //!   published for its target, or the module's own draw function when it
@@ -49,25 +51,25 @@ pub struct PlacementHost<'a> {
 }
 
 impl PlacementHost<'_> {
-    /// The commands that place something in `slot`, in registration order.
-    pub fn for_slot<'a>(
-        &'a self,
-        matches: impl Fn(&UiSlot) -> bool + 'a,
-    ) -> impl Iterator<Item = &'a CommandView> + 'a {
-        self.commands
-            .iter()
-            .filter(move |command| command.placements.iter().any(&matches))
-    }
-
-    /// The commands that place something in the slots `matches` accepts and
-    /// are visible on `target`, in registration order, as owned copies a menu
-    /// can hold while it draws them.
-    pub fn rows_for_slot(
-        &self,
-        matches: &dyn Fn(&UiSlot) -> bool,
+    /// Collects the commands `matches` accepts on `target`, adds a separator
+    /// when there is at least one, draws each as a menu row, and answers
+    /// whether any row was drawn.
+    pub fn draw_menu_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        slot: &UiSlot,
         target: &CommandTarget,
-    ) -> Vec<CommandView> {
-        rows_for_slot(self.commands, self.states, matches, target)
+        matches: &dyn Fn(&UiSlot) -> bool,
+    ) -> bool {
+        let rows = rows_for_slot(self.commands, self.states, matches, target);
+        if rows.is_empty() {
+            return false;
+        }
+        ui.separator();
+        for command in &rows {
+            self.draw_row(ui, command, slot, target);
+        }
+        true
     }
 
     /// Draws one placed command with [`draw_placed_command`], through this
@@ -111,16 +113,6 @@ impl PlacementHost<'_> {
 }
 
 // =============================================================================
-// Constants
-// =============================================================================
-
-/// The side of one placed command's square button, in points.
-pub const PLACED_COMMAND_SIZE: f32 = 16.0;
-
-/// The radius of a published state's dot, in points.
-const DOT_RADIUS: f32 = 2.6;
-
-// =============================================================================
 // Free Functions
 // =============================================================================
 
@@ -143,54 +135,6 @@ pub fn rows_for_slot(
         .collect()
 }
 
-/// The rows a component's Inspector header menu offers: the commands placed in
-/// that component's `ComponentContextMenu`, in registration order.
-pub fn component_menu_rows(
-    commands: &[CommandView],
-    states: &CommandStates,
-    component: &str,
-    target: &CommandTarget,
-) -> Vec<CommandView> {
-    rows_for_slot(
-        commands,
-        states,
-        &|slot: &UiSlot| {
-            matches!(slot, UiSlot::ComponentContextMenu { .. }) && slot.matches_component(component)
-        },
-        target,
-    )
-}
-
-/// The rows an entity row's menu offers: the `EntityContextMenu` placements.
-pub fn entity_menu_rows(
-    commands: &[CommandView],
-    states: &CommandStates,
-    target: &CommandTarget,
-) -> Vec<CommandView> {
-    rows_for_slot(
-        commands,
-        states,
-        &|slot: &UiSlot| matches!(slot, UiSlot::EntityContextMenu),
-        target,
-    )
-}
-
-/// The rows an asset file's menu offers: the `AssetContextMenu` placements
-/// registered for that file's extension.
-pub fn asset_menu_rows(
-    commands: &[CommandView],
-    states: &CommandStates,
-    extension: &str,
-    target: &CommandTarget,
-) -> Vec<CommandView> {
-    rows_for_slot(
-        commands,
-        states,
-        &|slot: &UiSlot| slot.matches_extension(extension),
-        target,
-    )
-}
-
 /// The rows the viewport toolbar offers: the `ViewportToolbox` placements.
 pub fn collect_viewport_toolbar_rows(
     commands: &[CommandView],
@@ -203,6 +147,38 @@ pub fn collect_viewport_toolbar_rows(
         &|slot: &UiSlot| matches!(slot, UiSlot::ViewportToolbox),
         target,
     )
+}
+
+/// The hover text a placed command shows: its published tooltip lines when
+/// there are any, the command's title otherwise.
+pub fn format_placed_command_tooltip(
+    published_state: Option<&CommandState>,
+    title: &str,
+) -> String {
+    published_state
+        .and_then(|published_state| published_state.tooltip.as_ref())
+        .map(|lines| lines.join("\n"))
+        .unwrap_or_else(|| title.to_string())
+}
+
+/// Whether a placed command draws as a toggle in its checked state.
+pub fn is_placed_command_checked(published_state: Option<&CommandState>) -> bool {
+    published_state
+        .and_then(|published_state| published_state.checked)
+        .unwrap_or(false)
+}
+
+/// Queues a click on `id` for `target`, so the executable hands it to the
+/// module that owns the id.
+pub fn push_placed_invocation(
+    invocations: &mut Vec<CommandInvocation>,
+    id: &str,
+    target: &CommandTarget,
+) {
+    invocations.push(CommandInvocation {
+        id: id.to_string(),
+        target: target.clone(),
+    });
 }
 
 /// Draws one placed command and reports a click on it.
@@ -218,6 +194,7 @@ pub fn draw_placed_command(
     draws: &CommandDraws,
     invocations: &mut Vec<CommandInvocation>,
 ) -> Option<egui::Rect> {
+    let placed_metrics = style::editor_tokens().placed_command;
     // Step 1: a hidden command draws nothing at all, so its place closes up.
     if !states.is_visible(&command.id, target) {
         return None;
@@ -242,21 +219,21 @@ pub fn draw_placed_command(
     let label = state
         .and_then(|state| state.label.clone())
         .unwrap_or_else(|| command.title.clone());
-    let hover_text = state
-        .and_then(|state| state.tooltip.clone())
-        .map(|lines| lines.join("\n"))
-        .unwrap_or_else(|| command.title.clone());
+    let hover_text = format_placed_command_tooltip(state, &command.title);
     let rect = match command.icon {
         Some(icon) => {
             let (rect, response) = ui.allocate_exact_size(
-                egui::vec2(PLACED_COMMAND_SIZE, PLACED_COMMAND_SIZE),
+                egui::vec2(placed_metrics.size, placed_metrics.size),
                 egui::Sense::click(),
             );
             if response.hovered() && enabled {
-                ui.painter()
-                    .rect_filled(rect, 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                ui.painter().rect_filled(
+                    rect,
+                    placed_metrics.hover_corner_radius,
+                    ui.visuals().widgets.hovered.weak_bg_fill,
+                );
             }
-            let checked = state.and_then(|state| state.checked) == Some(true);
+            let checked = is_placed_command_checked(state);
             let color = if !enabled {
                 style::text_muted()
             } else if checked {
@@ -264,16 +241,18 @@ pub fn draw_placed_command(
             } else {
                 style::text_strong()
             };
-            icons::paint_duotone(ui.painter(), rect.shrink(1.0), icon, color);
+            icons::paint_duotone(
+                ui.painter(),
+                rect.shrink(placed_metrics.icon_inset),
+                icon,
+                color,
+            );
             if let Some(state) = state {
                 paint_state_dots(ui.painter(), rect, state);
             }
             let response = hover_with(response, enabled, &hover_text);
             if response.clicked() && enabled {
-                invocations.push(CommandInvocation {
-                    id: command.id.clone(),
-                    target: target.clone(),
-                });
+                push_placed_invocation(invocations, &command.id, target);
             }
             rect
         }
@@ -287,10 +266,7 @@ pub fn draw_placed_command(
                 hover_text.as_str(),
             );
             if button_response.clicked() && enabled {
-                invocations.push(CommandInvocation {
-                    id: command.id.clone(),
-                    target: target.clone(),
-                });
+                push_placed_invocation(invocations, &command.id, target);
             }
             button_response.rect
         }
@@ -333,12 +309,9 @@ pub fn draw_placed_menu_row(
     let label = state
         .and_then(|state| state.label.clone())
         .unwrap_or_else(|| command.title.clone());
-    let hover_text = state
-        .and_then(|state| state.tooltip.clone())
-        .map(|lines| lines.join("\n"))
-        .unwrap_or_else(|| command.title.clone());
+    let hover_text = format_placed_command_tooltip(state, &command.title);
     let icon = command.icon.unwrap_or(icons::Icon::Plus);
-    let checked = state.and_then(|state| state.checked).unwrap_or(false);
+    let checked = is_placed_command_checked(state);
     let response = icons::add_icon_button_enabled(
         ui,
         enabled,
@@ -346,10 +319,7 @@ pub fn draw_placed_menu_row(
     );
     let response = kit::tooltip::on_hover_text(response, hover_text.as_str());
     if response.clicked() && enabled {
-        invocations.push(CommandInvocation {
-            id: command.id.clone(),
-            target: target.clone(),
-        });
+        push_placed_invocation(invocations, &command.id, target);
         ui.close();
     }
     true
@@ -358,20 +328,24 @@ pub fn draw_placed_menu_row(
 /// Paints a state's dots: the status in the lower-right corner and unsaved
 /// work in the upper-right one.
 pub fn paint_state_dots(painter: &egui::Painter, rect: egui::Rect, state: &CommandState) {
+    let placed_metrics = style::editor_tokens().placed_command;
     let ring_color = style::panel();
     let paint_dot = |center: egui::Pos2, rgba: [u8; 4]| {
-        painter.circle_filled(center, DOT_RADIUS + 1.0, ring_color);
-        painter.circle_filled(center, DOT_RADIUS, style::published(rgba));
+        painter.circle_filled(center, placed_metrics.dot_radius + 1.0, ring_color);
+        painter.circle_filled(center, placed_metrics.dot_radius, style::published(rgba));
     };
     if let Some(indicator) = state.indicator {
         paint_dot(
-            rect.right_bottom() - egui::vec2(DOT_RADIUS, DOT_RADIUS),
+            rect.right_bottom() - egui::vec2(placed_metrics.dot_radius, placed_metrics.dot_radius),
             indicator,
         );
     }
     if let Some(attention) = state.attention {
         paint_dot(
-            egui::pos2(rect.max.x - DOT_RADIUS, rect.min.y + DOT_RADIUS),
+            egui::pos2(
+                rect.max.x - placed_metrics.dot_radius,
+                rect.min.y + placed_metrics.dot_radius,
+            ),
             attention,
         );
     }
@@ -399,7 +373,7 @@ pub fn remember_command_rect(
     slot: &UiSlot,
     rect: egui::Rect,
 ) {
-    if !rects.remember_exact(key.to_string(), rect) || !log_rects {
+    if log_rect_once(rects, log_rects, key.to_string(), rect, false).is_none() {
         return;
     }
     pill_core::debug!(
@@ -798,21 +772,34 @@ mod tests {
         ];
         let states = CommandStates::default();
         assert_eq!(
-            row_ids(component_menu_rows(
+            row_ids(rows_for_slot(
                 &commands,
                 &states,
-                "ModuleTest",
+                &|slot: &UiSlot| {
+                    matches!(slot, UiSlot::ComponentContextMenu { .. })
+                        && slot.matches_component("ModuleTest")
+                },
                 &component_target
             )),
             vec!["component.menu", "component.menu.late"],
             "a component's menu lists its own rows in registration order"
         );
         assert_eq!(
-            row_ids(entity_menu_rows(&commands, &states, &entity_target)),
+            row_ids(rows_for_slot(
+                &commands,
+                &states,
+                &|slot: &UiSlot| matches!(slot, UiSlot::EntityContextMenu),
+                &entity_target
+            )),
             vec!["entity.menu"]
         );
         assert_eq!(
-            row_ids(asset_menu_rows(&commands, &states, ".scene", &asset_target)),
+            row_ids(rows_for_slot(
+                &commands,
+                &states,
+                &|slot: &UiSlot| slot.matches_extension(".scene"),
+                &asset_target
+            )),
             vec!["asset.menu"]
         );
         assert_eq!(

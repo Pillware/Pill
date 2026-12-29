@@ -45,20 +45,6 @@ use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 // Constants
 // =============================================================================
 
-/// The width of each small button beside a reference field's name button, in
-/// points.
-pub const REFERENCE_SIDE_BUTTON_WIDTH: f32 = 24.0;
-
-/// The narrowest a reference field's name button gets, in points.
-pub const REFERENCE_MIN_FIELD_WIDTH: f32 = 16.0;
-
-/// The height a dropdown's list scrolls within, in points.
-pub const REFERENCE_PICKER_HEIGHT: f32 = 180.0;
-
-/// The narrowest a dropdown is drawn, in points: the field's own width, and
-/// this when the field is narrower.
-pub const REFERENCE_POPUP_MIN_WIDTH: f32 = 180.0;
-
 /// The heading a candidate carries when its owner is the engine rather than
 /// the project: a module's own resource or a store asset built in code.
 pub const ENGINE_GROUP: &str = "Engine";
@@ -223,6 +209,7 @@ pub fn draw_reference_field<T: Clone>(
     picker: &mut ReferencePickerState,
     overlay_regions: &mut Vec<ShellRect>,
 ) -> ReferenceFieldOutcome<T> {
+    let reference_metrics = crate::style::editor_tokens().reference_field;
     let ReferenceField {
         field_id,
         key,
@@ -244,17 +231,20 @@ pub fn draw_reference_field<T: Clone>(
         + usize::from(side_button.is_some())
         + usize::from(draws_focus);
     let field_width = (ui.available_width()
-        - side_buttons as f32 * (REFERENCE_SIDE_BUTTON_WIDTH + spacing))
-        .max(REFERENCE_MIN_FIELD_WIDTH);
+        - side_buttons as f32 * (reference_metrics.side_button_width + spacing))
+        .max(reference_metrics.min_field_width);
     let color = if display.is_muted {
         style::text_muted()
     } else {
         style::text()
     };
-    let field_response = ui.add_sized(
-        Vec2::new(field_width, display.row_height),
-        egui::Button::new(icons::rich(display.icon, display.text).color(color)).truncate(),
-    );
+    // The reference is a value, so its button is drawn as a field.
+    let field_response = style::draw_in_field_style(ui, |ui| {
+        ui.add_sized(
+            Vec2::new(field_width, display.row_height),
+            egui::Button::new(icons::rich(display.icon, display.text).color(color)).truncate(),
+        )
+    });
     record_element(
         ElementRole::Button,
         Some(display.text),
@@ -282,7 +272,10 @@ pub fn draw_reference_field<T: Clone>(
                 display.focus.is_some(),
                 icons::IconButton::new(focus_icon, "")
                     .small_framed()
-                    .fixed_size(Vec2::new(REFERENCE_SIDE_BUTTON_WIDTH, display.row_height)),
+                    .fixed_size(Vec2::new(
+                        reference_metrics.side_button_width,
+                        display.row_height,
+                    )),
             ),
             FOCUS_TOOLTIP,
         );
@@ -305,7 +298,10 @@ pub fn draw_reference_field<T: Clone>(
                 display.is_set,
                 icons::IconButton::new(Icon::X, "")
                     .small_framed()
-                    .fixed_size(Vec2::new(REFERENCE_SIDE_BUTTON_WIDTH, display.row_height)),
+                    .fixed_size(Vec2::new(
+                        reference_metrics.side_button_width,
+                        display.row_height,
+                    )),
             ),
             CLEAR_TOOLTIP,
         );
@@ -353,13 +349,14 @@ pub fn draw_reference_dropdown<T: Clone>(
     picker: &mut ReferencePickerState,
     overlay_regions: &mut Vec<ShellRect>,
 ) -> Option<ReferenceAction<T>> {
+    let reference_metrics = crate::style::editor_tokens().reference_field;
     if picker.open_key.as_deref() != Some(dropdown.key) {
         return None;
     }
     let caller = std::panic::Location::caller();
     let drawn_by = HelperOrigin::new("draw_reference_dropdown", file!(), line!());
     let mut action = None;
-    let width = anchor.width().max(REFERENCE_POPUP_MIN_WIDTH);
+    let width = anchor.width().max(reference_metrics.popup_min_width);
     let popup = draw_floating_popup(
         ui,
         dropdown.field_id.with("reference_picker"),
@@ -369,7 +366,8 @@ pub fn draw_reference_dropdown<T: Clone>(
         &mut |ui, _nested_popups| {
             ui.set_width(width);
             let search_width = ui.available_width();
-            let search_field = ui.add(
+            let search_field = crate::style::draw_field_text_edit(
+                ui,
                 egui::TextEdit::singleline(&mut picker.search)
                     .hint_text(dropdown.search_hint)
                     .desired_width(search_width),
@@ -383,7 +381,7 @@ pub fn draw_reference_dropdown<T: Clone>(
             );
             let search = picker.search.to_lowercase();
             egui::ScrollArea::vertical()
-                .max_height(REFERENCE_PICKER_HEIGHT)
+                .max_height(reference_metrics.picker_height)
                 .show(ui, |ui| {
                     let row_width = ui.available_width();
                     let row_height = ui.spacing().interact_size.y;
@@ -515,6 +513,7 @@ fn draw_reference_row(
     row_height: f32,
     row: ReferenceRow<'_>,
 ) -> ReferenceRowPress {
+    let reference_metrics = crate::style::editor_tokens().reference_field;
     let caller = std::panic::Location::caller();
     let drawn_by = HelperOrigin::new("draw_reference_row", file!(), line!());
     let spacing = ui.spacing().item_spacing.x;
@@ -523,7 +522,7 @@ fn draw_reference_row(
     // Step 1: claim the row, then interact with the part of it that is the
     // row's own press, so the focus button column is not the row's.
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(row_width, row_height), Sense::hover());
-    let focus_left = row_rect.right() - padding - REFERENCE_SIDE_BUTTON_WIDTH;
+    let focus_left = row_rect.right() - padding - reference_metrics.side_button_width;
     let name_rect = egui::Rect::from_min_max(
         egui::pos2(
             row_rect.left() + padding + icon_side + spacing,
@@ -600,7 +599,7 @@ fn draw_reference_row(
             focus_ui.add(
                 icons::IconButton::new(row.focus_icon, "")
                     .small_framed()
-                    .fixed_size(Vec2::new(REFERENCE_SIDE_BUTTON_WIDTH, row_height)),
+                    .fixed_size(Vec2::new(reference_metrics.side_button_width, row_height)),
             ),
             FOCUS_TOOLTIP,
         );
@@ -1310,6 +1309,7 @@ mod tests {
     /// name lines up with a row that has one, and a press there picks nothing.
     #[test]
     fn a_row_without_a_focus_target_keeps_its_column_empty() {
+        let reference_metrics = crate::style::editor_tokens().reference_field;
         let egui_context = Context::default();
         crate::style::apply(&egui_context);
         let candidates = [
@@ -1350,7 +1350,7 @@ mod tests {
 
         let empty_column = egui::Rect::from_min_max(
             egui::pos2(
-                without_focus.right() - REFERENCE_SIDE_BUTTON_WIDTH,
+                without_focus.right() - reference_metrics.side_button_width,
                 without_focus.top(),
             ),
             egui::pos2(without_focus.right(), without_focus.bottom()),

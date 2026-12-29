@@ -5,6 +5,7 @@
 //! - [`on_hover_text`], [`on_hover_ui`] and [`on_disabled_hover_text`]: egui's
 //!   own tooltips, aimed above the widget.
 //! - [`TOOLTIP_ALIGN`]: the alignment they all ask for.
+//! - [`build_tooltip_frame`]: the frame they are drawn in.
 //!
 //! # Design
 //!
@@ -19,9 +20,13 @@
 //! above - the menu bar, a tab strip along the top of a window - gets its
 //! tooltip below instead. `TOP_START`'s flipped-in-y form is `BOTTOM_START`,
 //! which is where every tooltip opened before this module existed.
+//!
+//! egui draws a tooltip in the menu's frame. A tooltip here takes the theme's
+//! raised surface colour and the controls' corner radius instead, so it reads
+//! as a label over the UI rather than as a menu.
 
 // External crates
-use egui::{Label, RectAlign, Response, Tooltip, Ui, WidgetText};
+use egui::{Frame, Label, RectAlign, Response, Style, Tooltip, Ui, WidgetText};
 
 /// The alignment every tooltip here asks for: above the widget, left edges
 /// aligned, which is egui's own default mirrored.
@@ -46,26 +51,47 @@ pub fn on_hover_text(response: Response, text: impl Into<WidgetText>) -> Respons
 /// Shows `contents` above the widget `response` belongs to, while it is
 /// hovered.
 pub fn on_hover_ui(response: Response, add_contents: impl FnOnce(&mut Ui)) -> Response {
-    aligned(Tooltip::for_enabled(&response)).show(add_contents);
+    build_aligned_tooltip(
+        Tooltip::for_enabled(&response),
+        &response.ctx.global_style(),
+    )
+    .show(add_contents);
     response
 }
 
 /// Shows `text` above a disabled widget while the pointer rests on it.
 pub fn on_disabled_hover_text(response: Response, text: impl Into<WidgetText>) -> Response {
-    aligned(Tooltip::for_disabled(&response)).show(|ui| {
+    build_aligned_tooltip(
+        Tooltip::for_disabled(&response),
+        &response.ctx.global_style(),
+    )
+    .show(|ui| {
         ui.set_max_width(ui.spacing().tooltip_width);
         ui.add(Label::new(text));
     });
     response
 }
 
-/// The tooltip, aimed where this module's tooltips belong.
+/// The frame a tooltip is drawn in with `style`: egui's popup frame with the
+/// raised surface colour (`faint_bg_color`, the theme's `panel_raised`) and
+/// the controls' corner radius.
+pub fn build_tooltip_frame(style: &Style) -> Frame {
+    Frame::popup(style)
+        .fill(style.visuals.faint_bg_color)
+        .corner_radius(style.visuals.widgets.noninteractive.corner_radius)
+}
+
+/// The tooltip, aimed where this module's tooltips belong and drawn in
+/// [`build_tooltip_frame`] with `style`.
 ///
 /// `Tooltip` hands out its popup as a public field and keeps the rest private,
 /// so the popup is moved out, re-aimed and put back.
-fn aligned(tooltip: Tooltip<'_>) -> Tooltip<'_> {
+fn build_aligned_tooltip<'a>(tooltip: Tooltip<'a>, style: &Style) -> Tooltip<'a> {
     let mut tooltip = tooltip;
-    let popup = tooltip.popup.align(TOOLTIP_ALIGN);
+    let popup = tooltip
+        .popup
+        .align(TOOLTIP_ALIGN)
+        .frame(build_tooltip_frame(style));
     tooltip.popup = popup;
     tooltip
 }
@@ -142,6 +168,22 @@ mod tests {
             .memory(|memory| memory.area_rect(id))
             .expect("no tooltip was shown");
         (tooltip, target)
+    }
+
+    /// A tooltip's frame is the popup frame in the raised surface colour with
+    /// the controls' corners; its border and shadow stay the popup's.
+    #[test]
+    fn a_tooltip_frame_takes_the_raised_colour_and_the_control_corners() {
+        let style = Style::default();
+        let frame = build_tooltip_frame(&style);
+        let popup_frame = Frame::popup(&style);
+        assert_eq!(frame.fill, style.visuals.faint_bg_color);
+        assert_eq!(
+            frame.corner_radius,
+            style.visuals.widgets.noninteractive.corner_radius
+        );
+        assert_eq!(frame.stroke, popup_frame.stroke);
+        assert_eq!(frame.shadow, popup_frame.shadow);
     }
 
     #[test]

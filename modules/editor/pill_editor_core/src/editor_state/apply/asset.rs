@@ -229,10 +229,10 @@ pub(super) fn apply(
                 .as_ref()
                 .is_some_and(|meta| root.join(meta).exists());
             if existing {
-                pill_engine::asset_store::write_replacing(&destination, &bytes)
+                write_asset_bytes(&destination, &bytes)
                     .map_err(|error| format!("{command:?}: {error}"))?;
             } else {
-                pill_engine::asset_store::write_new(&destination, &bytes)
+                write_new_asset_bytes(&destination, &bytes)
                     .map_err(|error| format!("{command:?}: {error}"))?;
             }
             // A kept guid means the store already holds this asset, and an

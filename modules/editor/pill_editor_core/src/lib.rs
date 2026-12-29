@@ -24,7 +24,7 @@
 //! - Own the editor's snapshots of the engine and the commands it applies to
 //!   it ([`editor_state`]).
 //! - Own the clipboard documents ([`clipboard`]), the transform gizmos
-//!   ([`gizmo`]) and the floating viewport toolbox ([`toolbox`]).
+//!   ([`gizmo`]) and the shared gizmo controls ([`gizmo_controls`]).
 //! - Own the editor API's callbacks ([`hooks`]): the callbacks an `_editor`
 //!   crate registers, their payloads, the context they run with - the world,
 //!   the editor state ([`viewport`]), the commands they queue and their
@@ -88,8 +88,11 @@ pub use pill_renderer_api::editor::GBufferDebugView;
 /// so the shell and the executable never name the rlib directly.
 pub use pill_ui_kit as kit;
 
-/// The Assets pipeline: the dialogs' state and the file-command batches the
-/// toolbar, the dialogs and the scripted channel queue.
+/// The theme tokens: the `Theme` the executable merges and the shell
+/// installs, and its value types. Re-exported so the shell names them without
+/// depending on the theme crate itself.
+pub use pill_ui_theme as theme;
+
 /// Whether this build carries egui's own callstack for the editor UI debugger.
 ///
 /// The `editor_ui_debugger_callstack` feature turns it on; the default build
@@ -134,9 +137,6 @@ pub mod editor_state;
 pub mod entities;
 /// Layout persistence failures.
 pub mod error;
-/// Undoable edits whose state only an editor extension understands, and the
-/// inbox that hands replayed states back to that extension.
-pub mod extension_edits;
 /// The floating viewport panel: its geometry, its per-panel anchor state and
 /// the draw that paints it.
 pub mod floating_panel;
@@ -229,15 +229,14 @@ pub mod systems;
 /// The toggle button: two opposite values in one rounded track, the chosen
 /// one filled.
 pub mod toggle;
-/// The floating viewport toolbox: rows, geometry and the edits its rows queue.
 /// The tool layer: the modes a scene view can be in, the registry that holds
 /// them and which one is active.
 pub mod tools;
+/// How a module's declared type name matches a stored type name.
+pub(crate) mod type_names;
 /// The editor UI debugger: its state, the elements the shell's helpers record
 /// and the source line that drew each one.
 pub mod ui_debugger;
-/// The work modules hold unsaved in memory, and the quit prompt about it.
-pub mod unsaved_work;
 /// The value fields every panel edits a value with: checkbox, number, text,
 /// choice and colour, and a stored value's row with its reset button.
 pub mod value_field;

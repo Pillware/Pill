@@ -26,15 +26,12 @@ pub use assets_panel::assets_path_bar;
 pub use assets_panel::assets_tree;
 pub use assets_panel::assets_zoom_bar;
 pub use assets_panel::folder_tree_rows;
-pub use assets_panel::ASSETS_TREE_CARET_SIZE;
-pub use assets_panel::ASSETS_TREE_CARET_WIDTH;
-pub use assets_panel::ASSETS_TREE_INDENT;
-pub use assets_panel::ASSETS_TREE_WIDTH;
-pub use assets_panel::ASSETS_TREE_WIDTH_RANGE;
 
 /// The [`assets_tiles`] module: the assets tab's tiles, their menu and the asset dialog.
 pub mod assets_tiles;
 
+pub use assets_tiles::accept_asset_drop;
+pub use assets_tiles::accept_dropped_asset;
 pub use assets_tiles::asset_container_menu;
 pub use assets_tiles::asset_dialog_window;
 pub use assets_tiles::asset_icon;
@@ -45,9 +42,4 @@ pub use assets_tiles::remember_pane_rect;
 pub use assets_tiles::remember_tree_row_rect;
 pub use assets_tiles::tile_name_job;
 pub use assets_tiles::AssetTileWrites;
-pub use assets_tiles::ASSETS_TILE_CORNER_RADIUS;
-pub use assets_tiles::ASSETS_TILE_GAP;
-pub use assets_tiles::ASSETS_TILE_ICON_INSET;
-pub use assets_tiles::ASSETS_TILE_LABEL_GAP;
-pub use assets_tiles::ASSETS_TILE_LABEL_HEIGHT;
 pub use assets_tiles::ASSETS_TILE_LABEL_ROWS;

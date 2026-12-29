@@ -86,7 +86,7 @@ pub use preview::{
     ensure_preview_resources, PreviewAsset, PreviewGeneration, PreviewImage, PreviewRequest,
     PreviewRequests, PreviewResults,
 };
-pub use selection_outlines::SelectionOutlines;
+pub use selection_outlines::{SelectionOutlines, SELECTION_COLOR};
 pub use snapshot::{
     ensure_snapshot_resources, SnapshotAnswer, SnapshotCamera, SnapshotContent, SnapshotOutput,
     SnapshotRequest, SnapshotRequests, SnapshotResult, SnapshotResults,

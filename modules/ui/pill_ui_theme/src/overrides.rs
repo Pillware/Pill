@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 // Current crate
+use crate::editor_tokens::EditorTokensOverrides;
 use crate::theme::ThemeError;
 
 // =============================================================================
@@ -54,6 +55,9 @@ pub struct ThemeOverrides {
     pub widgets: WidgetsOverrides,
     /// The font paths this document names.
     pub fonts: FontsOverrides,
+    /// The editor's own tokens. A game theme may carry the section; the game
+    /// never reads it.
+    pub editor: EditorTokensOverrides,
 }
 
 impl ThemeOverrides {
@@ -158,8 +162,8 @@ pub struct PaletteOverrides {
 pub struct TextStyleOverride {
     /// The size in points. It must be a positive, finite number.
     pub size: Option<f32>,
-    /// The family: `proportional`, `monospace` or `display`. The aliases
-    /// `body` and `mono` are accepted too.
+    /// The family: `proportional`, `monospace`, `display` or `semibold`. The
+    /// aliases `body` and `mono` are accepted too.
     pub family: Option<String>,
 }
 
@@ -315,6 +319,8 @@ pub struct FontsOverrides {
     pub display: Option<String>,
     /// The monospace font's path.
     pub monospace: Option<String>,
+    /// The semibold font's path.
+    pub semibold: Option<String>,
 }
 
 // =============================================================================

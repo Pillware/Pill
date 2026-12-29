@@ -50,7 +50,6 @@ pub use editor_ui_debugger_panel::draw_source_row;
 pub use editor_ui_debugger_panel::format_entry_text;
 pub use editor_ui_debugger_panel::log_ui_debugger_state;
 pub use editor_ui_debugger_panel::queue_open_location;
-pub use editor_ui_debugger_panel::queue_open_source;
 pub use editor_ui_debugger_panel::DebuggerEntry;
 
 /// Logs the `ui debugger pinned` line for a click that pinned `recorded`.

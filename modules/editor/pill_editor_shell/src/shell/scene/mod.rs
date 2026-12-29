@@ -1,6 +1,5 @@
 //! What the shell draws over the scene and game viewports: the viewport
-//! geometry and chips, the floating toolbox, the navigation gizmo and the
-//! viewport toolbar.
+//! geometry and chips, the navigation gizmo and the viewport toolbar.
 //!
 //! # Responsibilities
 //!
@@ -35,9 +34,6 @@ pub use views::scene_drag_label;
 pub use views::scene_marquee;
 pub use views::scene_overlay;
 pub use views::shell_rect;
-pub use views::SCENE_COUNTER_HEIGHT;
-pub use views::SCENE_COUNTER_MARGIN;
-pub use views::SCENE_COUNTER_WIDTH;
 pub use views::SLOW_UPDATE_MICROS;
 
 /// The [`navigation_overlay`] module: the navigation gizmo over a scene viewport.

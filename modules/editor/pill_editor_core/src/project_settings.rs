@@ -514,7 +514,8 @@ pub fn read_file(path: &Path) -> Result<String, String> {
 /// comments and layout.
 ///
 /// The write goes to `project_settings.yaml` unless `local` asks for the local
-/// override, which is created when it is not there yet.
+/// override, which is created when it is not there yet. A value the file
+/// already holds leaves the file untouched.
 ///
 /// # Errors
 ///
@@ -525,11 +526,9 @@ pub fn write_setting(
     value_text: &str,
     local: bool,
 ) -> Result<(), String> {
-    let path = settings_path(directory, local);
-    let text = read_file(&path)?;
-    let written = set_setting(&text, full_path, value_text)
-        .map_err(|message| format!("{}: {message}", path.display()))?;
-    std::fs::write(&path, written).map_err(|error| format!("{}: {error}", path.display()))
+    edit_file(directory, local, true, |text| {
+        set_setting(text, full_path, value_text)
+    })
 }
 
 /// The text a settings file holds, or `None` when there is no file.
@@ -575,6 +574,9 @@ pub fn restore_file(directory: &Path, local: bool, text: &Option<String>) -> Res
 /// every byte the transform does not touch, and writes it back only when the
 /// transform changed something.
 ///
+/// A missing file is left alone unless `create_if_missing` is set, in which
+/// case the transform runs on empty text and its result is created.
+///
 /// # Errors
 ///
 /// Returns a message naming the file when the setting cannot be written, or the
@@ -582,9 +584,13 @@ pub fn restore_file(directory: &Path, local: bool, text: &Option<String>) -> Res
 pub fn edit_file(
     directory: &Path,
     local: bool,
+    create_if_missing: bool,
     edit: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<(), String> {
     let path = settings_path(directory, local);
+    if !create_if_missing && !path.is_file() {
+        return Ok(());
+    }
     let text = read_file(&path)?;
     let written = edit(&text).map_err(|message| format!("{}: {message}", path.display()))?;
     if written == text {
@@ -603,17 +609,9 @@ pub fn edit_file(
 ///
 /// Returns a message naming the file when the setting cannot be removed.
 pub fn remove_setting_from(directory: &Path, local: bool, write_path: &str) -> Result<(), String> {
-    let path = settings_path(directory, local);
-    if !path.is_file() {
-        return Ok(());
-    }
-    let text = read_file(&path)?;
-    let written = remove_setting(&text, write_path)
-        .map_err(|message| format!("{}: {message}", path.display()))?;
-    if written != text {
-        std::fs::write(&path, written).map_err(|error| format!("{}: {error}", path.display()))?;
-    }
-    Ok(())
+    edit_file(directory, local, false, |text| {
+        remove_setting(text, write_path)
+    })
 }
 
 /// Removes one setting from whichever of the project's settings files holds
@@ -627,17 +625,7 @@ pub fn remove_setting_from(directory: &Path, local: bool, write_path: &str) -> R
 /// Returns a message naming the file when the setting cannot be removed.
 pub fn remove_setting_everywhere(directory: &Path, full_path: &str) -> Result<(), String> {
     for local in [false, true] {
-        let path = settings_path(directory, local);
-        if !path.is_file() {
-            continue;
-        }
-        let text = read_file(&path)?;
-        let written = remove_setting(&text, full_path)
-            .map_err(|message| format!("{}: {message}", path.display()))?;
-        if written != text {
-            std::fs::write(&path, written)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-        }
+        remove_setting_from(directory, local, full_path)?;
     }
     Ok(())
 }
@@ -981,6 +969,39 @@ mod tests {
             .unwrap()
             .contains("logging"));
 
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_write_of_the_value_already_in_the_file_does_not_rewrite_it() {
+        let directory = std::env::temp_dir().join("pill-editor-settings-unchanged-test");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        write_setting(&directory, "host.logging.level", "debug", false).unwrap();
+        let path = settings_path(&directory, false);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let modified_before = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        write_setting(&directory, "host.logging.level", "debug", false).unwrap();
+
+        let modified_after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(
+            modified_before, modified_after,
+            "writing the value already in the file rewrote it"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_reset_on_a_project_with_no_settings_file_leaves_no_file() {
+        let directory = std::env::temp_dir().join("pill-editor-settings-missing-reset-test");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        remove_setting_everywhere(&directory, "host.logging.level").unwrap();
+
+        assert!(!settings_path(&directory, false).exists());
+        assert!(!settings_path(&directory, true).exists());
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

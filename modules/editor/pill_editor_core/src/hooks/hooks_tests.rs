@@ -27,12 +27,12 @@ use pill_engine::{component, Engine, Entity, FieldValue};
 // Current crate
 use crate::commands::{ensure_command_resources, PendingEditorCommands};
 use crate::drain::{self, HistoryDirection};
-use crate::editor_state::{EditorCommand, EditorSelection};
+use crate::editor_state::{EditorCommand, EditorSelection, ElementRef};
 use crate::history::CommandHistory;
 use crate::hooks::{
-    AssetEdit, ComponentEdit, EditorHookRegistry, EntityEdit, FieldEdit, FieldEditHookRequest,
-    HistoryEdit, HookContext, HookNotices, HookRequest, HookVerdict, PlayEdit, SelectionChanged,
-    ToolActivatedEdit,
+    AssetEdit, ComponentEdit, EditorHookRegistry, ElementSelectionChanged, EntityEdit, FieldEdit,
+    FieldEditHookRequest, HistoryEdit, HookContext, HookNotices, HookRequest, HookVerdict,
+    PlayEdit, SelectionChanged, ToolActivatedEdit,
 };
 use crate::panels::ModuleLiveness;
 
@@ -731,6 +731,78 @@ fn the_selection_event_fires_once_per_change() {
     );
 }
 
+/// One element-selection event as the test handler recorded it.
+type RecordedElementSelection = (Option<Entity>, String, Vec<u64>, Vec<u64>);
+
+/// The element-selection events a test observed.
+static ELEMENT_EVENTS: Mutex<Vec<RecordedElementSelection>> = Mutex::new(Vec::new());
+
+fn record_element_selection_changed(
+    _context: &mut HookContext<'_>,
+    edit: &ElementSelectionChanged,
+) {
+    ELEMENT_EVENTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((
+            edit.entity,
+            edit.kind.clone(),
+            edit.previous.clone(),
+            edit.current.clone(),
+        ));
+}
+
+#[test]
+fn the_element_event_fires_once_per_element_change() {
+    ELEMENT_EVENTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    let mut engine = probe_engine();
+    let marker = ModuleLiveness::new();
+    bind(
+        &mut engine,
+        &marker,
+        HookRequest::element_selection("test.hooks", record_element_selection_changed),
+    );
+
+    let mut selection = EditorSelection::default();
+    selection.set_entities(vec![spawn_probe(&mut engine)]);
+    let entity = selection
+        .primary()
+        .expect("the selection holds the probe entity");
+    assert!(selection.set_elements("point".to_string(), vec![ElementRef { entity, id: 1 }]));
+    engine.world_mut().insert_resource(selection);
+    drain::apply_pending(&mut engine, 0);
+    assert!(
+        ELEMENT_EVENTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty(),
+        "the first observation records the element slot silently"
+    );
+
+    engine
+        .world_mut()
+        .get_resource_mut::<EditorSelection>()
+        .expect("the selection resource")
+        .set_elements(
+            "point".to_string(),
+            vec![ElementRef { entity, id: 1 }, ElementRef { entity, id: 2 }],
+        );
+    drain::apply_pending(&mut engine, 0);
+    drain::apply_pending(&mut engine, 0);
+
+    let events = ELEMENT_EVENTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(
+        events.as_slice(),
+        [(Some(entity), "point".to_string(), vec![1], vec![1, 2])],
+        "one event carries the previous and current ids with the same entity and kind"
+    );
+}
+
 /// The tool events a test observed.
 static TOOL_EVENTS: Mutex<Vec<(Option<String>, Option<String>)>> = Mutex::new(Vec::new());
 
@@ -939,7 +1011,8 @@ fn a_hook_reads_the_editor_state() {
         .register_component_with_layout::<HookExtra>(HookExtra::FIELD_LAYOUT);
     let entity = spawn_probe(&mut engine);
     {
-        // The tool and the gizmo as the toolbox leaves them after two clicks.
+        // The tool and the gizmo as the viewport toolbar leaves them after two
+        // clicks.
         let world = engine.world_mut();
         crate::tools::activate_tool(world, Some("rotate")).expect("rotate is a built-in");
         if let Some(state) = world.get_resource_mut::<crate::gizmo::GizmoState>() {

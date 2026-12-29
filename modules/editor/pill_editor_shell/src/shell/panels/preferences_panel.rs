@@ -77,24 +77,38 @@ pub fn preferences_panel(
                             "Remove the value from the preferences file, so the default applies.",
                         );
                     });
-                    // Step 2: Write the committed change, or remove the key on a
-                    // reset.
-                    let Some(committed_edit) = row_edit else {
+                    // Step 2: Preview the value while a drag is held, write the
+                    // committed change, or remove the key on a reset.
+                    let Some(row_action) = row_edit else {
                         continue;
                     };
-                    let written_text = match committed_edit {
-                        value_field::StoredValueEdit::Write(text) => text,
-                        value_field::StoredValueEdit::Reset => String::new(),
-                    };
-                    pill_core::debug!(
-                        target: telemetry_target::EDITOR,
-                        key = field.key,
-                        value = written_text.as_str(),
-                        "preference applied"
-                    );
-                    pending.push(vec![EditorCommand::SetPreferences {
-                        values: vec![(field.key.to_string(), written_text)],
-                    }]);
+                    match row_action {
+                        value_field::StoredValueEdit::Preview(text) => {
+                            pending.push_preference_preview(field.key.to_string(), text);
+                        }
+                        value_field::StoredValueEdit::Write(text) => {
+                            pill_core::debug!(
+                                target: telemetry_target::EDITOR,
+                                key = field.key,
+                                value = text.as_str(),
+                                "preference applied"
+                            );
+                            pending.push(vec![EditorCommand::SetPreferences {
+                                values: vec![(field.key.to_string(), text)],
+                            }]);
+                        }
+                        value_field::StoredValueEdit::Reset => {
+                            pill_core::debug!(
+                                target: telemetry_target::EDITOR,
+                                key = field.key,
+                                value = "",
+                                "preference applied"
+                            );
+                            pending.push(vec![EditorCommand::SetPreferences {
+                                values: vec![(field.key.to_string(), String::new())],
+                            }]);
+                        }
+                    }
                 }
             },
         );
@@ -157,7 +171,6 @@ pub fn preferences_panel(
                         gizmo: snapshot.gizmo,
                         grid: snapshot.viewport.is_grid_visible(),
                         grid_colour: snapshot.viewport.grid_colour,
-                        gizmos: snapshot.gizmos_enabled,
                         frame: snapshot.gizmo_frame.as_deref(),
                         component_tools: &snapshot.component_tools,
                     };
@@ -279,7 +292,7 @@ mod tests {
     #[test]
     fn drawing_the_preferences_tab_queues_nothing() {
         let engine = Engine::new();
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let mut pending = PendingEditorCommands::default();
         let context = egui::Context::default();
         style::apply(&context);
@@ -302,9 +315,10 @@ mod tests {
     /// wide panel.
     #[test]
     fn a_wide_preferences_panel_fits_its_labels() {
+        let row_metrics = style::metrics();
         const PANEL_WIDTH: f32 = 900.0;
         let engine = Engine::new();
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let mut pending = PendingEditorCommands::default();
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
@@ -312,7 +326,7 @@ mod tests {
             run_pass_with(egui_context, Vec::new(), &mut |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.set_max_width(PANEL_WIDTH);
-                    begin_panel_rows(ui, "preferences_test", None);
+                    begin_panel_rows(ui, "preferences_test");
                     preferences_panel(
                         ui,
                         &snapshot,
@@ -355,16 +369,17 @@ mod tests {
             .map(|(label, _)| measure_label_text_width(&egui_context, label))
             .fold(0.0_f32, f32::max);
         assert!(
-            label_column_width >= widest_label_width + ROW_LABEL_PADDING_LEFT,
+            label_column_width >= widest_label_width + row_metrics.row_label_padding_left,
             "the widest label does not fit the column: {widest_label_width} in {label_column_width}"
         );
         assert!(
-            label_column_width <= PANEL_WIDTH * LABEL_COLUMN_MAX_FRACTION + 0.5,
+            label_column_width <= PANEL_WIDTH * row_metrics.label_column_max_fraction + 0.5,
             "the label column takes {label_column_width} of a {PANEL_WIDTH}-point panel"
         );
         assert!(
-            label_column_width < LABEL_COLUMN_MAX_WIDTH,
-            "the column takes the {LABEL_COLUMN_MAX_WIDTH}-point cap instead of fitting the tab's labels: {label_column_width}"
+            label_column_width < row_metrics.label_column_max_width,
+            "the column takes the {}-point cap instead of fitting the tab's labels: {label_column_width}",
+            row_metrics.label_column_max_width
         );
     }
 

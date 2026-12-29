@@ -73,10 +73,7 @@ impl EditorPlaySession {
     /// Registers the resource, and keeps the value already in the world, so a
     /// reload does not forget a running session's held state.
     pub fn ensure(world: &mut World) {
-        world.register_resource::<Self>();
-        if world.get_resource::<Self>().is_none() {
-            world.insert_resource(Self::default());
-        }
+        crate::commands::ensure_resource::<Self>(world);
     }
 
     /// Whether a session is holding editor state.
@@ -193,7 +190,7 @@ mod tests {
             scene.dirty = false;
         }
         if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
-            selection.asset = Some("models/play_time.obj".to_string());
+            selection.select_asset("models/play_time.obj".to_string());
         }
 
         assert!(EditorPlaySession::restore(&mut world));
@@ -217,7 +214,7 @@ mod tests {
         assert_eq!(
             world
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.asset.clone()),
+                .and_then(|selection| selection.asset().map(str::to_string)),
             None,
             "the selection comes back as it was, not where the session left it"
         );

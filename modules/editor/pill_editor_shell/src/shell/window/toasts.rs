@@ -42,34 +42,12 @@ use pill_editor_shell::shell::*;
 // Constants
 // =============================================================================
 
-/// The stack's inset from the window's right and bottom edges, in points.
-const TOAST_MARGIN: f32 = 14.0;
-/// One card's width, in points.
-const TOAST_WIDTH: f32 = 340.0;
-/// The gap between two stacked cards, in points.
-const TOAST_GAP: f32 = 8.0;
-/// The space between a card's border and its content, in points.
-const TOAST_PADDING: i8 = 12;
-/// The width of the card's border, in points. egui draws it outside the
-/// padding, so the content is narrower by both sides' border.
-const TOAST_BORDER_WIDTH: f32 = 1.0;
-/// The card's corner radius, in points.
-const TOAST_CORNER_RADIUS: u8 = 8;
-/// The side of the type icon at the card's left, in points.
-const TOAST_ICON_SIZE: f32 = 20.0;
-/// The side of the close button at the card's right, in points.
-const TOAST_CLOSE_SIZE: f32 = 18.0;
-/// The space between the icon, the text and the close button, in points.
-const TOAST_CONTENT_GAP: f32 = 10.0;
 /// How long a card takes to slide and fade in, in seconds.
 const TOAST_ENTER_SECONDS: f32 = 0.22;
 /// How long a card takes to slide and fade out, in seconds.
 const TOAST_EXIT_SECONDS: f32 = 0.22;
 /// How long a card takes to glide to its new slot in the stack, in seconds.
 const TOAST_SLIDE_SECONDS: f32 = 0.2;
-/// How far right of its slot a card starts its entrance and ends its exit,
-/// in points.
-const TOAST_SLIDE_DISTANCE: f32 = 48.0;
 /// The most one pass may add to a card's clock, in seconds. A window that
 /// was not drawn for a while (minimized, a long stall) must not expire every
 /// card at once when it comes back.
@@ -112,6 +90,7 @@ pub fn draw_toasts(
     context: &egui::Context,
     overlay_regions: &mut Vec<ShellRect>,
 ) {
+    let toast_metrics = style::editor_tokens().toasts;
     // Step 1: run every toast's clock to this pass's time.
     let now = context.input(|input| input.time);
     for toast in toasts.toasts.iter_mut() {
@@ -128,8 +107,9 @@ pub fn draw_toasts(
     }
     // Step 3: place each card's bottom edge, newest at the bottom.
     let screen = context.content_rect();
-    let stack_right = screen.right() - TOAST_MARGIN;
-    let toast_bottoms = compute_toast_bottoms(&toasts.toasts, screen.bottom() - TOAST_MARGIN);
+    let stack_right = screen.right() - toast_metrics.margin;
+    let toast_bottoms =
+        compute_toast_bottoms(&toasts.toasts, screen.bottom() - toast_metrics.margin);
     let mut is_animating = false;
     let mut on_screen_seqs = Vec::with_capacity(toasts.toasts.len());
     // Step 4: draw each card, record what it measured and log it once.
@@ -144,7 +124,7 @@ pub fn draw_toasts(
         is_animating |=
             entrance_progress < 1.0 || exit_progress > 0.0 || animated_bottom != slot_bottom;
         let visibility = entrance_progress * (1.0 - exit_progress);
-        let slide_offset = (1.0 - entrance_progress + exit_progress) * TOAST_SLIDE_DISTANCE;
+        let slide_offset = (1.0 - entrance_progress + exit_progress) * toast_metrics.slide_distance;
         let mut close_clicked = false;
         let area = egui::Area::new(egui::Id::new(("editor-toast", toast.seq)))
             // The middle layer, not the foreground one: a menu popup lives in
@@ -170,12 +150,7 @@ pub fn draw_toasts(
                 "toast dismissed"
             );
         }
-        overlay_regions.push(ShellRect {
-            x: rect.min.x,
-            y: rect.min.y,
-            width: rect.width(),
-            height: rect.height(),
-        });
+        claim_pointer(rect, overlay_regions);
         on_screen_seqs.push(toast.seq);
         // Log each toast once, not once per frame. The suites read the level,
         // the title and where the card was placed; the detail comes last so
@@ -213,38 +188,44 @@ pub fn draw_toasts(
 /// Draws one card: the type icon, the title over the smaller detail, and the
 /// close button. Returns whether the close button was clicked.
 pub fn draw_toast_card(ui: &mut egui::Ui, notification: &Notification) -> bool {
+    let icon_metrics = style::icon_metrics();
+    let toast_metrics = style::editor_tokens().toasts;
     let frame = egui::Frame::new()
         .fill(style::panel_raised())
         .stroke(egui::Stroke::new(
-            TOAST_BORDER_WIDTH,
+            toast_metrics.border_width,
             style::overlay_border(),
         ))
-        .corner_radius(egui::CornerRadius::same(TOAST_CORNER_RADIUS))
-        .inner_margin(egui::Margin::same(TOAST_PADDING))
+        .corner_radius(egui::CornerRadius::same(toast_metrics.corner_radius))
+        .inner_margin(egui::Margin::same(toast_metrics.padding))
         .shadow(egui::Shadow {
-            offset: [0, 4],
-            blur: 16,
+            offset: [0, toast_metrics.shadow_offset_y],
+            blur: toast_metrics.shadow_blur,
             spread: 0,
             color: style::shadow(),
         });
-    let content_width = TOAST_WIDTH - 2.0 * (f32::from(TOAST_PADDING) + TOAST_BORDER_WIDTH);
-    let text_width = content_width - TOAST_ICON_SIZE - TOAST_CLOSE_SIZE - 2.0 * TOAST_CONTENT_GAP;
+    let content_width =
+        toast_metrics.width - 2.0 * (f32::from(toast_metrics.padding) + toast_metrics.border_width);
+    let text_width = content_width
+        - icon_metrics.toast
+        - icon_metrics.toast_close
+        - 2.0 * toast_metrics.content_gap;
     let mut close_clicked = false;
     show_frame(ui, ElementRole::Frame, &notification.title, frame, |ui| {
         ui.set_width(content_width);
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = TOAST_CONTENT_GAP;
+            ui.spacing_mut().item_spacing.x = toast_metrics.content_gap;
             // The type icon, painted rather than added as a widget: it is
             // not something to click.
             let (icon_rect, _) = ui.allocate_exact_size(
-                egui::vec2(TOAST_ICON_SIZE, TOAST_ICON_SIZE),
+                egui::vec2(icon_metrics.toast, icon_metrics.toast),
                 egui::Sense::hover(),
             );
             let (icon, icon_colour) = select_level_icon(notification.level);
             icons::paint_duotone(ui.painter(), icon_rect, icon, icon_colour);
             ui.vertical(|ui| {
                 ui.set_width(text_width);
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = toast_metrics.title_detail_gap;
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(&notification.title)
@@ -266,8 +247,10 @@ pub fn draw_toast_card(ui: &mut egui::Ui, notification: &Notification) -> bool {
             });
             close_clicked = icons::add_icon_button(
                 ui,
-                icons::IconButton::new(icons::Icon::X, "")
-                    .fixed_size(egui::vec2(TOAST_CLOSE_SIZE, TOAST_CLOSE_SIZE)),
+                icons::IconButton::new(icons::Icon::X, "").fixed_size(egui::vec2(
+                    icon_metrics.toast_close,
+                    icon_metrics.toast_close,
+                )),
             )
             .on_hover_text("Close")
             .clicked();
@@ -336,11 +319,12 @@ pub fn compute_toast_bottoms(
     toasts: &std::collections::VecDeque<Toast>,
     stack_bottom: f32,
 ) -> Vec<f32> {
+    let toast_metrics = style::editor_tokens().toasts;
     let mut toast_bottoms = vec![0.0; toasts.len()];
     let mut slot_bottom = stack_bottom;
     for (index, toast) in toasts.iter().enumerate().rev() {
         toast_bottoms[index] = slot_bottom;
-        slot_bottom -= toast.measured_height + TOAST_GAP;
+        slot_bottom -= toast.measured_height + toast_metrics.gap;
     }
     toast_bottoms
 }
@@ -457,6 +441,7 @@ mod tests {
 
     #[test]
     fn the_newest_toast_sits_at_the_bottom_and_pushes_the_others_up() {
+        let toast_metrics = style::editor_tokens().toasts;
         let mut toasts = std::collections::VecDeque::new();
         for (seq, height) in [(0, 50.0), (1, 70.0), (2, 40.0)] {
             let mut toast = Toast::new(seq, Notification::info("stacked"));
@@ -465,8 +450,11 @@ mod tests {
         }
         let toast_bottoms = compute_toast_bottoms(&toasts, 1000.0);
         assert_eq!(toast_bottoms[2], 1000.0);
-        assert_eq!(toast_bottoms[1], 1000.0 - 40.0 - TOAST_GAP);
-        assert_eq!(toast_bottoms[0], 1000.0 - 40.0 - 70.0 - 2.0 * TOAST_GAP);
+        assert_eq!(toast_bottoms[1], 1000.0 - 40.0 - toast_metrics.gap);
+        assert_eq!(
+            toast_bottoms[0],
+            1000.0 - 40.0 - 70.0 - 2.0 * toast_metrics.gap
+        );
     }
 
     #[test]
@@ -485,6 +473,7 @@ mod tests {
 
     #[test]
     fn a_card_settles_in_the_bottom_right_corner_and_claims_its_rectangle() {
+        let toast_metrics = style::editor_tokens().toasts;
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
         let mut toast_session = ToastSession::default();
@@ -511,15 +500,15 @@ mod tests {
         }
         let card = overlay_regions[0];
         assert!(
-            (card.x + card.width - (screen.right() - TOAST_MARGIN)).abs() < 1.0,
+            (card.x + card.width - (screen.right() - toast_metrics.margin)).abs() < 1.0,
             "the card's right edge sits at the margin: {card:?}"
         );
         assert!(
-            (card.y + card.height - (screen.bottom() - TOAST_MARGIN)).abs() < 1.0,
+            (card.y + card.height - (screen.bottom() - toast_metrics.margin)).abs() < 1.0,
             "the card's bottom edge sits at the margin: {card:?}"
         );
         assert!(
-            (card.width - TOAST_WIDTH).abs() < 1.0,
+            (card.width - toast_metrics.width).abs() < 1.0,
             "the card keeps its width: {card:?}"
         );
         assert_eq!(toast_session.logged, vec![0], "the card logged once");

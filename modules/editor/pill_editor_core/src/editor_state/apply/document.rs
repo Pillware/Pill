@@ -143,7 +143,7 @@ pub(super) fn apply(
             let root = std::path::Path::new(directory);
             let before = crate::project_settings::file_text(root, *local)
                 .map_err(|message| format!("{command:?}: {message}"))?;
-            crate::project_settings::edit_file(root, *local, |text| {
+            crate::project_settings::edit_file(root, *local, true, |text| {
                 crate::project_settings_file::add_target(text, frontend, name)
             })
             .map_err(|message| format!("{command:?}: {message}"))?;
@@ -172,7 +172,7 @@ pub(super) fn apply(
             let root = std::path::Path::new(directory);
             let before = crate::project_settings::file_text(root, *local)
                 .map_err(|message| format!("{command:?}: {message}"))?;
-            crate::project_settings::edit_file(root, *local, |text| {
+            crate::project_settings::edit_file(root, *local, true, |text| {
                 crate::project_settings_file::rename_target(text, frontend, from, to)
             })
             .map_err(|message| format!("{command:?}: {message}"))?;
@@ -201,7 +201,7 @@ pub(super) fn apply(
             let root = std::path::Path::new(directory);
             let before = crate::project_settings::file_text(root, *local)
                 .map_err(|message| format!("{command:?}: {message}"))?;
-            crate::project_settings::edit_file(root, *local, |text| {
+            crate::project_settings::edit_file(root, *local, true, |text| {
                 crate::project_settings_file::delete_target(text, frontend, name)
             })
             .map_err(|message| format!("{command:?}: {message}"))?;
@@ -232,7 +232,7 @@ pub(super) fn apply(
             let root = std::path::Path::new(directory);
             let before = crate::project_settings::file_text(root, *local)
                 .map_err(|message| format!("{command:?}: {message}"))?;
-            crate::project_settings::edit_file(root, *local, |text| match embedded_device {
+            crate::project_settings::edit_file(root, *local, true, |text| match embedded_device {
                 Some(embedded_device) => {
                     crate::project_settings_file::set_setting(text, path.as_str(), embedded_device)
                 }

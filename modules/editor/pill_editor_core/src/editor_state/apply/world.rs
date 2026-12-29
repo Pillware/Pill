@@ -463,9 +463,7 @@ pub(super) fn apply(
             value,
         } => {
             let world = engine.world_mut();
-            if world.get_resource::<crate::gizmo::GizmoState>().is_none() {
-                world.insert_resource(crate::gizmo::GizmoState::default());
-            }
+            crate::commands::ensure_resource::<crate::gizmo::GizmoState>(world);
             let Some(gizmo_state) = world.get_resource_mut::<crate::gizmo::GizmoState>() else {
                 return Err(format!("{command:?}: the gizmo state could not be claimed"));
             };

@@ -432,15 +432,6 @@ impl GizmoSettings {
             GizmoMode::Rotate => self.snap_angle,
         }
     }
-
-    /// The snapping step that belongs to `mode`.
-    pub fn step_for(&self, mode: GizmoMode) -> f32 {
-        match mode {
-            GizmoMode::Translate => self.translate_step,
-            GizmoMode::Rotate => self.rotate_step_degrees,
-            GizmoMode::Scale => self.scale_step,
-        }
-    }
 }
 
 // =============================================================================
@@ -620,11 +611,6 @@ impl ElementHandleMap {
     /// element handles.
     pub fn target(&self, handle_id: u32) -> Option<&ElementHandleTarget> {
         self.targets.get(element_handle_slot(handle_id)?)
-    }
-
-    /// The recorded handles in slot order.
-    pub fn targets(&self) -> &[ElementHandleTarget] {
-        &self.targets
     }
 
     /// Whether the frame reported no elements.
@@ -1416,10 +1402,10 @@ pub fn selection_pivot(translations: &[[f32; 3]]) -> Option<[f32; 3]> {
 
 /// Returns the space the gizmo's space row moves to next.
 ///
-/// The space row is the toolbox row that picks what the axes mean: World,
-/// Local, or one of the tool's own frames. The cycle is World, Local, then each
-/// frame in the tool's own order, then World again. `tool_frame` is the frame
-/// in force - `None` while one of the settings' two spaces is - and
+/// The space row is the viewport toolbar row that picks what the axes mean:
+/// World, Local, or one of the tool's own frames. The cycle is World, Local,
+/// then each frame in the tool's own order, then World again. `tool_frame` is
+/// the frame in force - `None` while one of the settings' two spaces is - and
 /// `frame_count` is how many the active tool offers, so a tool with no frames
 /// leaves World and Local cycling into each other.
 pub fn next_space(

@@ -65,12 +65,12 @@ pub use pill_editor_core::reference_field;
 pub use pill_editor_core::requests::{HistoryRequest, ShellRequests, WindowControl, WindowEdge};
 pub use pill_editor_core::section;
 pub use pill_editor_core::session::{
-    EditorShellState, InspectorSession, LabelColumnSession, LoggedRects, LoggedTexts,
-    MenubarSession, MenubarSlot, NavigationSession, PaletteState, PanelBudget, PanelTiming,
-    PanelWindowAnswer, PanelWindowSession, PanelWindowState, RevealFlash, RevealSession,
-    RevealTarget, StatisticsSession, Toast, ToastSession, ViewportToolbarPopup,
-    ViewportToolbarSession, PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX,
-    REVEAL_FLASH_SECONDS, REVEAL_REPAINT_MILLIS, TOASTS_MAX, TOAST_HEIGHT_ESTIMATE,
+    log_rect_once, EditorShellState, InspectorSession, LoggedRects, LoggedTexts, MenubarSession,
+    MenubarSlot, NavigationSession, PaletteState, PanelBudget, PanelTiming, PanelWindowAnswer,
+    PanelWindowSession, PanelWindowState, RevealFlash, RevealSession, RevealTarget,
+    StatisticsSession, Toast, ToastSession, ViewportToolbarPopup, ViewportToolbarSession,
+    PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX, REVEAL_FLASH_SECONDS,
+    REVEAL_REPAINT_MILLIS, TOASTS_MAX, TOAST_HEIGHT_ESTIMATE,
 };
 pub use pill_editor_core::slider;
 pub use pill_editor_core::style;
@@ -82,7 +82,6 @@ pub use pill_editor_core::ui_debugger::{
     show_frame, ContainerHandle, EditorUiDebugger, ElementRole, HelperOrigin, RecordedContainer,
     RecordedElement, SourceLocation, UiStyleSnapshot,
 };
-pub use pill_editor_core::unsaved_work::{QuitAnswer, QuitPromptState, UnsavedItem, UnsavedWork};
 pub use pill_editor_core::value_field;
 pub use pill_editor_core::CALLSTACK_AVAILABLE;
 pub use pill_engine::FieldDecorator;

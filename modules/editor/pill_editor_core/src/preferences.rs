@@ -15,13 +15,17 @@
 //!   command applies.
 //! - [`keymap_preset`]: the navigation preset the file selects, or Blender
 //!   when the file says nothing usable.
-//! - [`gizmo_scale`], [`gizmo_hit_radius`], [`gizmo_icon_size`]: one clamped
-//!   number each, with the default a missing key falls back to.
+//! - [`NumberPreference`]: the one parse-clamp rule for numeric preferences,
+//!   and the four readers that apply it: [`gizmo_scale`], [`gizmo_hit_radius`],
+//!   [`gizmo_icon_size`] and [`read_fly_speed`].
 //! - [`StartupPreferences`], [`read_startup_preferences`]: the three switches
 //!   the editor reads once, before its first window: continuous redraw, the
 //!   UI overlay and detached view windows.
 //! - [`update`]: reads, edits and writes the document in one step, for a caller
 //!   that updates only the keys it owns.
+//! - [`parse_preference_color`] and [`format_preference_color`]: the
+//!   `#rrggbbaa` text a colour preference stores, in lowercase, over the value
+//!   field's own conversion.
 //!
 //! # Design
 //!
@@ -113,7 +117,7 @@ pub const DETACHED_VIEWS_KEY: &str = "editor.detached_views";
 ///
 /// It matches the Preferences row's fallback text, so a file without the key
 /// shows the size the badges are drawn with.
-pub const GIZMO_ICON_SIZE_DEFAULT: f32 = 20.0;
+pub const GIZMO_ICON_SIZE_DEFAULT: f32 = 29.0;
 
 /// The range a file's icon size is clamped into, in points: small enough to
 /// stay a mark over the scene, large enough to keep it clickable.
@@ -163,6 +167,18 @@ pub const VIEWPORT_GRID_LINE_WIDTH_DEFAULT: f32 =
 pub const VIEWPORT_GRID_LINE_WIDTH_RANGE: (f32, f32) =
     pill_renderer_api::editor::GRID_LINE_WIDTH_RANGE;
 
+/// The preference key the viewport camera's free-fly speed multiplier lives
+/// under.
+pub const FLY_SPEED_KEY: &str = "editor.fly_speed";
+
+/// The fly-speed multiplier used when the file says nothing: one orbit distance
+/// per second along the camera's own axes.
+pub const FLY_SPEED_DEFAULT: f32 = 1.0;
+
+/// The range a file's fly-speed multiplier is clamped into: slow enough to
+/// place something precisely up close, fast enough to cross a large scene.
+pub const FLY_SPEED_RANGE: (f32, f32) = (0.1, 10.0);
+
 /// A number that cannot go below zero, edited with fractional steps.
 const NON_NEGATIVE_FRACTIONAL: NumberShape = NumberShape::FRACTIONAL.with_bounds(Some(0.0), None);
 
@@ -211,23 +227,29 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
         label: "gizmo icon size",
         // The fallback repeats `GIZMO_ICON_SIZE_DEFAULT`, so a file without the
         // key shows the size the badges are drawn with.
-        fallback: "20",
+        fallback: "29",
         kind: ValueKind::Number(NumberShape::WHOLE.with_slider(
             GIZMO_ICON_SIZE_RANGE.0 as f64,
             GIZMO_ICON_SIZE_RANGE.1 as f64,
         )),
     },
     PreferenceField {
+        key: FLY_SPEED_KEY,
+        label: "fly speed",
+        // The fallback repeats `FLY_SPEED_DEFAULT`, so a file without the key
+        // shows the multiplier the flight starts with.
+        fallback: "1",
+        kind: ValueKind::Number(
+            NumberShape::FRACTIONAL
+                .with_slider(FLY_SPEED_RANGE.0 as f64, FLY_SPEED_RANGE.1 as f64)
+                .with_max_decimals(2),
+        ),
+    },
+    PreferenceField {
         key: "code_editor_command",
         label: "code editor command",
         fallback: "",
         kind: ValueKind::Text,
-    },
-    PreferenceField {
-        key: "autosave_interval_seconds",
-        label: "autosave seconds",
-        fallback: "",
-        kind: ValueKind::Number(NON_NEGATIVE_FRACTIONAL),
     },
     PreferenceField {
         key: "snapping_steps.translation",
@@ -292,6 +314,62 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 16] = [
 // =============================================================================
 // Types
 // =============================================================================
+
+/// One clamped numeric preference: its key, the default a missing key keeps,
+/// and the range a file's value is clamped into.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NumberPreference {
+    /// The preference's dotted key.
+    pub key: &'static str,
+    /// The value a missing or unusable key keeps.
+    pub default: f32,
+    /// The inclusive range a file's value is clamped into.
+    pub range: (f32, f32),
+}
+
+impl NumberPreference {
+    /// Reads the key as a finite number, falling back to the default and
+    /// clamping the result into the range.
+    pub fn read(&self, document: &Map<String, Value>) -> f32 {
+        let parsed_number = match lookup(document, self.key) {
+            Some(Value::Number(number)) => number.as_f64().map(|number| number as f32),
+            Some(Value::String(text)) => text.trim().parse::<f32>().ok(),
+            _ => None,
+        };
+        parsed_number
+            .filter(|number| number.is_finite())
+            .unwrap_or(self.default)
+            .clamp(self.range.0, self.range.1)
+    }
+}
+
+/// The four numeric preferences, one description each.
+pub const GIZMO_HIT_RADIUS_PREFERENCE: NumberPreference = NumberPreference {
+    key: GIZMO_HIT_RADIUS_KEY,
+    default: GIZMO_HIT_RADIUS_DEFAULT,
+    range: GIZMO_HIT_RADIUS_RANGE,
+};
+
+/// The gizmo scale preference.
+pub const GIZMO_SCALE_PREFERENCE: NumberPreference = NumberPreference {
+    key: GIZMO_SCALE_KEY,
+    default: GIZMO_SCALE_DEFAULT,
+    range: GIZMO_SCALE_RANGE,
+};
+
+/// The scene badge icon size preference.
+pub const GIZMO_ICON_SIZE_PREFERENCE: NumberPreference = NumberPreference {
+    key: GIZMO_ICON_SIZE_KEY,
+    default: GIZMO_ICON_SIZE_DEFAULT,
+    range: GIZMO_ICON_SIZE_RANGE,
+};
+
+/// The viewport camera's free-fly speed preference.
+pub const FLY_SPEED_PREFERENCE: NumberPreference = NumberPreference {
+    key: FLY_SPEED_KEY,
+    default: FLY_SPEED_DEFAULT,
+    range: FLY_SPEED_RANGE,
+};
 
 /// One editable preference: the document key, the row's label, the text a
 /// file without the key shows and the kind of value it holds.
@@ -362,11 +440,7 @@ impl PreferencesView {
                 (field.key.to_string(), text)
             })
             .collect();
-        let stored_keys = PREFERENCE_FIELDS
-            .iter()
-            .filter(|field| lookup(document, field.key).is_some())
-            .map(|field| field.key.to_string())
-            .collect();
+        let stored_keys = collect_stored_keys(document);
         // Step 2: the project's own entry, when the file holds one.
         let project_entry = project.and_then(|name| {
             let projects = lookup(document, "gizmo.projects")?.as_object()?;
@@ -385,6 +459,30 @@ impl PreferencesView {
         }
     }
 
+    /// Builds the view from the effective document (the file document with
+    /// any live preview over it), taking `stored_keys` from the file's own
+    /// document so a previewed key the file does not hold offers no reset.
+    pub fn from_document_with_stored(
+        document: &Map<String, Value>,
+        stored_document: &Map<String, Value>,
+        project: Option<&str>,
+    ) -> Self {
+        let mut view = Self::from_document(document, project);
+        view.stored_keys = collect_stored_keys(stored_document);
+        view
+    }
+}
+
+/// Returns the editable keys `document` holds a value for.
+fn collect_stored_keys(document: &Map<String, Value>) -> BTreeSet<String> {
+    PREFERENCE_FIELDS
+        .iter()
+        .filter(|field| lookup(document, field.key).is_some())
+        .map(|field| field.key.to_string())
+        .collect()
+}
+
+impl PreferencesView {
     /// Returns whether the file holds a value for `key`.
     pub fn is_stored(&self, key: &str) -> bool {
         self.stored_keys.contains(key)
@@ -427,15 +525,7 @@ pub fn keymap_preset(document: &Map<String, Value>) -> KeymapPreset {
 /// [`GIZMO_SCALE_RANGE`] is clamped: a zero or negative scale would draw
 /// nothing to grab.
 pub fn gizmo_scale(document: &Map<String, Value>) -> f32 {
-    let parsed_scale = match lookup(document, GIZMO_SCALE_KEY) {
-        Some(Value::Number(number)) => number.as_f64().map(|number| number as f32),
-        Some(Value::String(text)) => text.trim().parse::<f32>().ok(),
-        _ => None,
-    };
-    parsed_scale
-        .filter(|scale| scale.is_finite())
-        .unwrap_or(GIZMO_SCALE_DEFAULT)
-        .clamp(GIZMO_SCALE_RANGE.0, GIZMO_SCALE_RANGE.1)
+    GIZMO_SCALE_PREFERENCE.read(document)
 }
 
 /// Returns the gizmo handle's hit radius the file asks for, as a multiplier on
@@ -447,15 +537,7 @@ pub fn gizmo_scale(document: &Map<String, Value>) -> f32 {
 /// [`GIZMO_HIT_RADIUS_RANGE`] is clamped: a zero radius would make the gizmo
 /// ungrabbable.
 pub fn gizmo_hit_radius(document: &Map<String, Value>) -> f32 {
-    let parsed_radius = match lookup(document, GIZMO_HIT_RADIUS_KEY) {
-        Some(Value::Number(number)) => number.as_f64().map(|number| number as f32),
-        Some(Value::String(text)) => text.trim().parse::<f32>().ok(),
-        _ => None,
-    };
-    parsed_radius
-        .filter(|radius| radius.is_finite())
-        .unwrap_or(GIZMO_HIT_RADIUS_DEFAULT)
-        .clamp(GIZMO_HIT_RADIUS_RANGE.0, GIZMO_HIT_RADIUS_RANGE.1)
+    GIZMO_HIT_RADIUS_PREFERENCE.read(document)
 }
 
 /// Returns the component gizmo types the file hides.
@@ -482,15 +564,21 @@ pub fn hidden_gizmo_types(document: &Map<String, Value>) -> Vec<String> {
 /// [`GIZMO_ICON_SIZE_RANGE`] is clamped: a zero or negative size would draw
 /// nothing to click on.
 pub fn gizmo_icon_size(document: &Map<String, Value>) -> f32 {
-    let parsed_size = match lookup(document, GIZMO_ICON_SIZE_KEY) {
-        Some(Value::Number(number)) => number.as_f64().map(|number| number as f32),
-        Some(Value::String(text)) => text.trim().parse::<f32>().ok(),
-        _ => None,
-    };
-    parsed_size
-        .filter(|size| size.is_finite())
-        .unwrap_or(GIZMO_ICON_SIZE_DEFAULT)
-        .clamp(GIZMO_ICON_SIZE_RANGE.0, GIZMO_ICON_SIZE_RANGE.1)
+    GIZMO_ICON_SIZE_PREFERENCE.read(document)
+}
+
+/// Returns the viewport camera's free-fly speed multiplier the file asks for.
+///
+/// A missing, blank or unparsable value keeps the default, and a value outside
+/// [`FLY_SPEED_RANGE`] is clamped.
+pub fn read_fly_speed(document: &Map<String, Value>) -> f32 {
+    FLY_SPEED_PREFERENCE.read(document)
+}
+
+/// Formats a fly-speed multiplier as the text the preferences file stores:
+/// rounded to the row's two decimals, without a trailing `.0`.
+pub fn format_fly_speed(fly_speed: f32) -> String {
+    format!("{}", (fly_speed * 100.0).round() / 100.0)
 }
 
 /// The switches the editor reads once, before its first window.
@@ -637,20 +725,14 @@ pub fn set_key(document: &mut Map<String, Value>, key: &str, value: Value) -> Re
 /// that is not eight hex digits gives `None`.
 pub fn parse_preference_color(text: &str) -> Option<[f32; 4]> {
     let digits = text.trim().trim_start_matches('#');
-    if digits.len() != 8 || !digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
+    if digits.len() != 8 {
         return None;
     }
-    let byte_at = |position: usize| u8::from_str_radix(&digits[position..position + 2], 16).ok();
-    Some([
-        egui::ecolor::linear_f32_from_gamma_u8(byte_at(0)?),
-        egui::ecolor::linear_f32_from_gamma_u8(byte_at(2)?),
-        egui::ecolor::linear_f32_from_gamma_u8(byte_at(4)?),
-        f32::from(byte_at(6)?) / 255.0,
-    ])
+    crate::value_field::read_color_hex_digits(digits, &[0.0; 4])
 }
 
 /// Formats linear colour channels as the `#rrggbbaa` text a colour preference
-/// stores, in lowercase.
+/// stores, in lowercase, through the colour field's own formatter.
 pub fn format_preference_color(channels: &[f32; 4]) -> String {
     format!(
         "#{}",
@@ -675,6 +757,28 @@ pub fn remove_key(document: &mut Map<String, Value>, key: &str) {
             }
         }
     }
+}
+
+/// Returns a copy of `file_document` with the preview `(key, text)` pairs
+/// applied the way a save applies them.
+///
+/// Blank text removes the key, any other text is parsed as a value and written
+/// at its dotted key, and the file document itself is left untouched. A pair
+/// whose key cannot be written is skipped, so one bad preview cannot drop the
+/// file's values.
+pub fn merge_preference_previews(
+    file_document: &Map<String, Value>,
+    previews: &BTreeMap<String, String>,
+) -> Map<String, Value> {
+    let mut overlaid_document = file_document.clone();
+    for (key, text) in previews {
+        if text.trim().is_empty() {
+            remove_key(&mut overlaid_document, key);
+            continue;
+        }
+        let _ = set_key(&mut overlaid_document, key, parse_value(text));
+    }
+    overlaid_document
 }
 
 /// Reads the preferences document a write will modify.
@@ -955,6 +1059,196 @@ mod tests {
         assert_eq!(
             PreferencesView::default().gizmo_icon_size,
             GIZMO_ICON_SIZE_DEFAULT
+        );
+        // A file with no icon size shows the fallback the badges draw at.
+        assert_eq!(
+            PreferencesView::from_document(&Map::new(), None).text(GIZMO_ICON_SIZE_KEY),
+            "29"
+        );
+    }
+
+    #[test]
+    fn the_fly_speed_defaults_and_clamps() {
+        let mut document = Map::new();
+        assert_eq!(read_fly_speed(&document), FLY_SPEED_DEFAULT);
+        assert_eq!(
+            PreferencesView::from_document(&document, None).text(FLY_SPEED_KEY),
+            "1"
+        );
+        set_key(&mut document, FLY_SPEED_KEY, serde_json::json!(2.5)).unwrap();
+        assert_eq!(read_fly_speed(&document), 2.5);
+        set_key(&mut document, FLY_SPEED_KEY, serde_json::json!("3")).unwrap();
+        assert_eq!(read_fly_speed(&document), 3.0);
+        set_key(&mut document, FLY_SPEED_KEY, serde_json::json!(0.0)).unwrap();
+        assert_eq!(read_fly_speed(&document), FLY_SPEED_RANGE.0);
+        set_key(&mut document, FLY_SPEED_KEY, serde_json::json!(500.0)).unwrap();
+        assert_eq!(read_fly_speed(&document), FLY_SPEED_RANGE.1);
+        set_key(&mut document, FLY_SPEED_KEY, serde_json::json!("fast")).unwrap();
+        assert_eq!(read_fly_speed(&document), FLY_SPEED_DEFAULT);
+        assert_eq!(format_fly_speed(1.234), "1.23");
+        assert_eq!(format_fly_speed(2.0), "2");
+    }
+
+    #[test]
+    fn every_number_preference_reads_the_default_clamps_and_rejects_non_finite_text() {
+        for preference in [
+            GIZMO_HIT_RADIUS_PREFERENCE,
+            GIZMO_SCALE_PREFERENCE,
+            GIZMO_ICON_SIZE_PREFERENCE,
+            FLY_SPEED_PREFERENCE,
+        ] {
+            let mut document = Map::new();
+            assert_eq!(
+                preference.read(&document),
+                preference.default,
+                "{} without a value",
+                preference.key
+            );
+            set_key(
+                &mut document,
+                preference.key,
+                serde_json::json!(preference.range.0 as f64 - 1000.0),
+            )
+            .unwrap();
+            assert_eq!(
+                preference.read(&document),
+                preference.range.0,
+                "{} below its range",
+                preference.key
+            );
+            set_key(
+                &mut document,
+                preference.key,
+                serde_json::json!(preference.range.1 as f64 + 1000.0),
+            )
+            .unwrap();
+            assert_eq!(
+                preference.read(&document),
+                preference.range.1,
+                "{} above its range",
+                preference.key
+            );
+            for unusable_text in ["NaN", "inf", "1e40"] {
+                set_key(
+                    &mut document,
+                    preference.key,
+                    Value::String(unusable_text.to_string()),
+                )
+                .unwrap();
+                assert_eq!(
+                    preference.read(&document),
+                    preference.default,
+                    "{} accepted `{unusable_text}`",
+                    preference.key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_numeric_row_falls_back_to_the_default_its_reader_uses() {
+        let gizmo_settings = crate::gizmo::GizmoSettings::default();
+        let defaults = [
+            (GIZMO_HIT_RADIUS_KEY, GIZMO_HIT_RADIUS_DEFAULT),
+            (GIZMO_SCALE_KEY, GIZMO_SCALE_DEFAULT),
+            (GIZMO_ICON_SIZE_KEY, GIZMO_ICON_SIZE_DEFAULT),
+            (FLY_SPEED_KEY, FLY_SPEED_DEFAULT),
+            ("snapping_steps.translation", gizmo_settings.translate_step),
+            (
+                "snapping_steps.rotation_degrees",
+                gizmo_settings.rotate_step_degrees,
+            ),
+            ("snapping_steps.scale", gizmo_settings.scale_step),
+            (
+                "history_step_cap",
+                crate::history::CommandHistory::DEFAULT_STEP_CAP as f32,
+            ),
+            (
+                "history_memory_budget_mb",
+                (crate::history::CommandHistory::DEFAULT_MEMORY_BUDGET_BYTES / (1024 * 1024))
+                    as f32,
+            ),
+        ];
+        for field in &PREFERENCE_FIELDS {
+            if !matches!(field.kind, ValueKind::Number(_)) {
+                continue;
+            }
+            let expected_default = defaults
+                .iter()
+                .find(|(key, _)| *key == field.key)
+                .map(|(_, default)| *default)
+                .unwrap_or_else(|| panic!("no default recorded for numeric row {}", field.key));
+            assert_eq!(
+                field.fallback.parse::<f32>(),
+                Ok(expected_default),
+                "the fallback text of {} drifted from its reader's default",
+                field.key
+            );
+        }
+    }
+
+    #[test]
+    fn a_preview_overlays_the_file_without_changing_it() {
+        let mut file_document = Map::new();
+        set_key(&mut file_document, GIZMO_SCALE_KEY, serde_json::json!(0.5)).unwrap();
+        set_key(
+            &mut file_document,
+            KEYMAP_PRESET_KEY,
+            serde_json::json!("unity"),
+        )
+        .unwrap();
+        let mut previews = BTreeMap::new();
+        previews.insert(GIZMO_SCALE_KEY.to_string(), "2".to_string());
+        previews.insert(FLY_SPEED_KEY.to_string(), "3.5".to_string());
+        let overlaid_document = merge_preference_previews(&file_document, &previews);
+        assert_eq!(
+            lookup(&overlaid_document, GIZMO_SCALE_KEY),
+            Some(&serde_json::json!(2))
+        );
+        assert_eq!(
+            lookup(&overlaid_document, FLY_SPEED_KEY),
+            Some(&serde_json::json!(3.5))
+        );
+        assert_eq!(
+            lookup(&overlaid_document, KEYMAP_PRESET_KEY),
+            Some(&serde_json::json!("unity"))
+        );
+        assert_eq!(
+            lookup(&file_document, GIZMO_SCALE_KEY),
+            Some(&serde_json::json!(0.5))
+        );
+        assert!(lookup(&file_document, FLY_SPEED_KEY).is_none());
+        let view =
+            PreferencesView::from_document_with_stored(&overlaid_document, &file_document, None);
+        assert!(view.is_stored(GIZMO_SCALE_KEY));
+        assert!(!view.is_stored(FLY_SPEED_KEY));
+        assert_eq!(view.text(FLY_SPEED_KEY), "3.5");
+    }
+
+    #[test]
+    fn a_blank_preview_removes_the_files_key() {
+        let mut file_document = Map::new();
+        set_key(
+            &mut file_document,
+            KEYMAP_PRESET_KEY,
+            serde_json::json!("unity"),
+        )
+        .unwrap();
+        let mut previews = BTreeMap::new();
+        previews.insert(KEYMAP_PRESET_KEY.to_string(), String::new());
+        let overlaid_document = merge_preference_previews(&file_document, &previews);
+        assert!(lookup(&overlaid_document, KEYMAP_PRESET_KEY).is_none());
+    }
+
+    #[test]
+    fn a_nested_preview_writes_its_dotted_key() {
+        let file_document = Map::new();
+        let mut previews = BTreeMap::new();
+        previews.insert("snapping_steps.translation".to_string(), "0.3".to_string());
+        let overlaid_document = merge_preference_previews(&file_document, &previews);
+        assert_eq!(
+            lookup(&overlaid_document, "snapping_steps.translation"),
+            Some(&serde_json::json!(0.3))
         );
     }
 

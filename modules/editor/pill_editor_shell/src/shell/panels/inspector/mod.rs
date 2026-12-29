@@ -31,12 +31,6 @@ pub use inspector_panel::inspector_header;
 pub use inspector_panel::inspector_panel;
 pub use inspector_panel::inspector_section_commands;
 pub use inspector_panel::inspector_section_header;
-pub use inspector_panel::INSPECTOR_VECTOR_FIELD_HEIGHT;
-pub use inspector_panel::INSPECTOR_VECTOR_FIELD_WIDTH;
-pub use inspector_panel::INSPECTOR_VECTOR_LABEL_WIDTH;
-pub use inspector_panel::VECTOR_OWN_LINE_INDENT;
-pub use inspector_panel::VECTOR_SLOT_GAP;
-pub use inspector_panel::VECTOR_SLOT_MIN_WIDTH;
 
 /// The [`inspector_fields`] module: the inspector's field rows: the decorators
 /// a component declares, the row model and the control each row draws.
@@ -62,12 +56,10 @@ pub mod inspector_widgets;
 
 pub use inspector_widgets::axis_slot;
 pub use inspector_widgets::build_field_edit;
-pub use inspector_widgets::component_rows;
 pub use inspector_widgets::draw_float_field;
 pub use inspector_widgets::draw_inspector_color_field;
 pub use inspector_widgets::enum_edit;
 pub use inspector_widgets::fixed_width_field;
-pub use inspector_widgets::format_field_value;
 pub use inspector_widgets::integer_edit;
 pub use inspector_widgets::read_only_row;
 pub use inspector_widgets::scalar_edit;

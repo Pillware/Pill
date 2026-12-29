@@ -19,7 +19,7 @@
 //! active while the menu it opens is open.
 
 // External crates
-use egui::{CornerRadius, Rect, Response, Ui, Vec2};
+use egui::{Color32, CornerRadius, Rect, Response, Ui, Vec2};
 
 // Current crate
 use crate::icons::{Icon, IconButton};
@@ -28,9 +28,6 @@ use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 // =============================================================================
 // Constants
 // =============================================================================
-
-/// The width of the chevron half when the caller sets none, in points.
-pub const COMBO_ARROW_WIDTH: f32 = 16.0;
 
 /// The label the UI debugger records the chevron half under.
 pub const COMBO_ARROW_LABEL: &str = "combo arrow";
@@ -44,6 +41,8 @@ pub struct ComboButton<'a> {
     main_button: IconButton<'a>,
     arrow_width: f32,
     is_arrow_active: bool,
+    arrow_hover_fill: Option<Color32>,
+    arrow_active_fill: Option<Color32>,
     fixed_size: Option<Vec2>,
 }
 
@@ -64,12 +63,14 @@ impl ComboButtonResponse {
 
 impl<'a> ComboButton<'a> {
     /// Creates a combo button whose main half is `main_button` and whose
-    /// chevron half is [`COMBO_ARROW_WIDTH`] points wide.
+    /// chevron half is the theme's `editor.combo.arrow_width` wide.
     pub fn new(main_button: IconButton<'a>) -> Self {
         Self {
             main_button,
-            arrow_width: COMBO_ARROW_WIDTH,
+            arrow_width: crate::style::editor_tokens().combo.arrow_width,
             is_arrow_active: false,
+            arrow_hover_fill: None,
+            arrow_active_fill: None,
             fixed_size: None,
         }
     }
@@ -83,6 +84,21 @@ impl<'a> ComboButton<'a> {
     /// Marks the chevron half active: the menu it opens is open.
     pub fn arrow_active(mut self, is_arrow_active: bool) -> Self {
         self.is_arrow_active = is_arrow_active;
+        self
+    }
+
+    /// Fills both halves with `hover_fill` under the pointer
+    /// ([`IconButton::hover_fill`]).
+    pub fn hover_fill(mut self, hover_fill: Color32) -> Self {
+        self.main_button = self.main_button.hover_fill(hover_fill);
+        self.arrow_hover_fill = Some(hover_fill);
+        self
+    }
+
+    /// Fills the chevron half with `active_fill` while its menu is open
+    /// ([`IconButton::active_fill`]).
+    pub fn arrow_active_fill(mut self, active_fill: Color32) -> Self {
+        self.arrow_active_fill = Some(active_fill);
         self
     }
 
@@ -125,12 +141,18 @@ impl<'a> ComboButton<'a> {
             combo_ui
                 .horizontal(|row_ui| {
                     let main = row_ui.add(main_button);
-                    let arrow = row_ui.add(
-                        IconButton::new(Icon::CaretDown, "")
-                            .active(self.is_arrow_active)
-                            .corner_radius(arrow_corners)
-                            .fixed_size(Vec2::new(self.arrow_width, main.rect.height())),
-                    );
+                    let mut arrow_button = IconButton::new(Icon::CaretDown, "")
+                        .icon_size(crate::style::icon_metrics().combo_chevron)
+                        .active(self.is_arrow_active)
+                        .corner_radius(arrow_corners)
+                        .fixed_size(Vec2::new(self.arrow_width, main.rect.height()));
+                    if let Some(hover_fill) = self.arrow_hover_fill {
+                        arrow_button = arrow_button.hover_fill(hover_fill);
+                    }
+                    if let Some(active_fill) = self.arrow_active_fill {
+                        arrow_button = arrow_button.active_fill(active_fill);
+                    }
+                    let arrow = row_ui.add(arrow_button);
                     ComboButtonResponse { main, arrow }
                 })
                 .inner
@@ -230,8 +252,14 @@ mod tests {
             arrow_rect.left(),
             "no gap between the halves"
         );
-        assert_eq!(arrow_rect.width(), COMBO_ARROW_WIDTH);
-        assert_eq!(main_rect.width(), 40.0 - COMBO_ARROW_WIDTH);
+        assert_eq!(
+            arrow_rect.width(),
+            crate::style::editor_tokens().combo.arrow_width
+        );
+        assert_eq!(
+            main_rect.width(),
+            40.0 - crate::style::editor_tokens().combo.arrow_width
+        );
         assert_eq!(main_rect.height(), 24.0);
         assert_eq!(arrow_rect.height(), 24.0);
     }

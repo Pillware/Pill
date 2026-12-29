@@ -172,9 +172,6 @@ pub enum FieldWidget {
     Integer,
     /// A floating point number: a drag field with decimals.
     Float,
-    /// A string the row can edit: a single-line text edit. No value asks for
-    /// it: every string value reports [`FieldWidget::ReadOnly`].
-    Text,
     /// A value with no editor of its own: a heap-backed string, a long array,
     /// a list or an opaque payload.
     ReadOnly,
@@ -202,13 +199,6 @@ pub enum FieldWidget {
     IntegerDrag {
         /// Lowest value the drag value accepts.
         min: f32,
-    },
-    /// A `[TextArea]` or `[Multiline]` on a field whose widget is a text box:
-    /// a box of that many rows. No value asks for it: every string value
-    /// reports [`FieldWidget::ReadOnly`].
-    MultilineText {
-        /// Rows the box shows.
-        lines: usize,
     },
     /// A declared enum: a dropdown of its variants, which the value's own tag
     /// lists ([`pill_engine::parse_enum_tag`]).
@@ -249,26 +239,24 @@ pub fn widget_for(value: &FieldValue) -> FieldWidget {
 /// `[Range]` on a string or a `[TextArea]` on a number still draws its field.
 /// The declaration only says how a field should look, and a wrong one must not
 /// hide the field it decorates. A range wins over a minimum, because a slider
-/// already bounds the value below. `[TextArea]` takes its `min_lines` as the
-/// box height, and `[Multiline]` its count; both leave a value alone when no
-/// text box was chosen for it ([`FieldWidget::Text`]).
+/// already bounds the value below. `[TextArea]` and `[Multiline]` have no
+/// widget to shape: every string value reports [`FieldWidget::ReadOnly`].
 pub fn widget_for_decorated(value: &FieldValue, decorators: &[FieldDecorator]) -> FieldWidget {
     // Step 1: Read what the decorators say. A later decorator of the same
     // kind replaces an earlier one.
     let mut widget = widget_for(value);
     let mut range_bounds: Option<(f32, f32)> = None;
     let mut minimum_value: Option<f32> = None;
-    let mut line_count: Option<usize> = None;
     for decorator in decorators {
         match decorator {
             FieldDecorator::Range { min, max } => range_bounds = Some((*min, *max)),
             FieldDecorator::Min(value) => minimum_value = Some(*value),
-            FieldDecorator::TextArea { min_lines, .. } => line_count = Some(*min_lines),
-            FieldDecorator::Multiline(count) => line_count = Some(*count),
             FieldDecorator::HideInInspector
             | FieldDecorator::Header(_)
             | FieldDecorator::Space(_)
             | FieldDecorator::Tooltip(_)
+            | FieldDecorator::TextArea { .. }
+            | FieldDecorator::Multiline(_)
             | FieldDecorator::Color
             | FieldDecorator::Vector => {}
         }
@@ -287,11 +275,6 @@ pub fn widget_for_decorated(value: &FieldValue, decorators: &[FieldDecorator]) -
             FieldWidget::Integer => FieldWidget::IntegerDrag { min },
             other => other,
         };
-    }
-    // Step 3: Give a text box its height. No value asks for a text box today,
-    // so this branch cannot run yet.
-    if let (FieldWidget::Text, Some(line_count)) = (widget, line_count) {
-        widget = FieldWidget::MultilineText { lines: line_count };
     }
     widget
 }
@@ -1426,6 +1409,21 @@ fn reference_write(
     None
 }
 
+/// One recorded entity reference write: [`entity_edit`] with the field's
+/// coalesce key, so a reference an armed pick answers records the same step a
+/// selection batch's single target does.
+pub fn entity_write(
+    entity: Entity,
+    component: &str,
+    field: &str,
+    reference: Option<Entity>,
+) -> RecordedEdit {
+    RecordedEdit::from_entity_edit(
+        entity_edit(entity, component, field, reference),
+        field_coalesce_key(entity, component, field),
+    )
+}
+
 /// One field's write, decided in one place.
 ///
 /// What a field's text means depends on the value it edits. An asset reference
@@ -1651,8 +1649,10 @@ pub fn parse_field_value(text: &str, current: &FieldValue) -> Result<FieldValue,
 }
 
 /// One field value in the text form the Inspector's widgets show and commit.
-/// A module panel displays this text and writes it back through
-/// `PanelCommand::SetField`.
+///
+/// This is the one display-text rule for [`FieldValue`]: the shell's rows, the
+/// resource section and a module panel all show a value through here, and a
+/// panel writes the text back through `PanelCommand::SetField`.
 pub fn value_text(value: &FieldValue) -> String {
     match value {
         FieldValue::F32(value) => format!("{value}"),
@@ -2153,6 +2153,31 @@ mod tests {
         assert_eq!(
             field_coalesce_key(entity, "Component", "speed"),
             format!("inspector.{entity}.Component.speed")
+        );
+    }
+
+    /// The one `FieldValue` display-text table covers every kind, including
+    /// the integer and container kinds the shell's old copy forgot.
+    #[test]
+    fn field_values_format_for_display() {
+        assert_eq!(value_text(&FieldValue::F32(1.5)), "1.5");
+        assert_eq!(value_text(&FieldValue::U32(7)), "7");
+        assert_eq!(value_text(&FieldValue::Isize(-2)), "-2");
+        assert_eq!(value_text(&FieldValue::Bool(true)), "true");
+        assert_eq!(value_text(&FieldValue::Text("hi".to_string())), "hi");
+        assert_eq!(
+            value_text(&FieldValue::Array(vec![
+                FieldValue::I32(1),
+                FieldValue::I32(2)
+            ])),
+            "[2]"
+        );
+        assert_eq!(
+            value_text(&FieldValue::List {
+                element_tag: "i32",
+                element_count: 4,
+            }),
+            "[4]"
         );
     }
 

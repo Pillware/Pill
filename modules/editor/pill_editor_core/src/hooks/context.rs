@@ -65,10 +65,7 @@ impl HookNotices {
     /// Registers the resource, inserting a default only when the world has
     /// none.
     pub fn ensure(world: &mut World) {
-        world.register_resource::<Self>();
-        if world.get_resource::<Self>().is_none() {
-            world.insert_resource(Self::default());
-        }
+        crate::commands::ensure_resource::<Self>(world);
     }
 }
 
@@ -93,7 +90,7 @@ impl Resource for HookNotices {
 /// The edits go into the batch that is being applied, so one undo step holds
 /// them with the command that caused them. The controls (a tool, a space,
 /// snapping) are not edits: they run as an unrecorded batch of their own, which
-/// is what the toolbox's rows queue.
+/// is what the viewport toolbar's rows queue.
 #[derive(Debug, Default)]
 pub(crate) struct HookQueue {
     /// The edits, in the order their callbacks queued them.
@@ -221,9 +218,7 @@ impl<'a> HookContext<'a> {
 
     /// The active tool's name, when a tool is active.
     pub fn active_tool(&self) -> Option<String> {
-        self.world
-            .get_resource::<crate::tools::ToolRegistry>()
-            .and_then(|registry| registry.active().map(str::to_string))
+        crate::hooks::watch::active_tool(self.world)
     }
 
     /// The editor's viewports as the executable last published them.
@@ -337,7 +332,7 @@ impl<'a> HookContext<'a> {
 
     /// The selected asset's path, which the selection commands keep.
     fn selected_asset(&self) -> Option<String> {
-        self.selection.asset.clone()
+        self.selection.asset().map(str::to_string)
     }
 
     /// Posts a notification of `level` titled `text`, with the type's

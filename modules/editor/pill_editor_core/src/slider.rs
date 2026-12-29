@@ -23,15 +23,6 @@ use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 // Constants
 // =============================================================================
 
-/// The radius of one dot of the grip, in points.
-const GRIP_DOT_RADIUS: f32 = 1.0;
-
-/// The vertical distance between two dots of the grip, in points.
-const GRIP_DOT_SPACING: f32 = 4.0;
-
-/// How far the grip sits inside the fill's right edge, in points.
-const GRIP_EDGE_INSET: f32 = 5.0;
-
 /// The digits after the decimal point a slider keeps unless told otherwise.
 const DEFAULT_MAX_DECIMALS: usize = 3;
 
@@ -126,16 +117,13 @@ impl Widget for ValueSlider<'_> {
         let slider_height = ui.spacing().interact_size.y;
         let corner_radius = ui.style().visuals.widgets.inactive.corner_radius;
         let track_fill = ui.style().visuals.extreme_bg_color;
-        let fill_colour = ui.style().visuals.widgets.inactive.weak_bg_fill;
-        let pointed_fill_colour = ui.style().visuals.widgets.hovered.weak_bg_fill;
-        let grip_colour = ui.style().visuals.weak_text_color();
-        let text_colour = ui.style().visuals.strong_text_color();
+        let slider_look = crate::style::editor_tokens().slider;
         let text_font = ui
             .style()
             .text_styles
             .get(&TextStyle::Button)
             .cloned()
-            .unwrap_or_else(|| FontId::proportional(13.0));
+            .unwrap_or_else(|| FontId::proportional(crate::style::metrics().fallback_text_size));
         let text_padding = ui.style().spacing.button_padding.x;
         // Step 2: Claim the track and write the value under the pointer.
         let track_width = self.width.unwrap_or_else(|| ui.available_width()).max(0.0);
@@ -155,17 +143,28 @@ impl Widget for ValueSlider<'_> {
         // edge and the value text at the right end.
         let fill_right = track_rect.left() + track_rect.width() * self.track_fraction();
         let fill_rect = Rect::from_min_max(track_rect.min, Pos2::new(fill_right, track_rect.max.y));
-        let filled = response.hovered() || response.is_pointer_button_down_on();
+        let is_dragged = response.is_pointer_button_down_on();
+        let is_pointed = response.hovered() || is_dragged;
+        let (fill_token, text_token) = if is_pointed {
+            (slider_look.fill_hover, slider_look.text_hover)
+        } else {
+            (slider_look.fill, slider_look.text)
+        };
+        let grip_token = if is_dragged {
+            slider_look.grip_active
+        } else if is_pointed {
+            slider_look.grip_hover
+        } else {
+            slider_look.grip
+        };
+        let fill_colour = crate::style::to_egui_color(fill_token);
+        let text_colour = crate::style::to_egui_color(text_token);
+        let grip_colour = crate::style::to_egui_color(grip_token);
         ui.painter()
             .rect_filled(track_rect, corner_radius, track_fill);
         if fill_rect.width() > 0.0 {
-            let painted_fill = if filled {
-                pointed_fill_colour
-            } else {
-                fill_colour
-            };
             ui.painter()
-                .rect_filled(fill_rect, corner_radius, painted_fill);
+                .rect_filled(fill_rect, corner_radius, fill_colour);
         }
         ui.painter().rect_stroke(
             track_rect,
@@ -196,13 +195,14 @@ impl Widget for ValueSlider<'_> {
 /// Paints the grip: three dots in a column just inside the fill's right edge,
 /// kept inside the track.
 fn paint_grip(ui: &Ui, track_rect: Rect, fill_right: f32, colour: Color32) {
-    let leftmost_x = track_rect.left() + GRIP_EDGE_INSET;
-    let rightmost_x = (track_rect.right() - GRIP_EDGE_INSET).max(leftmost_x);
-    let grip_x = (fill_right - GRIP_EDGE_INSET).clamp(leftmost_x, rightmost_x);
+    let grip = crate::style::editor_tokens().slider;
+    let leftmost_x = track_rect.left() + grip.grip_edge_inset;
+    let rightmost_x = (track_rect.right() - grip.grip_edge_inset).max(leftmost_x);
+    let grip_x = (fill_right - grip.grip_edge_inset).clamp(leftmost_x, rightmost_x);
     for dot in -1..=1 {
-        let dot_y = track_rect.center().y + dot as f32 * GRIP_DOT_SPACING;
+        let dot_y = track_rect.center().y + dot as f32 * grip.grip_dot_spacing;
         ui.painter()
-            .circle_filled(Pos2::new(grip_x, dot_y), GRIP_DOT_RADIUS, colour);
+            .circle_filled(Pos2::new(grip_x, dot_y), grip.grip_dot_radius, colour);
     }
 }
 

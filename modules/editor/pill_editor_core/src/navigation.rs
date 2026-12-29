@@ -31,36 +31,12 @@ use egui::{Pos2, Rect, Vec2};
 
 // Current crate
 use crate::camera::OrbitCamera;
+use crate::gizmo::dot;
 use crate::icons::Icon;
 
 // =============================================================================
 // Constants
 // =============================================================================
-
-/// The gap between the figure and the viewport's top-right corner, in points.
-pub const NAVIGATION_MARGIN: f32 = 14.0;
-
-/// The radius of the circle the axis balls sit on, in points.
-pub const NAVIGATION_RADIUS: f32 = 34.0;
-
-/// The radius of one axis ball, in points.
-pub const NAVIGATION_BALL_RADIUS: f32 = 9.0;
-
-/// How close two balls may come before the farther one is hidden, in points.
-///
-/// The balls of a view looking down an axis would otherwise land on top of each
-/// other, and the nearer one is the only one a person can tell apart.
-pub const NAVIGATION_MIN_SEPARATION: f32 = 6.0;
-
-/// The side of one row under the figure, in points.
-pub const NAVIGATION_ROW_SIZE: f32 = 18.0;
-
-/// The gap between the circle and the rows, and between two rows, in points.
-pub const NAVIGATION_ROW_GAP: f32 = 3.0;
-
-/// How far below the circle's gap the rows sit, in points, so the row line
-/// stands apart from the axis balls.
-pub const NAVIGATION_ROW_DROP: f32 = 16.0;
 
 /// The zoom lines one point of a vertical drag on the zoom row feeds the
 /// camera, the unit the wheel uses.
@@ -89,17 +65,22 @@ pub struct SceneCameraView {
 
 impl Default for SceneCameraView {
     fn default() -> Self {
-        let camera = OrbitCamera::default();
-        Self {
-            yaw: camera.yaw,
-            pitch: camera.pitch,
-            orthographic: false,
-            orthographic_height: 10.0,
-        }
+        Self::from_camera(&OrbitCamera::default())
     }
 }
 
 impl SceneCameraView {
+    /// The view of one orbit camera: its rotation and projection, without the
+    /// pivot and distance the figure never reads.
+    pub fn from_camera(camera: &OrbitCamera) -> Self {
+        Self {
+            yaw: camera.yaw,
+            pitch: camera.pitch,
+            orthographic: camera.orthographic,
+            orthographic_height: camera.orthographic_height,
+        }
+    }
+
     /// The rotation-only camera this view's directions come from.
     ///
     /// The pivot and the distance play no part in a direction, so the figure
@@ -435,11 +416,12 @@ impl NavigationLayout {
     /// `top_inset` points below the viewport's edge so a toolbar drawn there
     /// never covers it.
     pub fn at(viewport: Rect, camera: &SceneCameraView, top_inset: f32) -> Self {
+        let navigation_metrics = crate::style::editor_tokens().navigation;
         let centre = Pos2::new(
-            viewport.right() - NAVIGATION_MARGIN - NAVIGATION_RADIUS,
-            viewport.top() + top_inset + NAVIGATION_MARGIN + NAVIGATION_RADIUS,
+            viewport.right() - navigation_metrics.margin - navigation_metrics.radius,
+            viewport.top() + top_inset + navigation_metrics.margin + navigation_metrics.radius,
         );
-        let circle = Rect::from_center_size(centre, Vec2::splat(NAVIGATION_RADIUS * 2.0));
+        let circle = Rect::from_center_size(centre, Vec2::splat(navigation_metrics.radius * 2.0));
         let mut balls = place_balls(camera);
         // Farthest first, so painting them in order leaves the nearest on top.
         balls.sort_by(|left, right| {
@@ -450,15 +432,18 @@ impl NavigationLayout {
         });
         hide_covered_balls(&mut balls);
         // The rows sit in one horizontal line centred under the circle.
-        let row_span = NAVIGATION_ROW_COUNT as f32 * NAVIGATION_ROW_SIZE
-            + (NAVIGATION_ROW_COUNT - 1) as f32 * NAVIGATION_ROW_GAP;
+        let row_span = NAVIGATION_ROW_COUNT as f32 * navigation_metrics.row_size
+            + (NAVIGATION_ROW_COUNT - 1) as f32 * navigation_metrics.row_gap;
         let row_left = centre.x - row_span * 0.5;
-        let row_top = circle.bottom() + NAVIGATION_ROW_GAP + NAVIGATION_ROW_DROP;
+        let row_top = circle.bottom() + navigation_metrics.row_gap + navigation_metrics.row_drop;
         let mut rows = Vec::with_capacity(NAVIGATION_ROW_COUNT);
         for (index, row) in NavigationRow::ALL.into_iter().enumerate() {
-            let left = row_left + index as f32 * (NAVIGATION_ROW_SIZE + NAVIGATION_ROW_GAP);
-            let rect =
-                Rect::from_min_size(Pos2::new(left, row_top), Vec2::splat(NAVIGATION_ROW_SIZE));
+            let left = row_left
+                + index as f32 * (navigation_metrics.row_size + navigation_metrics.row_gap);
+            let rect = Rect::from_min_size(
+                Pos2::new(left, row_top),
+                Vec2::splat(navigation_metrics.row_size),
+            );
             rows.push((row, rect));
         }
         Self {
@@ -501,6 +486,7 @@ impl NavigationLayout {
 
     /// The rectangle one axis ball draws in.
     pub fn ball_rect(&self, axis: NavigationAxis) -> Rect {
+        let navigation_metrics = crate::style::editor_tokens().navigation;
         let offset = self
             .balls
             .iter()
@@ -509,7 +495,7 @@ impl NavigationLayout {
             .unwrap_or_default();
         Rect::from_center_size(
             self.centre + offset,
-            Vec2::splat(NAVIGATION_BALL_RADIUS * 2.0),
+            Vec2::splat(navigation_metrics.ball_radius * 2.0),
         )
     }
 
@@ -565,6 +551,7 @@ impl NavigationLayout {
 
 /// Places the six balls for one camera, relative to the figure's centre.
 fn place_balls(camera: &SceneCameraView) -> Vec<NavigationBall> {
+    let navigation_metrics = crate::style::editor_tokens().navigation;
     let right = camera.right();
     let up = camera.up();
     let forward = camera.forward();
@@ -578,7 +565,7 @@ fn place_balls(camera: &SceneCameraView) -> Vec<NavigationBall> {
             let vertical = -dot(direction, up);
             NavigationBall {
                 axis,
-                offset: Vec2::new(horizontal, vertical) * NAVIGATION_RADIUS,
+                offset: Vec2::new(horizontal, vertical) * navigation_metrics.radius,
                 depth: dot(direction, forward),
                 visible: true,
             }
@@ -589,6 +576,7 @@ fn place_balls(camera: &SceneCameraView) -> Vec<NavigationBall> {
 /// Hides a ball a nearer one covers, which is what a view down an axis looks
 /// like: the axis pointing away sits under the one pointing at the viewer.
 fn hide_covered_balls(balls: &mut [NavigationBall]) {
+    let navigation_metrics = crate::style::editor_tokens().navigation;
     for index in 0..balls.len() {
         if !balls[index].visible {
             continue;
@@ -599,17 +587,12 @@ fn hide_covered_balls(balls: &mut [NavigationBall]) {
             }
             // `balls` is sorted farthest first, so a later ball is nearer.
             let distance = (balls[index].offset - balls[other].offset).length();
-            if distance < NAVIGATION_MIN_SEPARATION {
+            if distance < navigation_metrics.min_separation {
                 balls[index].visible = false;
                 break;
             }
         }
     }
-}
-
-/// The dot product of two plain 3D vectors.
-fn dot(left: [f32; 3], right: [f32; 3]) -> f32 {
-    left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
 }
 
 /// The camera a snap is heading to, and how far along it is.

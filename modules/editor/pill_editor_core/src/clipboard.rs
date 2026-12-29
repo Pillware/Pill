@@ -310,7 +310,7 @@ pub fn selection_payload(selection: &EditorSelection, snapshot: &EditorSnapshot)
     if let Some(detail) = snapshot.detail.as_ref() {
         return Some(encode_entity(detail));
     }
-    if let Some(path) = selection.asset.as_deref() {
+    if let Some(path) = selection.asset() {
         return Some(encode_asset(path));
     }
     None
@@ -395,7 +395,7 @@ pub fn cut_commands(selection: &EditorSelection) -> Option<(Vec<EditorCommand>, 
     let entity = selection.primary()?;
     Some(crate::entities::entity_delete(
         entity,
-        selection.asset.clone(),
+        selection.asset().map(str::to_string),
     ))
 }
 

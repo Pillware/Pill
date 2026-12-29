@@ -33,40 +33,6 @@ use pill_editor_shell::shell::*;
 /// is worth its own record.
 pub const SLOW_UPDATE_MICROS: u64 = 16_000;
 
-/// The width of the scene's frame counter box, in logical points.
-pub const SCENE_COUNTER_WIDTH: f32 = 76.0;
-
-/// The height of the scene's frame counter box, in logical points.
-pub const SCENE_COUNTER_HEIGHT: f32 = 20.0;
-
-/// The gap, in logical points, between the frame counter box and the tab
-/// body's bottom-right corner.
-pub const SCENE_COUNTER_MARGIN: f32 = 8.0;
-
-/// The space, in logical points, that a badge's mark leaves inside its
-/// clickable rectangle. The icon size preference sets the mark's size, and
-/// this padding makes up the rest of the rectangle.
-pub const SCENE_BADGE_PADDING: f32 = 3.0;
-
-/// How much of its full strength the marquee's fill draws at. The border
-/// carries the rectangle; the fill only marks the area, so the points under it
-/// stay readable.
-pub const SCENE_MARQUEE_FILL_OPACITY: f32 = 0.14;
-
-/// The width of the marquee's border, in logical points.
-pub const SCENE_MARQUEE_STROKE_WIDTH: f32 = 1.0;
-
-/// The gap, in logical points, between a drag label's point and the bottom of
-/// its chip.
-pub const SCENE_DRAG_LABEL_GAP: f32 = 6.0;
-
-/// The space, in logical points, a drag label's text leaves inside its chip on
-/// each side.
-pub const SCENE_DRAG_LABEL_PADDING: egui::Vec2 = egui::vec2(6.0, 3.0);
-
-/// The corner radius of a drag label's chip, in logical points.
-pub const SCENE_DRAG_LABEL_CORNER: u8 = 4;
-
 // =============================================================================
 // Free Functions
 // =============================================================================
@@ -79,12 +45,12 @@ pub fn shell_rect(rect: egui::Rect) -> ShellRect {
 /// Draws the marquee a drag in `view` is holding open, when one is.
 ///
 /// The rectangle is in the main window's logical points, the space the shell
-/// lays its overlay out in. It draws in the colour the scene already uses for
-/// a selected entity's badge, so a rectangle and the marks inside it read as
-/// one selection. It senses nothing: it is an indicator over a drag the
-/// executable owns, and that drag's release reaches the viewport's own press
-/// path.
+/// lays its overlay out in. It draws in the scene's selection orange, so a
+/// rectangle and the marks inside it read as one selection. It senses nothing:
+/// it is an indicator over a drag the executable owns, and that drag's release
+/// reaches the viewport's own press path.
 pub fn scene_marquee(ui: &egui::Ui, marquee: Option<&ShellMarquee>, view: usize) {
+    let scene_metrics = style::editor_tokens().scene;
     let Some(marquee) = marquee.filter(|marquee| marquee.view == view) else {
         return;
     };
@@ -92,17 +58,18 @@ pub fn scene_marquee(ui: &egui::Ui, marquee: Option<&ShellMarquee>, view: usize)
         egui::pos2(marquee.rect.x, marquee.rect.y),
         egui::vec2(marquee.rect.width, marquee.rect.height),
     );
+    let selection_color = style::scene_selection();
     ui.painter().rect(
         rect,
         egui::CornerRadius::ZERO,
-        icons::with_alpha(style::danger(), SCENE_MARQUEE_FILL_OPACITY),
-        egui::Stroke::new(SCENE_MARQUEE_STROKE_WIDTH, style::danger()),
+        icons::with_alpha(selection_color, scene_metrics.marquee_fill_opacity),
+        egui::Stroke::new(scene_metrics.marquee_stroke_width, selection_color),
         egui::StrokeKind::Inside,
     );
 }
 
 /// Draws the value a gizmo drag is showing beside its handles: a chip of
-/// monospace text whose bottom centre sits [`SCENE_DRAG_LABEL_GAP`] points
+/// monospace text whose bottom centre sits `editor.scene.drag_label_gap` points
 /// above the drag's point.
 ///
 /// The chip is painted, not laid out, so it takes no space in the tab body and
@@ -117,6 +84,7 @@ pub fn scene_drag_label(
     view: usize,
     overlay_regions: &mut Vec<ShellRect>,
 ) {
+    let scene_metrics = style::editor_tokens().scene;
     let Some(showing) = label.filter(|candidate| candidate.view == view) else {
         return;
     };
@@ -125,8 +93,8 @@ pub fn scene_drag_label(
         .painter()
         .layout_no_wrap(showing.text.clone(), font.clone(), style::text_strong())
         .size();
-    let size = text_size + SCENE_DRAG_LABEL_PADDING * 2.0;
-    let anchor = egui::pos2(showing.x, showing.y - SCENE_DRAG_LABEL_GAP);
+    let size = text_size + egui::Vec2::from(scene_metrics.drag_label_padding) * 2.0;
+    let anchor = egui::pos2(showing.x, showing.y - scene_metrics.drag_label_gap);
     let mut rect =
         egui::Rect::from_min_size(egui::pos2(anchor.x - size.x * 0.5, anchor.y - size.y), size);
     let bounds = ui.max_rect();
@@ -148,7 +116,7 @@ pub fn scene_drag_label(
     overlay_regions.push(shell_rect(rect));
     ui.painter().rect(
         rect,
-        egui::CornerRadius::same(SCENE_DRAG_LABEL_CORNER),
+        egui::CornerRadius::same(scene_metrics.drag_label_corner_radius),
         style::overlay(),
         egui::Stroke::new(1.0, style::overlay_border()),
         egui::StrokeKind::Inside,
@@ -197,7 +165,7 @@ pub fn scene_overlay(
     );
     ui.painter().rect(
         counter_rect,
-        egui::CornerRadius::same(5),
+        egui::CornerRadius::same(style::editor_tokens().scene.overlay_corner_radius),
         style::overlay(),
         egui::Stroke::new(1.0, style::overlay_border()),
         egui::StrokeKind::Inside,
@@ -214,25 +182,15 @@ pub fn scene_overlay(
 /// Returns the frame counter's rectangle: a box whose bottom-right corner sits
 /// one margin inside the tab body's bottom-right corner.
 pub fn frame_counter_rect(ui: &egui::Ui) -> egui::Rect {
+    let scene_metrics = style::editor_tokens().scene;
     egui::Rect::from_min_size(
         egui::pos2(
-            ui.max_rect().right() - SCENE_COUNTER_WIDTH - SCENE_COUNTER_MARGIN,
-            ui.max_rect().bottom() - SCENE_COUNTER_HEIGHT - SCENE_COUNTER_MARGIN,
+            ui.max_rect().right() - scene_metrics.counter_width - scene_metrics.counter_margin,
+            ui.max_rect().bottom() - scene_metrics.counter_height - scene_metrics.counter_margin,
         ),
-        egui::vec2(SCENE_COUNTER_WIDTH, SCENE_COUNTER_HEIGHT),
+        egui::vec2(scene_metrics.counter_width, scene_metrics.counter_height),
     )
 }
-
-/// The height of the Game view's capture hint chip, in logical points.
-pub const GAME_CAPTURE_HINT_HEIGHT: f32 = 20.0;
-
-/// The gap, in logical points, between the capture hint chip and the Game
-/// view's edges.
-pub const GAME_CAPTURE_HINT_MARGIN: f32 = 10.0;
-
-/// The padding on each side of the capture hint chip's text, in logical
-/// points.
-const GAME_CAPTURE_HINT_PADDING: f32 = 6.0;
 
 /// Draws the Game tab's body: measures the hole the game's child window fills
 /// and puts the capture hint over it while the game holds the input.
@@ -255,6 +213,7 @@ pub fn format_game_capture_hint(capture: &ShellGameCapture) -> String {
 
 /// Draws the capture hint chip in the Game view's bottom-left corner.
 pub fn draw_game_capture_hint(ui: &mut egui::Ui, capture: &ShellGameCapture) {
+    let scene_metrics = style::editor_tokens().scene;
     let hint = format_game_capture_hint(capture);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let hint_width = ui
@@ -264,17 +223,19 @@ pub fn draw_game_capture_hint(ui: &mut egui::Ui, capture: &ShellGameCapture) {
         .x;
     let chip_rect = egui::Rect::from_min_size(
         egui::pos2(
-            ui.max_rect().left() + GAME_CAPTURE_HINT_MARGIN,
-            ui.max_rect().bottom() - GAME_CAPTURE_HINT_HEIGHT - GAME_CAPTURE_HINT_MARGIN,
+            ui.max_rect().left() + scene_metrics.capture_hint_margin,
+            ui.max_rect().bottom()
+                - scene_metrics.capture_hint_height
+                - scene_metrics.capture_hint_margin,
         ),
         egui::vec2(
-            hint_width + GAME_CAPTURE_HINT_PADDING * 2.0,
-            GAME_CAPTURE_HINT_HEIGHT,
+            hint_width + scene_metrics.capture_hint_padding * 2.0,
+            scene_metrics.capture_hint_height,
         ),
     );
     ui.painter().rect(
         chip_rect,
-        egui::CornerRadius::same(5),
+        egui::CornerRadius::same(style::editor_tokens().scene.overlay_corner_radius),
         style::overlay(),
         egui::Stroke::new(1.0, style::overlay_border()),
         egui::StrokeKind::Inside,
@@ -303,6 +264,7 @@ pub fn draw_game_capture_hint(ui: &mut egui::Ui, capture: &ShellGameCapture) {
 /// ([`EditorShellFrame::hot_badge`] and its pressed sibling), which the
 /// executable applies to the next icons it publishes.
 pub fn scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view: usize) {
+    let scene_metrics = style::editor_tokens().scene;
     // Step 1: collect this view's badges. A view with none draws nothing.
     let badges: Vec<ShellBadge> = viewer
         .badges
@@ -318,7 +280,7 @@ pub fn scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view:
     // The snapshot has already parsed the icon size preference and clamped it
     // to its range, so this only sizes the rectangle the mark sits under.
     let icon_size = viewer.snapshot.preferences.gizmo_icon_size;
-    let badge_size = icon_size + SCENE_BADGE_PADDING * 2.0;
+    let badge_size = icon_size + scene_metrics.badge_padding * 2.0;
     let mut picked_entity = None;
     for badge in badges {
         let rect = egui::Rect::from_center_size(
@@ -338,7 +300,15 @@ pub fn scene_badges(viewer: &mut EditorPanelViewer<'_>, ui: &mut egui::Ui, view:
         }
         let badge_key = format!("{view}:{}", badge.entity);
         viewer.inspector.badge_seen.insert(badge_key.clone());
-        if viewer.inspector.badge_rects.remember_exact(badge_key, rect) {
+        if log_rect_once(
+            &mut viewer.inspector.badge_rects,
+            true,
+            badge_key,
+            rect,
+            false,
+        )
+        .is_some()
+        {
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 view = badge.view,
@@ -403,7 +373,7 @@ mod tests {
         ];
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let mut selection = EditorSelection::default();
         let mut ui_debugger = EditorUiDebugger::default();
         let mut asset_dialog = None;
@@ -432,7 +402,6 @@ mod tests {
             pressed_badge: None,
             pending: &mut pending,
             viewport_toolbar: &mut ViewportToolbarSession::default(),
-            label_columns: &mut LabelColumnSession::default(),
             navigation: &mut navigation,
             sections: &mut sections,
             browser: &mut browser,
@@ -442,7 +411,6 @@ mod tests {
             game_rect: None,
             overlay_regions: Vec::new(),
             frames_per_second: 60.0,
-            accent_panel: None,
             deferred: &mut deferred,
             console_filters: &mut console_filters,
             console_session: &mut ConsoleSession::default(),
@@ -465,7 +433,6 @@ mod tests {
             marquee: None,
             gizmo_label: None,
             game_capture: None,
-            unsaved_asset_paths: &[],
         };
         let mut frame_output = egui_context.run_ui(
             egui::RawInput {
@@ -535,6 +502,7 @@ mod tests {
     /// navigation gizmo in the top-right corner.
     #[test]
     fn the_frame_counter_sits_in_the_viewports_bottom_right_corner() {
+        let scene_metrics = style::editor_tokens().scene;
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
         let mut body_rect = egui::Rect::NOTHING;
@@ -546,16 +514,16 @@ mod tests {
             });
         });
         assert!(
-            (counter_rect.max.x - (body_rect.right() - SCENE_COUNTER_MARGIN)).abs() < 0.01,
+            (counter_rect.max.x - (body_rect.right() - scene_metrics.counter_margin)).abs() < 0.01,
             "the counter's right edge is one margin in: {counter_rect:?} of {body_rect:?}"
         );
         assert!(
-            (counter_rect.max.y - (body_rect.bottom() - SCENE_COUNTER_MARGIN)).abs() < 0.01,
+            (counter_rect.max.y - (body_rect.bottom() - scene_metrics.counter_margin)).abs() < 0.01,
             "the counter's bottom edge is one margin in: {counter_rect:?} of {body_rect:?}"
         );
         assert!(
-            (counter_rect.width() - SCENE_COUNTER_WIDTH).abs() < 0.01
-                && (counter_rect.height() - SCENE_COUNTER_HEIGHT).abs() < 0.01,
+            (counter_rect.width() - scene_metrics.counter_width).abs() < 0.01
+                && (counter_rect.height() - scene_metrics.counter_height).abs() < 0.01,
             "the counter keeps its size: {counter_rect:?}"
         );
         let figure = navigation::NavigationLayout::at(
@@ -575,6 +543,7 @@ mod tests {
     /// never becomes a scene pick.
     #[test]
     fn a_gizmo_drag_label_paints_above_its_point() {
+        let scene_metrics = style::editor_tokens().scene;
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
         let label = ShellGizmoLabel {
@@ -617,7 +586,7 @@ mod tests {
         );
         assert_eq!(regions.len(), 1, "the label's chip is the UI's region");
         assert!(
-            regions[0].contains(label.x, label.y - views::SCENE_DRAG_LABEL_GAP),
+            regions[0].contains(label.x, label.y - scene_metrics.drag_label_gap),
             "the chip covers the point it hangs above: {:?}",
             regions[0]
         );

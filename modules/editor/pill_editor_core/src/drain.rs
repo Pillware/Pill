@@ -36,7 +36,7 @@ use pill_engine::{Engine, World};
 // Current crate
 use crate::commands::PendingEditorCommands;
 use crate::editor_state::{EditorCommand, EditorSelection};
-use crate::history::{CommandHistory, HistoryEntry, HistoryEntryKind};
+use crate::history::{CommandHistory, HistoryEntry};
 use crate::hooks::{FieldEditCause, HookSession};
 
 // =============================================================================
@@ -260,14 +260,6 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
     // path, then drop the history entries the rebuilt registry cannot resolve.
     hook_session.publish_notices(engine.world_mut());
     prune_history(engine);
-    // Step 5: Drop the replayed extension states no extension took in time,
-    // so an extension that unloaded cannot fill the inbox.
-    if let Some(inbox) = engine
-        .world_mut()
-        .get_resource_mut::<crate::extension_edits::ExtensionEditInbox>()
-    {
-        inbox.age();
-    }
     drain_outcome
 }
 
@@ -363,7 +355,7 @@ fn follow_selection(
         };
         match command {
             EditorCommand::MoveAssetFile { from, to }
-                if selection.asset.as_deref() == Some(from.as_str()) =>
+                if selection.asset() == Some(from.as_str()) =>
             {
                 selection.select_asset(to.clone());
                 pill_core::debug!(
@@ -372,10 +364,8 @@ fn follow_selection(
                     "selection followed the move"
                 );
             }
-            EditorCommand::DeleteAssetFile { path }
-                if selection.asset.as_deref() == Some(path.as_str()) =>
-            {
-                selection.asset = None;
+            EditorCommand::DeleteAssetFile { path } if selection.asset() == Some(path.as_str()) => {
+                selection.clear_asset();
                 pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     path = path.as_str(),
@@ -512,20 +502,13 @@ pub fn step_history(engine: &mut Engine, direction: HistoryDirection) -> History
         HistoryDirection::Undo => history.undo_depth(),
         HistoryDirection::Redo => history.redo_depth(),
     };
-    let commands = match history_entry.entry {
-        HistoryEntryKind::Engine { forward, inverse } => Some(match direction {
-            HistoryDirection::Undo => inverse,
-            HistoryDirection::Redo => forward,
-        }),
-        // A selection-only step carries no commands, so nothing is queued.
-        // The log line below still reports its depth.
-        HistoryEntryKind::Selection { .. } => None,
+    let commands = match direction {
+        HistoryDirection::Undo => history_entry.inverse,
+        HistoryDirection::Redo => history_entry.forward,
     };
     // Step 3: Queue the step's batch for the next drain, then log the walk.
-    if let Some(commands) = commands {
-        if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-            pending.push_replay(commands, direction, Some(label.as_str()));
-        }
+    if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
+        pending.push_replay(commands, direction, Some(label.as_str()));
     }
     pill_core::debug!(
         target: telemetry_target::EDITOR,
@@ -555,8 +538,24 @@ pub fn step_history(engine: &mut Engine, direction: HistoryDirection) -> History
 ///
 /// Returns how many entries were dropped.
 pub fn prune_history(engine: &mut Engine) -> usize {
+    prune_history_with_identifiers(engine, resolvable_identifiers)
+}
+
+/// Runs [`prune_history`] against a caller-supplied identifier probe, so a
+/// test can observe that the set is built only when the registry changed.
+fn prune_history_with_identifiers(
+    engine: &mut Engine,
+    collect_resolvable_identifiers: impl FnOnce(&World) -> HashSet<String>,
+) -> usize {
     let current_registry_stamp = registry_stamp(engine.world());
-    let resolvable_identifiers = resolvable_identifiers(engine.world());
+    let needs_prune = engine
+        .world()
+        .get_resource::<CommandHistory>()
+        .is_some_and(|history| history.needs_prune(current_registry_stamp));
+    if !needs_prune {
+        return 0;
+    }
+    let resolvable_identifiers = collect_resolvable_identifiers(engine.world());
     let world = engine.world_mut();
     let Some(history) = world.get_resource_mut::<CommandHistory>() else {
         return 0;
@@ -656,7 +655,7 @@ mod tests {
             engine
                 .world()
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.asset.clone())
+                .and_then(|selection| selection.asset().map(str::to_string))
         };
         let queue_batch = |engine: &mut Engine, commands: Vec<EditorCommand>| {
             let world = engine.world_mut();
@@ -844,7 +843,7 @@ mod tests {
         {
             let world = engine.world_mut();
             let mut selection = EditorSelection::default();
-            selection.asset = Some("from.material".to_string());
+            selection.select_asset("from.material".to_string());
             world.insert_resource(selection);
             world.insert_resource(PendingEditorCommands::default());
         }
@@ -859,7 +858,7 @@ mod tests {
             engine
                 .world()
                 .get_resource::<EditorSelection>()
-                .and_then(|selection| selection.asset.clone())
+                .and_then(|selection| selection.asset().map(str::to_string))
         };
 
         // Refused: `taken.material` exists, so nothing moved and the selection
@@ -958,5 +957,21 @@ mod tests {
 
         assert_eq!(prune_history(&mut engine), 1);
         assert_eq!(prune_history(&mut engine), 0);
+    }
+
+    #[test]
+    fn a_prune_without_a_registry_change_builds_no_identifier_set() {
+        let mut engine = engine();
+        // The first prune records the registry stamp the history last saw.
+        let _ = prune_history(&mut engine);
+        let mut identifier_set_builds = 0usize;
+        let _ = prune_history_with_identifiers(&mut engine, |world| {
+            identifier_set_builds += 1;
+            resolvable_identifiers(world)
+        });
+        assert_eq!(
+            identifier_set_builds, 0,
+            "an unchanged registry stamp skips the identifier set"
+        );
     }
 }

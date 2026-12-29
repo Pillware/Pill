@@ -19,9 +19,9 @@
 //!
 //! It is registered only when the scripted channel is on, like the channel
 //! itself: it exists to be driven by a scripted test, and a person's editor
-//! never sees it in the toolbox. The elements are reported from the entity's
-//! transform plus an offset this module keeps per element, so a test that
-//! moves the entity moves its handles with it, and a drag that writes new
+//! never sees it in the viewport toolbar. The elements are reported from the
+//! entity's transform plus an offset this module keeps per element, so a test
+//! that moves the entity moves its handles with it, and a drag that writes new
 //! world transforms back turns them into offsets again.
 
 // Standard library
@@ -37,7 +37,7 @@ use super::*;
 // Constants
 // =============================================================================
 
-/// The name `tool fixture` activates, and the toolbox row would show.
+/// The name `tool fixture` activates, and the viewport toolbar row would show.
 pub(super) const FIXTURE_TOOL_NAME: &str = "fixture";
 
 /// How many `point` elements the fixture reports.
@@ -226,9 +226,7 @@ impl tools::EditorTool for FixtureTool {
 /// other suite area drives the plain tool: an extension's extra menu rows would
 /// otherwise change what those areas read.
 pub(super) fn register(world: &mut World) {
-    if world.get_resource::<FixtureElements>().is_none() {
-        world.insert_resource(FixtureElements::default());
-    }
+    ensure_resource::<FixtureElements>(world);
     tools::tool_registry_mut(world).register_plugin(
         &FixtureTool,
         tools::ToolElementHooks {
@@ -734,12 +732,7 @@ fn fixture_set_transforms(entity: Entity, moves: &[tools::ElementMove], world: &
     let Some(transform) = read_transform(world, entity) else {
         return;
     };
-    if world.get_resource::<FixtureElements>().is_none() {
-        world.insert_resource(FixtureElements::default());
-    }
-    let Some(storage) = world.get_resource_mut::<FixtureElements>() else {
-        return;
-    };
+    let storage = ensure_resource::<FixtureElements>(world);
     let elements = storage.entities_elements(entity);
     for movement in moves {
         let Some(element) = elements.get_mut(&movement.element) else {

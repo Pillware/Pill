@@ -8,22 +8,21 @@
 //!   field's control starts at one x however long its label is.
 //! - [`begin_panel_rows`] and [`end_panel_rows`]: the per-panel scope that
 //!   measures a panel's labels and remembers the column for the next pass.
-//! - [`draw_label_column_divider`]: the draggable divider between the label
-//!   column and the controls, which sets a panel's remembered width.
 //! - [`compute_label_column_width`] and [`clamp_label_column_width`]: the one
 //!   place the fit, the minimum and the share of the panel are decided.
-//! - [`ROW_LABEL_WIDTH`]: the fixed label column of a list that does not
+//! - `editor.metrics.row_label_width`: the fixed label column of a list that does not
 //!   scale with its panel, the editor UI debugger's entries.
 //! - [`row`] and [`row_in`]: one label and the control beside it, the default
 //!   way a field is drawn.
-//! - [`label_cell`] and [`label_cell_in`]: the label alone, for a row whose
-//!   control is a nested run the tab builds by hand.
+//! - [`label_cell`]: the label alone, for a row whose control is a nested run
+//!   the tab builds itself; [`draw_label_cell`] draws the same cell at an
+//!   explicit column width.
 //! - [`label_gap`]: the rest of the space after that label cell, which a tab
 //!   drawing such a row adds itself.
-//! - [`value_row`] and [`value_row_in`]: a read-only row whose control is the
-//!   value in monospace text.
-//! - [`control_column`]: the column a row's control is drawn in, which never
-//!   lets the control widen the row past the panel's edge.
+//! - [`value_row`]: a read-only row whose control is the value in monospace
+//!   text.
+//! - [`draw_control_column`]: the column a row's control is drawn in, which
+//!   never lets the control widen the row past the panel's edge.
 //! - [`control_layout`]: the layout a control column and its field slots draw
 //!   their content with, which keeps that content at the column's left edge.
 //!
@@ -39,24 +38,18 @@
 //!
 //! Inside a panel scope the column fits that panel's labels: it is as wide as
 //! the widest label the panel drew on its previous pass needs, no narrower
-//! than [`LABEL_COLUMN_MIN_WIDTH`] and no wider than
-//! [`LABEL_COLUMN_MAX_FRACTION`] of the panel, so the controls keep the rest.
+//! than `editor.metrics.label_column_min_width` and no wider than
+//! `editor.metrics.label_column_max_fraction` of the panel, so the controls keep the rest.
 //! The measurement is kept per panel across passes and changes only when the
 //! widest label does, so scrolling a panel never makes its column jump. A
 //! panel narrower than both bounds keeps the minimum and cuts its label, which
 //! keeps its full text in the tooltip. Rows drawn outside a scope fall back to
-//! [`LABEL_COLUMN_FRACTION`] of the width the row has left, between the same
-//! minimum and [`LABEL_COLUMN_MAX_WIDTH`].
+//! `editor.metrics.label_column_fraction` of the width the row has left, between the same
+//! minimum and `editor.metrics.label_column_max_width`.
 //!
-//! A row leaves at least [`ROW_LABEL_GAP`] points between the label and its
+//! A row leaves at least `editor.metrics.row_label_gap` points between the label and its
 //! control, whatever item spacing the panel uses. Rows place standard widgets
 //! at their usual heights.
-//!
-//! A panel that drew rows shows a divider between its label column and its
-//! controls ([`draw_label_column_divider`]). Dragging it remembers the width
-//! in the session for that panel, held inside the same bounds as the fit;
-//! double-clicking it drops the remembered width so the panel fits its labels
-//! again. A panel that drew no row shows no divider.
 //!
 //! A control's content starts at the left edge of the column whatever widget
 //! draws it: a control that fills the column, such as a stretched drag value,
@@ -66,7 +59,7 @@
 //! settings, Preferences, Project Settings, Systems and Statistics - takes the
 //! proportional column through [`row`] and [`value_row`], so a label and its
 //! control sit at the same places in each of them. Only the editor UI
-//! debugger's entry list keeps the fixed [`ROW_LABEL_WIDTH`].
+//! debugger's entry list keeps the fixed `editor.metrics.row_label_width`.
 //!
 //! The globs below spell absolute paths on purpose: a generated patch crate
 //! replays this file's top-level `use` lines, and a `super::`-relative glob
@@ -80,59 +73,6 @@
 use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
 use pill_editor_shell::shell::*;
-
-/// The fixed label column of a list that does not scale with its panel: the
-/// editor UI debugger's entries, where the label is a widget's role.
-pub const ROW_LABEL_WIDTH: f32 = 80.0;
-
-/// The narrowest the Inspector's label column gets, in points. A narrowing
-/// panel takes its room from the fields, never from the labels below this.
-pub const LABEL_COLUMN_MIN_WIDTH: f32 = 100.0;
-
-/// The narrowest a field's control gets, in points, once the panel has no
-/// room left beyond the label column. The control is squashed down to this and
-/// its content cropped inside it.
-pub const CONTROL_MIN_WIDTH: f32 = 16.0;
-
-/// The share of a panel's width the Inspector's label column takes when no
-/// panel scope measures its labels. The rest is the control column, where
-/// every field's control starts at one x.
-pub const LABEL_COLUMN_FRACTION: f32 = 0.3;
-
-/// The widest the label column grows without a panel scope, in points, so a
-/// very wide panel gives the extra room to the controls rather than to the
-/// labels.
-pub const LABEL_COLUMN_MAX_WIDTH: f32 = 200.0;
-
-/// The share of its panel a fitted label column may take, beside its panel
-/// scope: the controls always keep the rest.
-pub const LABEL_COLUMN_MAX_FRACTION: f32 = 0.6;
-
-/// The height in points of every row: its label cell and the slot its control
-/// is centred in. It is a few points taller than a standard control, so every
-/// field has the same room above and below it and none is cut at its edge.
-pub const ROW_HEIGHT: f32 = 26.0;
-
-/// Whether the panels draw the draggable label-column divider. While it is
-/// off, every panel fits its label column to its labels and a width dragged
-/// earlier is ignored, because without the divider there is no double click
-/// to drop it. [`draw_label_column_divider`] itself still works when called.
-pub const LABEL_DIVIDER_ENABLED: bool = false;
-
-/// How wide the divider's grab strip is, in points, centred on the label
-/// column's right edge.
-pub const LABEL_DIVIDER_HIT_WIDTH: f32 = 8.0;
-
-/// How wide the divider's painted line is, in points.
-pub const LABEL_DIVIDER_LINE_WIDTH: f32 = 1.0;
-
-/// The least space in points a row keeps between its label and its control:
-/// a little more than the panel's own item spacing, so the label reads as
-/// naming the control beside it without drifting away from it.
-pub const ROW_LABEL_GAP: f32 = 8.0;
-
-/// Space before a row's label text, inside its label cell, in points.
-pub const ROW_LABEL_PADDING_LEFT: f32 = 6.0;
 
 /// How much the widest label a panel draws may differ from the previous pass's
 /// widest before the column is fitted again, in points: sub-pixel rounding of
@@ -157,20 +97,19 @@ struct PanelRowScope {
     widest_label: f32,
     /// The widest label text the panel drew on its previous pass.
     previous_widest: f32,
-    /// Whether the panel drew any label cell on this pass.
-    drew_rows: bool,
 }
 
 /// Holds a label column width `requested` inside the column's bounds for a
-/// panel `panel_width` points wide: at least [`LABEL_COLUMN_MIN_WIDTH`], at
-/// most [`LABEL_COLUMN_MAX_FRACTION`] of the panel so the controls keep the
-/// other 40%, and at most the panel less [`CONTROL_MIN_WIDTH`]. A panel too
+/// panel `panel_width` points wide: at least `editor.metrics.label_column_min_width`, at
+/// most `editor.metrics.label_column_max_fraction` of the panel so the controls keep the
+/// other 40%, and at most the panel less `editor.metrics.control_min_width`. A panel too
 /// narrow for both keeps the minimum.
 pub fn clamp_label_column_width(requested: f32, panel_width: f32) -> f32 {
-    let cap = (panel_width * LABEL_COLUMN_MAX_FRACTION)
-        .min(panel_width - CONTROL_MIN_WIDTH)
-        .max(LABEL_COLUMN_MIN_WIDTH);
-    requested.clamp(LABEL_COLUMN_MIN_WIDTH, cap)
+    let row_metrics = style::metrics();
+    let cap = (panel_width * row_metrics.label_column_max_fraction)
+        .min(panel_width - row_metrics.control_min_width)
+        .max(row_metrics.label_column_min_width);
+    requested.clamp(row_metrics.label_column_min_width, cap)
 }
 
 /// The width a label column needs to fit a label `label_text_width` points
@@ -179,8 +118,9 @@ pub fn clamp_label_column_width(requested: f32, panel_width: f32) -> f32 {
 /// [`clamp_label_column_width`]'s bounds. A panel too narrow for both keeps the
 /// minimum and cuts the label with an ellipsis.
 pub fn compute_label_column_width(label_text_width: f32, panel_width: f32) -> f32 {
+    let row_metrics = style::metrics();
     clamp_label_column_width(
-        label_text_width + ROW_LABEL_PADDING_LEFT + ROW_LABEL_GAP,
+        label_text_width + row_metrics.row_label_padding_left + row_metrics.row_label_gap,
         panel_width,
     )
 }
@@ -192,25 +132,19 @@ pub fn compute_label_column_width(label_text_width: f32, panel_width: f32) -> f3
 /// The column is sized from the widest label the panel drew on its previous
 /// pass, kept in egui's memory under `panel_key`, and is capped by the width
 /// the panel has now. A panel that has not drawn a label yet starts at the
-/// minimum and settles on its next pass. A `dragged_width` from the panel's
-/// divider replaces the fit, held inside [`clamp_label_column_width`]'s bounds
-/// for the panel's width now.
-pub fn begin_panel_rows(ui: &egui::Ui, panel_key: &str, dragged_width: Option<f32>) {
+/// minimum and settles on its next pass.
+pub fn begin_panel_rows(ui: &egui::Ui, panel_key: &str) {
     let widest_id = egui::Id::new(("pill_editor_shell.rows.widest_label", panel_key));
     let previous_widest = ui
         .data(|memory_data| memory_data.get_temp::<f32>(widest_id))
         .unwrap_or(0.0);
     let panel_width = ui.available_width();
-    let column_width = match dragged_width {
-        Some(width) => clamp_label_column_width(width, panel_width),
-        None => compute_label_column_width(previous_widest, panel_width),
-    };
+    let column_width = compute_label_column_width(previous_widest, panel_width);
     let scope = PanelRowScope {
         widest_id,
         column_width,
         widest_label: 0.0,
         previous_widest,
-        drew_rows: false,
     };
     ui.data_mut(|memory_data| {
         memory_data.insert_temp(egui::Id::new(PANEL_ROW_SCOPE_ID), scope);
@@ -244,19 +178,22 @@ pub fn end_panel_rows(ui: &egui::Ui) {
 
 /// The label column of a panel `ui` lays out: the fitted column of the panel
 /// scope it is drawing in ([`begin_panel_rows`]), or, outside a scope,
-/// [`LABEL_COLUMN_FRACTION`] of the width it has left, between
-/// [`LABEL_COLUMN_MIN_WIDTH`] and [`LABEL_COLUMN_MAX_WIDTH`]. Rows read it
-/// before they place anything, so every row of one panel gets the same
-/// column. Below the minimum the column stays put and the fields take the
-/// squeeze.
+/// `editor.metrics.label_column_fraction` of the width it has left, between
+/// `editor.metrics.label_column_min_width` and
+/// `editor.metrics.label_column_max_width`. Rows read it before they place
+/// anything, so every row of one panel gets the same column. Below the minimum
+/// the column stays put and the fields take the squeeze.
 pub fn label_column_width(ui: &egui::Ui) -> f32 {
+    let row_metrics = style::metrics();
     if let Some(scope) = ui.data(|memory_data| {
         memory_data.get_temp::<PanelRowScope>(egui::Id::new(PANEL_ROW_SCOPE_ID))
     }) {
         return scope.column_width;
     }
-    (ui.available_width() * LABEL_COLUMN_FRACTION)
-        .clamp(LABEL_COLUMN_MIN_WIDTH, LABEL_COLUMN_MAX_WIDTH)
+    (ui.available_width() * row_metrics.label_column_fraction).clamp(
+        row_metrics.label_column_min_width,
+        row_metrics.label_column_max_width,
+    )
 }
 
 /// Reports `label` to the active panel scope so the panel's column fits it,
@@ -274,12 +211,15 @@ pub fn report_label_width(ui: &egui::Ui, label: &str) {
     let Some(scope) = ui.data(|memory_data| memory_data.get_temp::<PanelRowScope>(scope_id)) else {
         return;
     };
+    // The label is measured in the font the label cell draws it in, so the
+    // fitted column is exactly as wide as its widest label.
+    let label_text_style = style::resolve_named_text_style(ui.style(), style::LABEL_TEXT_STYLE);
     let font = ui
         .style()
         .text_styles
-        .get(&egui::TextStyle::Body)
+        .get(&label_text_style)
         .cloned()
-        .unwrap_or_else(|| egui::FontId::proportional(12.5));
+        .unwrap_or_else(|| egui::FontId::proportional(style::metrics().label_fallback_text_size));
     let text_width = ui
         .painter()
         .layout_no_wrap(
@@ -301,100 +241,6 @@ pub fn report_label_width(ui: &egui::Ui, label: &str) {
     });
 }
 
-/// Records that the active panel scope drew a row on this pass, so a panel
-/// that drew no label cell is known to have no rows to show.
-pub fn mark_panel_row(ui: &egui::Ui) {
-    let scope_id = egui::Id::new(PANEL_ROW_SCOPE_ID);
-    let Some(scope) = ui.data(|memory_data| memory_data.get_temp::<PanelRowScope>(scope_id)) else {
-        return;
-    };
-    if scope.drew_rows {
-        return;
-    }
-    ui.data_mut(|memory_data| {
-        memory_data.insert_temp(
-            scope_id,
-            PanelRowScope {
-                drew_rows: true,
-                ..scope
-            },
-        );
-    });
-}
-
-/// Whether the active panel scope drew any row on this pass: `false` outside
-/// a scope.
-pub fn has_panel_rows(ui: &egui::Ui) -> bool {
-    ui.data(|memory_data| {
-        memory_data
-            .get_temp::<PanelRowScope>(egui::Id::new(PANEL_ROW_SCOPE_ID))
-            .is_some_and(|scope| scope.drew_rows)
-    })
-}
-
-/// Draws the panel's label-column divider: the draggable line between the
-/// label column and the controls, `LABEL_DIVIDER_HIT_WIDTH` points wide for
-/// the pointer.
-///
-/// Dragging it sets the panel's label column width, clamped by
-/// [`clamp_label_column_width`] and remembered in `label_columns` for the next
-/// pass; double-clicking it drops the remembered width so the panel fits its
-/// labels again. The line spans the panel's drawn content and is accented
-/// while the pointer is over it or dragging it. A panel that drew no row this
-/// pass, and anything outside a panel scope, shows none.
-#[track_caller]
-pub fn draw_label_column_divider(
-    ui: &mut egui::Ui,
-    panel_key: &str,
-    label_columns: &mut LabelColumnSession,
-) {
-    if !has_panel_rows(ui) {
-        return;
-    }
-    let content = ui.min_rect();
-    let divider_x = content.min.x + label_column_width(ui);
-    let strip = egui::Rect::from_min_max(
-        egui::pos2(divider_x - LABEL_DIVIDER_HIT_WIDTH * 0.5, content.min.y),
-        egui::pos2(divider_x + LABEL_DIVIDER_HIT_WIDTH * 0.5, content.max.y),
-    );
-    let response = ui.interact(
-        strip,
-        egui::Id::new(("pill_editor_shell.rows.label_divider", panel_key)),
-        egui::Sense::click_and_drag(),
-    );
-    let hovered_response = response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-    let highlighted = hovered_response.hovered() || hovered_response.dragged();
-    let line_colour = if highlighted {
-        style::accent()
-    } else {
-        style::overlay_border()
-    };
-    let line_rect = egui::Rect::from_min_max(
-        egui::pos2(divider_x - LABEL_DIVIDER_LINE_WIDTH * 0.5, content.min.y),
-        egui::pos2(divider_x + LABEL_DIVIDER_LINE_WIDTH * 0.5, content.max.y),
-    );
-    ui.painter().rect_filled(line_rect, 0.0, line_colour);
-    record_element(
-        ElementRole::LabelDivider,
-        Some(panel_key),
-        strip,
-        std::panic::Location::caller(),
-        HelperOrigin::new("draw_label_column_divider", file!(), line!()),
-    );
-    if hovered_response.double_clicked() {
-        label_columns.clear_width(panel_key);
-        ui.ctx().request_repaint();
-        return;
-    }
-    if hovered_response.dragged() {
-        if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
-            let width = clamp_label_column_width(pointer.x - content.min.x, content.width());
-            label_columns.remember_width(panel_key, width);
-            ui.ctx().request_repaint();
-        }
-    }
-}
-
 /// Draws one row's label in the panel's label column
 /// ([`label_column_width`]), left-aligned and cut off at its edge. `tooltip`
 /// is shown while the pointer rests on it.
@@ -408,29 +254,6 @@ pub fn label_cell(ui: &mut egui::Ui, label: &str, tooltip: Option<&str>) -> egui
         tooltip,
         std::panic::Location::caller(),
         HelperOrigin::new("label_cell", file!(), line!()),
-    )
-}
-
-/// Draws one row's label in a label column `label_column_width` points wide.
-///
-/// The cell takes its own rectangle and the label is laid out from that
-/// rectangle's left edge. A label given a fixed-size slot by the row itself
-/// would be centered in it, so a short name would drift away from the column
-/// it belongs to.
-#[track_caller]
-pub fn label_cell_in(
-    ui: &mut egui::Ui,
-    label_column_width: f32,
-    label: &str,
-    tooltip: Option<&str>,
-) -> egui::Response {
-    draw_label_cell(
-        ui,
-        label_column_width,
-        label,
-        tooltip,
-        std::panic::Location::caller(),
-        HelperOrigin::new("label_cell_in", file!(), line!()),
     )
 }
 
@@ -451,14 +274,15 @@ pub fn draw_label_cell(
     caller: &'static std::panic::Location<'static>,
     drawn_by: HelperOrigin,
 ) -> egui::Response {
+    let row_metrics = style::metrics();
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(label_column_width, ROW_HEIGHT),
+        egui::vec2(label_column_width, row_metrics.row_height),
         egui::Sense::hover(),
     );
     report_label_width(ui, label);
-    mark_panel_row(ui);
     record_element(ElementRole::LabelCell, Some(label), rect, caller, drawn_by);
-    let text_rect = rect.with_min_x((rect.min.x + ROW_LABEL_PADDING_LEFT).min(rect.max.x));
+    let text_rect =
+        rect.with_min_x((rect.min.x + row_metrics.row_label_padding_left).min(rect.max.x));
     let mut label_response = ui
         .new_child(
             egui::UiBuilder::new()
@@ -467,7 +291,12 @@ pub fn draw_label_cell(
         )
         .add(
             egui::Label::new(
-                egui::RichText::new(labels::format_display_label(label)).color(style::text_muted()),
+                egui::RichText::new(labels::format_display_label(label))
+                    .text_style(style::resolve_named_text_style(
+                        ui.style(),
+                        style::LABEL_TEXT_STYLE,
+                    ))
+                    .color(style::text_muted()),
             )
             .truncate(),
         );
@@ -478,11 +307,12 @@ pub fn draw_label_cell(
 }
 
 /// Adds the rest of the gap after a label cell, so the label and its control
-/// stand at least [`ROW_LABEL_GAP`] points apart. egui already adds its item
+/// stand at least `editor.metrics.row_label_gap` points apart. egui already adds its item
 /// spacing between the two widgets, so this adds only the part still missing.
 pub fn label_gap(ui: &mut egui::Ui) {
+    let row_metrics = style::metrics();
     let spacing = ui.spacing().item_spacing.x;
-    ui.add_space((ROW_LABEL_GAP - spacing).max(0.0));
+    ui.add_space((row_metrics.row_label_gap - spacing).max(0.0));
 }
 
 /// Draws one label-and-control row in the panel's label column
@@ -579,17 +409,8 @@ pub fn control_layout() -> egui::Layout {
 /// cut at the column's edge, but it never widens the row: a row that grew
 /// would widen the whole panel, every row after it would be laid out to the
 /// wider width, and the panel's own edge would cut them all. The column is as
-/// tall as its control, and at least [`ROW_HEIGHT`].
-#[track_caller]
-pub fn control_column(ui: &mut egui::Ui, draw_control: &mut dyn FnMut(&mut egui::Ui)) {
-    draw_control_column(
-        ui,
-        draw_control,
-        std::panic::Location::caller(),
-        HelperOrigin::new("control_column", file!(), line!()),
-    );
-}
-
+/// tall as its control, and at least `editor.metrics.row_height`.
+///
 /// Draws and records one control column, attributed to `caller` and `drawn_by`.
 pub fn draw_control_column(
     ui: &mut egui::Ui,
@@ -597,10 +418,12 @@ pub fn draw_control_column(
     caller: &'static std::panic::Location<'static>,
     drawn_by: HelperOrigin,
 ) {
+    let row_metrics = style::metrics();
     let width = ui.available_width().max(0.0);
     // The control is centred in one row's height; a taller one (a text box of
     // several lines) grows the column downwards. Only the sides are clipped.
-    let column_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, ROW_HEIGHT));
+    let column_rect =
+        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, row_metrics.row_height));
     let mut control = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(column_rect)
@@ -612,7 +435,7 @@ pub fn draw_control_column(
         parent_clip.y_range(),
     ));
     draw_control(&mut control);
-    let height: f32 = control.min_rect().height().max(ROW_HEIGHT);
+    let height: f32 = control.min_rect().height().max(row_metrics.row_height);
     let (allocated_rect, _) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     record_element(
@@ -635,20 +458,6 @@ pub fn value_row(ui: &mut egui::Ui, label: &str, value: &str) {
         value,
         std::panic::Location::caller(),
         HelperOrigin::new("value_row", file!(), line!()),
-    );
-}
-
-/// Draws one read-only row whose label column is `label_column_width` points
-/// wide.
-#[track_caller]
-pub fn value_row_in(ui: &mut egui::Ui, label_column_width: f32, label: &str, value: &str) {
-    draw_value_row(
-        ui,
-        label_column_width,
-        label,
-        value,
-        std::panic::Location::caller(),
-        HelperOrigin::new("value_row_in", file!(), line!()),
     );
 }
 
@@ -690,7 +499,9 @@ mod tests {
         let mut text_width = 0.0;
         run_pass(egui_context, &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let font = ui.style().text_styles[&egui::TextStyle::Body].clone();
+                let label_text_style =
+                    style::resolve_named_text_style(ui.style(), style::LABEL_TEXT_STYLE);
+                let font = ui.style().text_styles[&label_text_style].clone();
                 text_width = ui
                     .painter()
                     .layout_no_wrap(
@@ -708,7 +519,10 @@ mod tests {
     /// The column a panel's widest `label` needs to fit: its text with the
     /// cell's left padding and the gap before the control.
     fn measure_fitted_width(egui_context: &egui::Context, label: &str) -> f32 {
-        measure_label_text_width(egui_context, label) + ROW_LABEL_PADDING_LEFT + ROW_LABEL_GAP
+        let row_metrics = style::metrics();
+        measure_label_text_width(egui_context, label)
+            + row_metrics.row_label_padding_left
+            + row_metrics.row_label_gap
     }
 
     /// Runs one pass of a panel `panel_key` `panel_width` points wide that
@@ -719,23 +533,11 @@ mod tests {
         panel_width: f32,
         labels: &[&str],
     ) -> f32 {
-        draw_panel_pass_dragged(egui_context, panel_key, panel_width, labels, None)
-    }
-
-    /// Runs one pass of a panel whose divider was dragged to `dragged_width`,
-    /// and answers the column its rows drew in.
-    fn draw_panel_pass_dragged(
-        egui_context: &egui::Context,
-        panel_key: &str,
-        panel_width: f32,
-        labels: &[&str],
-        dragged_width: Option<f32>,
-    ) -> f32 {
         let mut column_width = 0.0;
         run_pass(egui_context, &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.allocate_ui(egui::vec2(panel_width, 160.0), |ui| {
-                    begin_panel_rows(ui, panel_key, dragged_width);
+                    begin_panel_rows(ui, panel_key);
                     column_width = label_column_width(ui);
                     for label in labels {
                         row(ui, label, None, &mut |control| {
@@ -755,6 +557,7 @@ mod tests {
     /// row's own gap from the column.
     #[test]
     fn a_row_left_aligns_its_label_and_keeps_the_gap() {
+        let row_metrics = style::metrics();
         let context = egui::Context::default();
         style::apply(&context);
         // The control's offset from the row's left edge, for one label.
@@ -764,9 +567,9 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.allocate_ui(egui::vec2(520.0, 120.0), |ui| {
                         let row_left = ui.cursor().left();
-                        row_in(ui, ROW_LABEL_WIDTH, label, None, &mut |ui| {
+                        row_in(ui, row_metrics.row_label_width, label, None, &mut |ui| {
                             let response = ui.add_sized(
-                                egui::vec2(80.0, ROW_HEIGHT),
+                                egui::vec2(80.0, row_metrics.row_height),
                                 egui::Button::new("control"),
                             );
                             offset = response.rect.left() - row_left;
@@ -783,7 +586,7 @@ mod tests {
             "the control sits at one x whatever the label says"
         );
         assert!(
-            short_label_offset >= ROW_LABEL_WIDTH + ROW_LABEL_GAP - 0.5,
+            short_label_offset >= row_metrics.row_label_width + row_metrics.row_label_gap - 0.5,
             "the control starts past the label column and its gap, got {short_label_offset}"
         );
     }
@@ -792,6 +595,7 @@ mod tests {
     /// every row of one panel starts its control at the same x.
     #[test]
     fn the_label_column_scales_with_the_panel_within_its_bounds() {
+        let row_metrics = style::metrics();
         let context = egui::Context::default();
         let mut widths = Vec::new();
         for panel_width in [150.0_f32, 360.0, 2000.0] {
@@ -804,15 +608,15 @@ mod tests {
             });
         }
         assert_eq!(
-            widths[0], LABEL_COLUMN_MIN_WIDTH,
+            widths[0], row_metrics.label_column_min_width,
             "a narrow panel keeps the narrowest column; the fields take the squeeze"
         );
         assert!(
-            (widths[1] - 360.0 * LABEL_COLUMN_FRACTION).abs() < 20.0,
+            (widths[1] - 360.0 * row_metrics.label_column_fraction).abs() < 20.0,
             "a common panel gives its share: {widths:?}"
         );
         assert_eq!(
-            widths[2], LABEL_COLUMN_MAX_WIDTH,
+            widths[2], row_metrics.label_column_max_width,
             "a wide panel stops at the cap"
         );
     }
@@ -958,13 +762,14 @@ mod tests {
     /// previous pass: the first pass starts at the minimum, the next one fits.
     #[test]
     fn a_panels_column_fits_the_widest_label_it_drew() {
+        let row_metrics = style::metrics();
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
         let short = "a";
         let wide = "the widest label in the panel";
         assert_eq!(
             draw_panel_pass(&egui_context, "fit_test", 520.0, &[short, wide]),
-            LABEL_COLUMN_MIN_WIDTH,
+            row_metrics.label_column_min_width,
             "the first pass has no label to fit yet"
         );
         let column_width = draw_panel_pass(&egui_context, "fit_test", 520.0, &[short, wide]);
@@ -974,7 +779,9 @@ mod tests {
             "the column is {column_width}, the widest label needs {fitted_width}"
         );
         assert!(
-            column_width >= measure_label_text_width(&egui_context, wide) + ROW_LABEL_PADDING_LEFT,
+            column_width
+                >= measure_label_text_width(&egui_context, wide)
+                    + row_metrics.row_label_padding_left,
             "the widest label does not fit its own column"
         );
     }
@@ -983,13 +790,14 @@ mod tests {
     /// controls keep the rest.
     #[test]
     fn a_long_label_stops_at_sixty_percent_of_the_panel() {
+        let row_metrics = style::metrics();
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
         let panel_width = 300.0;
         let long_label = "a label that needs far more room than the panel's share of its own width";
         draw_panel_pass(&egui_context, "cap_test", panel_width, &[long_label]);
         let column_width = draw_panel_pass(&egui_context, "cap_test", panel_width, &[long_label]);
-        let share_width = LABEL_COLUMN_MAX_FRACTION * panel_width;
+        let share_width = row_metrics.label_column_max_fraction * panel_width;
         assert!(
             (column_width - share_width).abs() < 0.5,
             "the column is {column_width}, the panel's share is {share_width}"
@@ -1004,18 +812,20 @@ mod tests {
     /// minimum column, and the label is cut inside it.
     #[test]
     fn a_panel_too_narrow_for_the_share_keeps_the_minimum_column() {
+        let row_metrics = style::metrics();
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
-        let panel_width = 140.0;
+        let panel_width = 120.0;
         let long_label = "a label wider than every column this panel could give it";
         assert!(
-            LABEL_COLUMN_MAX_FRACTION * panel_width < LABEL_COLUMN_MIN_WIDTH,
+            row_metrics.label_column_max_fraction * panel_width
+                < row_metrics.label_column_min_width,
             "the panel is not narrow enough for this test"
         );
         draw_panel_pass(&egui_context, "narrow_test", panel_width, &[long_label]);
         assert_eq!(
             draw_panel_pass(&egui_context, "narrow_test", panel_width, &[long_label]),
-            LABEL_COLUMN_MIN_WIDTH,
+            row_metrics.label_column_min_width,
             "the minimum wins in a panel narrower than it"
         );
     }
@@ -1024,6 +834,7 @@ mod tests {
     /// depth inside it, and another panel keeps its own.
     #[test]
     fn one_column_serves_every_row_of_a_panel() {
+        let row_metrics = style::metrics();
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
         let wide = "the widest label in the panel";
@@ -1033,7 +844,7 @@ mod tests {
         run_pass(&egui_context, &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.allocate_ui(egui::vec2(520.0, 240.0), |ui| {
-                    begin_panel_rows(ui, "column_panel", None);
+                    begin_panel_rows(ui, "column_panel");
                     columns.push(label_column_width(ui));
                     row(ui, wide, None, &mut |control| {
                         control.label("7");
@@ -1049,7 +860,7 @@ mod tests {
                         });
                     });
                     end_panel_rows(ui);
-                    begin_panel_rows(ui, "other_panel", None);
+                    begin_panel_rows(ui, "other_panel");
                     columns.push(label_column_width(ui));
                     row(ui, "short", None, &mut |control| {
                         control.label("7");
@@ -1070,7 +881,7 @@ mod tests {
             );
         }
         assert_eq!(
-            columns[3], LABEL_COLUMN_MIN_WIDTH,
+            columns[3], row_metrics.label_column_min_width,
             "another panel keeps its own column"
         );
     }
@@ -1080,6 +891,7 @@ mod tests {
     /// a narrower widest label shrinks it - one pass later.
     #[test]
     fn the_column_changes_only_when_the_widest_label_changes() {
+        let row_metrics = style::metrics();
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
         let short = "short";
@@ -1088,7 +900,10 @@ mod tests {
         let column_of =
             |labels: &[&str]| draw_panel_pass(&egui_context, "change_test", 520.0, labels);
 
-        assert_eq!(column_of(&[short, wide]), LABEL_COLUMN_MIN_WIDTH);
+        assert_eq!(
+            column_of(&[short, wide]),
+            row_metrics.label_column_min_width
+        );
         assert!((column_of(&[short, wide]) - fitted_width).abs() < 0.5);
         assert!(
             (column_of(&[short, wide]) - fitted_width).abs() < 0.5,
@@ -1108,350 +923,85 @@ mod tests {
         );
         assert_eq!(
             column_of(&[short]),
-            LABEL_COLUMN_MIN_WIDTH,
+            row_metrics.label_column_min_width,
             "the column shrank to the minimum for the short label"
         );
     }
 
-    /// A width a person dragged the divider to replaces the fitted column, and
-    /// the fitted column comes back when no dragged width is given.
+    /// A value field drawn in a row is the field's height, and the row it
+    /// sits in is the row's height.
     #[test]
-    fn a_dragged_width_replaces_the_fitted_column() {
+    fn a_field_in_a_row_keeps_the_field_and_row_heights() {
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
-        let panel_width = 520.0;
-        let label = "a label long enough to fill";
-        let fitted_width = measure_fitted_width(&egui_context, label);
-        assert!(
-            fitted_width > LABEL_COLUMN_MIN_WIDTH,
-            "the label is not long enough for this test"
-        );
-        let dragged_width = fitted_width + 80.0;
-        assert!(
-            dragged_width <= panel_width * LABEL_COLUMN_MAX_FRACTION,
-            "the dragged width leaves room for the cap"
-        );
-        let column_width = draw_panel_pass_dragged(
-            &egui_context,
-            "dragged_panel",
-            panel_width,
-            &[label],
-            Some(dragged_width),
-        );
-        assert!(
-            (column_width - dragged_width).abs() < 0.01,
-            "the dragged width {column_width} did not replace the fitted {fitted_width}"
-        );
-        assert!(
-            (draw_panel_pass(&egui_context, "dragged_panel", panel_width, &[label]) - fitted_width)
-                .abs()
-                < 0.5,
-            "without a dragged width the column did not fit to {fitted_width} again"
-        );
-    }
-
-    /// A dragged width is held inside the column's bounds: the controls keep
-    /// their 40% share whatever the drag asks for, and the column never
-    /// narrows below its minimum.
-    #[test]
-    fn a_dragged_width_clamps_to_the_share_and_the_minimum() {
-        let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        for panel_width in [400.0_f32, 900.0] {
-            let cap = panel_width * LABEL_COLUMN_MAX_FRACTION;
-            assert_eq!(
-                clamp_label_column_width(panel_width * 2.0, panel_width),
-                cap,
-                "the share caps the column in a {panel_width} wide panel"
-            );
-            assert_eq!(
-                draw_panel_pass_dragged(
-                    &egui_context,
-                    "capped_panel",
-                    panel_width,
-                    &["label"],
-                    Some(panel_width * 2.0),
-                ),
-                cap,
-            );
-        }
-        assert_eq!(
-            draw_panel_pass_dragged(&egui_context, "capped_panel", 520.0, &["label"], Some(5.0)),
-            LABEL_COLUMN_MIN_WIDTH,
-            "a drag below the minimum keeps the minimum column"
-        );
-    }
-
-    /// The dragged width is kept per panel: one panel's drag leaves another
-    /// panel's fitted column alone.
-    #[test]
-    fn a_dragged_width_of_one_panel_leaves_another_fitted() {
-        let mut label_columns = LabelColumnSession::default();
-        assert_eq!(label_columns.get_width("inspector"), None);
-        label_columns.remember_width("inspector", 220.0);
-        assert_eq!(label_columns.get_width("inspector"), Some(220.0));
-        assert_eq!(label_columns.get_width("preferences"), None);
-        let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let column_width = draw_panel_pass_dragged(
-            &egui_context,
-            "inspector",
-            520.0,
-            &["label"],
-            label_columns.get_width("inspector"),
-        );
-        assert!((column_width - 220.0).abs() < 0.01);
-        assert_eq!(
-            draw_panel_pass(&egui_context, "preferences", 520.0, &["label"]),
-            LABEL_COLUMN_MIN_WIDTH
-        );
-        label_columns.clear_width("inspector");
-        assert_eq!(label_columns.get_width("inspector"), None);
-    }
-
-    /// Runs one pass of a panel `panel_key` that draws one row per label and
-    /// the divider, with `events`, answering the column it drew in and the
-    /// panel content's top-left point.
-    fn draw_divider_pass(
-        egui_context: &egui::Context,
-        panel_key: &str,
-        panel_width: f32,
-        labels: &[&str],
-        label_columns: &mut LabelColumnSession,
-        events: Vec<egui::Event>,
-    ) -> (f32, egui::Pos2) {
-        let mut column_width = 0.0;
-        let mut origin = egui::Pos2::ZERO;
-        run_pass_with(egui_context, events, &mut |ui| {
+        let field_id = egui::Id::new("tests.row_field");
+        let mut row_rect = egui::Rect::NOTHING;
+        let mut field_text = String::from("7");
+        run_pass(&egui_context, &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.allocate_ui(egui::vec2(panel_width, 160.0), |ui| {
-                    origin = ui.cursor().min;
-                    begin_panel_rows(ui, panel_key, label_columns.get_width(panel_key));
-                    column_width = label_column_width(ui);
-                    for label in labels {
-                        row(ui, label, None, &mut |control| {
-                            control.label("7");
+                row_rect = ui
+                    .scope(|ui| {
+                        row(ui, "value", None, &mut |control| {
+                            pill_editor_core::value_field::draw_text_field(
+                                control,
+                                field_id,
+                                &mut field_text,
+                                None,
+                            );
                         });
-                    }
-                    draw_label_column_divider(ui, panel_key, label_columns);
-                    end_panel_rows(ui);
-                });
+                    })
+                    .response
+                    .rect;
             });
         });
-        (column_width, origin)
+        let field_rect = egui_context
+            .read_response(field_id)
+            .expect("the field drew")
+            .rect;
+        assert_eq!(field_rect.height(), style::editor_tokens().field.height);
+        assert_eq!(row_rect.height(), style::metrics().row_height);
     }
 
-    /// Presses at `from`, moves to `to` and releases, one pass each, drawing
-    /// the panel on every pass.
-    fn move_divider_pointer(
-        egui_context: &egui::Context,
-        panel_key: &str,
-        panel_width: f32,
-        label_columns: &mut LabelColumnSession,
-        start_position: egui::Pos2,
-        target_position: egui::Pos2,
-    ) {
-        let pointer_button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::default(),
-        };
-        let labels = ["label"];
-        for events in [
-            vec![egui::Event::PointerMoved(start_position)],
-            vec![
-                egui::Event::PointerMoved(start_position),
-                pointer_button(start_position, true),
-            ],
-            vec![egui::Event::PointerMoved(target_position)],
-            vec![
-                egui::Event::PointerMoved(target_position),
-                pointer_button(target_position, false),
-            ],
-        ] {
-            draw_divider_pass(
-                egui_context,
-                panel_key,
-                panel_width,
-                &labels,
-                label_columns,
-                events,
-            );
-        }
-    }
-
-    /// Dragging the divider remembers the panel's label column width, and the
-    /// next pass draws its rows in it.
+    /// A row's label paints in the `label` style, at the design board's 12
+    /// points, and the fitted column is as wide as that label needs.
     #[test]
-    fn dragging_the_divider_remembers_the_panels_column() {
+    fn a_row_label_draws_at_the_label_size_and_fits_its_column() {
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
-        let mut label_columns = LabelColumnSession::default();
-        let panel_width = 520.0;
-        let (column_width, origin) = draw_divider_pass(
-            &egui_context,
-            "dragged_panel",
-            panel_width,
-            &["label"],
-            &mut label_columns,
-            Vec::new(),
-        );
-        assert_eq!(column_width, LABEL_COLUMN_MIN_WIDTH);
-        let pointer_y = origin.y + 30.0;
-        let requested = 240.0;
-        move_divider_pointer(
-            &egui_context,
-            "dragged_panel",
-            panel_width,
-            &mut label_columns,
-            egui::pos2(origin.x + column_width, pointer_y),
-            egui::pos2(origin.x + requested, pointer_y),
-        );
-        let remembered = label_columns
-            .get_width("dragged_panel")
-            .expect("dragging the divider remembers a width");
-        assert!(
-            (remembered - requested).abs() < 1.0,
-            "the divider was dragged to {requested} and remembered {remembered}"
-        );
-        let (column_after, _) = draw_divider_pass(
-            &egui_context,
-            "dragged_panel",
-            panel_width,
-            &["label"],
-            &mut label_columns,
-            Vec::new(),
-        );
-        assert!(
-            (column_after - remembered).abs() < 1.0,
-            "the next pass drew the column at {column_after}, not {remembered}"
-        );
-    }
-
-    /// A drag past the cap stops at the share the controls keep, and a double
-    /// click on the divider returns the panel to its fitted column.
-    #[test]
-    fn a_divider_drag_clamps_to_the_share_and_a_double_click_fits_again() {
-        let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut label_columns = LabelColumnSession::default();
-        let panel_width = 520.0;
-        let (column_width, origin) = draw_divider_pass(
-            &egui_context,
-            "clamped_panel",
-            panel_width,
-            &["label"],
-            &mut label_columns,
-            Vec::new(),
-        );
-        let pointer_y = origin.y + 30.0;
-        move_divider_pointer(
-            &egui_context,
-            "clamped_panel",
-            panel_width,
-            &mut label_columns,
-            egui::pos2(origin.x + column_width, pointer_y),
-            egui::pos2(origin.x + panel_width, pointer_y),
-        );
-        let cap = panel_width * LABEL_COLUMN_MAX_FRACTION;
-        assert_eq!(
-            label_columns.get_width("clamped_panel"),
-            Some(cap),
-            "a drag past the share stops at it"
-        );
-        let cap_strip = egui::pos2(origin.x + cap, pointer_y);
-        for _ in 0..2 {
-            draw_divider_pass(
-                &egui_context,
-                "clamped_panel",
-                panel_width,
-                &["label"],
-                &mut label_columns,
-                click_at(cap_strip),
-            );
-        }
-        assert_eq!(
-            label_columns.get_width("clamped_panel"),
-            None,
-            "a double click drops the remembered width"
-        );
-        let (column_after, _) = draw_divider_pass(
-            &egui_context,
-            "clamped_panel",
-            panel_width,
-            &["label"],
-            &mut label_columns,
-            Vec::new(),
-        );
-        assert_eq!(
-            column_after, LABEL_COLUMN_MIN_WIDTH,
-            "the panel fits its labels again"
-        );
-    }
-
-    /// A panel that drew no row shows no divider: nothing is recorded for it
-    /// and a drag where one would be changes nothing.
-    #[test]
-    fn a_panel_without_rows_shows_no_divider() {
-        let mut debugger = EditorUiDebugger::default();
-        debugger.set_enabled(true);
-        let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut label_columns = LabelColumnSession::default();
-        begin_pass(&debugger);
-        run_pass(&egui_context, &mut |ui| {
+        let label = "a fairly long field label";
+        draw_panel_pass(&egui_context, "label_size_test", 400.0, &[label]);
+        let mut column_width = 0.0;
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.allocate_ui(egui::vec2(520.0, 160.0), |ui| {
-                    begin_panel_rows(ui, "empty_panel", None);
-                    draw_label_column_divider(ui, "empty_panel", &mut label_columns);
-                    end_panel_rows(ui);
-                });
-            });
-        });
-        end_pass(&mut debugger);
-        assert!(
-            debugger
-                .elements
-                .iter()
-                .all(|recorded| recorded.role != ElementRole::LabelDivider),
-            "a panel without rows recorded a divider"
-        );
-    }
-
-    /// The divider is recorded so the UI debugger can pin it, named for the
-    /// panel whose column it divides.
-    #[test]
-    fn the_divider_is_recorded_for_the_ui_debugger() {
-        let mut debugger = EditorUiDebugger::default();
-        debugger.set_enabled(true);
-        let egui_context = egui::Context::default();
-        style::apply(&egui_context);
-        let mut label_columns = LabelColumnSession::default();
-        begin_pass(&debugger);
-        run_pass(&egui_context, &mut |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.allocate_ui(egui::vec2(520.0, 160.0), |ui| {
-                    begin_panel_rows(ui, "recorded_panel", None);
-                    row(ui, "label", None, &mut |control| {
+                ui.allocate_ui(egui::vec2(400.0, 160.0), |ui| {
+                    begin_panel_rows(ui, "label_size_test");
+                    column_width = label_column_width(ui);
+                    row(ui, label, None, &mut |control| {
                         control.label("7");
                     });
-                    draw_label_column_divider(ui, "recorded_panel", &mut label_columns);
-                    end_panel_rows(ui);
                 });
             });
         });
-        end_pass(&mut debugger);
-        let divider = debugger
-            .elements
-            .iter()
-            .find(|recorded| recorded.role == ElementRole::LabelDivider)
-            .expect("the divider was recorded");
-        assert_eq!(divider.label.as_deref(), Some("recorded_panel"));
+        frame_output.textures_delta.clear();
+        let mut label_font_size = None;
+        visit_painted_shapes(&frame_output.shapes, |shape| {
+            let egui::Shape::Text(text) = shape else {
+                return;
+            };
+            if text.galley.text() == labels::format_display_label(label) {
+                label_font_size = text
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|section| section.format.font_id.size);
+            }
+        });
+        assert_eq!(label_font_size, Some(12.0), "the label's font size");
         assert_eq!(
-            divider.drawn_by.map(|origin| origin.name),
-            Some("draw_label_column_divider")
+            column_width,
+            measure_fitted_width(&egui_context, label),
+            "the column fits the label measured in the label style"
         );
-        assert_eq!(divider.role.name(), "label-divider");
     }
 }

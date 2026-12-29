@@ -9,11 +9,13 @@ import re
 from core import log_layout
 from core.editor_log_tokens import (
     EGUI_ROWS_TOKEN,
+    ENTITY_ROW_TOKEN,
     GIZMO_PREFERENCES_WRITTEN_TOKEN,
     HISTORY_PUSH_TOKEN,
     HISTORY_UNDO_TOKEN,
     INSPECTOR_ADD_ENTRY_PATTERN,
     INSPECTOR_ADD_OPENED_TOKEN,
+    INSPECTOR_BODY_RECT_TOKEN,
     INSPECTOR_SECTION_RECT_PATTERN,
     INSPECTOR_SECTION_TOKEN,
     MENU_BAR_RECT_PATTERN,
@@ -34,7 +36,9 @@ from editor_step_support import (
     inspector_rows,
     inspector_section_rect,
     latest_detail_components,
+    last_log_match,
     latest_detail_entity,
+    logged_rect_bounds,
     menu_click,
     menu_title_rect,
     rect_center,
@@ -212,29 +216,45 @@ def run_menus_and_dock_steps(state: StepState) -> None:
     section_begin = session.length()
     session.send("dump viewport")
     session.wait(re.escape(VIEWPORT_DUMP_TOKEN), 30, "a frame drawn", section_begin)
-    # The rectangles log once per placement (and again whenever the
-    # layout moves them), so a section drawn since the editor started is
-    # read from the whole log, not from this window. The Inspector is a
-    # narrow column that scrolls, so only its top is guaranteed to be
-    # visible: the section whose logged header sits highest is the one a
-    # scripted click can always reach.
-    section_rects = [
-        (
+    # A header logs its rectangle only when it moves, so each component's
+    # newest rectangle in the whole log is where its header is now. The log
+    # also holds headers of components the shown entity does not carry, from
+    # entities selected earlier, so only the shown entity's components count.
+    entity_row_pattern = log_layout.message_then_fields_pattern(
+        re.escape(ENTITY_ROW_TOKEN),
+        r'\s+display="{}"\s+components="([^"]*)"'.format(re.escape(detail_entity)),
+    )
+    entity_dump = session.request(
+        "dump entities", entity_row_pattern, 30, "the Inspector entity's components"
+    )
+    detail_components = re.findall(entity_row_pattern, entity_dump)[-1].split(", ")
+    newest_section_rects = {}
+    for match in re.finditer(INSPECTOR_SECTION_RECT_PATTERN, session.text()):
+        newest_section_rects[match.group(1)] = (
             match.group(1),
             float(match.group(2)),
             float(match.group(3)),
             float(match.group(4)),
             float(match.group(5)),
         )
-        for match in re.finditer(INSPECTOR_SECTION_RECT_PATTERN, session.text())
-    ]
-    assert section_rects, "the Inspector never reported a section's rectangle"
-    sections = [entry[0] for entry in section_rects]
-    # Ties on the smallest y are broken by the latest log entry: the most
-    # recent placement is the one the panel is showing.
-    topmost = min(
-        enumerate(section_rects), key=lambda entry: (entry[1][2], -entry[0])
+    assert newest_section_rects, "the Inspector never reported a section's rectangle"
+    # A header scrolled above the Inspector's body sits under the tab strip,
+    # where no click reaches it. The Inspector is a narrow column that
+    # scrolls, so the highest header inside the body is the one a scripted
+    # click can always reach.
+    body_top = logged_rect_bounds(
+        last_log_match(session, re.escape(INSPECTOR_BODY_RECT_TOKEN) + r"[^\n]*").group(0)
     )[1]
+    shown_section_rects = [
+        newest_section_rects[component]
+        for component in detail_components
+        if component in newest_section_rects and newest_section_rects[component][2] >= body_top
+    ]
+    assert shown_section_rects, "no header of {} sits inside the Inspector's body: {}".format(
+        detail_components, newest_section_rects
+    )
+    sections = [entry[0] for entry in shown_section_rects]
+    topmost = min(shown_section_rects, key=lambda entry: entry[2])
     transform_section = topmost[0]
     print_ok(
         f"the Inspector draws {len(set(sections))} section(s), "

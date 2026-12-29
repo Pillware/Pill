@@ -223,9 +223,9 @@ pub enum EditorCommand {
     ///
     /// The cycle is World, Local, then each frame the active tool offers, then
     /// World again. It lives here rather than in the row that queues it, so the
-    /// toolbox, the View menu and the space chord all walk one order - and a
-    /// tool with no frames leaves the two settings' spaces cycling into each
-    /// other.
+    /// viewport toolbar, the View menu and the space chord all walk one order -
+    /// and a tool with no frames leaves the two settings' spaces cycling into
+    /// each other.
     CycleGizmoSpace,
     /// Move elements through the active tool: the world transforms a gizmo
     /// drag produced.
@@ -578,24 +578,6 @@ pub enum EditorCommand {
         /// The scene's path below the asset directory.
         path: String,
     },
-    /// Hand a state back to the editor extension that recorded it on
-    /// `channel`.
-    ///
-    /// Applying it changes nothing in the world: the payload is queued in
-    /// `ExtensionEditInbox`, and the extension applies it on its next update.
-    /// Its inverse swaps the two payloads, so an extension records the step
-    /// once (see `extension_edits::extension_edit_entry`) and Undo and Redo
-    /// both work.
-    ExtensionEdit {
-        /// The channel the extension takes its states from.
-        channel: String,
-        /// What the edit is about, in the extension's own terms.
-        subject: String,
-        /// The state this command applies.
-        payload: crate::extension_edits::ExtensionPayload,
-        /// The state it replaces, which the inverse applies.
-        previous_payload: crate::extension_edits::ExtensionPayload,
-    },
 }
 
 impl EditorCommand {
@@ -647,7 +629,6 @@ impl EditorCommand {
                 | EditorCommand::RenameBuildTarget { .. }
                 | EditorCommand::DeleteBuildTarget { .. }
                 | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
-                | EditorCommand::ExtensionEdit { .. }
         )
     }
 
@@ -750,8 +731,7 @@ impl EditorCommand {
             | EditorCommand::SceneNew
             | EditorCommand::SceneOpen { .. }
             | EditorCommand::SceneSave
-            | EditorCommand::SceneSaveAs { .. }
-            | EditorCommand::ExtensionEdit { .. } => {}
+            | EditorCommand::SceneSaveAs { .. } => {}
         }
         identifiers
     }
@@ -851,8 +831,7 @@ impl EditorCommand {
             | EditorCommand::SceneNew
             | EditorCommand::SceneOpen { .. }
             | EditorCommand::SceneSave
-            | EditorCommand::SceneSaveAs { .. }
-            | EditorCommand::ExtensionEdit { .. } => {}
+            | EditorCommand::SceneSaveAs { .. } => {}
         }
     }
 
@@ -917,7 +896,6 @@ impl EditorCommand {
             | EditorCommand::MoveAssetFile { .. }
             | EditorCommand::WriteAssetMeta { .. }
             | EditorCommand::SetAssetSettings { .. } => CommandFamily::Asset,
-            EditorCommand::ExtensionEdit { .. } => CommandFamily::Extension,
         }
     }
 }
@@ -981,6 +959,4 @@ pub enum CommandFamily {
     Document,
     /// Asset-file reads and writes, and their rollbacks.
     Asset,
-    /// States handed back to the editor extension that recorded them.
-    Extension,
 }

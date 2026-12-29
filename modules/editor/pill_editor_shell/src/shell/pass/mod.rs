@@ -21,7 +21,6 @@ use pill_editor_shell::shell::*;
 /// The [`claim`] module: the generation's claim on the shared egui context.
 pub mod claim;
 
-pub use claim::claim_context_once;
 pub use claim::claim_shell_context;
 
 /// The [`settle`] module: the stage after a shell pass - the requests the

@@ -22,6 +22,9 @@
 //! outlives the process that wrote it. The clipboard payload follows the same
 //! rule.
 
+// Standard library
+use std::path::Path;
+
 // External crates
 use pill_core::telemetry::telemetry_target;
 use serde::{Deserialize, Serialize};
@@ -71,8 +74,8 @@ impl RecoveryDocument {
                 .iter()
                 .map(|entity| entity.to_string())
                 .collect(),
-            asset: selection.asset.clone(),
-            resource: selection.resource.clone(),
+            asset: selection.asset().map(str::to_string),
+            resource: selection.resource().map(str::to_string),
         }
     }
 
@@ -112,29 +115,35 @@ pub fn write(document: &RecoveryDocument) -> bool {
 /// Reads the document a previous run left behind.
 ///
 /// `None` when there is no document (a clean exit leaves none), or when this
-/// build cannot use the one it finds. A document that does not parse, or that
-/// carries another version, is deleted so the next run does not read it again.
+/// build cannot use the one it finds. A document that does not parse, that
+/// cannot be read, or that carries another version, is deleted so the next run
+/// does not read it again.
 pub fn read() -> Option<RecoveryDocument> {
-    let path = recovery_path();
-    let bytes = std::fs::read(&path).ok()?;
-    match crate::editor_files::parse_yaml::<RecoveryDocument>(&bytes) {
-        Ok(document) if document.is_current() => Some(document),
-        Ok(document) => {
+    read_from_path(&recovery_path())
+}
+
+/// Reads the recovery document at `path`, deleting one this build cannot use.
+fn read_from_path(path: &Path) -> Option<RecoveryDocument> {
+    match crate::editor_files::read_yaml::<RecoveryDocument>(path) {
+        Ok(Some(document)) if document.is_current() => Some(document),
+        Ok(Some(document)) => {
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 version = document.version,
                 "recovery document ignored"
             );
-            let _ = std::fs::remove_file(&path);
+            let _ = crate::editor_files::remove(path);
             None
         }
+        Ok(None) => None,
         Err(error) => {
+            let reason = error.message();
             pill_core::info!(
                 target: telemetry_target::EDITOR,
-                reason = %error,
+                reason = reason.as_str(),
                 "recovery document ignored"
             );
-            let _ = std::fs::remove_file(&path);
+            let _ = crate::editor_files::remove(path);
             None
         }
     }
@@ -144,16 +153,93 @@ pub fn read() -> Option<RecoveryDocument> {
 /// nothing left to recover.
 pub fn remove() {
     let path = recovery_path();
-    match std::fs::remove_file(&path) {
+    if !path.exists() {
+        return;
+    }
+    match crate::editor_files::remove(&path) {
         Ok(()) => pill_core::info!(
             target: telemetry_target::EDITOR,
             "recovery document removed"
         ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => pill_core::warn!(
-            target: telemetry_target::EDITOR,
-            reason = %error,
-            "recovery document could not be removed"
-        ),
+        Err(error) => {
+            let reason = error.message();
+            pill_core::warn!(
+                target: telemetry_target::EDITOR,
+                reason = reason.as_str(),
+                "recovery document could not be removed"
+            );
+        }
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_directory(label: &str) -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "pill-recovery-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&directory).expect("the scratch directory");
+        directory
+    }
+
+    fn recovery_document(version: u32) -> RecoveryDocument {
+        RecoveryDocument {
+            version,
+            dock: EditorDock::new().settled(),
+            entities: Vec::new(),
+            asset: None,
+            resource: None,
+        }
+    }
+
+    #[test]
+    fn a_missing_document_is_absent() {
+        let directory = scratch_directory("missing");
+        let path = directory.join(RECOVERY_FILE);
+
+        assert!(read_from_path(&path).is_none());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_current_document_reads_back() {
+        let directory = scratch_directory("current");
+        let path = directory.join(RECOVERY_FILE);
+        crate::editor_files::write_yaml(&path, &recovery_document(RECOVERY_VERSION))
+            .expect("the recovery document writes");
+
+        assert!(read_from_path(&path).is_some_and(|document| document.is_current()));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_stale_or_unreadable_document_is_deleted() {
+        let directory = scratch_directory("stale");
+        let stale_path = directory.join("stale.yaml");
+        crate::editor_files::write_yaml(&stale_path, &recovery_document(RECOVERY_VERSION + 1))
+            .expect("the stale document writes");
+        assert!(read_from_path(&stale_path).is_none());
+        assert!(!stale_path.exists(), "the stale document is deleted");
+
+        let unreadable_path = directory.join("unreadable.yaml");
+        std::fs::write(&unreadable_path, "version: [1\n").expect("the broken document writes");
+        assert!(read_from_path(&unreadable_path).is_none());
+        assert!(
+            !unreadable_path.exists(),
+            "the unreadable document is deleted"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

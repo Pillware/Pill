@@ -1,5 +1,6 @@
 //! Builds the renderer as a job on the engine's pool, so attaching to a window does not stall the frame.
-//! # Responsibilities: skip frames until the build lands, replay the surface calls made meanwhile
+//! # Responsibilities: skip frames until the build finishes, replay the surface calls made meanwhile,
+//! and draw every snapshot a skipped frame carried in the first frame the built renderer draws
 
 // External crates
 use pill_core::jobs::{self, Job};
@@ -7,8 +8,9 @@ use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_engine::AssetManager;
 use pill_renderer_api::{
-    editor::SnapshotResult, DisplayFrame, PixelByteOrder, PresentPreference, RawWindowData,
-    RenderFrame, SurfaceId, SurfaceOptions,
+    editor::{PreviewImage, SnapshotAnswer, SnapshotOutput, SnapshotRequest, SnapshotResult},
+    DisplayFrame, PixelByteOrder, PresentPreference, RawWindowData, RenderFrame, SurfaceId,
+    SurfaceOptions,
 };
 
 // Internal crates
@@ -49,6 +51,11 @@ enum Stage {
 /// then the renderer itself.
 pub(crate) struct StartingRenderer {
     stage: Stage,
+    /// The snapshot requests the frames skipped while the renderer built
+    /// carried, in the order they were asked. The frame took them from the
+    /// world, and a caller waits for an answer before it asks again, so each
+    /// one is drawn by the built renderer or, when the build fails, refused.
+    held_snapshot_requests: Vec<SnapshotRequest>,
     started_at: Instant,
 }
 
@@ -78,6 +85,7 @@ impl StartingRenderer {
                 worker,
                 deferred: Vec::new(),
             },
+            held_snapshot_requests: Vec::new(),
             started_at: Instant::now(),
         })
     }
@@ -147,6 +155,31 @@ impl StartingRenderer {
             Stage::Building { deferred, .. } => deferred.push(call),
             Stage::Failed(_) => {}
         }
+    }
+}
+
+/// A copy of `frame` whose snapshot requests start with `held_snapshot_requests`,
+/// the ones earlier frames carried while the renderer built.
+fn build_frame_with_held_requests(
+    frame: &RenderFrame,
+    mut held_snapshot_requests: Vec<SnapshotRequest>,
+) -> RenderFrame {
+    let mut frame_with_held_requests = frame.clone();
+    held_snapshot_requests.append(&mut frame_with_held_requests.snapshot_requests);
+    frame_with_held_requests.snapshot_requests = held_snapshot_requests;
+    frame_with_held_requests
+}
+
+/// The answer to `request` when no renderer can draw it: an empty image for a
+/// colour snapshot, no instance for a pick.
+fn build_snapshot_refusal(request: &SnapshotRequest) -> SnapshotResult {
+    let answer = match request.output {
+        SnapshotOutput::Colour => SnapshotAnswer::Colour(PreviewImage::refused(request.id)),
+        SnapshotOutput::InstanceIds => SnapshotAnswer::InstanceIds(0),
+    };
+    SnapshotResult {
+        id: request.id,
+        answer,
     }
 }
 
@@ -224,8 +257,21 @@ impl PillRenderer for StartingRenderer {
     fn render(&mut self, frame: &RenderFrame, assets: &AssetManager) -> Result<FrameOutcome> {
         self.poll();
         match &mut self.stage {
-            Stage::Ready(renderer) => renderer.render(frame, assets),
-            Stage::Building { .. } => Ok(FrameOutcome::Skipped),
+            Stage::Ready(renderer) if self.held_snapshot_requests.is_empty() => {
+                renderer.render(frame, assets)
+            }
+            Stage::Ready(renderer) => {
+                let held_snapshot_requests = std::mem::take(&mut self.held_snapshot_requests);
+                renderer.render(
+                    &build_frame_with_held_requests(frame, held_snapshot_requests),
+                    assets,
+                )
+            }
+            Stage::Building { .. } => {
+                self.held_snapshot_requests
+                    .extend(frame.snapshot_requests.iter().cloned());
+                Ok(FrameOutcome::Skipped)
+            }
             Stage::Failed(reason) => Err(RendererError::Backend {
                 detail: reason.clone(),
             }),
@@ -291,7 +337,13 @@ impl PillRenderer for StartingRenderer {
     fn take_snapshot_results(&mut self) -> Vec<SnapshotResult> {
         match &mut self.stage {
             Stage::Ready(renderer) => renderer.take_snapshot_results(),
-            _ => Vec::new(),
+            // No renderer will draw what the build held, so each request is
+            // refused under its own id rather than left unanswered.
+            Stage::Failed(_) => std::mem::take(&mut self.held_snapshot_requests)
+                .iter()
+                .map(build_snapshot_refusal)
+                .collect(),
+            Stage::Building { .. } => Vec::new(),
         }
     }
 
@@ -305,5 +357,61 @@ impl PillRenderer for StartingRenderer {
 
     fn set_display_frame_size(&mut self, width: u32, height: u32) {
         self.forward(Deferred::DisplayFrameSize(width, height));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pill_renderer_api::editor::SnapshotContent;
+
+    /// A request with `snapshot_output`, asking for a texture file's picture.
+    fn build_request(id: u64, snapshot_output: SnapshotOutput) -> SnapshotRequest {
+        SnapshotRequest {
+            id,
+            size: 4,
+            background: [0.0; 4],
+            content: SnapshotContent::TextureFile {
+                path: "textures/sample.png".into(),
+            },
+            output: snapshot_output,
+        }
+    }
+
+    /// The requests a building renderer held come first in the next frame it
+    /// draws, ahead of that frame's own, each in the order it was asked.
+    #[test]
+    fn a_held_snapshot_is_drawn_ahead_of_the_frame_s_own() {
+        let frame = RenderFrame {
+            snapshot_requests: vec![build_request(9, SnapshotOutput::Colour)],
+            ..RenderFrame::default()
+        };
+        let held_snapshot_requests = vec![
+            build_request(7, SnapshotOutput::Colour),
+            build_request(8, SnapshotOutput::InstanceIds),
+        ];
+        let frame_with_held_requests =
+            build_frame_with_held_requests(&frame, held_snapshot_requests);
+        let request_ids: Vec<u64> = frame_with_held_requests
+            .snapshot_requests
+            .iter()
+            .map(|request| request.id)
+            .collect();
+        assert_eq!(request_ids, [7, 8, 9]);
+    }
+
+    /// When the build fails, a held colour snapshot is answered with an empty
+    /// picture and a held pick with no instance, each under its own id.
+    #[test]
+    fn a_snapshot_no_renderer_can_draw_is_answered_with_a_refusal() {
+        let colour_refusal = build_snapshot_refusal(&build_request(7, SnapshotOutput::Colour));
+        assert_eq!(colour_refusal.id, 7);
+        assert_eq!(
+            colour_refusal.answer,
+            SnapshotAnswer::Colour(PreviewImage::refused(7))
+        );
+        let pick_refusal = build_snapshot_refusal(&build_request(8, SnapshotOutput::InstanceIds));
+        assert_eq!(pick_refusal.id, 8);
+        assert_eq!(pick_refusal.answer, SnapshotAnswer::InstanceIds(0));
     }
 }

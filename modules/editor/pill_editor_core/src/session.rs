@@ -248,40 +248,6 @@ pub struct EditorShellState {
     /// The reveal in progress: the assets or entities panel flashes the one
     /// item a focus button asked for, without selecting it.
     pub reveal: RevealSession,
-    /// Per panel, the label column width a person dragged the divider to. A
-    /// panel without an entry fits its column to its labels.
-    pub label_columns: LabelColumnSession,
-}
-
-/// The label column widths people dragged the rows divider to, by panel key.
-///
-/// A panel key is the one its row scope uses: the tab's name, or
-/// `module:{slot}` for a module panel. The map outlives a shell reload because
-/// it lives in [`EditorShellState`]; it is not written to disk.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LabelColumnSession {
-    /// The dragged width per panel key, in points.
-    widths: std::collections::BTreeMap<String, f32>,
-}
-
-impl LabelColumnSession {
-    /// The width the person dragged the divider of `panel_key` to, when they
-    /// did.
-    #[must_use]
-    pub fn get_width(&self, panel_key: &str) -> Option<f32> {
-        self.widths.get(panel_key).copied()
-    }
-
-    /// Keeps `width` as the dragged column width of `panel_key`.
-    pub fn remember_width(&mut self, panel_key: &str, width: f32) {
-        self.widths.insert(panel_key.to_string(), width);
-    }
-
-    /// Drops the dragged width of `panel_key`, so the panel fits its labels
-    /// again.
-    pub fn clear_width(&mut self, panel_key: &str) {
-        self.widths.remove(panel_key);
-    }
 }
 
 /// One window a panel asked the shell for.
@@ -776,7 +742,7 @@ impl PanelBudget {
 /// egui lays a panel out in fractional points: a fraction of a point of jitter
 /// is the same place, and a line per frame of it is noise. A caller that needs
 /// a pixel-exact comparison says so with [`Self::remember_exact`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LoggedRects<K: Ord + Clone> {
     /// The rectangle last remembered per key.
     rects_by_key: BTreeMap<K, Rect>,
@@ -790,15 +756,48 @@ impl<K: Ord + Clone> Default for LoggedRects<K> {
     }
 }
 
+/// Logs `rect` once per placement for `key` through `logged` when `logging`
+/// is on, answering the rectangle the log line reports.
+///
+/// The placement is remembered whether or not `logging` is on, so a scripted
+/// run's switch never changes which placement counts as new. `rounded` picks
+/// the whole-point comparison most rows log with; without it any pixel move is
+/// a new placement and the line reports `rect` as it was.
+pub fn log_rect_once<K: Ord + Clone>(
+    logged: &mut LoggedRects<K>,
+    logging: bool,
+    key: K,
+    rect: Rect,
+    rounded: bool,
+) -> Option<Rect> {
+    let placement = if rounded {
+        logged.remember_rounded(key, rect)
+    } else if logged.remember_exact(key, rect) {
+        Some(rect)
+    } else {
+        None
+    };
+    placement.filter(|_| logging)
+}
+
 impl<K: Ord + Clone> LoggedRects<K> {
     /// Record `rect` for `key`, answering whether it is a placement to log.
     pub fn remember(&mut self, key: K, rect: Rect) -> bool {
+        self.remember_rounded(key, rect).is_some()
+    }
+
+    /// [`Self::remember`] that also answers the rounded placement it recorded.
+    ///
+    /// The answer is the rectangle the log line reports: the same rounded
+    /// corners the comparison used, so a logged placement lines up with the
+    /// rectangle a suite aims at.
+    pub fn remember_rounded(&mut self, key: K, rect: Rect) -> Option<Rect> {
         let quantized = Self::quantize(rect);
         match self.rects_by_key.get(&key) {
-            Some(logged) if Self::quantize(*logged) == quantized => false,
+            Some(logged) if Self::quantize(*logged) == quantized => None,
             _ => {
                 self.rects_by_key.insert(key, quantized);
-                true
+                Some(quantized)
             }
         }
     }
@@ -955,8 +954,11 @@ pub struct InspectorSession {
     /// Each placed command button's last logged rectangle, keyed by
     /// `component@command`: what a suite clicks to run a module's command.
     pub command_rects: LoggedRects<String>,
-    /// The Add Component button's last logged rectangle.
-    pub add_rect: Option<Rect>,
+    /// The Add Component button's last logged rectangle, keyed by `add`.
+    pub add_rect: LoggedRects<&'static str>,
+    /// The visible part of the tab's body, last logged: where the panel's
+    /// rows can be on screen, and the edge the splitter under it sits on.
+    pub body_rect: LoggedRects<()>,
     /// The header row's last logged geometry: the circle and the entity's
     /// name, with the sizes that drew them.
     pub header_row: Option<(Rect, f32, f32)>,
@@ -1032,7 +1034,7 @@ impl InspectorSession {
     /// entity's, so their geometry has to be reported again for the new one.
     pub fn clear_geometry(&mut self) {
         self.section_rects.clear();
-        self.add_rect = None;
+        self.add_rect.clear();
         self.add_entries.clear();
         self.asset_row_rects.clear();
         self.asset_row_texts.clear();
@@ -1269,7 +1271,6 @@ impl EditorShellState {
             ui_debugger: crate::ui_debugger::EditorUiDebugger::default(),
             popout_contexts: std::collections::BTreeMap::new(),
             reveal: RevealSession::default(),
-            label_columns: LabelColumnSession::default(),
         }
     }
 }

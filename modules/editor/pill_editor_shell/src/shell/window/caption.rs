@@ -32,31 +32,6 @@ use pill_editor_shell::shell::*;
 // Constants
 // =============================================================================
 
-/// The width of one window button, in points. The three together take the
-/// right end of the strip.
-pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
-
-/// The side of the square the maximize and restore glyphs draw, in points.
-pub const CAPTION_GLYPH_SIDE: f32 = 10.0;
-
-/// How far the restore glyph's front square sits from the band behind it, in
-/// points.
-pub const CAPTION_RESTORE_OFFSET: f32 = 3.0;
-
-/// How thick the band along the window's edge is, in points. A drag inside it
-/// resizes the window instead of reaching the dock.
-pub const CAPTION_RESIZE_BORDER: f32 = 4.0;
-
-/// The narrowest drag zone worth registering, in points. A strip squeezed
-/// until nothing is left of a gap registers no zone instead of a sliver.
-pub const CAPTION_DRAG_ZONE_MIN: f32 = 8.0;
-
-/// The gap between the project's name and the window buttons, in points.
-pub const CAPTION_TITLE_GAP: f32 = 10.0;
-
-/// How tall the accent line along the strip's bottom edge is, in points.
-pub const CAPTION_ACCENT_HEIGHT: f32 = 5.0;
-
 /// The fill the close button takes while the pointer is over it.
 ///
 /// The theme's danger role: a close control is a destructive action, and the red
@@ -113,9 +88,10 @@ impl CaptionButton {
 /// area, as tall as the menu bar under it.
 #[must_use]
 pub fn caption_strip(screen: egui::Rect) -> egui::Rect {
+    let menu_bar_metrics = style::editor_tokens().menu_bar;
     egui::Rect::from_min_max(
         screen.min,
-        egui::pos2(screen.right(), screen.top() + menubar::MENU_BAR_HEIGHT),
+        egui::pos2(screen.right(), screen.top() + menu_bar_metrics.height),
     )
 }
 
@@ -123,10 +99,11 @@ pub fn caption_strip(screen: egui::Rect) -> egui::Rect {
 /// order - the rightmost cell first.
 #[must_use]
 pub fn button_cells(strip: egui::Rect) -> [(CaptionButton, egui::Rect); 3] {
+    let caption_metrics = style::editor_tokens().caption;
     let mut cells = [(CaptionButton::Close, egui::Rect::NOTHING); 3];
     let mut right = strip.right();
     for (slot, button) in cells.iter_mut().zip(CaptionButton::ALL) {
-        let left = right - CAPTION_BUTTON_WIDTH;
+        let left = right - caption_metrics.button_width;
         *slot = (
             button,
             egui::Rect::from_min_max(
@@ -206,11 +183,12 @@ pub fn caption_bar(
 }
 
 /// Returns the band the accent line fills: the strip's whole width, its bottom
-/// [`CAPTION_ACCENT_HEIGHT`] points.
+/// `editor.caption.accent_height` points.
 #[must_use]
 pub fn caption_accent_rect(strip: egui::Rect) -> egui::Rect {
+    let caption_metrics = style::editor_tokens().caption;
     egui::Rect::from_min_max(
-        egui::pos2(strip.left(), strip.bottom() - CAPTION_ACCENT_HEIGHT),
+        egui::pos2(strip.left(), strip.bottom() - caption_metrics.accent_height),
         strip.max,
     )
 }
@@ -239,8 +217,9 @@ pub fn caption_accent_line(ui: &egui::Ui, strip: egui::Rect, colour: Option<egui
 /// the gap leaves an empty rectangle, and the name is not drawn.
 #[must_use]
 pub fn caption_title_rect(strip: egui::Rect, drawn_until: f32, buttons_left: f32) -> egui::Rect {
-    let left = drawn_until + CAPTION_TITLE_GAP;
-    let right = buttons_left - CAPTION_TITLE_GAP;
+    let caption_metrics = style::editor_tokens().caption;
+    let left = drawn_until + caption_metrics.title_gap;
+    let right = buttons_left - caption_metrics.title_gap;
     if right <= left {
         return egui::Rect::NOTHING;
     }
@@ -277,7 +256,7 @@ pub fn caption_title(ui: &mut egui::Ui, rect: egui::Rect, title: &str) {
 /// Registers the resize strips along the window's edge.
 ///
 /// The strips are drawn last in the pass and take no room inside the window:
-/// they sit on the outermost [`CAPTION_RESIZE_BORDER`] points of the client
+/// they sit on the outermost `editor.caption.resize_border` points of the client
 /// area. A maximized window cannot be resized, so it registers none, and the
 /// strip under the window buttons keeps them clickable.
 pub fn caption_edges(
@@ -285,6 +264,7 @@ pub fn caption_edges(
     input: &EditorShellInput,
     viewer: &mut EditorPanelViewer<'_>,
 ) {
+    let caption_metrics = style::editor_tokens().caption;
     if input.maximized {
         return;
     }
@@ -300,7 +280,9 @@ pub fn caption_edges(
         .show(context, |ui| {
             for edge in WindowEdge::ALL {
                 let rect = edge_strip(edge, screen, buttons_left);
-                if rect.width() < CAPTION_RESIZE_BORDER || rect.height() < CAPTION_RESIZE_BORDER {
+                if rect.width() < caption_metrics.resize_border
+                    || rect.height() < caption_metrics.resize_border
+                {
                     continue;
                 }
                 let response = ui.interact(
@@ -330,7 +312,8 @@ pub fn caption_edges(
 /// its own, which is where the platform's own close button sits too.
 #[must_use]
 pub fn edge_strip(edge: WindowEdge, screen: egui::Rect, buttons_left: f32) -> egui::Rect {
-    let border = CAPTION_RESIZE_BORDER;
+    let caption_metrics = style::editor_tokens().caption;
+    let border = caption_metrics.resize_border;
     let left = screen.left();
     let right = screen.right();
     let top = screen.top();
@@ -354,7 +337,7 @@ pub fn edge_strip(edge: WindowEdge, screen: egui::Rect, buttons_left: f32) -> eg
 /// titles and the play controls are taken out.
 ///
 /// The zones are the gaps, so a press on a title or a play control is never a
-/// window drag. A gap narrower than [`CAPTION_DRAG_ZONE_MIN`] registers
+/// window drag. A gap narrower than `editor.caption.drag_zone_min` registers
 /// nothing.
 #[must_use]
 pub fn drag_zones(
@@ -362,6 +345,7 @@ pub fn drag_zones(
     strip: egui::Rect,
     buttons_left: f32,
 ) -> Vec<egui::Rect> {
+    let caption_metrics = style::editor_tokens().caption;
     // Step 1: what the strip already draws, in the order it sits.
     let mut drawn: Vec<egui::Rect> = (0..menubar::MENU_TITLE_COUNT)
         .filter_map(|index| session.geometry.get(&MenubarSlot::Title(index)))
@@ -381,7 +365,7 @@ pub fn drag_zones(
         if end <= start {
             continue;
         }
-        if start - cursor >= CAPTION_DRAG_ZONE_MIN {
+        if start - cursor >= caption_metrics.drag_zone_min {
             zones.push(egui::Rect::from_min_max(
                 egui::pos2(cursor, span.top()),
                 egui::pos2(start, span.bottom()),
@@ -389,7 +373,7 @@ pub fn drag_zones(
         }
         cursor = cursor.max(end);
     }
-    if span.right() - cursor >= CAPTION_DRAG_ZONE_MIN {
+    if span.right() - cursor >= caption_metrics.drag_zone_min {
         zones.push(egui::Rect::from_min_max(
             egui::pos2(cursor, span.top()),
             egui::pos2(span.right(), span.bottom()),
@@ -449,8 +433,9 @@ pub fn paint_glyph(
     maximized: bool,
     tint: egui::Color32,
 ) {
-    let stroke = egui::Stroke::new(1.0, tint);
-    let half = CAPTION_GLYPH_SIDE * 0.5;
+    let caption_metrics = style::editor_tokens().caption;
+    let stroke = egui::Stroke::new(caption_metrics.glyph_stroke_width, tint);
+    let half = caption_metrics.glyph_side * 0.5;
     match button {
         CaptionButton::Minimize => {
             painter.line_segment(
@@ -464,10 +449,13 @@ pub fn paint_glyph(
         CaptionButton::Maximize if maximized => {
             // The restore glyph: the square of the window to come, with the
             // band of the one it replaces showing behind its top and right.
-            let offset = CAPTION_RESTORE_OFFSET;
+            let offset = caption_metrics.restore_offset;
             let front = egui::Rect::from_min_size(
                 egui::pos2(centre.x - half, centre.y - half + offset),
-                egui::vec2(CAPTION_GLYPH_SIDE - offset, CAPTION_GLYPH_SIDE - offset),
+                egui::vec2(
+                    caption_metrics.glyph_side - offset,
+                    caption_metrics.glyph_side - offset,
+                ),
             );
             painter.line_segment(
                 [
@@ -488,7 +476,7 @@ pub fn paint_glyph(
         CaptionButton::Maximize => {
             let square = egui::Rect::from_center_size(
                 centre,
-                egui::vec2(CAPTION_GLYPH_SIDE, CAPTION_GLYPH_SIDE),
+                egui::vec2(caption_metrics.glyph_side, caption_metrics.glyph_side),
             );
             painter.rect_stroke(square, 0.0, stroke, egui::StrokeKind::Inside);
         }
@@ -533,17 +521,19 @@ mod tests {
     /// close first, so the close button sits where the platform's own does.
     #[test]
     fn the_window_buttons_take_the_right_end_of_the_strip() {
+        let caption_metrics = style::editor_tokens().caption;
+        let menu_bar_metrics = style::editor_tokens().menu_bar;
         let strip = caption_strip(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
             egui::vec2(800.0, 600.0),
         ));
-        assert_eq!(strip.height(), menubar::MENU_BAR_HEIGHT);
+        assert_eq!(strip.height(), menu_bar_metrics.height);
         let cells = button_cells(strip);
         let button_names: Vec<&str> = cells.iter().map(|(button, _)| button.name()).collect();
         assert_eq!(button_names, ["close", "maximize", "minimize"]);
         assert_eq!(cells[0].1.right(), strip.right(), "close ends the strip");
         for (_, cell) in cells {
-            assert_eq!(cell.width(), CAPTION_BUTTON_WIDTH);
+            assert_eq!(cell.width(), caption_metrics.button_width);
             assert_eq!(cell.top(), strip.top());
             assert_eq!(cell.bottom(), strip.bottom());
         }
@@ -606,23 +596,25 @@ mod tests {
     /// takes no band, so a press on the close button is never a resize.
     #[test]
     fn the_top_resize_band_stops_at_the_window_buttons() {
+        let caption_metrics = style::editor_tokens().caption;
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         let buttons_left = button_cells(caption_strip(screen))[2].1.min.x;
         let north = edge_strip(WindowEdge::North, screen, buttons_left);
         assert_eq!((north.left(), north.right()), (0.0, buttons_left));
-        assert_eq!(north.height(), CAPTION_RESIZE_BORDER);
+        assert_eq!(north.height(), caption_metrics.resize_border);
         let corner = edge_strip(WindowEdge::NorthEast, screen, buttons_left);
         assert_eq!(corner.width(), 0.0, "the close button owns the corner");
         let south_east = edge_strip(WindowEdge::SouthEast, screen, buttons_left);
         assert_eq!(south_east.right(), screen.right());
         assert_eq!(south_east.bottom(), screen.bottom());
-        assert_eq!(south_east.width(), CAPTION_RESIZE_BORDER);
+        assert_eq!(south_east.width(), caption_metrics.resize_border);
     }
 
     /// The accent line is the strip's whole width and its bottom five points, so
     /// a theme can colour the title bar's edge without colouring the bar.
     #[test]
     fn the_caption_accent_line_takes_the_strips_bottom_edge() {
+        let caption_metrics = style::editor_tokens().caption;
         let strip = caption_strip(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
             egui::vec2(800.0, 600.0),
@@ -631,21 +623,22 @@ mod tests {
         assert_eq!(line.left(), strip.left());
         assert_eq!(line.right(), strip.right());
         assert_eq!(line.bottom(), strip.bottom());
-        assert_eq!(line.height(), CAPTION_ACCENT_HEIGHT);
+        assert_eq!(line.height(), caption_metrics.accent_height);
     }
 
     /// The project's name sits inside the last drag zone, one gap short of the
     /// window buttons, and a strip with no room for that gap leaves it undrawn.
     #[test]
     fn the_project_name_fills_the_gap_before_the_window_buttons() {
+        let caption_metrics = style::editor_tokens().caption;
         let strip = caption_strip(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
             egui::vec2(800.0, 600.0),
         ));
         let buttons_left = button_cells(strip)[2].1.min.x;
         let title = caption_title_rect(strip, 440.0, buttons_left);
-        assert_eq!(title.left(), 440.0 + CAPTION_TITLE_GAP);
-        assert_eq!(title.right(), buttons_left - CAPTION_TITLE_GAP);
+        assert_eq!(title.left(), 440.0 + caption_metrics.title_gap);
+        assert_eq!(title.right(), buttons_left - caption_metrics.title_gap);
         assert_eq!(title.top(), strip.top());
         assert_eq!(title.bottom(), strip.bottom());
         assert_eq!(

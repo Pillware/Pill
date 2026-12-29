@@ -170,42 +170,38 @@ impl EditorWindow {
             )
         });
         let world = self.host.host_mut().engine_mut().world_mut();
-        if world.get_resource::<DebugDraw>().is_none() {
-            world.insert_resource(DebugDraw::new(true));
+        let debug_draw = ensure_resource_with::<DebugDraw>(world, || DebugDraw::new(true));
+        // Each view's copy is drawn on that view's surface alone, so no view
+        // shows the handles another view's camera sized.
+        for (view_index, surface) in &view_surfaces {
+            let geometry = &view_gizmos[*view_index].geometry;
+            for (start, end, color, handle) in &geometry.lines {
+                debug_draw.push_gizmo_line(GizmoLine {
+                    start: *start,
+                    end: *end,
+                    color: *color,
+                    handle: *handle,
+                    surface: Some(*surface),
+                });
+            }
+            for (corners, color, handle) in &geometry.triangles {
+                debug_draw.push_gizmo_triangle(GizmoTriangle {
+                    corners: *corners,
+                    color: *color,
+                    handle: *handle,
+                    surface: Some(*surface),
+                });
+            }
         }
-        if let Some(debug_draw) = world.get_resource_mut::<DebugDraw>() {
-            // Each view's copy is drawn on that view's surface alone, so no
-            // view shows the handles another view's camera sized.
-            for (view_index, surface) in &view_surfaces {
-                let geometry = &view_gizmos[*view_index].geometry;
-                for (start, end, color, handle) in &geometry.lines {
-                    debug_draw.push_gizmo_line(GizmoLine {
-                        start: *start,
-                        end: *end,
-                        color: *color,
-                        handle: *handle,
-                        surface: Some(*surface),
-                    });
-                }
-                for (corners, color, handle) in &geometry.triangles {
-                    debug_draw.push_gizmo_triangle(GizmoTriangle {
-                        corners: *corners,
-                        color: *color,
-                        handle: *handle,
-                        surface: Some(*surface),
-                    });
-                }
-            }
-            if let Some((kind, drag_basis, start_pivot, current_pivot, reference)) = guides {
-                draw_gizmo_guides(
-                    debug_draw,
-                    kind,
-                    drag_basis,
-                    start_pivot,
-                    current_pivot,
-                    reference,
-                );
-            }
+        if let Some((kind, drag_basis, start_pivot, current_pivot, reference)) = guides {
+            draw_gizmo_guides(
+                debug_draw,
+                kind,
+                drag_basis,
+                start_pivot,
+                current_pivot,
+                reference,
+            );
         }
         let guide_kind = self.gizmo_drag.as_ref().map(|drag| drag.kind);
         let dotted = guide_kind.is_some_and(|kind| gizmo_drag_mode(kind) == GizmoMode::Translate);
@@ -273,7 +269,10 @@ impl EditorWindow {
     /// held the input: the press then belongs to the editor alone and the
     /// caller keeps it from the game.
     pub(super) fn gizmo_shortcut(&mut self, event: &winit::event::KeyEvent) -> Option<KeyCode> {
-        if event.state != winit::event::ElementState::Pressed || event.repeat {
+        if self.flight.is_some()
+            || event.state != winit::event::ElementState::Pressed
+            || event.repeat
+        {
             return None;
         }
         let winit::keyboard::PhysicalKey::Code(code) = event.physical_key else {
@@ -295,8 +294,8 @@ impl EditorWindow {
     /// `gizmo` verb call this.
     ///
     /// The switch is queued as the same [`EditorCommand::SetGizmoTool`] the
-    /// toolbox rows, the viewport menu and the inspector queue, so the editor
-    /// API's tool event has one source and the shortcut cannot bypass it.
+    /// viewport toolbar rows, the viewport menu and the inspector queue, so the
+    /// editor API's tool event has one source and the shortcut cannot bypass it.
     pub(super) fn set_gizmo_tool(&mut self, mode: GizmoMode) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let current_mode = world
@@ -1206,6 +1205,7 @@ impl EditorWindow {
     /// Drops every interaction in flight. The focus was lost, so no press or
     /// release is coming to finish them.
     pub(super) fn cancel_interactions(&mut self, reason: &str) {
+        self.cancel_flight(reason);
         if self.camera_drag.take().is_some() {
             debug!(
                 target: telemetry_target::EDITOR,
@@ -1216,7 +1216,6 @@ impl EditorWindow {
         self.cancel_gizmo_drag();
         self.cancel_marquee(reason);
         self.press_pick = None;
-        self.left_down.fill(false);
         // The button's release is going to another window, so a border-band
         // resize would never be told the press ended.
         self.left_button_down = false;

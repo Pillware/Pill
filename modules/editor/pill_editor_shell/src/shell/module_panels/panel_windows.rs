@@ -99,25 +99,21 @@ pub fn panel_windows(
         let Some(draw) = registry.draw_of(window.slot) else {
             continue;
         };
-        let answer =
-            window_session
-                .answer
-                .as_ref()
-                .map(|answer| pill_editor_core::panels::PanelAnswer {
-                    window: answer.window.clone(),
-                    accepted: answer.accepted,
-                });
+        let answer = window_session
+            .answer
+            .as_ref()
+            .map(pill_editor_core::panels::PanelAnswer::from);
         let mut draw_panel_body = |ui: &mut egui::Ui, panel_commands: &mut Vec<PanelCommand>| {
-            let mut panel_context = PanelContext {
-                frames_per_second: panel_feed.frames_per_second,
-                selected_entity: panel_feed.detail.as_ref().map(|detail| detail.entity),
-                entities: panel_feed.entities.as_slice(),
-                detail: panel_feed.detail.as_ref(),
-                window: Some(window.id.as_str()),
-                requested_window: None,
-                answer: answer.as_ref(),
-                commands: panel_commands,
-            };
+            let mut panel_context = PanelContext::new(
+                panel_feed.frames_per_second,
+                panel_feed.detail.as_ref().map(|detail| detail.entity),
+                panel_feed.entities.as_slice(),
+                panel_feed.detail.as_ref(),
+                Some(window.id.as_str()),
+                None,
+                answer.as_ref(),
+                panel_commands,
+            );
             let started_at = pill_core::platform::Instant::now();
             // The shell wraps the panel's body in a container, so a click on a
             // control the panel draws itself still pins the panel.
@@ -181,13 +177,7 @@ pub fn panel_windows(
         if let Some(response) = response {
             // Publish the window's rectangle: a click on it belongs to the UI,
             // never to a scene view behind it.
-            let rect = response.response.rect;
-            overlay_regions.push(ShellRect {
-                x: rect.min.x,
-                y: rect.min.y,
-                width: rect.width(),
-                height: rect.height(),
-            });
+            claim_pointer(response.response.rect, overlay_regions);
         }
         // The title bar's close button is what turns `open` false.
         if !open {

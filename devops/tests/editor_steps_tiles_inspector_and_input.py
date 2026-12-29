@@ -567,9 +567,11 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     )
     print_ok("inspector edit and undo round-trip")
 
-    # The corner of the view holds nothing, which clears both.
+    # The corner of the view body holds nothing, which clears both. The point
+    # sits past the grown-window margin the shell claims around a docked view
+    # and away from the frame counter at the bottom-right and the badges.
     begin = session.length()
-    session.send(f"click {state.scene_x + 6} {state.scene_y + 6}")
+    session.send(f"click {moved[0] + 24} {moved[1] + moved[3] - 24}")
     session.wait_token(SCENE_PICK_NOTHING_TOKEN, 120, "the corner hits nothing", begin)
     session.wait_token(OUTLINE_CLEARED_TOKEN, 60, "the outline cleared with it", begin)
     session.wait(

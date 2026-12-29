@@ -362,8 +362,7 @@ pub struct SystemSummary {
     /// Registration name.
     pub name: String,
     /// Human label of the owning module: `"project"`, `"project editor"`,
-    /// `"engine"`, `"renderer"`, a module's name, or `"extension <n>"` when the
-    /// host does not name it.
+    /// `"engine"`, `"renderer"` or `"extension <n>"`.
     pub owner_label: String,
     /// What registered the system, which decides the section the tab lists it
     /// under.
@@ -683,18 +682,19 @@ pub enum InspectorState {
 /// (see [`ElementSelection`]), and an entity, asset or resource pick clears it
 /// because a new subject means a new set of elements.
 ///
-/// The fields stay public so undo can put every slot back, and a stored state
-/// may name more than one subject; [`Self::inspector_state`] picks one in a
-/// fixed order.
+/// The slots are written through the methods that enforce the rule; they stay
+/// readable through [`Self::asset`] and [`Self::resource`]. A stored state may
+/// name more than one subject, which [`Self::restore`] recreates and
+/// [`Self::inspector_state`] resolves in a fixed order.
 #[derive(Clone, Default)]
 pub struct EditorSelection {
     /// The selected entities, in the order they were selected. The last one is
     /// the primary.
     entities: Vec<Entity>,
     /// The selected asset's project-relative path, when one is selected.
-    pub asset: Option<String>,
+    asset: Option<String>,
     /// The selected world resource's stable name, when one is selected.
-    pub resource: Option<String>,
+    resource: Option<String>,
     /// The selected elements of one entity, when a tool has them selected.
     elements: ElementSelection,
 }
@@ -918,6 +918,18 @@ impl EditorSelection {
         &self.entities
     }
 
+    /// Returns the selected asset's project-relative path, when one is
+    /// selected.
+    pub fn asset(&self) -> Option<&str> {
+        self.asset.as_deref()
+    }
+
+    /// Returns the selected world resource's stable name, when one is
+    /// selected.
+    pub fn resource(&self) -> Option<&str> {
+        self.resource.as_deref()
+    }
+
     /// Returns whether `entity` is selected.
     pub fn contains(&self, entity: Entity) -> bool {
         self.entities.contains(&entity)
@@ -1002,6 +1014,58 @@ impl EditorSelection {
         self.entities.clear();
     }
 
+    /// Clears the picked slots and leaves a resource selection alone: a
+    /// resource is the subject only while the entity and asset slots are
+    /// empty.
+    pub fn clear_picked(&mut self) {
+        self.clear_entities();
+        self.asset = None;
+        self.clear_elements();
+    }
+
+    /// Clears every slot.
+    pub fn clear_all(&mut self) {
+        self.clear_entities();
+        self.asset = None;
+        self.resource = None;
+        self.clear_elements();
+    }
+
+    /// Clears the asset slot, as deleting the selected file does.
+    pub fn clear_asset(&mut self) {
+        self.asset = None;
+    }
+
+    /// Clears the resource slot, leaving the other slots alone.
+    pub fn clear_resource(&mut self) {
+        self.resource = None;
+    }
+
+    /// Restores all four slots as one step.
+    ///
+    /// Setting a non-empty entity set drops the other subjects, so the asset
+    /// and resource slots are written after it; a stored state naming more
+    /// than one subject comes back as it was. Returns `false` and changes
+    /// nothing when the element set names more than one entity, the refusal
+    /// [`Self::set_elements`] gives.
+    pub fn restore(
+        &mut self,
+        entities: Vec<Entity>,
+        asset: Option<String>,
+        resource: Option<String>,
+        elements: ElementSelection,
+    ) -> bool {
+        let mut restored_elements = ElementSelection::default();
+        if !restored_elements.set(elements.kind().to_string(), elements.elements().to_vec()) {
+            return false;
+        }
+        self.set_entities(entities);
+        self.asset = asset;
+        self.resource = resource;
+        self.elements = restored_elements;
+        true
+    }
+
     /// The selected elements of one entity, when a tool has them selected.
     pub fn elements(&self) -> &ElementSelection {
         &self.elements
@@ -1083,23 +1147,23 @@ pub struct EditorSnapshot {
     /// carries the default camera.
     pub scene_view_cameras: Vec<crate::navigation::SceneCameraView>,
     /// The name of the tool frame the gizmo is in, when the space row has
-    /// reached one of the active tool's frames. The toolbox's space row shows
-    /// the name.
+    /// reached one of the active tool's frames. The viewport toolbar's space
+    /// cell shows the name.
     pub gizmo_frame: Option<String>,
     /// The rows the active tool adds to the element context menu for the
     /// current selection, in the tool's own order. The Scene tab's context
     /// menu draws them and a click queues the row's `RunElementMenu`.
     pub element_menu: Vec<crate::tools::ElementMenuEntry>,
     /// The scene viewport's settings: the camera's field of view, the
-    /// background colour and the grid's line colour. The toolbox's grid row,
-    /// the Scene tab's menu and the viewport toolbar read them.
+    /// background colour and the grid's line colour. The View menu, the Scene
+    /// tab's menu and the viewport toolbar read them.
     pub viewport: crate::commands::ViewportSettings,
-    /// Whether the engine's component gizmos draw. The toolbox's gizmos row
-    /// checks it against the registry's switch.
+    /// Whether the engine's component gizmos draw. The viewport toolbar's
+    /// popup checks it against the registry's switch.
     pub gizmos_enabled: bool,
     /// One row per component tool the primary selection's entity is offered,
-    /// in registration order. The floating toolbox draws one button per row,
-    /// and the viewport toolbar's editor-tool-mode toggle offers them.
+    /// in registration order. The viewport toolbar's editor-tool-mode toggle
+    /// offers them, one button per row.
     pub component_tools: Vec<ComponentToolRow>,
     /// The active tool's registered name, when one is active. A name that is
     /// not a built-in's is a component tool, which the viewport toolbar's
@@ -1155,9 +1219,6 @@ pub struct EditorSnapshot {
     /// Build errors and warnings, one row per diagnostic with the module that
     /// reported it.
     pub problems: Vec<crate::notices::ProblemRow>,
-    /// Command failures handed to the capture. Both executables pass an empty
-    /// list and report failures in the Console instead.
-    pub errors: Vec<String>,
     /// The editable world resources and their field values.
     pub resources: Vec<ResourceView>,
     /// The icons the loaded editor modules declared, in declaration order. It
@@ -1177,8 +1238,8 @@ pub struct ResourceView {
     pub fields: Vec<ResourceFieldView>,
 }
 
-/// One component tool the selection's entity is offered, as the floating
-/// toolbox draws it.
+/// One component tool the selection's entity is offered, as the viewport
+/// toolbar offers it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComponentToolRow {
     /// The tool's registered name, which is what a click names and what the
@@ -1242,14 +1303,9 @@ impl EditorSnapshot {
     ///
     /// The shell only ever reads the published value, so a tier added here
     /// still has to be filled, or published, by the executable.
-    pub fn capture_engine_tiers(
-        engine: &Engine,
-        revision: u64,
-        extension_names: &[String],
-        errors: Vec<String>,
-    ) -> Self {
-        let systems = Self::capture_systems(engine, extension_names);
-        Self::capture_engine_tiers_with_systems(engine, revision, errors, systems)
+    pub fn capture_engine_tiers(engine: &Engine, revision: u64) -> Self {
+        let systems = Self::capture_systems(engine);
+        Self::capture_engine_tiers_with_systems(engine, revision, systems)
     }
 
     /// [`Self::capture_engine_tiers`] with the system tier supplied by the
@@ -1259,7 +1315,6 @@ impl EditorSnapshot {
     pub fn capture_engine_tiers_with_systems(
         engine: &Engine,
         revision: u64,
-        errors: Vec<String>,
         systems: Vec<SystemSummary>,
     ) -> Self {
         Self {
@@ -1356,7 +1411,6 @@ impl EditorSnapshot {
                 .get_resource::<crate::notices::EditorNotices>()
                 .map(|notices| notices.problems.clone())
                 .unwrap_or_default(),
-            errors,
             resources: Self::capture_resources(engine),
             icons: crate::editor_icons::icon_registry(engine.world())
                 .cloned()
@@ -1447,71 +1501,43 @@ impl EditorSnapshot {
     /// decision that has to include it.
     #[must_use]
     pub fn changed_fields(&self, current: &Self) -> String {
+        macro_rules! compare_fields {
+            ($previous:expr, $current:expr, $changed:expr, $($field:ident),+ $(,)?) => {
+                $(
+                    if $previous.$field != $current.$field {
+                        $changed.push(stringify!($field));
+                    }
+                )+
+            };
+        }
         let previous = self;
         let mut changed: Vec<&str> = Vec::new();
-        if previous.entities != current.entities {
-            changed.push("entities");
-        }
-        if previous.detail != current.detail {
-            changed.push("detail");
-        }
-        if previous.selected_details != current.selected_details {
-            changed.push("selected_details");
-        }
-        if previous.systems != current.systems {
-            changed.push("systems");
-        }
-        if previous.components != current.components {
-            changed.push("components");
-        }
-        if previous.assets != current.assets {
-            changed.push("assets");
-        }
-        if previous.engine_assets != current.engine_assets {
-            changed.push("engine_assets");
-        }
-        if previous.standalone_types != current.standalone_types {
-            changed.push("standalone_types");
-        }
-        if previous.asset_detail != current.asset_detail {
-            changed.push("asset_detail");
-        }
-        if previous.paused != current.paused {
-            changed.push("paused");
-        }
-        if previous.run_mode != current.run_mode {
-            changed.push("run_mode");
-        }
-        if previous.gizmo != current.gizmo {
-            changed.push("gizmo");
-        }
-        if previous.gizmo_frame != current.gizmo_frame {
-            changed.push("gizmo_frame");
-        }
-        if previous.element_menu != current.element_menu {
-            changed.push("element_menu");
-        }
-        if previous.viewport != current.viewport {
-            changed.push("viewport");
-        }
-        if previous.gizmos_enabled != current.gizmos_enabled {
-            changed.push("gizmos_enabled");
-        }
-        if previous.component_tools != current.component_tools {
-            changed.push("component_tools");
-        }
-        if previous.active_tool != current.active_tool {
-            changed.push("active_tool");
-        }
-        if previous.last_builtin_mode != current.last_builtin_mode {
-            changed.push("last_builtin_mode");
-        }
-        if previous.gizmo_types != current.gizmo_types {
-            changed.push("gizmo_types");
-        }
-        if previous.preferences != current.preferences {
-            changed.push("preferences");
-        }
+        compare_fields!(
+            previous,
+            current,
+            changed,
+            entities,
+            detail,
+            selected_details,
+            systems,
+            components,
+            assets,
+            engine_assets,
+            standalone_types,
+            asset_detail,
+            paused,
+            run_mode,
+            gizmo,
+            gizmo_frame,
+            element_menu,
+            viewport,
+            gizmos_enabled,
+            component_tools,
+            active_tool,
+            last_builtin_mode,
+            gizmo_types,
+            preferences,
+        );
         if previous.theme_generation != current.theme_generation
             || previous.theme_layers != current.theme_layers
         {
@@ -1526,15 +1552,7 @@ impl EditorSnapshot {
         {
             changed.push("scene");
         }
-        if previous.commands != current.commands {
-            changed.push("commands");
-        }
-        if previous.errors != current.errors {
-            changed.push("errors");
-        }
-        if previous.resources != current.resources {
-            changed.push("resources");
-        }
+        compare_fields!(previous, current, changed, commands, resources);
         changed.join(",")
     }
 
@@ -1600,12 +1618,8 @@ impl EditorSnapshot {
 
     /// Builds the system tier: one summary per registered system, with each
     /// system's run options and access names resolved by the engine.
-    pub fn capture_systems(engine: &Engine, extension_names: &[String]) -> Vec<SystemSummary> {
-        build_system_summaries(
-            &engine.system_snapshots(),
-            &engine.system_details(),
-            extension_names,
-        )
+    pub fn capture_systems(engine: &Engine) -> Vec<SystemSummary> {
+        build_system_summaries(&engine.system_snapshots(), &engine.system_details())
     }
 
     /// Builds the component tier: every registered component type and whether
@@ -1669,6 +1683,25 @@ impl EditorSnapshot {
             })
             .collect();
         Some(EntityDetail { entity, components })
+    }
+
+    /// Captures the detail rows for `selection`: the primary entity's detail
+    /// and the detail of each selected entity, capped at
+    /// [`SELECTED_DETAILS_MAX`].
+    pub fn capture_selection_details(
+        engine: &Engine,
+        selection: &EditorSelection,
+    ) -> (Option<EntityDetail>, Vec<EntityDetail>) {
+        let detail = selection
+            .primary()
+            .and_then(|entity| Self::capture_detail(engine, entity));
+        let selected_details = selection
+            .entities()
+            .iter()
+            .take(SELECTED_DETAILS_MAX)
+            .filter_map(|entity| Self::capture_detail(engine, *entity))
+            .collect();
+        (detail, selected_details)
     }
 }
 
@@ -1753,20 +1786,6 @@ fn resolve_asset_reference(
     })
 }
 
-/// Labels a system owner using the host's extension names.
-///
-/// The owner's index is decoded by [`SystemOwner::extension_index`]. An
-/// extension the host does not name falls back to the owner's own rendering.
-fn system_owner_label(system_owner: SystemOwner, extension_names: &[String]) -> String {
-    match system_owner.extension_index() {
-        None => system_owner.to_string(),
-        Some(index) => extension_names
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| system_owner.to_string()),
-    }
-}
-
 /// Joins the engine's system snapshots with its system details into the
 /// Systems tab's rows.
 ///
@@ -1776,7 +1795,6 @@ fn system_owner_label(system_owner: SystemOwner, extension_names: &[String]) -> 
 fn build_system_summaries(
     snapshots: &[pill_engine::SystemSnapshot],
     details: &[SystemDetail],
-    extension_names: &[String],
 ) -> Vec<SystemSummary> {
     snapshots
         .iter()
@@ -1784,7 +1802,7 @@ fn build_system_summaries(
         .map(|(snapshot, detail)| SystemSummary {
             index: snapshot.index,
             name: snapshot.name.clone(),
-            owner_label: system_owner_label(snapshot.owner, extension_names),
+            owner_label: snapshot.owner.to_string(),
             system_owner: snapshot.owner,
             enabled: snapshot.enabled,
             phase: detail.phase,
@@ -1895,31 +1913,28 @@ fn document_guid(bytes: &[u8]) -> Option<pill_engine::AssetGuid> {
     pill_engine::AssetGuid::parse(document.get("guid")?.as_str()?)
 }
 
-/// Writes `bytes` to `file_path` through a temporary file beside it, so a
-/// reader never sees a half-written file. The parent directory is created when
-/// it is missing.
+/// Writes `bytes` to `file_path`, creating its parent folder first. The
+/// temporary sibling, its rename into place and its cleanup on failure are
+/// the engine's asset-write rule.
 fn write_asset_bytes(file_path: &Path, bytes: &[u8]) -> Result<(), String> {
-    // Step 1: make the parent folder, which a file in a new folder needs.
+    create_asset_parent(file_path)?;
+    pill_engine::asset_store::write_replacing(file_path, bytes).map_err(|error| error.to_string())
+}
+
+/// Writes `bytes` as a new asset file, refusing a destination that already
+/// exists. The parent folder is created first.
+fn write_new_asset_bytes(file_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    create_asset_parent(file_path)?;
+    pill_engine::asset_store::write_new(file_path, bytes).map_err(|error| error.to_string())
+}
+
+/// Creates the folder `file_path` lives in when it is missing.
+fn create_asset_parent(file_path: &Path) -> Result<(), String> {
     if let Some(parent) = file_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create `{}`: {error}", parent.display()))?;
     }
-    // Step 2: write a temporary file beside the target and rename it into
-    // place, so no reader sees half a file.
-    let file_name = file_path
-        .file_name()
-        .ok_or_else(|| format!("`{}` has no file name", file_path.display()))?;
-    let temporary_path = file_path.with_file_name(format!(
-        ".{}.{}.tmp",
-        file_name.to_string_lossy(),
-        std::process::id()
-    ));
-    std::fs::write(&temporary_path, bytes)
-        .map_err(|error| format!("cannot write `{}`: {error}", temporary_path.display()))?;
-    std::fs::rename(&temporary_path, file_path).map_err(|error| {
-        let _ = std::fs::remove_file(&temporary_path);
-        format!("cannot write `{}`: {error}", file_path.display())
-    })
+    Ok(())
 }
 
 /// Removes the files a command created and returns the ones it could not
@@ -2173,10 +2188,14 @@ mod tests {
         };
         let selection_with_every_slot = || {
             let mut selection = EditorSelection::default();
-            selection.set_entities(vec![first]);
-            selection.asset = Some("textures/rock.png".to_string());
-            selection.resource = Some("lighting".to_string());
-            selection.set_elements("point".to_string(), vec![element_ref]);
+            let mut elements = ElementSelection::default();
+            assert!(elements.set("point".to_string(), vec![element_ref]));
+            assert!(selection.restore(
+                vec![first],
+                Some("textures/rock.png".to_string()),
+                Some("lighting".to_string()),
+                elements,
+            ));
             selection
         };
 
@@ -2186,8 +2205,8 @@ mod tests {
             replaced_entities.inspector_state(),
             InspectorState::Entity(second)
         );
-        assert_eq!(replaced_entities.asset, None);
-        assert_eq!(replaced_entities.resource, None);
+        assert_eq!(replaced_entities.asset(), None);
+        assert_eq!(replaced_entities.resource(), None);
         assert!(replaced_entities.elements().is_empty());
 
         let mut single_entity = selection_with_every_slot();
@@ -2197,15 +2216,15 @@ mod tests {
             InspectorState::Entity(second)
         );
         assert_eq!(single_entity.entities(), &[second]);
-        assert_eq!(single_entity.asset, None);
-        assert_eq!(single_entity.resource, None);
+        assert_eq!(single_entity.asset(), None);
+        assert_eq!(single_entity.resource(), None);
         assert!(single_entity.elements().is_empty());
 
         let mut added_entity = selection_with_every_slot();
         added_entity.add_entity(second);
         assert_eq!(added_entity.entities(), &[first, second]);
-        assert_eq!(added_entity.asset, None);
-        assert_eq!(added_entity.resource, None);
+        assert_eq!(added_entity.asset(), None);
+        assert_eq!(added_entity.resource(), None);
         assert!(added_entity.elements().is_empty());
 
         let mut with_asset = selection_with_every_slot();
@@ -2215,7 +2234,7 @@ mod tests {
             InspectorState::Asset("models/cube.obj".to_string())
         );
         assert!(with_asset.entities().is_empty());
-        assert_eq!(with_asset.resource, None);
+        assert_eq!(with_asset.resource(), None);
         assert!(with_asset.elements().is_empty());
 
         let mut with_resource = selection_with_every_slot();
@@ -2225,7 +2244,7 @@ mod tests {
             InspectorState::Resource("lighting".to_string())
         );
         assert!(with_resource.entities().is_empty());
-        assert_eq!(with_resource.asset, None);
+        assert_eq!(with_resource.asset(), None);
         assert!(with_resource.elements().is_empty());
 
         // An empty entity set clears only the entity slot, so a clear leaves
@@ -2233,8 +2252,95 @@ mod tests {
         let mut cleared_entities = selection_with_every_slot();
         cleared_entities.set_entities(Vec::new());
         assert!(cleared_entities.entities().is_empty());
-        assert_eq!(cleared_entities.asset.as_deref(), Some("textures/rock.png"));
-        assert_eq!(cleared_entities.resource.as_deref(), Some("lighting"));
+        assert_eq!(cleared_entities.asset(), Some("textures/rock.png"));
+        assert_eq!(cleared_entities.resource(), Some("lighting"));
+    }
+
+    /// Each clear method drops only the slots it names.
+    #[test]
+    fn the_selection_clear_methods_drop_only_their_own_slots() {
+        let first = Entity::from_raw(1, 0);
+        let element_ref = ElementRef {
+            entity: first,
+            id: 0,
+        };
+        let selection_with_every_slot = || {
+            let mut selection = EditorSelection::default();
+            let mut elements = ElementSelection::default();
+            assert!(elements.set("point".to_string(), vec![element_ref]));
+            assert!(selection.restore(
+                vec![first],
+                Some("models/cube.obj".to_string()),
+                Some("lighting".to_string()),
+                elements,
+            ));
+            selection
+        };
+
+        let mut picked = selection_with_every_slot();
+        picked.clear_picked();
+        assert!(picked.entities().is_empty());
+        assert_eq!(picked.asset(), None);
+        assert_eq!(picked.resource(), Some("lighting"));
+        assert!(picked.elements().is_empty());
+
+        let mut all = selection_with_every_slot();
+        all.clear_all();
+        assert!(all.entities().is_empty());
+        assert_eq!(all.asset(), None);
+        assert_eq!(all.resource(), None);
+        assert!(all.elements().is_empty());
+
+        let mut asset = selection_with_every_slot();
+        asset.clear_asset();
+        assert_eq!(asset.entities(), &[first]);
+        assert_eq!(asset.asset(), None);
+        assert_eq!(asset.resource(), Some("lighting"));
+        assert!(!asset.elements().is_empty());
+
+        let mut resource = selection_with_every_slot();
+        resource.clear_resource();
+        assert_eq!(resource.entities(), &[first]);
+        assert_eq!(resource.asset(), Some("models/cube.obj"));
+        assert_eq!(resource.resource(), None);
+        assert!(!resource.elements().is_empty());
+    }
+
+    /// Restoring every slot accepts a stored state naming more than one
+    /// subject, and refuses a mixed-entity element set without changing the
+    /// selection.
+    #[test]
+    fn restoring_all_four_slots_refuses_a_mixed_element_set() {
+        let first = Entity::from_raw(1, 0);
+        let second = Entity::from_raw(2, 0);
+        let mut selection = EditorSelection::default();
+        selection.select_only(first);
+        let mut elements = ElementSelection::default();
+        assert!(elements.set(
+            "point".to_string(),
+            vec![
+                ElementRef {
+                    entity: first,
+                    id: 0,
+                },
+                ElementRef {
+                    entity: first,
+                    id: 1,
+                },
+            ],
+        ));
+        elements.elements_mut()[1].entity = second;
+
+        assert!(!selection.restore(
+            vec![first],
+            Some("models/cube.obj".to_string()),
+            Some("lighting".to_string()),
+            elements,
+        ));
+        assert_eq!(selection.entities(), &[first]);
+        assert_eq!(selection.asset(), None);
+        assert_eq!(selection.resource(), None);
+        assert!(selection.elements().is_empty());
     }
 
     /// `inspector_state` names the one subject, and a stored selection naming
@@ -2251,11 +2357,20 @@ mod tests {
             InspectorState::Asset("models/cube.obj".to_string())
         );
 
-        selection.set_entities(vec![entity]);
-        selection.asset = Some("models/cube.obj".to_string());
+        assert!(selection.restore(
+            vec![entity],
+            Some("models/cube.obj".to_string()),
+            None,
+            ElementSelection::default(),
+        ));
         assert_eq!(selection.inspector_state(), InspectorState::Entity(entity));
 
-        selection.resource = Some("lighting".to_string());
+        assert!(selection.restore(
+            vec![entity],
+            Some("models/cube.obj".to_string()),
+            Some("lighting".to_string()),
+            ElementSelection::default(),
+        ));
         assert_eq!(
             selection.inspector_state(),
             InspectorState::Resource("lighting".to_string())
@@ -2357,7 +2472,7 @@ mod tests {
             .world()
             .get_resource::<EditorSelection>()
             .expect("the pick wrote the selection");
-        assert_eq!(after_entity_pick.resource, None);
+        assert_eq!(after_entity_pick.resource(), None);
         assert_eq!(inspector_state(&engine), InspectorState::Entity(entity));
 
         // A clear leaves a resource subject alone, because a resource is only
@@ -2405,6 +2520,67 @@ mod tests {
             inspector_state(&engine),
             InspectorState::Resource("lighting".to_string())
         );
+    }
+
+    /// A `RestoreSelection` command whose element set names two entities is
+    /// refused and leaves the selection as it was.
+    #[test]
+    fn restoring_a_mixed_element_set_reports_the_refusal() {
+        let mut engine = demo_engine();
+        let first = engine
+            .world_mut()
+            .create_entity()
+            .build()
+            .expect("entity builds");
+        let second = engine
+            .world_mut()
+            .create_entity()
+            .build()
+            .expect("entity builds");
+        EditorCommand::apply(
+            &mut engine,
+            &[EditorCommand::SetSelection {
+                entities: vec![first],
+                asset: None,
+            }],
+        );
+        let mut elements = ElementSelection::default();
+        assert!(elements.set(
+            "point".to_string(),
+            vec![
+                ElementRef {
+                    entity: first,
+                    id: 0,
+                },
+                ElementRef {
+                    entity: first,
+                    id: 1,
+                },
+            ],
+        ));
+        elements.elements_mut()[1].entity = second;
+        let failures = EditorCommand::apply(
+            &mut engine,
+            &[EditorCommand::RestoreSelection {
+                entities: vec![first],
+                asset: None,
+                resource: None,
+                elements,
+            }],
+        );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0]
+                .1
+                .contains("mix elements of more than one entity"),
+            "the refusal names the element set: {}",
+            failures[0].1
+        );
+        let selection = engine
+            .world()
+            .get_resource::<EditorSelection>()
+            .expect("the selection resource");
+        assert_eq!(selection.entities(), &[first]);
     }
 
     /// An element click replaces across kinds, extends only within the
@@ -2564,7 +2740,7 @@ mod tests {
             .build()
             .expect("entity builds");
 
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         assert_eq!(snapshot.entities.len(), 1);
         assert_eq!(snapshot.entities[0].entity, entity);
         assert_eq!(snapshot.entities[0].component_count, 1);
@@ -2577,6 +2753,37 @@ mod tests {
             detail.components[0].values,
             vec![FieldValue::F32(2.0), FieldValue::Bool(true)]
         );
+    }
+
+    #[test]
+    fn selection_details_capture_the_primary_and_every_selected_entity() {
+        let mut engine = demo_engine();
+        let carrier = engine
+            .world_mut()
+            .create_entity()
+            .with(DemoComponent {
+                strength: 2.0,
+                enabled: true,
+            })
+            .build()
+            .expect("the carrier builds");
+        let plain = engine
+            .world_mut()
+            .create_entity()
+            .build()
+            .expect("the plain entity builds");
+        let mut selection = EditorSelection::default();
+        selection.set_entities(vec![carrier, plain]);
+
+        let (detail, selected_details) =
+            EditorSnapshot::capture_selection_details(&engine, &selection);
+
+        assert_eq!(detail.map(|detail| detail.entity), Some(plain));
+        assert_eq!(selected_details.len(), 2);
+        assert_eq!(selected_details[0].entity, carrier);
+        assert_eq!(selected_details[0].components.len(), 1);
+        assert_eq!(selected_details[1].entity, plain);
+        assert!(selected_details[1].components.is_empty());
     }
 
     /// A component tool over the test module's own component.
@@ -2620,14 +2827,14 @@ mod tests {
         crate::tools::tool_registry_mut(engine.world_mut()).register(&DemoComponentTool);
 
         // Nothing selected: no row.
-        let empty = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let empty = EditorSnapshot::capture_engine_tiers(&engine, 0);
         assert!(empty.component_tools.is_empty());
 
         // The carrier offers its row, inactive until the tool is chosen.
         let mut selection = EditorSelection::default();
         selection.select_only(carrier);
         engine.world_mut().insert_resource(selection);
-        let offered = EditorSnapshot::capture_engine_tiers(&engine, 1, &[], Vec::new());
+        let offered = EditorSnapshot::capture_engine_tiers(&engine, 1);
         assert_eq!(
             offered.component_tools,
             vec![ComponentToolRow {
@@ -2645,7 +2852,7 @@ mod tests {
         // Choosing the tool turns its row active.
         crate::tools::activate_tool(engine.world_mut(), Some("demo component"))
             .expect("the demo tool is registered");
-        let chosen = EditorSnapshot::capture_engine_tiers(&engine, 2, &[], Vec::new());
+        let chosen = EditorSnapshot::capture_engine_tiers(&engine, 2);
         assert_eq!(chosen.component_tools.len(), 1);
         assert!(chosen.component_tools[0].active);
 
@@ -2653,7 +2860,7 @@ mod tests {
         let mut selection = EditorSelection::default();
         selection.select_only(plain);
         engine.world_mut().insert_resource(selection);
-        let nothing_offered = EditorSnapshot::capture_engine_tiers(&engine, 3, &[], Vec::new());
+        let nothing_offered = EditorSnapshot::capture_engine_tiers(&engine, 3);
         assert!(nothing_offered.component_tools.is_empty());
     }
 
@@ -2737,7 +2944,7 @@ mod tests {
         );
         assert!(failures.is_empty(), "create failed: {failures:?}");
 
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         assert_eq!(snapshot.entities.len(), 1);
         let entity = snapshot.entities[0].entity;
         let detail = EditorSnapshot::capture_detail(&engine, entity).expect("detail");
@@ -2764,7 +2971,7 @@ mod tests {
         let failures =
             EditorCommand::apply(&mut engine, &[EditorCommand::DestroyEntity { entity }]);
         assert!(failures.is_empty(), "destroy failed: {failures:?}");
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         assert!(snapshot.entities.is_empty());
 
         // Editing a dead entity surfaces an error instead of panicking.
@@ -2935,7 +3142,7 @@ mod tests {
             |_budget: pill_engine::Res<Budget>, _commands: pill_engine::Commands| {},
         );
 
-        let systems = EditorSnapshot::capture_systems(&engine, &[]);
+        let systems = EditorSnapshot::capture_systems(&engine);
         assert_eq!(systems.len(), 1);
         let system = &systems[0];
         assert_eq!(system.system_owner, SystemOwner::PROJECT);
@@ -3474,7 +3681,8 @@ mod tests {
             "the selection must follow the restored entity to its fresh handle"
         );
         assert_eq!(
-            selection.asset, None,
+            selection.asset(),
+            None,
             "the delete was of an entity-only selection, so no asset comes back"
         );
         let strength = engine
@@ -4185,6 +4393,38 @@ mod tests {
         );
     }
 
+    /// The editor's asset write creates the folder a file in a new folder
+    /// needs, replaces an existing file, refuses a new write over one and
+    /// leaves no temporary sibling behind.
+    #[test]
+    fn an_asset_write_creates_its_parent_folder_and_leaves_no_temporary_sibling() {
+        let root =
+            std::env::temp_dir().join(format!("pill-editor-asset-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file_path = root.join("nested/folder/asset.txt");
+        write_asset_bytes(&file_path, b"first").unwrap();
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"first");
+        write_asset_bytes(&file_path, b"second").unwrap();
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"second");
+        assert!(write_new_asset_bytes(&file_path, b"third").is_err());
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"second");
+        let temporary_siblings: Vec<_> = std::fs::read_dir(file_path.parent().unwrap())
+            .unwrap()
+            .filter_map(|directory_entry| directory_entry.ok())
+            .filter(|directory_entry| {
+                directory_entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
+            .collect();
+        assert!(
+            temporary_siblings.is_empty(),
+            "a completed write leaves no temporary sibling"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A create whose import refuses the file it just wrote leaves no file,
     /// and a delete that cannot remove the sidecar puts the asset back.
     #[test]
@@ -4549,5 +4789,25 @@ mod tests {
             "asset": {},
         });
         pill_engine::asset_document::render(&document).expect("the document renders")
+    }
+
+    /// The comparison names every moved field in table order, with the grouped
+    /// fields reported under their shared label.
+    #[test]
+    fn changed_fields_names_moved_fields_in_table_order() {
+        let snapshot = EditorSnapshot::default();
+        let moved = EditorSnapshot {
+            component_tools: vec![ComponentToolRow::default()],
+            paused: true,
+            theme_generation: 2,
+            undo_depth: 1,
+            scene_open: true,
+            resources: vec![ResourceView::default()],
+            ..Default::default()
+        };
+        assert_eq!(
+            snapshot.changed_fields(&moved),
+            "paused,component_tools,theme,history,scene,resources"
+        );
     }
 }

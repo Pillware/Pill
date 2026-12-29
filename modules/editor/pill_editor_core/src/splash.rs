@@ -39,29 +39,6 @@ use crate::style;
 pub mod pill_spinner;
 
 // =============================================================================
-// Constants
-// =============================================================================
-
-/// The panel's width, in points: the block the spinner, the bar and the
-/// message are laid out in. The splash fills the whole window behind it.
-pub const PANEL_WIDTH: f32 = 420.0;
-/// The block's height, in points: the spinner, the bar and the message with
-/// the padding they need.
-pub const PANEL_HEIGHT: f32 = 240.0;
-/// The gap between the spinner's box and the top of the block, in points.
-pub const SPINNER_TOP: f32 = 12.0;
-/// The bar's width, in points.
-pub const BAR_WIDTH: f32 = PANEL_WIDTH - 64.0;
-/// The bar's height, and so the corner radius of its sections, in points.
-pub const BAR_HEIGHT: f32 = 10.0;
-/// The gap between two sections, in points.
-pub const SECTION_GAP: f32 = 4.0;
-/// The gap between the spinner and the bar, and between the bar and the
-/// message, in points.
-pub const BAR_GAP: f32 = 20.0;
-pub const MESSAGE_GAP: f32 = 18.0;
-
-// =============================================================================
 // Types
 // =============================================================================
 
@@ -222,6 +199,7 @@ pub fn section_color(state: SplashModuleState) -> Color32 {
 
 /// Paints the splash into `ui`, and answers with the geometry it used.
 pub fn show(ui: &mut Ui, progress: &SplashProgress) -> SplashLayout {
+    let splash_metrics = crate::style::editor_tokens().splash;
     let area = ui.available_rect_before_wrap();
     let painter = ui.painter();
     // The splash owns the whole window: there is nothing behind it to show, so
@@ -229,27 +207,33 @@ pub fn show(ui: &mut Ui, progress: &SplashProgress) -> SplashLayout {
     painter.rect_filled(area, CornerRadius::ZERO, style::panel());
     // The pieces keep one block in the middle of the window whatever its size,
     // so a window that grows or shrinks does not move the bar under the pointer.
-    let content_top = area.center().y - PANEL_HEIGHT * 0.5;
+    let content_top = area.center().y - splash_metrics.panel_height * 0.5;
     let spinner = Rect::from_min_size(
         Pos2::new(
-            area.center().x - pill_spinner::SIZE_POINTS * 0.5,
-            content_top + SPINNER_TOP,
+            area.center().x - splash_metrics.spinner_size * 0.5,
+            content_top + splash_metrics.spinner_top,
         ),
-        Vec2::splat(pill_spinner::SIZE_POINTS),
+        Vec2::splat(splash_metrics.spinner_size),
     );
     pill_spinner::draw(
         painter,
         spinner.center(),
-        pill_spinner::SIZE_POINTS,
+        splash_metrics.spinner_size,
         progress.elapsed_seconds,
     );
     let bar = Rect::from_center_size(
-        Pos2::new(area.center().x, spinner.max.y + BAR_GAP + BAR_HEIGHT * 0.5),
-        Vec2::new(BAR_WIDTH, BAR_HEIGHT),
+        Pos2::new(
+            area.center().x,
+            spinner.max.y + splash_metrics.bar_gap + splash_metrics.bar_height * 0.5,
+        ),
+        Vec2::new(
+            splash_metrics.panel_width - splash_metrics.bar_inset,
+            splash_metrics.bar_height,
+        ),
     );
     let sections = draw_bar(painter, bar, progress);
     let message = message(progress);
-    let message_position = Pos2::new(area.center().x, bar.max.y + MESSAGE_GAP);
+    let message_position = Pos2::new(area.center().x, bar.max.y + splash_metrics.message_gap);
     painter.text(
         message_position,
         Align2::CENTER_TOP,
@@ -275,7 +259,8 @@ pub fn show(ui: &mut Ui, progress: &SplashProgress) -> SplashLayout {
 /// piece filled by the settled fraction; otherwise the bar is one section per
 /// module.
 fn draw_bar(painter: &egui::Painter, bar: Rect, progress: &SplashProgress) -> Vec<Rect> {
-    let corner = CornerRadius::same((BAR_HEIGHT / 2.0) as u8);
+    let splash_metrics = crate::style::editor_tokens().splash;
+    let corner = CornerRadius::same((splash_metrics.bar_height / 2.0) as u8);
     if let Some(compile_progress) = progress
         .compile_progress
         .filter(|compile_progress| compile_progress.total_crates > 0)
@@ -298,11 +283,11 @@ fn draw_bar(painter: &egui::Painter, bar: Rect, progress: &SplashProgress) -> Ve
         painter.rect_filled(bar, corner, style::well());
         return Vec::new();
     }
-    let total_gap = SECTION_GAP * (count.saturating_sub(1)) as f32;
+    let total_gap = splash_metrics.section_gap * (count.saturating_sub(1)) as f32;
     let section_width = (bar.width() - total_gap) / count as f32;
     let mut sections = Vec::with_capacity(count);
     for (index, module) in progress.modules.iter().enumerate() {
-        let left = bar.min.x + index as f32 * (section_width + SECTION_GAP);
+        let left = bar.min.x + index as f32 * (section_width + splash_metrics.section_gap);
         let section = Rect::from_min_size(
             Pos2::new(left, bar.min.y),
             Vec2::new(section_width, bar.height()),
@@ -358,6 +343,7 @@ mod tests {
 
     #[test]
     fn the_bar_has_one_section_per_module() {
+        let splash_metrics = crate::style::editor_tokens().splash;
         let progress = loading(
             vec![
                 module("pill_rendering", SplashModuleState::Done),
@@ -373,7 +359,7 @@ mod tests {
         assert!(layout.sections[0].min.x < layout.sections[1].min.x);
         assert!(layout.sections[2].max.x <= layout.bar.max.x + 0.01);
         for section in &layout.sections {
-            assert!((section.height() - BAR_HEIGHT).abs() < 0.01);
+            assert!((section.height() - splash_metrics.bar_height).abs() < 0.01);
             assert!(layout.bar.contains_rect(*section));
         }
     }

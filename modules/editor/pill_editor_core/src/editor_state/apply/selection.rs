@@ -54,9 +54,7 @@ pub(super) fn apply(
                 ));
             }
             let world = engine.world_mut();
-            if world.get_resource::<EditorSelection>().is_none() {
-                world.insert_resource(EditorSelection::default());
-            }
+            crate::commands::ensure_resource::<EditorSelection>(world);
             // Entities the world no longer has are dropped from the
             // selection.
             let mut existing_entities = Vec::with_capacity(entities.len());
@@ -78,8 +76,8 @@ pub(super) fn apply(
             // selection's subject, and the restore brings every slot back.
             let previous_selection_command = EditorCommand::RestoreSelection {
                 entities: selection.entities().to_vec(),
-                asset: selection.asset.clone(),
-                resource: selection.resource.clone(),
+                asset: selection.asset().map(str::to_string),
+                resource: selection.resource().map(str::to_string),
                 elements: selection.elements().clone(),
             };
             let previous_elements = selection.elements().clone();
@@ -88,12 +86,7 @@ pub(super) fn apply(
             } else if let Some(asset) = asset {
                 selection.select_asset(asset.clone());
             } else {
-                // Clearing the entity and asset slots leaves a resource
-                // selection alone: a resource is only selected while both
-                // are empty, so it stays the subject.
-                selection.clear_entities();
-                selection.asset = None;
-                selection.clear_elements();
+                selection.clear_picked();
             }
             notify_element_change(world, &previous_elements);
             Ok(CommandOutcome::inverse(previous_selection_command))
@@ -101,9 +94,7 @@ pub(super) fn apply(
 
         EditorCommand::SetElementSelection { kind, elements } => {
             let world = engine.world_mut();
-            if world.get_resource::<EditorSelection>().is_none() {
-                world.insert_resource(EditorSelection::default());
-            }
+            crate::commands::ensure_resource::<EditorSelection>(world);
             // Only the elements of an entity the world still has are kept, the
             // same rule the entity slot follows.
             let existing: Vec<ElementRef> = elements
@@ -148,23 +139,21 @@ pub(super) fn apply(
 
         EditorCommand::SelectResource { resource } => {
             let world = engine.world_mut();
-            if world.get_resource::<EditorSelection>().is_none() {
-                world.insert_resource(EditorSelection::default());
-            }
+            crate::commands::ensure_resource::<EditorSelection>(world);
             let Some(selection) = world.get_resource_mut::<EditorSelection>() else {
                 return Err(format!("{command:?}: the selection could not be claimed"));
             };
-            let previous_resource = selection.resource.clone();
+            let previous_resource = selection.resource().map(str::to_string);
             // Choosing a resource makes it the one subject and drops the
             // entity, asset and element selections; the `RestoreSelection`
             // inverse brings all four slots back on undo. Clearing the
             // resource (`None`) leaves the other slots alone.
             let previous_entities = selection.entities().to_vec();
-            let previous_asset = selection.asset.clone();
+            let previous_asset = selection.asset().map(str::to_string);
             let previous_elements = selection.elements().clone();
             match resource {
                 Some(name) => selection.select_resource(name.clone()),
-                None => selection.resource = None,
+                None => selection.clear_resource(),
             }
             notify_element_change(world, &previous_elements);
             // The egui editor's suite matches this line, so its token and
@@ -190,26 +179,27 @@ pub(super) fn apply(
             elements,
         } => {
             let world = engine.world_mut();
-            if world.get_resource::<EditorSelection>().is_none() {
-                world.insert_resource(EditorSelection::default());
-            }
+            crate::commands::ensure_resource::<EditorSelection>(world);
             let Some(selection) = world.get_resource_mut::<EditorSelection>() else {
                 return Err(format!("{command:?}: the selection could not be claimed"));
             };
             let previous_selection_command = EditorCommand::RestoreSelection {
                 entities: selection.entities().to_vec(),
-                asset: selection.asset.clone(),
-                resource: selection.resource.clone(),
+                asset: selection.asset().map(str::to_string),
+                resource: selection.resource().map(str::to_string),
                 elements: selection.elements().clone(),
             };
             let previous_elements = selection.elements().clone();
-            // The snapshot comes from a selection that satisfies the rule, so
-            // every slot is written as given after the entity set.
-            selection.set_entities(entities.clone());
-            selection.asset = asset.clone();
-            selection.resource = resource.clone();
-            let _ =
-                selection.set_elements(elements.kind().to_string(), elements.elements().to_vec());
+            if !selection.restore(
+                entities.clone(),
+                asset.clone(),
+                resource.clone(),
+                elements.clone(),
+            ) {
+                return Err(format!(
+                    "{command:?}: a selection cannot mix elements of more than one entity"
+                ));
+            }
             // The egui editor's suite matches this line as well. After the
             // undo it requires an `entity` that is not `none`, because the
             // undo has to bring the entity slot back. Clearing only the

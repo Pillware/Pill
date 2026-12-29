@@ -4,8 +4,8 @@
 //!
 //! - `DraggedEntity`: the drag payload a row carries to an Inspector
 //!   entity-reference field.
-//! - `entity_rows` and `entity_row_label`: the rows the tab lists, from the
-//!   snapshot's entity list.
+//! - `entity_row_label`: the label a row shows, from the snapshot's entity
+//!   list.
 //! - `entity_row_icons`: the icons a row draws, one per component the entity
 //!   carries.
 //! - `entity_row_height`: the one height every row has.
@@ -47,7 +47,15 @@ pub fn remember_hierarchy_row_rect(
 ) {
     let entity_key = entity.to_string();
     session.hierarchy_seen.insert(entity_key.clone());
-    if !session.hierarchy_row_rects.remember_exact(entity_key, rect) {
+    if log_rect_once(
+        &mut session.hierarchy_row_rects,
+        true,
+        entity_key,
+        rect,
+        false,
+    )
+    .is_none()
+    {
         return;
     }
     pill_core::debug!(
@@ -61,17 +69,6 @@ pub fn remember_hierarchy_row_rect(
     );
 }
 
-/// Returns one row per live entity, for the Entities tab.
-///
-/// Each row pairs the entity handle with its label, the entity's display name.
-pub fn entity_rows(snapshot: &EditorSnapshot) -> Vec<(Entity, String)> {
-    snapshot
-        .entities
-        .iter()
-        .map(|entry| (entry.entity, entity_row_label(entry)))
-        .collect()
-}
-
 /// The label one Entities row shows: the entity's display name. The row's
 /// component icons already show what the entity carries.
 pub fn entity_row_label(entry: &EntityListEntry) -> String {
@@ -80,13 +77,13 @@ pub fn entity_row_label(entry: &EntityListEntry) -> String {
 
 /// The height of one Entities row, without the spacing between rows.
 ///
-/// A row is as tall as its text plus the button padding, and never below the
-/// interact height. Every row has the same height, which is what lets the tab
-/// lay out only the rows on screen.
+/// A row is `editor.metrics.list_row_height` tall, or as tall as its text plus
+/// the button padding when a larger font needs more. Every row has the same
+/// height, which is what lets the tab lay out only the rows on screen.
 pub fn entity_row_height(ui: &egui::Ui) -> f32 {
     let text_height = ui.text_style_height(&egui::TextStyle::Button);
     let padded_height = text_height + 2.0 * ui.spacing().button_padding.y;
-    padded_height.max(ui.spacing().interact_size.y)
+    padded_height.max(style::metrics().list_row_height)
 }
 
 /// The icons one Entities row draws, one per component the entity carries, in
@@ -174,8 +171,9 @@ pub fn entity_menu_items(
         )
         .clicked()
         {
-            let (commands, label) = entities::entity_delete(entity, selection.asset.clone());
-            pending.push_recorded(commands, label, None);
+            let (commands, delete_label) =
+                entities::entity_delete(entity, selection.asset().map(str::to_string));
+            pending.push_recorded(commands, delete_label, None);
             pill_core::debug!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
@@ -192,18 +190,11 @@ pub fn entity_menu_items(
             entity,
             component: None,
         };
-        let rows = entity_menu_rows(placements.commands, placements.states, &target);
-        if !rows.is_empty() {
-            ui.separator();
-        }
-        for command in &rows {
-            placements.draw_row(ui, command, &UiSlot::EntityContextMenu, &target);
-        }
+        placements.draw_menu_section(ui, &UiSlot::EntityContextMenu, &target, &|slot| {
+            matches!(slot, UiSlot::EntityContextMenu)
+        });
     }
 }
-
-/// The width of the outline a reveal paints around an entity row, in points.
-pub const REVEAL_ROW_STROKE_WIDTH: f32 = 2.0;
 
 /// The session state the Entities tab writes through: the row rectangles the
 /// suites aim at and the reveal flash a focus request starts.
@@ -326,6 +317,9 @@ pub fn entities_panel(
     let total_rows = snapshot.entities.len();
     let row_height = entity_row_height(ui);
     let mut flash = reveal.poll_flash(pill_core::platform::Instant::now());
+    // `show_rows` spaces its rows by the item spacing of the `ui` it is
+    // given, so the list's row gap is set on the tab's own body first.
+    ui.spacing_mut().item_spacing.y = style::metrics().list_row_gap;
     egui::ScrollArea::vertical().show_rows(ui, row_height, total_rows, |ui, visible_rows| {
         let reaches_last_row = visible_rows.end == total_rows;
         if flash.is_some() {
@@ -356,19 +350,13 @@ pub fn entities_panel(
             // the flash runs out. The selection stays where it was.
             if let Some((row_flash, part_left)) = flash.as_mut() {
                 if row_flash.target == RevealTarget::Entity(entity) {
-                    if !row_flash.has_scrolled {
-                        ui.scroll_to_rect(row_interaction.rect, Some(egui::Align::Center));
-                        row_flash.has_scrolled = true;
-                    }
-                    let stroke = egui::Stroke::new(
-                        REVEAL_ROW_STROKE_WIDTH,
-                        icons::with_alpha(ui.visuals().selection.stroke.color, *part_left),
-                    );
-                    ui.painter().rect_stroke(
+                    paint_reveal_flash(
+                        ui,
+                        &row_interaction,
+                        row_flash,
+                        *part_left,
                         row_interaction.rect,
                         egui::CornerRadius::ZERO,
-                        stroke,
-                        egui::StrokeKind::Inside,
                     );
                 }
             }
@@ -428,14 +416,17 @@ mod tests {
             .create_entity()
             .build()
             .expect("entity builds");
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
-        let rows = entity_rows(&snapshot);
-        assert_eq!(rows.len(), 2);
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
+        assert_eq!(snapshot.entities.len(), 2);
         let display_id = format!("{}v{}", second_entity.id(), second_entity.generation());
         assert!(
-            rows.iter()
-                .any(|(entity, label)| *entity == second_entity && label.contains(&display_id)),
-            "the second entity's row carries its display id: {rows:?}"
+            snapshot
+                .entities
+                .iter()
+                .any(|listed| listed.entity == second_entity
+                    && entity_row_label(listed).contains(&display_id)),
+            "the second entity's row carries its display id: {:?}",
+            snapshot.entities
         );
     }
 
@@ -487,23 +478,11 @@ mod tests {
             shapes: &[egui::epaint::ClippedShape],
             fill: egui::Color32,
         ) -> Vec<egui::Rect> {
-            fn collect_nested(
-                nested: &[egui::Shape],
-                fill: egui::Color32,
-                found: &mut Vec<egui::Rect>,
-            ) {
-                for shape in nested {
-                    match shape {
-                        egui::Shape::Rect(rect) if rect.fill == fill => found.push(rect.rect),
-                        egui::Shape::Vec(children) => collect_nested(children, fill, found),
-                        _ => {}
-                    }
-                }
-            }
             let mut fills = Vec::new();
-            for clipped in shapes {
-                collect_nested(std::slice::from_ref(&clipped.shape), fill, &mut fills);
-            }
+            visit_painted_shapes(shapes, |shape| match shape {
+                egui::Shape::Rect(rect) if rect.fill == fill => fills.push(rect.rect),
+                _ => {}
+            });
             fills
         }
         let component_types = vec![
@@ -635,6 +614,7 @@ mod tests {
     /// was.
     #[test]
     fn a_flashing_entity_row_is_outlined_and_the_selection_stays() {
+        let row_metrics = style::metrics();
         let flashing = Entity::from_raw(1, 0);
         let other = Entity::from_raw(2, 0);
         let snapshot = EditorSnapshot {
@@ -703,7 +683,7 @@ mod tests {
         assert!(
             strokes
                 .iter()
-                .any(|(rect, width)| *rect == row_rect && *width == REVEAL_ROW_STROKE_WIDTH),
+                .any(|(rect, width)| *rect == row_rect && *width == row_metrics.reveal_stroke_width),
             "the flashing row is outlined: {strokes:?} against {row_rect:?}"
         );
         assert_eq!(

@@ -373,8 +373,6 @@ pub enum ElementRole {
     LabelCell,
     /// A row's control column, drawn on its own.
     ControlColumn,
-    /// The divider between a panel's label column and its controls.
-    LabelDivider,
     /// An icon button.
     IconButton,
     /// A two-state toggle button.
@@ -417,7 +415,6 @@ impl ElementRole {
             Self::Row => "row",
             Self::LabelCell => "label-cell",
             Self::ControlColumn => "control-column",
-            Self::LabelDivider => "label-divider",
             Self::IconButton => "icon-button",
             Self::ToggleButton => "toggle-button",
             Self::VectorRow => "vector-row",

@@ -129,19 +129,15 @@ impl EditorWindow {
         );
         if !element_handles.is_empty() {
             let world = self.host.host_mut().engine_mut().world_mut();
-            if world.get_resource::<DebugDraw>().is_none() {
-                world.insert_resource(DebugDraw::new(true));
-            }
-            if let Some(debug_draw) = world.get_resource_mut::<DebugDraw>() {
-                for element in &element_handles {
-                    debug_draw.gizmo_point(
-                        element.transform.translation,
-                        element.size_pixels,
-                        element.shape,
-                        element.color,
-                        element.handle,
-                    );
-                }
+            let debug_draw = ensure_resource_with::<DebugDraw>(world, || DebugDraw::new(true));
+            for element_handle in &element_handles {
+                debug_draw.gizmo_point(
+                    element_handle.transform.translation,
+                    element_handle.size_pixels,
+                    element_handle.shape,
+                    element_handle.color,
+                    element_handle.handle,
+                );
             }
         }
         // Step 3: log the pixels each handle projects to in the active view,

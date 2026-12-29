@@ -11,8 +11,10 @@
 //! - The keyframe tables: the animation, transcribed from the browser mock-up it
 //!   was designed in, with the same easings.
 //! - The icon's three contours: the hollow half's outer outline and its hole,
-//!   and the solid half. They are the Pill mark, so the spinner is the brand
-//!   mark rather than a shape that resembles it.
+//!   and the solid half. They are the Pill mark, transcribed from
+//!   `assets/pill_mark.svg` and compared with it by
+//!   `devops/tests/test_pill_spinner.py`, so the spinner is the brand mark
+//!   rather than a shape that resembles it.
 //!
 //! # Design
 //!
@@ -47,10 +49,6 @@ use crate::style;
 
 /// How long one spin, drift, click and settle takes, in seconds.
 pub const CYCLE_SECONDS: f32 = 4.5;
-
-/// The side of the mark's box, in points: the icon's own square, margins and
-/// all, so the mark keeps the proportions it was drawn with.
-pub const SIZE_POINTS: f32 = 96.0;
 
 /// The centre of the icon's own drawing box, in the icon's units. The box is
 /// square and the mark is centred in it, so this is the point the mark's

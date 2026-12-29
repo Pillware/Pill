@@ -24,13 +24,6 @@ use pill_editor_shell::shell::*;
 /// The largest number of matching rows the popup draws.
 pub const PALETTE_ROWS: usize = 12;
 
-/// The distance from the top of the editor window to the popup's top edge, in
-/// logical points. It keeps the popup clear of the menu bar.
-pub const PALETTE_TOP: f32 = 72.0;
-
-/// The popup's width, in logical points.
-pub const PALETTE_WIDTH: f32 = 360.0;
-
 /// The commands whose titles contain `query`, in the order the list has them.
 ///
 /// The match ignores case and the spaces around `query`, so an empty query
@@ -51,6 +44,7 @@ pub fn palette_window(
     session: &mut MenubarSession,
     viewer: &mut EditorPanelViewer<'_>,
 ) {
+    let palette_metrics = style::editor_tokens().command_palette;
     if !palette.open {
         return;
     }
@@ -89,18 +83,23 @@ pub fn palette_window(
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, PALETTE_TOP))
-        .default_width(PALETTE_WIDTH)
+        .anchor(
+            egui::Align2::CENTER_TOP,
+            egui::vec2(0.0, palette_metrics.top),
+        )
+        .default_width(palette_metrics.width)
         .show(context, |ui| {
-            ui.set_width(PALETTE_WIDTH);
+            ui.set_width(palette_metrics.width);
+            let query_field = style::draw_field_text_edit(
+                ui,
+                egui::TextEdit::singleline(&mut palette.query)
+                    .hint_text("Search commands")
+                    .desired_width(f32::INFINITY),
+            );
             let field = widgets::record_response(
                 ElementRole::TextField,
                 Some("Search commands"),
-                ui.add(
-                    egui::TextEdit::singleline(&mut palette.query)
-                        .hint_text("Search commands")
-                        .desired_width(f32::INFINITY),
-                ),
+                query_field,
             );
             if !field.has_focus() {
                 field.request_focus();
@@ -130,21 +129,23 @@ pub fn palette_window(
                 palette.run_requested = false;
             }
             ui.separator();
-            for (index, row) in rows.iter().take(PALETTE_ROWS).enumerate() {
-                let label = format!("{}  -  {}", row.title, row.id);
-                if widgets::record_response(
-                    ElementRole::ListRow,
-                    Some(label.as_str()),
-                    ui.add(egui::Button::selectable(
-                        index == palette.selected,
-                        label.as_str(),
-                    )),
-                )
-                .clicked()
-                {
-                    clicked = Some(index);
+            style::draw_in_menu_row_style(ui, |ui| {
+                for (index, row) in rows.iter().take(PALETTE_ROWS).enumerate() {
+                    let label = format!("{}  -  {}", row.title, row.id);
+                    if widgets::record_response(
+                        ElementRole::ListRow,
+                        Some(label.as_str()),
+                        ui.add(egui::Button::selectable(
+                            index == palette.selected,
+                            label.as_str(),
+                        )),
+                    )
+                    .clicked()
+                    {
+                        clicked = Some(index);
+                    }
                 }
-            }
+            });
             if rows.is_empty() {
                 ui.weak("No matching command");
             }
@@ -157,12 +158,7 @@ pub fn palette_window(
     // row the palette was asked to run.
     if let Some(response) = window {
         let rect = response.response.rect;
-        viewer.overlay_regions.push(ShellRect {
-            x: rect.min.x,
-            y: rect.min.y,
-            width: rect.width(),
-            height: rect.height(),
-        });
+        claim_pointer(rect, &mut viewer.overlay_regions);
         pill_core::debug!(
             target: telemetry_target::EDITOR,
             x = rect.min.x,
@@ -192,22 +188,15 @@ pub fn run_selected(
         return;
     };
     let label = row.title.clone();
-    let action = menubar::action_for(row, viewer.snapshot, viewer.selection);
+    let Some(action) = menubar::action_for(row, viewer.snapshot, viewer.selection) else {
+        palette.open = false;
+        return;
+    };
     palette.open = false;
     pill_core::debug!(
         target: telemetry_target::EDITOR,
         command = row.id.as_str(),
         "palette closed"
     );
-    match action {
-        Some(action) => run_menu_action("palette", label.as_str(), action, session, viewer),
-        // Every row the palette lists has an action, so this arm never runs
-        // from the popup. It stays for a caller that hands in rows of its own,
-        // where a row with no action warns instead of silently doing nothing.
-        None => pill_core::warn!(
-            target: telemetry_target::EDITOR,
-            command = row.id.as_str(),
-            "command has no action"
-        ),
-    }
+    run_menu_action("palette", label.as_str(), action, session, viewer);
 }

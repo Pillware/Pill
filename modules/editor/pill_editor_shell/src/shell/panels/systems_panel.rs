@@ -40,9 +40,6 @@ pub const SYSTEMS_NO_ACCESS_LABEL: &str = "No access reported";
 /// The line an expanded row shows when the system uses commands.
 pub const SYSTEMS_COMMANDS_LABEL: &str = "Uses commands";
 
-/// The side of an access name's eye or pencil icon, in points.
-pub const SYSTEMS_ACCESS_ICON_SIZE: f32 = 12.0;
-
 /// Draws the Systems tab: the count of enabled systems, then the Project and
 /// Engine sections in run order. Each section folds through the shared
 /// section header; its systems sit under the heading of the phase they run in,
@@ -100,7 +97,7 @@ pub fn systems_panel(
                     }
                 });
             }
-            ui.add_space(section::SECTION_BOTTOM_GAP);
+            ui.add_space(style::editor_tokens().section.bottom_gap);
         }
     });
 }
@@ -263,8 +260,9 @@ pub fn draw_access_name(
     type_name: &str,
     shorten: fn(&str) -> &str,
 ) {
+    let icon_metrics = style::icon_metrics();
     let (icon_rect, _) = ui.allocate_exact_size(
-        egui::vec2(SYSTEMS_ACCESS_ICON_SIZE, SYSTEMS_ACCESS_ICON_SIZE),
+        egui::vec2(icon_metrics.system_access, icon_metrics.system_access),
         egui::Sense::hover(),
     );
     icons::paint_duotone(ui.painter(), icon_rect, icon, style::text_muted());
@@ -366,7 +364,7 @@ mod tests {
         engine.set_ecs_diagnostics_interval(None);
         engine.register_system("tick", || {});
         engine.register_system("render", || {});
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let rows: Vec<String> = snapshot
             .systems
             .iter()
@@ -395,7 +393,7 @@ mod tests {
             || {},
         );
         engine.end_module_registration();
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
 
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
@@ -410,10 +408,10 @@ mod tests {
         );
 
         let project_title = find_painted_y(&painted_texts, "Project");
-        let pre_project_heading = find_painted_y(&painted_texts, "Pre-project");
+        let pre_project_heading = find_painted_y(&painted_texts, "PRE-PROJECT");
         let project_row = find_painted_y(&painted_texts, "Project Pre");
         let engine_title = find_painted_y(&painted_texts, "Engine");
-        let post_project_heading = find_painted_y(&painted_texts, "Post-project");
+        let post_project_heading = find_painted_y(&painted_texts, "POST-PROJECT");
         let engine_row = find_painted_y(&painted_texts, "Engine Post");
         assert!(project_title < pre_project_heading);
         assert!(pre_project_heading < project_row);
@@ -427,15 +425,15 @@ mod tests {
         assert_eq!(
             painted_texts
                 .iter()
-                .filter(|(text, _)| text == "Project")
+                .filter(|(text, _)| text == "PROJECT")
                 .count(),
-            1,
+            0,
             "the Project phase has no system, so it draws no heading of its own"
         );
         assert_eq!(
             painted_texts
                 .iter()
-                .filter(|(text, _)| text == "Post-project")
+                .filter(|(text, _)| text == "POST-PROJECT")
                 .count(),
             1,
             "only the Engine section has a post-project system"
@@ -452,7 +450,7 @@ mod tests {
         engine.begin_module_registration(SystemOwner::ENGINE);
         engine.register_system("engine_only", || {});
         engine.end_module_registration();
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
 
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
@@ -540,7 +538,7 @@ mod tests {
             SystemOptions::new(RunPhase::Project, 1).with_run_in_edit_mode(true),
             || {},
         );
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
 
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
@@ -634,7 +632,7 @@ mod tests {
         let mut engine = Engine::new();
         engine.set_ecs_diagnostics_interval(None);
         engine.register_system("idle", || {});
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
 
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
@@ -662,7 +660,7 @@ mod tests {
         let mut engine = Engine::new();
         engine.set_ecs_diagnostics_interval(None);
         engine.register_system("project_only", || {});
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
 
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
@@ -690,7 +688,7 @@ mod tests {
         let mut engine = Engine::new();
         engine.set_ecs_diagnostics_interval(None);
         engine.register_system("tick", || {});
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let system = snapshot
             .systems
             .first()

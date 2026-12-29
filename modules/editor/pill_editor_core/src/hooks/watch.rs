@@ -2,12 +2,12 @@
 //!
 //! # Responsibilities
 //!
-//! - Hold the selection, active tool and element slot as they were when the
-//!   last drain reported them ([`HookWatch`]).
+//! - Hold the selection and active tool as they were when the last drain
+//!   reported them ([`HookWatch`]).
 //! - Compare the world against them and answer the changes
 //!   ([`HookWatch::apply`]).
 //! - Build the snapshots from the editor's own state ([`snapshot`],
-//!   [`element_watch`], [`active_tool`]).
+//!   [`active_tool`]).
 //!
 //! # Design
 //!
@@ -19,7 +19,7 @@
 //! resource, so a play session leaves it alone.
 
 // External crates
-use pill_engine::{Entity, Resource, World};
+use pill_engine::{Resource, World};
 
 // Current crate
 use crate::editor_state::EditorSelection;
@@ -31,17 +31,6 @@ use crate::tools::ToolRegistry;
 // =============================================================================
 // Types
 // =============================================================================
-
-/// The element slot as the last drain reported it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ElementWatch {
-    /// The entity the elements belong to.
-    pub(crate) entity: Option<Entity>,
-    /// The elements' kind.
-    pub(crate) kind: String,
-    /// The selected element ids.
-    pub(crate) ids: Vec<u64>,
-}
 
 /// The changes one comparison found.
 #[derive(Debug, Default)]
@@ -61,8 +50,6 @@ pub struct HookWatch {
     selection: Option<SelectionSnapshot>,
     /// The active tool, once a drain has seen one.
     active_tool: Option<Option<String>>,
-    /// The element slot, once a drain has seen one.
-    elements: Option<ElementWatch>,
 }
 
 impl HookWatch {
@@ -75,7 +62,6 @@ impl HookWatch {
         &mut self,
         selection: SelectionSnapshot,
         active_tool: Option<String>,
-        elements: ElementWatch,
     ) -> WatchChanges {
         let changes = WatchChanges {
             selection: self
@@ -95,29 +81,29 @@ impl HookWatch {
                     current: active_tool.clone(),
                 }),
             elements: self
-                .elements
+                .selection
                 .as_ref()
-                .filter(|previous| **previous != elements)
+                .filter(|previous| {
+                    previous.element_owner != selection.element_owner
+                        || previous.element_kind != selection.element_kind
+                        || previous.elements != selection.elements
+                })
                 .map(|previous| ElementSelectionChanged {
-                    entity: elements.entity,
-                    kind: elements.kind.clone(),
-                    previous: previous.ids.clone(),
-                    current: elements.ids.clone(),
+                    entity: selection.element_owner,
+                    kind: selection.element_kind.clone(),
+                    previous: previous.elements.clone(),
+                    current: selection.elements.clone(),
                 }),
         };
         self.selection = Some(selection);
         self.active_tool = Some(active_tool);
-        self.elements = Some(elements);
         changes
     }
 
     /// Registers the resource, inserting a default only when the world has
     /// none.
     pub fn ensure(world: &mut World) {
-        world.register_resource::<Self>();
-        if world.get_resource::<Self>().is_none() {
-            world.insert_resource(Self::default());
-        }
+        crate::commands::ensure_resource::<Self>(world);
     }
 }
 
@@ -141,25 +127,11 @@ impl Resource for HookWatch {
 pub(crate) fn snapshot(selection: &EditorSelection) -> SelectionSnapshot {
     SelectionSnapshot {
         entities: selection.entities().to_vec(),
-        asset: selection.asset.clone(),
-        resource: selection.resource.clone(),
+        asset: selection.asset().map(str::to_string),
+        resource: selection.resource().map(str::to_string),
         element_kind: selection.elements().kind().to_string(),
         element_owner: selection.elements().owner(),
         elements: selection
-            .elements()
-            .elements()
-            .iter()
-            .map(|element| element.id)
-            .collect(),
-    }
-}
-
-/// The element slot as one comparable value.
-pub(crate) fn element_watch(selection: &EditorSelection) -> ElementWatch {
-    ElementWatch {
-        entity: selection.elements().owner(),
-        kind: selection.elements().kind().to_string(),
-        ids: selection
             .elements()
             .elements()
             .iter()

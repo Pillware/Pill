@@ -21,9 +21,9 @@
 //! the tree walks the folder rows, the grid keeps the open folder's direct
 //! children, and the breadcrumb cuts the open folder's path into segments.
 //! A row whose key is a root is never listed as another row's child, so the
-//! extensions' rows reach the tree only through their own root row. Nothing
-//! here touches egui or the disk, which lets the tree, the grid, the
-//! breadcrumb and the scripted channel agree on one state.
+//! extensions' rows reach the tree only through their own root row. The
+//! listing helpers touch neither the screen nor the disk, which lets the tree,
+//! the grid, the breadcrumb and the scripted channel agree on one state.
 
 // Standard library
 use std::collections::BTreeSet;
@@ -35,6 +35,7 @@ use pill_core::telemetry::telemetry_target;
 
 // Current crate
 use crate::editor_state::{AssetListing, EXTENSIONS_ROOT};
+use crate::session::LoggedRects;
 
 // =============================================================================
 // Constants
@@ -89,10 +90,10 @@ pub struct AssetRoot {
 
 /// The Assets tab's project browser: the state both panes share.
 ///
-/// It lives for one session, like the viewport toolbox: a restart starts the
-/// browser at the project's asset root. The state sits in the shared `dylib`
-/// with the rest of the session, so a shell reload keeps the folder the user
-/// was looking at.
+/// It lives for one session, like the viewport toolbar's state: a restart
+/// starts the browser at the project's asset root. The state sits in the
+/// shared `dylib` with the rest of the session, so a shell reload keeps the
+/// folder the user was looking at.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectBrowser {
     /// The folder the grid lists, as a path from the asset root: empty for the
@@ -105,13 +106,13 @@ pub struct ProjectBrowser {
     /// Each tile's last logged rectangle, keyed by the tile's path. A
     /// rectangle is logged once per placement, so a test suite can drag a
     /// tile without reading pixels.
-    pub tile_rects: Vec<(String, [f32; 4])>,
+    pub tile_rects: LoggedRects<String>,
     /// Each folder tree row's last logged rectangle, keyed by the folder. A
     /// test suite right-clicks a row through it without reading pixels.
-    pub tree_rects: Vec<(String, [f32; 4])>,
+    pub tree_rects: LoggedRects<String>,
     /// The grid pane's last logged rectangle. A right-click on the empty space
     /// inside it opens the open folder's menu.
-    pub pane_rect: Option<[f32; 4]>,
+    pub pane_rect: LoggedRects<()>,
 }
 
 impl Default for ProjectBrowser {
@@ -120,9 +121,9 @@ impl Default for ProjectBrowser {
             folder: String::new(),
             expanded: BTreeSet::new(),
             tile_size: DEFAULT_TILE_SIZE,
-            tile_rects: Vec::new(),
-            tree_rects: Vec::new(),
-            pane_rect: None,
+            tile_rects: LoggedRects::default(),
+            tree_rects: LoggedRects::default(),
+            pane_rect: LoggedRects::default(),
         }
     }
 }

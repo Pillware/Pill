@@ -17,13 +17,6 @@ use egui::{FontId, Pos2, Rect, Response, Sense, StrokeKind, TextStyle, Ui, Vec2,
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
 
 // =============================================================================
-// Constants
-// =============================================================================
-
-/// How far the chosen segment's face sits inside the track's edge, in points.
-const SEGMENT_INSET: f32 = 1.0;
-
-// =============================================================================
 // ToggleButton
 // =============================================================================
 
@@ -59,11 +52,14 @@ impl Widget for ToggleButton<'_> {
         // Step 1: Measure the labels and the style values the track and its
         // segments draw with. Each segment takes the wider label's width, so
         // the two halves are the same size.
+        let segment_inset = crate::style::editor_tokens().toggle.segment_inset;
         let button_font = toggle_button_font(ui);
         let corner_radius = ui.style().visuals.widgets.inactive.corner_radius;
         let track_fill = ui.style().visuals.extreme_bg_color;
-        let chosen_fill = ui.style().visuals.widgets.active.weak_bg_fill;
-        let hovered_fill = ui.style().visuals.widgets.hovered.weak_bg_fill;
+        // The chosen segment is a button under the pointer, and the segment the
+        // pointer rests on is a button at rest, so the two never look alike.
+        let chosen_fill = crate::style::control_hover();
+        let hovered_fill = crate::style::control();
         let chosen_colour = ui.style().visuals.strong_text_color();
         let text_colour = ui.style().visuals.text_color();
         let muted_colour = ui.style().visuals.weak_text_color();
@@ -103,7 +99,7 @@ impl Widget for ToggleButton<'_> {
         for (segment_index, label_galley) in label_galleys.into_iter().enumerate() {
             let segment_rect = segment_rects[segment_index];
             let is_chosen = (segment_index == 1) == chosen;
-            let face_rect = segment_rect.shrink(SEGMENT_INSET);
+            let face_rect = segment_rect.shrink(segment_inset);
             let label_colour = if is_chosen {
                 ui.painter()
                     .rect_filled(face_rect, corner_radius, chosen_fill);
@@ -148,7 +144,7 @@ fn toggle_button_font(ui: &Ui) -> FontId {
         .text_styles
         .get(&TextStyle::Button)
         .cloned()
-        .unwrap_or_else(|| FontId::proportional(13.0))
+        .unwrap_or_else(|| FontId::proportional(crate::style::metrics().fallback_text_size))
 }
 
 /// The width and height of the track a toggle with `labels` takes in `ui`, in

@@ -27,6 +27,11 @@ from core.editor_log_tokens import (
     TOAST_PREAMBLE,
 )
 from editor_step_areas import StepArea, StepContext
+
+# The accent the theme hook step writes, as `Rgba::rgb(0xc2, 0x18, 0x5b)`: one
+# no theme layer in the suite uses.
+HOOK_ACCENT = "#c2185b"
+
 from editor_step_support import (
     print_ok,
     StepState,
@@ -39,7 +44,7 @@ from editor_step_support import (
 
 
 def run_popouts_and_reloads_steps(state: StepState) -> None:
-    """The steps through: the theme survived the shell reload without a re-install."""
+    """The steps through: the shell reload ran the theme hook again."""
     session = state.session
 
     assert 'widget="float-slider"' in state.slider, (
@@ -342,6 +347,67 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         f"{highest}"
     )
 
+    # The dock's style is built by a shell body every frame, so an edit to
+    # how the tab strip derives from the tokens patches in like any other
+    # body. The probe widens the gap between tabs.
+    dock_style_source = state.shell_source.parent / "shell" / "chrome" / "dock_style.rs"
+    with dock_style_source.open("r", encoding="utf-8", newline="") as file:
+        original_dock_style_source = file.read()
+    tab_gap_line = "dock_style.tab.spacing = dock_metrics.tab_gap;"
+    assert tab_gap_line in original_dock_style_source, "the dock style's tab gap moved; update the step"
+    begin = session.length()
+    session.edit_source(
+        dock_style_source,
+        original_dock_style_source.replace(
+            tab_gap_line, "dock_style.tab.spacing = dock_metrics.tab_gap + 4.0;", 1
+        ),
+    )
+    session.wait(
+        HOT_PATCH_LIVE_PATTERN.format("build_dock_style"),
+        180,
+        "the dock style body patched live",
+        begin,
+    )
+    highest = wait_for_frames_past(session, highest, 120, "frame counter continued")
+    print_ok(f"dock style body patched live, frame counter continued past {highest}")
+
+    # The shell's theme hook changes the merged theme before it is installed,
+    # and every patch moves the theme's generation, so a body edit restyles
+    # the editor within one patch. The edit stays in place across the reload
+    # below, which must run the hook again.
+    merged_accent = re.search(
+        r"accent=(#[0-9a-f]+)", dump_theme(session, "the merged theme before the hook edit")
+    ).group(1)
+    theme_hook_source = state.shell_source.parent / "shell" / "chrome" / "editor_theme.rs"
+    with theme_hook_source.open("r", encoding="utf-8", newline="") as theme_hook_file:
+        original_theme_hook_source = theme_hook_file.read()
+    theme_hook_line = "    let _ = theme;\n"
+    assert theme_hook_line in original_theme_hook_source, "the theme hook's body moved; update the step"
+    begin = session.length()
+    session.edit_source(
+        theme_hook_source,
+        original_theme_hook_source.replace(
+            theme_hook_line,
+            "    theme.palette.accent = pill_editor_core::theme::Rgba::rgb(0xc2, 0x18, 0x5b);\n",
+            1,
+        ),
+    )
+    session.wait(
+        HOT_PATCH_LIVE_PATTERN.format("adjust_editor_theme"),
+        180,
+        "the theme hook body patched live",
+        begin,
+    )
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(EDITOR_THEME_APPLIED_TOKEN), rf"[^\n]*\baccent={HOOK_ACCENT}\b"
+        ),
+        60,
+        "the patched hook's accent installed",
+        begin,
+    )
+    print_ok("the theme hook body patched live and restyled the editor")
+
     # Step 7: a structural edit of the shell reloads it; the rearranged
     # dock (a second surface) must survive the reload. An item added
     # outside every hot body cannot be patched at all, so the host reloads
@@ -361,10 +427,6 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     reloads = occurrence_count(session, re.escape(EXTENSION_RELOAD_TOKEN))
     loads = occurrence_count(session, re.escape(EDITOR_SHELL_LOADED_TOKEN))
     claims = occurrence_count(session, re.escape(SHELL_CONTEXT_CLAIMED_TOKEN))
-    # The theme the executable resolved before the reload: a reloaded
-    # shell seeds its applied generation from the record, so it installs
-    # nothing again.
-    applies = occurrence_count(session, re.escape(EDITOR_THEME_APPLIED_TOKEN))
     session.edit_source(state.shell_source, structural)
     session.wait_occurrence(
         re.escape(EXTENSION_RELOAD_TOKEN), reloads + 1, 180, "shell reload"
@@ -396,16 +458,45 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         session, highest, 120, "frame counter survived the reload"
     )
     print_ok("shell reloaded, dock and counter kept")
-    # The theme was not installed again: the record already held it, and
-    # the reloaded generation read its generation from there.
-    assert occurrence_count(session, re.escape(EDITOR_THEME_APPLIED_TOKEN)) == applies, (
-        "the shell reload installed the theme again"
+    # The reload moved the theme's generation, so the reloaded shell ran its
+    # hook again: the edited body is part of the image it was built from.
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(EDITOR_THEME_APPLIED_TOKEN), rf"[^\n]*\baccent={HOOK_ACCENT}\b"
+        ),
+        60,
+        "the reloaded shell ran the theme hook again",
+        toast_start,
     )
     themed = dump_theme(session, "theme after the shell reload")
-    assert f"generation={state.font_generation}" in themed, (
-        "the reloaded shell lost the resolved theme: {}".format(themed)
+    assert f"accent={merged_accent}" in themed, (
+        "the hook changed the executable's merge, not only the installed copy: {}".format(themed)
     )
-    print_ok("the theme survived the shell reload without a re-install")
+    themed_generation = int(re.search(r"generation=(\d+)", themed).group(1))
+    assert themed_generation > state.font_generation, (
+        "the patches and the reload did not move the theme's generation: {}".format(themed)
+    )
+    print_ok("the shell reload ran the theme hook again")
+
+    # Putting the hook's body back is one more patch, and the merged accent
+    # is installed again.
+    begin = session.length()
+    session.edit_source(theme_hook_source, original_theme_hook_source)
+    session.wait(
+        HOT_PATCH_LIVE_PATTERN.format("adjust_editor_theme"),
+        180,
+        "the restored theme hook patched live",
+        begin,
+    )
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(EDITOR_THEME_APPLIED_TOKEN), rf"[^\n]*\baccent={re.escape(merged_accent)}\b"
+        ),
+        60,
+        "the merged accent installed again",
+        begin,
+    )
+    print_ok("the restored theme hook installed the merged theme again")
 
     # The pop-out that was open across the reload kept its window: the
     # new generation cleared its context before drawing into it, and the

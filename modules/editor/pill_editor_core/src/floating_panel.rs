@@ -44,38 +44,19 @@ use crate::style;
 // Geometry
 // =============================================================================
 
-/// The gap between the panel and the viewport's edges, in points. The starting
-/// position sits one margin inside the viewport, and on a viewport big enough
-/// to hold the panel the clamp keeps its far sides that same margin in.
-pub const PANEL_MARGIN: f32 = 10.0;
-
-/// The height of the drag handle, in points: the full-width strip along the
-/// panel's top edge.
-pub const PANEL_HANDLE_HEIGHT: f32 = 18.0;
-
-/// The gap, in points, between the handle and the first row, and between two
-/// rows.
-pub const PANEL_ITEM_GAP: f32 = 3.0;
-
-/// The height of one row, in points.
-pub const PANEL_ITEM_HEIGHT: f32 = 24.0;
-
-/// The inset, in points, between a row and the panel's sides, and between the
-/// last row and the panel's bottom edge.
-pub const PANEL_PADDING: f32 = 6.0;
-
 /// Returns the panel's size in points for `row_count` rows at `width`: the
 /// handle, the gap below it, one row per row with a gap between rows, and the
 /// bottom inset.
 pub fn measure_panel_size(row_count: usize, width: f32) -> Vec2 {
+    let panel_metrics = crate::style::editor_tokens().floating_panel;
     let row_count_f32 = row_count as f32;
     Vec2::new(
         width,
-        PANEL_HANDLE_HEIGHT
-            + PANEL_ITEM_GAP
-            + row_count_f32 * PANEL_ITEM_HEIGHT
-            + (row_count_f32 - 1.0) * PANEL_ITEM_GAP
-            + PANEL_PADDING,
+        panel_metrics.handle_height
+            + panel_metrics.item_gap
+            + row_count_f32 * panel_metrics.item_height
+            + (row_count_f32 - 1.0) * panel_metrics.item_gap
+            + panel_metrics.padding,
     )
 }
 
@@ -87,29 +68,35 @@ pub fn build_panel_rect(origin: Pos2, row_count: usize, width: f32) -> Rect {
 /// Returns the drag handle's rectangle: the panel's top strip. It is the one
 /// part of the panel where a press starts a drag instead of a click.
 pub fn handle_rect(origin: Pos2, width: f32) -> Rect {
-    Rect::from_min_size(origin, Vec2::new(width, PANEL_HANDLE_HEIGHT))
+    let panel_metrics = crate::style::editor_tokens().floating_panel;
+    Rect::from_min_size(origin, Vec2::new(width, panel_metrics.handle_height))
 }
 
 /// Returns one row's rectangle inside the panel, by its place in the panel.
 pub fn build_item_rect(row_index: usize, origin: Pos2, width: f32) -> Rect {
+    let panel_metrics = crate::style::editor_tokens().floating_panel;
     Rect::from_min_size(
         Pos2::new(
-            origin.x + PANEL_PADDING,
+            origin.x + panel_metrics.padding,
             origin.y
-                + PANEL_HANDLE_HEIGHT
-                + PANEL_ITEM_GAP
-                + row_index as f32 * (PANEL_ITEM_HEIGHT + PANEL_ITEM_GAP),
+                + panel_metrics.handle_height
+                + panel_metrics.item_gap
+                + row_index as f32 * (panel_metrics.item_height + panel_metrics.item_gap),
         ),
-        Vec2::new(width - 2.0 * PANEL_PADDING, PANEL_ITEM_HEIGHT),
+        Vec2::new(
+            width - 2.0 * panel_metrics.padding,
+            panel_metrics.item_height,
+        ),
     )
 }
 
 /// Returns where the panel starts before it is dragged: one margin in from the
 /// viewport's top-left corner.
 pub fn default_origin(viewport: Rect) -> Pos2 {
+    let panel_metrics = crate::style::editor_tokens().floating_panel;
     Pos2::new(
-        viewport.left() + PANEL_MARGIN,
-        viewport.top() + PANEL_MARGIN,
+        viewport.left() + panel_metrics.margin,
+        viewport.top() + panel_metrics.margin,
     )
 }
 
@@ -126,11 +113,12 @@ pub fn clamp_panel_origin(
     row_count: usize,
     width: f32,
 ) -> Pos2 {
+    let panel_metrics = crate::style::editor_tokens().floating_panel;
     let panel_dimensions = measure_panel_size(row_count, width);
     let minimum_origin = default_origin(viewport);
     let maximum_origin = Pos2::new(
-        (viewport.right() - panel_dimensions.x - PANEL_MARGIN).max(minimum_origin.x),
-        (viewport.bottom() - panel_dimensions.y - PANEL_MARGIN).max(minimum_origin.y),
+        (viewport.right() - panel_dimensions.x - panel_metrics.margin).max(minimum_origin.x),
+        (viewport.bottom() - panel_dimensions.y - panel_metrics.margin).max(minimum_origin.y),
     );
     Pos2::new(
         requested_origin.x.clamp(minimum_origin.x, maximum_origin.x),
@@ -220,6 +208,7 @@ pub fn draw_floating_panel(
     session: &mut FloatingPanelSession,
     overlay_regions: &mut Vec<ShellRect>,
 ) -> FloatingPanelOutcome {
+    let panel_metrics = crate::style::editor_tokens().floating_panel;
     // Step 1: Place the panel at its dragged origin or at the viewport's
     // default corner, clamped to the viewport.
     let viewport = panel_ui.max_rect();
@@ -262,9 +251,9 @@ pub fn draw_floating_panel(
     let panel_bounds = build_panel_rect(panel_origin, row_count, panel.width);
     panel_ui.painter().rect(
         panel_bounds,
-        egui::CornerRadius::same(5),
+        egui::CornerRadius::same(panel_metrics.corner_radius),
         style::overlay(),
-        egui::Stroke::new(1.0, style::overlay_border()),
+        egui::Stroke::new(panel_metrics.border_width, style::overlay_border()),
         egui::StrokeKind::Inside,
     );
     panel_ui.painter().text(
@@ -343,6 +332,7 @@ mod tests {
 
     #[test]
     fn the_geometry_stacks_the_handle_and_the_rows() {
+        let panel_metrics = crate::style::editor_tokens().floating_panel;
         let view = viewport();
         assert_eq!(default_origin(view), Pos2::new(110.0, 60.0));
         let panel_bounds = build_panel_rect(default_origin(view), 2, 128.0);
@@ -354,7 +344,7 @@ mod tests {
         assert!(panel_bounds.contains_rect(row_bounds[1]));
         assert_eq!(
             row_bounds[1].min.y - row_bounds[0].max.y,
-            PANEL_ITEM_GAP,
+            panel_metrics.item_gap,
             "two rows sit one gap apart"
         );
         assert!(handle_rect(default_origin(view), 128.0).max.y <= row_bounds[0].min.y);
@@ -362,11 +352,12 @@ mod tests {
 
     #[test]
     fn the_clamp_keeps_the_panel_inside_and_pins_it_on_a_small_viewport() {
+        let panel_metrics = crate::style::editor_tokens().floating_panel;
         let view = viewport();
         let panel_origin = clamp_panel_origin(Pos2::new(5000.0, 5000.0), view, 2, 128.0);
         let panel_dimensions = measure_panel_size(2, 128.0);
-        assert!(panel_origin.x + panel_dimensions.x <= view.right() - PANEL_MARGIN + 1e-3);
-        assert!(panel_origin.y + panel_dimensions.y <= view.bottom() - PANEL_MARGIN + 1e-3);
+        assert!(panel_origin.x + panel_dimensions.x <= view.right() - panel_metrics.margin + 1e-3);
+        assert!(panel_origin.y + panel_dimensions.y <= view.bottom() - panel_metrics.margin + 1e-3);
         let tiny_viewport = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(40.0, 40.0));
         assert_eq!(
             clamp_panel_origin(Pos2::new(20.0, 20.0), tiny_viewport, 4, 128.0),
@@ -459,6 +450,7 @@ mod tests {
 
     #[test]
     fn a_handle_drag_moves_the_panel_and_the_clamp_holds_it_inside() {
+        let panel_metrics = crate::style::editor_tokens().floating_panel;
         let egui_context = egui::Context::default();
         let mut session = FloatingPanelSession::default();
         let mut overlay_regions = Vec::new();
@@ -512,7 +504,7 @@ mod tests {
             &mut overlay_regions,
         );
         let view = viewport();
-        assert!(pass_outcome.bounds.right() <= view.right() - PANEL_MARGIN + 40.0);
-        assert!(pass_outcome.bounds.bottom() <= view.bottom() - PANEL_MARGIN + 40.0);
+        assert!(pass_outcome.bounds.right() <= view.right() - panel_metrics.margin + 40.0);
+        assert!(pass_outcome.bounds.bottom() <= view.bottom() - panel_metrics.margin + 40.0);
     }
 }

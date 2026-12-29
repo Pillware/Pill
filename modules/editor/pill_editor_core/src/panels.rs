@@ -185,6 +185,36 @@ pub struct PanelContext<'a> {
     pub commands: &'a mut Vec<PanelCommand>,
 }
 
+impl<'a> PanelContext<'a> {
+    /// Builds the context one panel draw reads.
+    ///
+    /// `window` names the panel's own window when the draw is for one and is
+    /// `None` for its docked tab; `requested_window` names a window the editor
+    /// asked the panel to open.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        frames_per_second: f32,
+        selected_entity: Option<Entity>,
+        entities: &'a [PanelEntityRow],
+        detail: Option<&'a PanelEntityDetail>,
+        window: Option<&'a str>,
+        requested_window: Option<&'a str>,
+        answer: Option<&'a PanelAnswer>,
+        commands: &'a mut Vec<PanelCommand>,
+    ) -> Self {
+        Self {
+            frames_per_second,
+            selected_entity,
+            entities,
+            detail,
+            window,
+            requested_window,
+            answer,
+            commands,
+        }
+    }
+}
+
 /// The answer a modal window took, as the panel that asked reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelAnswer {
@@ -193,6 +223,15 @@ pub struct PanelAnswer {
     /// Whether the answer accepted the window: Enter or Apply yes, Escape or
     /// Cancel no.
     pub accepted: bool,
+}
+
+impl From<&crate::session::PanelWindowAnswer> for PanelAnswer {
+    fn from(answer: &crate::session::PanelWindowAnswer) -> Self {
+        Self {
+            window: answer.window.clone(),
+            accepted: answer.accepted,
+        }
+    }
 }
 
 /// One registered panel.
@@ -375,11 +414,6 @@ impl PanelRegistry {
     /// Returns whether the slot's module is still loaded.
     pub fn alive(&self, slot: u16) -> bool {
         self.get(slot).is_some_and(|entry| entry.alive())
-    }
-
-    /// Returns whether a live panel with this id is registered.
-    pub fn has_live(&self, id: &str) -> bool {
-        self.slot(id).is_some_and(|slot| self.alive(slot))
     }
 }
 

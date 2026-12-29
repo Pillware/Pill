@@ -38,12 +38,10 @@ pub use entities_panel::draw_entity_row_icon;
 pub use entities_panel::entities_panel;
 pub use entities_panel::entity_menu_items;
 pub use entities_panel::entity_row_icons;
-pub use entities_panel::entity_rows;
 pub use entities_panel::remember_entity_row_icons;
 pub use entities_panel::remember_hierarchy_row_rect;
 pub use entities_panel::DraggedEntity;
 pub use entities_panel::EntitiesPanelSession;
-pub use entities_panel::REVEAL_ROW_STROKE_WIDTH;
 
 /// The [`problems_panel`] module: build errors and warnings, grouped by module.
 pub mod problems_panel;
@@ -55,8 +53,8 @@ pub mod statistics_panel;
 
 pub use statistics_panel::statistics_panel;
 
-/// The [`systems_panel`] module: the Systems panel's pause and step controls
-/// and its recorded system toggles.
+/// The [`systems_panel`] module: the Systems panel's enabled count, its Project
+/// and Engine sections, each system's recorded toggle and its access lists.
 pub mod systems_panel;
 
 pub use systems_panel::systems_panel;
@@ -140,7 +138,7 @@ mod tests {
             .build()
             .expect("entity builds");
         engine.register_system("tick", || {});
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let mut selection = EditorSelection::default();
         let mut dialog: Option<AssetDialog> = None;
         let mut pending = PendingEditorCommands::default();
@@ -198,8 +196,6 @@ mod tests {
                         overlay_regions: &mut regions,
                         drag_out: &mut drag_out,
                         previews: &mut previews,
-                        unsaved_paths: &[],
-                        reveal: &mut RevealSession::default(),
                         placements: &mut PlacementHost {
                             commands: &[],
                             states: &pill_editor_core::placements::CommandStates::default(),
@@ -207,7 +203,13 @@ mod tests {
                             invocations: &mut Vec::new(),
                         },
                     };
-                    assets_panel(ui, &snapshot, &mut browser, &mut writes);
+                    assets_panel(
+                        ui,
+                        &snapshot,
+                        &mut browser,
+                        &mut writes,
+                        &mut RevealSession::default(),
+                    );
                 }
                 preferences_panel(
                     ui,
@@ -238,7 +240,7 @@ mod tests {
             .build()
             .expect("entity builds");
         engine.register_system("a_system_with_a_rather_long_name_for_its_row", || {});
-        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         let mut selection = EditorSelection::default();
         let mut dialog: Option<AssetDialog> = None;
         let mut pending = PendingEditorCommands::default();
@@ -294,8 +296,6 @@ mod tests {
                     overlay_regions: &mut regions,
                     drag_out: &mut drag_out,
                     previews: &mut previews,
-                    unsaved_paths: &[],
-                    reveal: &mut RevealSession::default(),
                     placements: &mut PlacementHost {
                         commands: &[],
                         states: &pill_editor_core::placements::CommandStates::default(),
@@ -303,7 +303,13 @@ mod tests {
                         invocations: &mut Vec::new(),
                     },
                 };
-                assets_panel(ui, &snapshot, &mut browser, &mut writes);
+                assets_panel(
+                    ui,
+                    &snapshot,
+                    &mut browser,
+                    &mut writes,
+                    &mut RevealSession::default(),
+                );
             }),
         ));
         extents.push((

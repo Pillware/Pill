@@ -40,19 +40,6 @@ use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
 // =============================================================================
-// Constants
-// =============================================================================
-
-/// The indent one nesting level of a settings document adds, in points.
-///
-/// The whole row moves right, so a container's children read as belonging to
-/// it, while the label column keeps the width every level uses.
-pub const SETTINGS_ROW_INDENT: f32 = 12.0;
-
-/// The width the remove button takes at the end of a list row, in points.
-pub const LIST_REMOVE_WIDTH: f32 = 18.0;
-
-// =============================================================================
 // Types
 // =============================================================================
 
@@ -154,6 +141,7 @@ pub fn settings_heading(ui: &mut egui::Ui, key: &str) {
 /// more than a short settings key needs.
 #[track_caller]
 pub fn settings_level(ui: &mut egui::Ui, add_contents: &mut dyn FnMut(&mut egui::Ui)) {
+    let inspector_metrics = style::editor_tokens().inspector;
     let level_container = begin_container(|| {
         RecordedContainer::new(
             ElementRole::SettingsLevel,
@@ -163,7 +151,7 @@ pub fn settings_level(ui: &mut egui::Ui, add_contents: &mut dyn FnMut(&mut egui:
         )
     });
     let previous = ui.spacing().indent;
-    ui.spacing_mut().indent = SETTINGS_ROW_INDENT;
+    ui.spacing_mut().indent = inspector_metrics.settings_row_indent;
     let response = ui.indent("pill.settings", |ui| add_contents(ui));
     ui.spacing_mut().indent = previous;
     end_container(level_container, response.response.rect);
@@ -339,6 +327,8 @@ pub fn reference_list_entry_row(
     field: &AssetReferenceField,
     walk: &mut SettingsWalk<'_>,
 ) -> egui::Rect {
+    let inspector_metrics = style::editor_tokens().inspector;
+    let row_metrics = style::metrics();
     let key = field.key.as_str();
     let drag = ListEntryDrag {
         family: family.to_owned(),
@@ -355,7 +345,7 @@ pub fn reference_list_entry_row(
     let mut remove_clicked = false;
     let response = ui
         .allocate_ui_with_layout(
-            egui::vec2(row_width, ROW_HEIGHT),
+            egui::vec2(row_width, row_metrics.row_height),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 // The handle shows the row's place and is what tells a person
@@ -363,7 +353,7 @@ pub fn reference_list_entry_row(
                 // value the block reads back on release.
                 let handle = ui
                     .add_sized(
-                        egui::vec2(label_column_width(ui), ROW_HEIGHT),
+                        egui::vec2(label_column_width(ui), row_metrics.row_height),
                         egui::Label::new(
                             icons::rich(icons::Icon::ArrowsOutCardinal, &index.to_string())
                                 .color(style::text_muted()),
@@ -375,7 +365,7 @@ pub fn reference_list_entry_row(
                 kit::tooltip::on_hover_text(handle, "Drag to reorder the list");
                 label_gap(ui);
                 let button = ui.add_sized(
-                    egui::vec2(picker_width, ROW_HEIGHT),
+                    egui::vec2(picker_width, row_metrics.row_height),
                     egui::Button::new(icons::rich(
                         assets_tiles::asset_type_icon(walk.icons_declared, &field.target),
                         &text,
@@ -385,12 +375,7 @@ pub fn reference_list_entry_row(
                 let button = button.interact(egui::Sense::click_and_drag());
                 button.dnd_set_drag_payload(drag);
                 if let Some(dropped) = dropped_asset_path(&button) {
-                    chosen = walk
-                        .assets
-                        .iter()
-                        .find(|row| row.key() == dropped)
-                        .and_then(|row| row.guid.clone())
-                        .map(Some);
+                    chosen = texture_guid_for(walk.assets, &dropped).map(Some);
                 }
                 if button.clicked() {
                     walk.session.reference_picker.open_key = Some(key.to_string());
@@ -405,7 +390,7 @@ pub fn reference_list_entry_row(
                 button_rect = Some(button.rect);
                 if kit::tooltip::on_hover_text(
                     ui.add_sized(
-                        egui::vec2(LIST_REMOVE_WIDTH, ROW_HEIGHT),
+                        egui::vec2(inspector_metrics.list_remove_width, row_metrics.row_height),
                         egui::Button::new("x").small(),
                     ),
                     "Remove this entry",
@@ -418,31 +403,8 @@ pub fn reference_list_entry_row(
         )
         .response;
     if let Some(rect) = button_rect {
-        let candidates = if walk.session.reference_picker.open_key.as_deref() == Some(key) {
-            collect_settings_reference_candidates(walk, field)
-        } else {
-            Vec::new()
-        };
-        let outcome = reference_field::draw_reference_dropdown(
-            ui,
-            reference_field::ReferenceDropdown {
-                field_id: build_settings_reference_field_id(key),
-                key,
-                search_hint: "Search assets",
-                allow_none: false,
-                is_set: field.guid.is_some(),
-                focus_icon: icons::Icon::FileMagnifyingGlass,
-                candidates: &candidates,
-            },
-            rect,
-            &mut walk.session.reference_picker,
-            walk.overlay_regions,
-        );
-        match outcome {
-            Some(reference_field::ReferenceAction::Pick(guid)) => chosen = Some(Some(guid)),
-            Some(reference_field::ReferenceAction::Clear) => chosen = Some(None),
-            Some(reference_field::ReferenceAction::Focus(focus)) => walk.pending.focus_asset(focus),
-            None => {}
+        if let Some(reference) = settings_reference_dropdown(ui, rect, field, walk) {
+            chosen = Some(reference);
         }
     }
     if remove_clicked {
@@ -462,12 +424,8 @@ pub fn reference_list_entry_row(
         );
     }
     if let Some(reference) = chosen {
-        let value = match reference {
-            Some(guid) if field.nested => serde_json::json!({ "guid": guid }),
-            Some(guid) => JsonValue::String(guid),
-            None => JsonValue::Null,
-        };
-        settings_commit(walk.pending, asset_path, root, key, value);
+        let settings_value = reference_value(field, reference);
+        settings_commit(walk.pending, asset_path, root, key, settings_value);
     }
     remember_list_row_rect(walk.session, asset_path, family, index, response.rect);
     response.rect
@@ -485,28 +443,24 @@ pub fn list_append_row(
     field: &AssetReferenceField,
     walk: &mut SettingsWalk<'_>,
 ) {
+    let row_metrics = style::metrics();
     let mut chosen: Option<Option<String>> = None;
     let mut button_rect = None;
     let row_width = ui.available_width();
     let picker_width = list_picker_width(ui, row_width);
     ui.allocate_ui_with_layout(
-        egui::vec2(row_width, ROW_HEIGHT),
+        egui::vec2(row_width, row_metrics.row_height),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             // An empty label column keeps the button under the entries' pickers.
             label_cell(ui, "", None);
             label_gap(ui);
             let button = ui.add_sized(
-                egui::vec2(picker_width, ROW_HEIGHT),
+                egui::vec2(picker_width, row_metrics.row_height),
                 egui::Button::new(icons::rich(icons::Icon::Plus, "Add")),
             );
             if let Some(dropped) = dropped_asset_path(&button) {
-                chosen = walk
-                    .assets
-                    .iter()
-                    .find(|row| row.key() == dropped)
-                    .and_then(|row| row.guid.clone())
-                    .map(Some);
+                chosen = texture_guid_for(walk.assets, &dropped).map(Some);
             }
             if button.clicked() {
                 walk.session.reference_picker.open_key = Some(field.key.clone());
@@ -516,40 +470,13 @@ pub fn list_append_row(
         },
     );
     if let Some(rect) = button_rect {
-        let candidates =
-            if walk.session.reference_picker.open_key.as_deref() == Some(field.key.as_str()) {
-                collect_settings_reference_candidates(walk, field)
-            } else {
-                Vec::new()
-            };
-        let outcome = reference_field::draw_reference_dropdown(
-            ui,
-            reference_field::ReferenceDropdown {
-                field_id: build_settings_reference_field_id(&field.key),
-                key: field.key.as_str(),
-                search_hint: "Search assets",
-                allow_none: false,
-                is_set: field.guid.is_some(),
-                focus_icon: icons::Icon::FileMagnifyingGlass,
-                candidates: &candidates,
-            },
-            rect,
-            &mut walk.session.reference_picker,
-            walk.overlay_regions,
-        );
-        match outcome {
-            Some(reference_field::ReferenceAction::Pick(guid)) => chosen = Some(Some(guid)),
-            Some(reference_field::ReferenceAction::Clear) => chosen = Some(None),
-            Some(reference_field::ReferenceAction::Focus(focus)) => walk.pending.focus_asset(focus),
-            None => {}
+        if let Some(reference) = settings_reference_dropdown(ui, rect, field, walk) {
+            chosen = Some(reference);
         }
     }
     if let Some(reference) = chosen {
-        let value = match reference {
-            Some(guid) => serde_json::json!({ "guid": guid }),
-            None => JsonValue::Null,
-        };
-        settings_commit(walk.pending, asset_path, root, &field.key, value);
+        let settings_value = reference_value(field, reference);
+        settings_commit(walk.pending, asset_path, root, &field.key, settings_value);
     }
 }
 
@@ -666,15 +593,21 @@ pub fn moved_entry(entries: &[JsonValue], from: usize, to: usize) -> Vec<JsonVal
 
 /// Returns the width a list row's picker takes: the row's width less its label
 /// column, the gap after it, its remove button and the spacing around them,
-/// and never less than [`CONTROL_MIN_WIDTH`].
+/// and never less than `editor.metrics.control_min_width`.
 ///
 /// The trailing spacing is egui's own. A row's extent includes the gap its
 /// last control leaves, so a row sized without it comes back one gap wider and
 /// pushes every row below it out of the panel.
 pub fn list_picker_width(ui: &egui::Ui, row_width: f32) -> f32 {
+    let inspector_metrics = style::editor_tokens().inspector;
+    let row_metrics = style::metrics();
     let spacing = ui.spacing().item_spacing.x;
-    (row_width - label_column_width(ui) - ROW_LABEL_GAP - LIST_REMOVE_WIDTH - 2.0 * spacing)
-        .max(CONTROL_MIN_WIDTH)
+    (row_width
+        - label_column_width(ui)
+        - row_metrics.row_label_gap
+        - inspector_metrics.list_remove_width
+        - 2.0 * spacing)
+        .max(row_metrics.control_min_width)
 }
 
 /// Remembers a list row's rectangle and logs it once per placement, keyed
@@ -691,21 +624,22 @@ pub fn remember_list_row_rect(
     rect: egui::Rect,
 ) {
     let key = format!("{asset_path}:{family}[{index}]");
-    let Some(rect) =
-        inspector_fields::record_row_placement(&mut session.settings_row_rects, &key, rect)
-    else {
+    let Some(logged_rect) = log_rect_once(
+        &mut session.settings_row_rects,
+        session.log_rects,
+        key.clone(),
+        rect,
+        true,
+    ) else {
         return;
     };
-    if !session.log_rects {
-        return;
-    }
     pill_core::debug!(
         target: telemetry_target::EDITOR,
         row = key.as_str(),
-        min_x = rect.min.x,
-        min_y = rect.min.y,
-        max_x = rect.max.x,
-        max_y = rect.max.y,
+        min_x = logged_rect.min.x,
+        min_y = logged_rect.min.y,
+        max_x = logged_rect.max.x,
+        max_y = logged_rect.max.y,
         "settings list row rect"
     );
 }
@@ -939,15 +873,6 @@ pub fn reference_guid(value: &JsonValue) -> Option<String> {
     }
 }
 
-/// Returns the listing rows a reference's picker offers: the assets whose type
-/// is the one the registry named for the field.
-///
-/// Only the listing's files are returned. [`reference_picker`] adds the store's
-/// own assets beside them.
-pub fn reference_candidates<'a>(assets: &'a [AssetListing], target: &str) -> Vec<&'a AssetListing> {
-    inspector::picker_candidates(assets, &[], Some(target)).0
-}
-
 /// Returns the list family a reference field's key belongs to.
 ///
 /// `passes[3]` is an entry of `passes`. A key without brackets is a plain
@@ -999,6 +924,7 @@ pub fn reference_row(
     field: &AssetReferenceField,
     walk: &mut SettingsWalk<'_>,
 ) {
+    let row_metrics = style::metrics();
     let key = field.key.as_str();
     let label = settings_row_label(key);
     let text = reference_text(field);
@@ -1021,7 +947,7 @@ pub fn reference_row(
                     is_muted: false,
                     is_set: field.guid.is_some(),
                     is_clearable: true,
-                    row_height: ROW_HEIGHT,
+                    row_height: row_metrics.row_height,
                     focus: reference_path(field, assets)
                         .and_then(|path| inspector::find_listing_key_for_path(assets, path)),
                 },
@@ -1031,12 +957,8 @@ pub fn reference_row(
                 candidates: &candidates,
                 side_button: None,
                 drop_handler: Some(&mut |_ui, response| {
-                    dropped_asset_path(response).and_then(|dropped| {
-                        assets
-                            .iter()
-                            .find(|row| row.key() == dropped)
-                            .and_then(|row| row.guid.clone())
-                    })
+                    dropped_asset_path(response)
+                        .and_then(|dropped| texture_guid_for(assets, &dropped))
                 }),
             },
             &mut walk.session.reference_picker,
@@ -1059,12 +981,8 @@ pub fn reference_row(
     });
 
     if let Some(reference) = chosen {
-        let value = match reference {
-            Some(guid) if field.nested => serde_json::json!({ "guid": guid }),
-            Some(guid) => JsonValue::String(guid),
-            None => JsonValue::Null,
-        };
-        settings_commit(walk.pending, asset_path, root, key, value);
+        let settings_value = reference_value(field, reference);
+        settings_commit(walk.pending, asset_path, root, key, settings_value);
     }
 }
 
@@ -1123,6 +1041,60 @@ pub fn collect_settings_reference_candidates(
         });
     }
     candidates
+}
+
+/// Draws `field`'s reference dropdown at `rect` while the picker is open for
+/// its key, and answers the reference the person picked.
+///
+/// The candidates are collected only while the dropdown is open, so a closed
+/// picker does no work for a row that draws every frame.
+pub fn settings_reference_dropdown(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    field: &AssetReferenceField,
+    walk: &mut SettingsWalk<'_>,
+) -> Option<Option<String>> {
+    let key = field.key.as_str();
+    if walk.session.reference_picker.open_key.as_deref() != Some(key) {
+        return None;
+    }
+    let candidates = collect_settings_reference_candidates(walk, field);
+    let outcome = reference_field::draw_reference_dropdown(
+        ui,
+        reference_field::ReferenceDropdown {
+            field_id: build_settings_reference_field_id(key),
+            key,
+            search_hint: "Search assets",
+            allow_none: false,
+            is_set: field.guid.is_some(),
+            focus_icon: icons::Icon::FileMagnifyingGlass,
+            candidates: &candidates,
+        },
+        rect,
+        &mut walk.session.reference_picker,
+        walk.overlay_regions,
+    );
+    match outcome {
+        Some(reference_field::ReferenceAction::Pick(guid)) => Some(Some(guid)),
+        Some(reference_field::ReferenceAction::Clear) => Some(None),
+        Some(reference_field::ReferenceAction::Focus(focus)) => {
+            walk.pending.focus_asset(focus);
+            None
+        }
+        None => None,
+    }
+}
+
+/// The settings value a chosen reference writes at `field`.
+///
+/// A nested reference writes the object form the document uses; a texture
+/// slot writes the bare guid string; clearing writes null.
+pub fn reference_value(field: &AssetReferenceField, reference: Option<String>) -> JsonValue {
+    match reference {
+        Some(guid) if field.nested => serde_json::json!({ "guid": guid }),
+        Some(guid) => JsonValue::String(guid),
+        None => JsonValue::Null,
+    }
 }
 
 /// Returns the guid of the listing row a path names.
@@ -1230,14 +1202,29 @@ mod tests {
             ),
         ];
         let shaders = |target: &str| -> Vec<String> {
-            reference_candidates(&assets, target)
-                .iter()
-                .map(|row| row.path.clone())
-                .collect()
+            let (rows, _) = inspector::picker_candidates(&assets, &[], Some(target));
+            rows.iter().map(|row| row.path.clone()).collect()
         };
         assert_eq!(shaders("pill_rendering::Shader"), vec!["shaders/pbr.hlsl"]);
         assert_eq!(shaders("Texture"), vec!["textures/rock.png"]);
         assert_eq!(shaders("RenderPass"), vec!["passes/opaque.render_pass"]);
+    }
+
+    /// A drop resolves through the listing key to the row's guid. A row with
+    /// no guid is not pickable, and a key the listing does not hold resolves
+    /// to nothing.
+    #[test]
+    fn a_drop_resolves_to_the_listed_rows_guid() {
+        let assets = vec![
+            row("textures/rock.png", "pill_rendering::Texture", Some("rock")),
+            row("textures/raw.png", "pill_rendering::Texture", None),
+        ];
+        assert_eq!(
+            texture_guid_for(&assets, "textures/rock.png"),
+            Some("rock".to_string())
+        );
+        assert_eq!(texture_guid_for(&assets, "textures/raw.png"), None);
+        assert_eq!(texture_guid_for(&assets, "textures/missing.png"), None);
     }
 
     /// A drop between rows moves the entry there. A move downwards ends one

@@ -81,9 +81,7 @@ pub(super) fn apply(
             snap_angle,
         } => {
             let world = engine.world_mut();
-            if world.get_resource::<crate::gizmo::GizmoState>().is_none() {
-                world.insert_resource(crate::gizmo::GizmoState::default());
-            }
+            crate::commands::ensure_resource::<crate::gizmo::GizmoState>(world);
             // Step 1: write the settings this row names. A field the command
             // leaves as `None` keeps its current value, so a row that changes
             // one setting leaves the others alone.
@@ -131,9 +129,7 @@ pub(super) fn apply(
 
         EditorCommand::CycleGizmoSpace => {
             let world = engine.world_mut();
-            if world.get_resource::<crate::gizmo::GizmoState>().is_none() {
-                world.insert_resource(crate::gizmo::GizmoState::default());
-            }
+            crate::commands::ensure_resource::<crate::gizmo::GizmoState>(world);
             // Step 1: Ask the active tool which frames it offers for what the
             // gizmo draws on.
             let frames = crate::tools::selection_frames(world);
@@ -174,12 +170,7 @@ pub(super) fn apply(
 
         EditorCommand::SetGBufferDebugView { view } => {
             let world = engine.world_mut();
-            if world
-                .get_resource::<pill_renderer_api::SurfaceCameras>()
-                .is_none()
-            {
-                world.insert_resource(pill_renderer_api::SurfaceCameras::default());
-            }
+            crate::commands::ensure_resource::<pill_renderer_api::SurfaceCameras>(world);
             let Some(surface_cameras) =
                 world.get_resource_mut::<pill_renderer_api::SurfaceCameras>()
             else {
@@ -319,9 +310,7 @@ pub(super) fn apply(
 /// line, so the person sees it as a popup instead of only in the Console.
 fn push_play_refusal_notice(world: &mut pill_engine::World, reason: &str) {
     use crate::notices::{EditorNotices, Notification};
-    if world.get_resource::<EditorNotices>().is_none() {
-        world.insert_resource(EditorNotices::default());
-    }
+    crate::commands::ensure_resource::<EditorNotices>(world);
     let Some(notices) = world.get_resource_mut::<EditorNotices>() else {
         return;
     };
@@ -343,12 +332,7 @@ fn remember_active_space(
     let Some(tool) = tool else {
         return;
     };
-    if world
-        .get_resource::<crate::tools::ToolSpaceChoices>()
-        .is_none()
-    {
-        world.insert_resource(crate::tools::ToolSpaceChoices::default());
-    }
+    crate::commands::ensure_resource::<crate::tools::ToolSpaceChoices>(world);
     if let Some(choices) = world.get_resource_mut::<crate::tools::ToolSpaceChoices>() {
         choices.remember(&tool, space, frame);
     }

@@ -79,7 +79,10 @@ pub fn draw_floating_popup(
     let mut nested_popups: Vec<egui::Rect> = Vec::new();
     let area = egui::Area::new(id)
         .order(egui::Order::Foreground)
-        .fixed_pos(egui::pos2(anchor.left(), anchor.bottom() + 2.0))
+        .fixed_pos(egui::pos2(
+            anchor.left(),
+            anchor.bottom() + crate::style::metrics().popup_gap,
+        ))
         .show(ui.ctx(), |ui| {
             show_frame(
                 ui,
@@ -93,12 +96,7 @@ pub fn draw_floating_popup(
             );
         });
     let popup_rect = area.response.rect;
-    regions.push(ShellRect {
-        x: popup_rect.min.x,
-        y: popup_rect.min.y,
-        width: popup_rect.width(),
-        height: popup_rect.height(),
-    });
+    regions.push(ShellRect::from_rect(popup_rect));
     // Step 2: decide whether this frame's press landed outside the anchor, the
     // popup and every popup the contents opened inside it.
     let press = ui.input(|input| (input.pointer.any_pressed(), input.pointer.interact_pos()));

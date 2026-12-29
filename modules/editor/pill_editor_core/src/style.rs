@@ -11,8 +11,12 @@
 //!   and the re-install a pop-out window or the no-shell fallback needs.
 //! - [`palette`] and the role accessors ([`text`], [`panel`], [`accent`], ...):
 //!   the colours the shell needs beyond egui's own visuals.
-//! - [`dock_style`]: the `egui_dock` styling (flat tabs merged with their
-//!   bodies, thin separators) built from the same tokens.
+//! - [`editor_tokens`], [`metrics`] and [`icon_metrics`]: the theme's
+//!   `editor` section, which the widgets and the shell's dock style read.
+//! - [`draw_in_field_style`], [`draw_in_check_box_style`], [`draw_in_menu_row_style`]
+//!   and [`apply_editor_menu_style`]: the look of each kind of control egui
+//!   draws through one shared set of widget states, written over a `Ui`'s
+//!   style for the controls of that kind.
 //!
 //! # Design
 //!
@@ -28,11 +32,15 @@
 use std::sync::{Arc, OnceLock, RwLock};
 
 // External crates
-use egui::{Color32, Context, CornerRadius, Stroke};
+use egui::{Color32, Context};
 use pill_core::telemetry::telemetry_target;
 use pill_engine::RunMode;
+use pill_ui_theme::editor_tokens::{
+    CheckBoxStyle, EditorMetrics, FieldStyle, IconMetrics, MenuRowStyle,
+};
 use pill_ui_theme::{
-    Rgba, Shadow as TokenShadow, Stroke as TokenStroke, Theme, WidgetStates, WidgetStyle,
+    EditorTokens, Rgba, Shadow as TokenShadow, Stroke as TokenStroke, Theme, WidgetStates,
+    WidgetStyle,
 };
 
 // Current crate
@@ -47,9 +55,13 @@ const BODY_FONT_BYTES: &[u8] = include_bytes!("../assets/Inter-Variable.ttf");
 /// The code font's bytes: JetBrains Mono, vendored under `assets/` with its
 /// OFL text.
 const MONOSPACE_FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Variable.ttf");
-/// The names the two fonts are registered under in egui.
+/// The names the fonts are registered under in egui.
 const BODY_FONT_KEY: &str = "editor.body";
 const MONOSPACE_FONT_KEY: &str = "editor.monospace";
+/// The semibold face: the body font's bytes drawn at [`SEMIBOLD_WEIGHT`].
+const SEMIBOLD_FONT_KEY: &str = "editor.semibold";
+/// The `wght` axis value the semibold face draws Inter's variable font at.
+const SEMIBOLD_WEIGHT: f32 = 600.0;
 
 // =============================================================================
 // The recorded palette
@@ -166,6 +178,8 @@ struct ResolvedTheme {
     theme: Theme,
     /// [`ResolvedTheme::theme`] as egui colours.
     palette: Palette,
+    /// The editor section's colour roles as egui colours.
+    editor_colors: EditorColors,
     /// The layers [`ResolvedTheme::theme`] was merged from, in apply order.
     layers: Vec<ThemeLayerInfo>,
     /// The font bytes the layers resolved.
@@ -189,9 +203,11 @@ fn resolved_theme() -> &'static RwLock<ResolvedTheme> {
     RESOLVED_THEME.get_or_init(|| {
         let theme = default_theme();
         let palette = Palette::from_theme(&theme);
+        let editor_colors = EditorColors::from_theme(&theme);
         RwLock::new(ResolvedTheme {
             theme,
             palette,
+            editor_colors,
             layers: vec![ThemeLayerInfo::code()],
             fonts: kit::style::ThemeFonts::default(),
             generation: 1,
@@ -255,7 +271,7 @@ pub fn read_text_style_size(style_name: &str) -> Option<f32> {
     })
 }
 
-/// The active dock tab's accent line width, in points, from the theme's
+/// The dock tab underline width, in points, from the theme's
 /// `shape.tab_underline_width`.
 pub fn tab_underline_width() -> f32 {
     read_resolved_theme(|resolved| resolved.theme.shape.tab_underline_width)
@@ -405,6 +421,377 @@ pub fn log_stripe() -> Color32 {
     palette().log_stripe
 }
 
+// =============================================================================
+// The editor section
+// =============================================================================
+
+/// Declares [`EditorColors`], its copy from a theme and one accessor per role,
+/// from one list of the editor palette's roles.
+macro_rules! editor_color_roles {
+    ($( $(#[doc = $role_doc:literal])* $role:ident, )*) => {
+        /// The editor section's colour roles as egui colours, copied from the
+        /// last installed theme the way [`Palette`] copies the shared roles.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct EditorColors {
+            $( $(#[doc = $role_doc])* pub $role: Color32, )*
+        }
+
+        impl EditorColors {
+            /// The editor roles of `theme`.
+            fn from_theme(theme: &Theme) -> Self {
+                let palette = &theme.editor.palette;
+                Self {
+                    $( $role: to_egui_color(palette.$role), )*
+                }
+            }
+        }
+
+        $(
+            $(#[doc = $role_doc])*
+            ///
+            /// Read from the last installed theme's editor section.
+            pub fn $role() -> Color32 {
+                editor_colors().$role
+            }
+        )*
+    };
+}
+
+editor_color_roles! {
+    /// A field's fill under the pointer.
+    well_hover,
+    /// A field's border under the pointer, and the selected tree guide.
+    line_hover,
+    /// A check box's border under the pointer, and a tree caret.
+    line_strong,
+    /// The border of a field being edited, dragged or focused.
+    field_border_active,
+    /// A disabled icon.
+    icon_disabled,
+    /// A button or toggle under the pointer.
+    control_hover,
+    /// A disabled button's fill.
+    control_disabled,
+    /// A switch's track while it is on.
+    switch_on,
+    /// A switch's track while it is on, under the pointer.
+    switch_on_hover,
+    /// A toggle while it is on, under the pointer.
+    selection_hover,
+    /// The X axis letter.
+    axis_x_text,
+    /// The fill behind the X axis letter.
+    axis_x_fill,
+    /// The Y axis letter.
+    axis_y_text,
+    /// The fill behind the Y axis letter.
+    axis_y_fill,
+    /// The Z axis letter, and the play tag's text.
+    axis_z_text,
+    /// The fill behind the Z axis letter.
+    axis_z_fill,
+    /// A warning tag's fill.
+    tag_warn_fill,
+    /// A neutral tag's fill.
+    tag_neutral_fill,
+    /// The play tag's fill.
+    tag_play_fill,
+    /// A viewport toolbar cell under the pointer.
+    overlay_hover,
+    /// A viewport toolbar chevron cell while its popup is open.
+    overlay_open,
+    /// The backdrop behind a modal prompt.
+    modal_backdrop,
+    /// The ring inside a colour swatch.
+    swatch_ring,
+}
+
+/// The editor section's colour roles the last installed theme recorded.
+pub fn editor_colors() -> EditorColors {
+    read_resolved_theme(|resolved| resolved.editor_colors)
+}
+
+/// The editor section of the last installed theme, by value.
+///
+/// A widget reads it once per draw call and passes the groups it needs down,
+/// so one draw holds no lock and sees one theme throughout.
+pub fn editor_tokens() -> EditorTokens {
+    read_resolved_theme(|resolved| resolved.theme.editor)
+}
+
+/// The measures many editor widgets share, from the last installed theme.
+pub fn metrics() -> EditorMetrics {
+    read_resolved_theme(|resolved| resolved.theme.editor.metrics)
+}
+
+/// The icon size of each role, from the last installed theme.
+pub fn icon_metrics() -> IconMetrics {
+    read_resolved_theme(|resolved| resolved.theme.editor.icons)
+}
+
+// =============================================================================
+// The look of each kind of control
+// =============================================================================
+
+/// Writes a value field's look over `style`: the widget states egui draws a
+/// drag value, a text field and a dropdown's button with, the text field's
+/// fill, the border a focused text field draws and the field's least height.
+///
+/// A button keeps the theme's own widget states; a field is drawn with this
+/// look instead, so the two can differ although egui gives them one set of
+/// states.
+pub fn apply_field_style(style: &mut egui::Style, field: &FieldStyle) {
+    let widgets = &mut style.visuals.widgets;
+    for (widget_state, fill, border, text) in [
+        (&mut widgets.inactive, field.fill, field.border, field.text),
+        (
+            &mut widgets.hovered,
+            field.fill_hover,
+            field.border_hover,
+            field.text_hover,
+        ),
+        (
+            &mut widgets.active,
+            field.fill_active,
+            field.border_active,
+            field.text_hover,
+        ),
+        (
+            &mut widgets.open,
+            field.fill_hover,
+            field.border_open,
+            field.text_hover,
+        ),
+    ] {
+        widget_state.weak_bg_fill = to_egui_color(fill);
+        widget_state.bg_stroke = build_border_stroke(field.border_width, border);
+        widget_state.fg_stroke.color = to_egui_color(text);
+        widget_state.corner_radius = egui::CornerRadius::same(field.corner_radius);
+    }
+    style.visuals.text_edit_bg_color = Some(to_egui_color(field.fill));
+    style.visuals.selection.stroke = build_border_stroke(field.border_width, field.border_focused);
+    style.spacing.interact_size.y = field.height;
+}
+
+/// Writes a check box's look over `style`: the box's fill, border and corners
+/// per state, the mark's colour and the box's size.
+///
+/// A ticked box keeps its ticked fill in every state, because egui gives a
+/// check box no state of its own for being ticked; only its border follows the
+/// pointer.
+pub fn apply_check_box_style(style: &mut egui::Style, check_box: &CheckBoxStyle, is_checked: bool) {
+    let widgets = &mut style.visuals.widgets;
+    let [rest_fill, hover_fill, pressed_fill] = if is_checked {
+        [check_box.fill_checked; 3]
+    } else {
+        [check_box.fill, check_box.fill_hover, check_box.fill_active]
+    };
+    write_widget_state(
+        &mut widgets.inactive,
+        rest_fill,
+        build_border_stroke(check_box.border_width, check_box.border),
+        check_box.check,
+        check_box.corner_radius,
+    );
+    write_widget_state(
+        &mut widgets.hovered,
+        hover_fill,
+        build_border_stroke(check_box.border_width, check_box.border_hover),
+        check_box.check_hover,
+        check_box.corner_radius,
+    );
+    write_widget_state(
+        &mut widgets.active,
+        pressed_fill,
+        build_border_stroke(check_box.border_width, check_box.border_active),
+        check_box.check_hover,
+        check_box.corner_radius,
+    );
+    style.spacing.icon_width = check_box.size;
+    style.spacing.icon_width_inner = check_box.check_size;
+}
+
+/// Writes a menu row's look over `style`: the fill under the pointer, while
+/// pressed and behind an open submenu, the text colours, the corners, the
+/// row's least height and the space between rows.
+///
+/// A row's fill and border at rest stay what its container gives it: none in
+/// a menu, whose style egui writes first, and the theme's in a list.
+pub fn apply_menu_row_style(style: &mut egui::Style, menu_row: &MenuRowStyle) {
+    let widgets = &mut style.visuals.widgets;
+    widgets.inactive.fg_stroke.color = to_egui_color(menu_row.text);
+    widgets.inactive.corner_radius = egui::CornerRadius::same(menu_row.corner_radius);
+    for (widget_state, fill) in [
+        (&mut widgets.hovered, menu_row.fill_hover),
+        (&mut widgets.active, menu_row.fill_active),
+        (&mut widgets.open, menu_row.fill_hover),
+    ] {
+        widget_state.weak_bg_fill = to_egui_color(fill);
+        widget_state.fg_stroke.color = to_egui_color(menu_row.text_hover);
+        widget_state.corner_radius = egui::CornerRadius::same(menu_row.corner_radius);
+    }
+    style.spacing.interact_size.y = menu_row.height;
+    style.spacing.item_spacing.y = menu_row.gap;
+}
+
+/// The style every editor menu is drawn with: egui's own menu style, then the
+/// menu row's look from the last installed theme.
+///
+/// A menu's popup starts from the context's style, not from the `Ui` that
+/// opened it, so a menu is given this function rather than a scope around it.
+/// egui carries the function from a menu to its submenus. It is a plain
+/// function in this crate, which never reloads, so egui never holds code from
+/// a reloadable image.
+pub fn apply_editor_menu_style(style: &mut egui::Style) {
+    egui::containers::menu::menu_style(style);
+    apply_menu_row_style(style, &editor_tokens().menu_row);
+}
+
+/// The menu configuration a menu button opens its menu with, so the menu and
+/// its submenus are drawn with [`apply_editor_menu_style`].
+pub fn build_editor_menu_config() -> egui::containers::menu::MenuConfig {
+    egui::containers::menu::MenuConfig::new().style(apply_editor_menu_style)
+}
+
+/// Runs `add_contents` with the value field's look ([`apply_field_style`]),
+/// then gives `ui` its own style back.
+pub fn draw_in_field_style<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let field = editor_tokens().field;
+    draw_in_style(ui, |style| apply_field_style(style, &field), add_contents)
+}
+
+/// Adds `text_edit` with the value field's look and at least the field's
+/// height, its text centred in it.
+///
+/// egui sizes a text box by its text alone, not by the interact height the
+/// field's look sets, so the height is given to the text box itself.
+pub fn draw_field_text_edit(ui: &mut egui::Ui, text_edit: egui::TextEdit<'_>) -> egui::Response {
+    let field = editor_tokens().field;
+    draw_in_style(
+        ui,
+        |style| apply_field_style(style, &field),
+        |ui| {
+            ui.add(
+                text_edit
+                    .min_size(egui::vec2(0.0, field.height))
+                    .vertical_align(egui::Align::Center),
+            )
+        },
+    )
+}
+
+/// Runs `add_contents` with the check box's look ([`apply_check_box_style`])
+/// for a box that is ticked when `is_checked` is, then gives `ui` its own
+/// style back.
+pub fn draw_in_check_box_style<R>(
+    ui: &mut egui::Ui,
+    is_checked: bool,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let check_box = editor_tokens().check_box;
+    draw_in_style(
+        ui,
+        |style| apply_check_box_style(style, &check_box, is_checked),
+        add_contents,
+    )
+}
+
+/// Runs `add_contents` with the menu row's look ([`apply_menu_row_style`]),
+/// then gives `ui` its own style back. A dropdown's list and the command
+/// palette draw their rows through it; a menu is given
+/// [`apply_editor_menu_style`] instead.
+pub fn draw_in_menu_row_style<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let menu_row = editor_tokens().menu_row;
+    draw_in_style(
+        ui,
+        |style| apply_menu_row_style(style, &menu_row),
+        add_contents,
+    )
+}
+
+/// Runs `add_contents` with the list row's height as the least height of
+/// every row egui draws inside it and the list's row gap between them, then
+/// gives `ui` its own style back. A tree's or a list's selectable rows are
+/// drawn through it, so each one is `editor.metrics.list_row_height` tall and
+/// `editor.metrics.list_row_gap` from the next.
+pub fn draw_in_list_row_style<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let list_metrics = metrics();
+    draw_in_style(
+        ui,
+        |style| {
+            style.spacing.interact_size.y = list_metrics.list_row_height;
+            style.spacing.item_spacing.y = list_metrics.list_row_gap;
+        },
+        add_contents,
+    )
+}
+
+/// Draws a panel's tool row: `add_contents` left to right across the panel,
+/// centred in a row `editor.metrics.tool_row_height` tall.
+pub fn draw_tool_row<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let tool_row_height = metrics().tool_row_height;
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), tool_row_height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_height(tool_row_height);
+            add_contents(ui)
+        },
+    )
+    .inner
+}
+
+/// Runs `add_contents` with `apply_look` written over `ui`'s style, then puts
+/// the style back. The same `Ui` is used throughout, so the scope changes no
+/// layout: only what `add_contents` adds is drawn with the look.
+fn draw_in_style<R>(
+    ui: &mut egui::Ui,
+    apply_look: impl FnOnce(&mut egui::Style),
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let outer_style = ui.style().clone();
+    apply_look(ui.style_mut());
+    let added = add_contents(ui);
+    ui.set_style(outer_style);
+    added
+}
+
+/// One state's fills, border, text colour and corners, written over
+/// `widget_state`. The text stroke keeps its width.
+fn write_widget_state(
+    widget_state: &mut egui::style::WidgetVisuals,
+    fill: Rgba,
+    border: egui::Stroke,
+    text: Rgba,
+    corner_radius: u8,
+) {
+    widget_state.bg_fill = to_egui_color(fill);
+    widget_state.weak_bg_fill = to_egui_color(fill);
+    widget_state.bg_stroke = border;
+    widget_state.fg_stroke.color = to_egui_color(text);
+    widget_state.corner_radius = egui::CornerRadius::same(corner_radius);
+}
+
+/// A border as egui draws it. A colour with zero alpha is no border at all,
+/// width included, because egui takes a border's width out of a widget's
+/// inner margin.
+fn build_border_stroke(width: f32, border_color: Rgba) -> egui::Stroke {
+    if border_color.0[3] == 0 {
+        egui::Stroke::NONE
+    } else {
+        egui::Stroke::new(width, to_egui_color(border_color))
+    }
+}
+
 /// A colour a module published for its own command's dots.
 ///
 /// The module owns these values, so the theme does not: it names a status in
@@ -454,11 +841,34 @@ pub fn linear(color: Color32) -> [f32; 4] {
     ]
 }
 
+/// One linear-light RGBA colour as the sRGB colour egui paints with.
+///
+/// The inverse of [`linear`]: colour channels are gamma-encoded and alpha is
+/// scaled, so a scene colour converted through here matches the renderer's own
+/// copy of the constant.
+pub fn from_linear(linear_color: [f32; 4]) -> Color32 {
+    let clamped = linear_color.map(|channel| channel.clamp(0.0, 1.0));
+    Color32::from_rgba_unmultiplied(
+        egui::ecolor::gamma_u8_from_linear_f32(clamped[0]),
+        egui::ecolor::gamma_u8_from_linear_f32(clamped[1]),
+        egui::ecolor::gamma_u8_from_linear_f32(clamped[2]),
+        egui::ecolor::linear_u8_from_linear_f32(clamped[3]),
+    )
+}
+
+/// The scene's selection orange as egui paints it.
+///
+/// The shell paints the marquee in this colour, so a marquee and the selection
+/// marks it encloses use the renderer's one selection orange.
+pub fn scene_selection() -> Color32 {
+    from_linear(pill_renderer_api::editor::SELECTION_COLOR)
+}
+
 /// Paints the selected row's tinted background and its left accent bar over
 /// `rect`.
 ///
 /// The background is the `selection` colour and the bar the `selection_bar`
-/// one, three points wide. A widget that already fills its row with the
+/// one, the theme's `shape.selected_row_bar_width` wide. A widget that already fills its row with the
 /// `selection` colour calls [`selected_row_bar`] instead.
 pub fn selected_row(ui: &egui::Ui, rect: egui::Rect) {
     ui.painter()
@@ -471,7 +881,12 @@ pub fn selected_row(ui: &egui::Ui, rect: egui::Rect) {
 /// Use it for a widget that already fills its row with the `selection` colour,
 /// as the Entities list does.
 pub fn selected_row_bar(ui: &egui::Ui, rect: egui::Rect) {
-    let bar = egui::Rect::from_min_size(rect.left_top(), egui::vec2(3.0, rect.height()));
+    let selected_row_bar_width =
+        read_resolved_theme(|resolved| resolved.theme.shape.selected_row_bar_width);
+    let bar = egui::Rect::from_min_size(
+        rect.left_top(),
+        egui::vec2(selected_row_bar_width, rect.height()),
+    );
     ui.painter()
         .rect_filled(bar, egui::CornerRadius::ZERO, palette().selection_bar);
 }
@@ -494,9 +909,9 @@ pub fn default_theme() -> Theme {
     // The line the caption shows while a session runs: a plain blue, so it
     // reads as "live" rather than as the crimson accent the editor uses.
     theme.palette.caption_accent = Rgba::rgb(79, 139, 255);
-    theme.palette.panel_raised = Rgba::rgb(32, 32, 36);
-    theme.palette.control = Rgba::rgb(36, 36, 41);
-    theme.palette.well = Rgba::rgb(15, 15, 17);
+    theme.palette.panel_raised = Rgba::rgb(35, 35, 39);
+    theme.palette.control = Rgba::rgb(42, 42, 48);
+    theme.palette.well = Rgba::rgb(17, 17, 19);
     theme.palette.line = Rgba::rgb(46, 46, 52);
     theme.palette.text = Rgba::rgb(201, 201, 208);
     theme.palette.text_strong = Rgba::rgb(240, 240, 244);
@@ -511,8 +926,10 @@ pub fn default_theme() -> Theme {
     // The selected row: a dark crimson tint under the accent bar.
     theme.palette.selection = Rgba::rgb(58, 28, 32);
     theme.palette.selection_bar = Rgba::rgb(200, 53, 63);
-    theme.palette.overlay = Rgba::with_alpha(26, 26, 30, 236);
-    theme.palette.overlay_border = Rgba::rgb(52, 52, 58);
+    // A floating panel over the scene: the panel colour at half strength,
+    // edged by a faint dark line rather than a light one.
+    theme.palette.overlay = Rgba::with_alpha(26, 26, 29, 128);
+    theme.palette.overlay_border = Rgba::with_alpha(0, 0, 0, 46);
     // The console's log colours follow the terminal's: debug blue, info green,
     // warn yellow, error red, trace magenta.
     theme.palette.log_info = Rgba::rgb(111, 191, 115);
@@ -524,18 +941,20 @@ pub fn default_theme() -> Theme {
     theme.palette.log_dim = Rgba::rgb(120, 120, 130);
     theme.palette.log_stripe = Rgba::rgb(31, 31, 35);
 
-    theme.shape.corner_radius = 3;
+    theme.shape.corner_radius = 4;
     theme.shape.window_corner_radius = 5;
-    theme.shape.menu_corner_radius = 5;
+    theme.shape.menu_corner_radius = 6;
     theme.shape.window_stroke = TokenStroke::new(1.0, Rgba::rgb(46, 46, 52));
     theme.shape.window_shadow = TokenShadow::new([0, 8], 24, 0, Rgba::with_alpha(0, 0, 0, 160));
-    theme.shape.popup_shadow = TokenShadow::new([0, 6], 16, 0, Rgba::with_alpha(0, 0, 0, 160));
+    theme.shape.popup_shadow = TokenShadow::new([0, 8], 24, 0, Rgba::with_alpha(0, 0, 0, 115));
     theme.shape.selection_stroke = TokenStroke::new(1.0, Rgba::rgb(240, 240, 244));
     theme.shape.tab_underline_width = 2.0;
     theme.shape.selected_row_bar_width = 3.0;
 
-    // The five widget states: the fill shows the state, the outline stays
-    // subtle and the corners stay tight.
+    // The five widget states are the button's: the fill shows the state and
+    // no state draws an outline. A button's fill is the weak fill
+    // (`control`, then `control_hover`); the strong fill is what egui's other
+    // widgets fill with, such as a scroll bar's handle and the tree guides.
     theme.widgets = WidgetStates {
         noninteractive: widget_style(
             Rgba::rgb(26, 26, 29),
@@ -545,26 +964,26 @@ pub fn default_theme() -> Theme {
         ),
         inactive: widget_style(
             Rgba::rgb(38, 38, 43),
-            Rgba::rgb(38, 38, 43),
+            Rgba::rgb(42, 42, 48),
             None,
             Rgba::rgb(201, 201, 208),
         ),
         hovered: widget_style(
-            Rgba::rgb(46, 46, 52),
-            Rgba::rgb(46, 46, 52),
-            Some((1.0, Rgba::rgb(70, 70, 78))),
+            Rgba::rgb(52, 52, 58),
+            Rgba::rgb(52, 52, 58),
+            None,
             Rgba::rgb(240, 240, 244),
         ),
         active: widget_style(
-            Rgba::rgb(54, 54, 61),
-            Rgba::rgb(54, 54, 61),
-            Some((1.0, Rgba::rgb(90, 90, 99))),
+            Rgba::rgb(52, 52, 58),
+            Rgba::rgb(52, 52, 58),
+            None,
             Rgba::rgb(240, 240, 244),
         ),
         open: widget_style(
-            Rgba::rgb(46, 46, 52),
-            Rgba::rgb(46, 46, 52),
-            Some((1.0, Rgba::rgb(70, 70, 78))),
+            Rgba::rgb(52, 52, 58),
+            Rgba::rgb(52, 52, 58),
+            None,
             Rgba::rgb(240, 240, 244),
         ),
     };
@@ -573,8 +992,8 @@ pub fn default_theme() -> Theme {
     theme.spacing.item_spacing = [6.0, 3.0];
     theme.spacing.button_padding = [8.0, 4.0];
     theme.spacing.interact_size = [24.0, 20.0];
-    theme.spacing.window_margin = 8.0;
-    theme.spacing.menu_margin = 6.0;
+    theme.spacing.window_margin = 10.0;
+    theme.spacing.menu_margin = 4.0;
     theme.spacing.indent = 16.0;
     theme.spacing.slider_width = 120.0;
     theme.spacing.slider_rail_height = 4.0;
@@ -590,24 +1009,48 @@ pub fn default_theme() -> Theme {
     theme.spacing.scroll_bar_width = 8.0;
     theme.spacing.scroll_floating = true;
 
+    // The four named styles are the design board's: field labels at 12, and
+    // the SemiBold entity name, group headings and axis letters.
+    use pill_ui_theme::FontFamilyName::{Monospace, Proportional, Semibold};
     theme.text_styles = [
-        ("small", 11.0, false),
-        ("body", 12.5, false),
-        ("button", 12.5, false),
-        ("monospace", 12.0, true),
-        ("heading", 14.0, false),
+        ("small", 11.0, Proportional),
+        ("body", 12.5, Proportional),
+        ("button", 12.5, Proportional),
+        ("monospace", 12.0, Monospace),
+        ("heading", 14.0, Proportional),
+        (LABEL_TEXT_STYLE, 12.0, Proportional),
+        (ENTITY_NAME_TEXT_STYLE, 14.0, Semibold),
+        (SECTION_HEADING_TEXT_STYLE, 11.0, Semibold),
+        (AXIS_LETTER_TEXT_STYLE, 11.0, Semibold),
     ]
     .into_iter()
-    .map(|(name, size, monospace)| {
-        let family = if monospace {
-            pill_ui_theme::FontFamilyName::Monospace
-        } else {
-            pill_ui_theme::FontFamilyName::Proportional
-        };
-        (name.to_owned(), pill_ui_theme::TextStyle::new(size, family))
-    })
+    .map(|(name, size, family)| (name.to_owned(), pill_ui_theme::TextStyle::new(size, family)))
     .collect();
     theme
+}
+
+/// The text style a field row's label draws in.
+pub const LABEL_TEXT_STYLE: &str = "label";
+/// The text style the Inspector draws the selected entity's name in.
+pub const ENTITY_NAME_TEXT_STYLE: &str = "entity_name";
+/// The text style a heading that names a group of rows draws in.
+pub const SECTION_HEADING_TEXT_STYLE: &str = "section_heading";
+/// The text style a vector row's X, Y and Z letters draw in.
+pub const AXIS_LETTER_TEXT_STYLE: &str = "axis_letter";
+
+/// The egui text style the theme names `style_name`, or the body style when
+/// `style` does not define it.
+///
+/// egui panics on a named style its `Style` does not hold, and a style built
+/// without the editor's theme - a test's, or one before the first install -
+/// holds none of the editor's names.
+pub fn resolve_named_text_style(style: &egui::Style, style_name: &str) -> egui::TextStyle {
+    let named_style = egui::TextStyle::Name(style_name.into());
+    if style.text_styles.contains_key(&named_style) {
+        named_style
+    } else {
+        egui::TextStyle::Body
+    }
 }
 
 // =============================================================================
@@ -800,14 +1243,15 @@ fn widget_style(
             None => TokenStroke::new(0.0, Rgba::with_alpha(0, 0, 0, 0)),
         },
         fg_stroke: TokenStroke::new(1.0, fg_color),
-        corner_radius: 3,
+        // The button's and the field's corner radius.
+        corner_radius: 4,
         expansion: 0.0,
     }
 }
 
 /// Converts a theme colour to an egui colour, keeping its straight (not
 /// premultiplied) alpha.
-fn to_egui_color(theme_color: Rgba) -> Color32 {
+pub fn to_egui_color(theme_color: Rgba) -> Color32 {
     let [red, green, blue, alpha] = theme_color.0;
     Color32::from_rgba_unmultiplied(red, green, blue, alpha)
 }
@@ -844,6 +1288,7 @@ pub fn apply_theme(
         if changed {
             record.theme = theme.clone();
             record.palette = Palette::from_theme(theme);
+            record.editor_colors = EditorColors::from_theme(theme);
             record.layers = layers.to_vec();
             record.generation = generation;
             record.fonts = fonts.clone();
@@ -903,6 +1348,16 @@ pub(crate) fn append_fonts(fonts: &mut egui::FontDefinitions) {
         MONOSPACE_FONT_KEY.to_owned(),
         Arc::new(egui::FontData::from_static(MONOSPACE_FONT_BYTES)),
     );
+    fonts
+        .font_data
+        .insert(SEMIBOLD_FONT_KEY.to_owned(), Arc::new(semibold_font_data()));
+    // The kit builds the semibold family after this callback: the theme's
+    // semibold font, then this face, then the proportional family.
+    fonts
+        .families
+        .entry(egui::FontFamily::Name(kit::style::SEMIBOLD_FAMILY.into()))
+        .or_default()
+        .push(SEMIBOLD_FONT_KEY.to_owned());
     for (family, key) in [
         (egui::FontFamily::Proportional, BODY_FONT_KEY),
         (egui::FontFamily::Monospace, MONOSPACE_FONT_KEY),
@@ -919,6 +1374,14 @@ pub(crate) fn append_fonts(fonts: &mut egui::FontDefinitions) {
     }
     crate::icons::append_font_definitions(fonts);
     crate::brand::append_font_definitions(fonts);
+}
+
+/// Inter's variable font drawn at the semibold weight.
+fn semibold_font_data() -> egui::FontData {
+    egui::FontData::from_static(BODY_FONT_BYTES).tweak(egui::FontTweak {
+        coords: egui::epaint::text::VariationCoords::new([(b"wght", SEMIBOLD_WEIGHT)]),
+        ..egui::FontTweak::default()
+    })
 }
 
 /// Installs the theme the editor last resolved on `context`.
@@ -955,143 +1418,6 @@ pub fn caption_line(theme: &Theme, run_mode: RunMode) -> Option<Color32> {
         return None;
     }
     Some(Palette::from_theme(theme).caption_accent)
-}
-
-/// The height of a dock tab, in points.
-pub const DOCK_TAB_HEIGHT: f32 = 29.0;
-
-/// The empty band above the dock's tabs, in points. The tab strip is this
-/// much taller than a tab, and the tabs sit at its bottom edge.
-pub const DOCK_TAB_TOP_MARGIN: i8 = 5;
-
-/// The rounded top corner radius of a dock tab, in points.
-///
-/// An active tab is a raised block whose top corners are rounded and whose
-/// bottom edge joins the panel body. The shell reads this radius for the accent
-/// line it paints across the block's top edge.
-pub const DOCK_TAB_CORNER_RADIUS: u8 = 5;
-
-/// The `egui_dock` styling for the shell's `DockArea`.
-///
-/// It starts from `egui_style` and changes it to the editor's look: the active
-/// tab is a raised block in the panel body's colour with rounded top corners,
-/// joined to its panel; inactive tabs have no fill, no border and muted text;
-/// the tab strip is a darker band and panel boundaries are thin separators. The
-/// colours come from `palette`; only an inactive tab's fill is transparent.
-pub fn dock_style(egui_style: &egui::Style, palette: &Palette) -> egui_dock::Style {
-    let mut style = egui_dock::Style::from_egui(egui_style);
-    style.main_surface_border_stroke = Stroke::NONE;
-    style.dock_area_padding = None;
-    // The tab strip is a darker band under raised tab blocks. Its top margin
-    // leaves an empty band above the tabs; there is no bottom margin, so the
-    // active block's bottom edge meets the panel body it joins. The strip
-    // draws no line under the tabs: the band's own colour is what separates it
-    // from the panel body.
-    style.tab_bar.bg_fill = palette.frame;
-    style.tab_bar.height = DOCK_TAB_HEIGHT + f32::from(DOCK_TAB_TOP_MARGIN);
-    style.tab_bar.corner_radius = CornerRadius::ZERO;
-    style.tab_bar.hline_color = Color32::TRANSPARENT;
-    style.tab_bar.inner_margin = egui::Margin {
-        left: 6,
-        right: 6,
-        top: DOCK_TAB_TOP_MARGIN,
-        bottom: 0,
-    };
-    // Tabs that do not fit scroll with the wheel over the strip, and the bar
-    // the dock would draw under them is hidden, so the strip keeps its height.
-    style.tab_bar.show_scroll_bar_on_overflow = false;
-    style.tab.active = build_raised_tab_face(palette.panel, palette.text_strong);
-    style.tab.focused = build_raised_tab_face(palette.panel, palette.text_strong);
-    style.tab.active_with_kb_focus = build_raised_tab_face(palette.panel, palette.text_strong);
-    style.tab.inactive = build_flat_tab_face(Color32::TRANSPARENT, palette.text_muted);
-    style.tab.inactive_with_kb_focus =
-        build_flat_tab_face(Color32::TRANSPARENT, palette.text_muted);
-    style.tab.hovered = build_raised_tab_face(palette.panel_raised, palette.text);
-    style.tab.focused_with_kb_focus = build_raised_tab_face(palette.panel_raised, palette.text);
-    // The active tab joins its body. The shell paints the accent line along
-    // the block's top edge itself, because the dock draws one line colour for
-    // every tab.
-    style.tab.hline_below_active_tab_name = false;
-    // Tabs sit close together: the raised block of the active or hovered tab
-    // marks it, and the inactive tabs need only a small gap between them.
-    style.tab.spacing = 2.0;
-    style.tab.tab_body.bg_fill = palette.panel;
-    style.tab.tab_body.inner_margin = egui::Margin::same(6);
-    style.tab.tab_body.corner_radius = CornerRadius::ZERO;
-    style.tab.tab_body.stroke = Stroke::NONE;
-    // Panel boundaries: one thin line, with a grab band several times its
-    // width so the splitter is easy to catch. The line brightens while the
-    // pointer is over it or it is dragged. It moves towards the text colours
-    // instead of using a second pair of literal values.
-    style.separator.width = 1.0;
-    style.separator.extra_interact_width = 8.0;
-    style.separator.color_idle = palette.line;
-    style.separator.color_hovered = palette.line.lerp_to_gamma(palette.text_muted, 0.44);
-    style.separator.color_dragged = palette.line.lerp_to_gamma(palette.text, 0.47);
-    // The drag-and-drop preview uses the selection tint.
-    style.overlay.selection_color = palette.selection;
-    // The tab-strip and window buttons: muted, brighter on hover.
-    let buttons = &mut style.buttons;
-    buttons.add_tab_align = egui_dock::TabAddAlign::Left;
-    for (color, active) in [
-        (
-            &mut buttons.close_tab_color,
-            &mut buttons.close_tab_active_color,
-        ),
-        (
-            &mut buttons.add_tab_color,
-            &mut buttons.add_tab_active_color,
-        ),
-        (
-            &mut buttons.close_all_tabs_color,
-            &mut buttons.close_all_tabs_active_color,
-        ),
-        (
-            &mut buttons.collapse_tabs_color,
-            &mut buttons.collapse_tabs_active_color,
-        ),
-        (
-            &mut buttons.minimize_window_color,
-            &mut buttons.minimize_window_active_color,
-        ),
-    ] {
-        *color = palette.text_muted;
-        *active = palette.text_strong;
-    }
-    style
-}
-
-/// Returns the rounded top corners of a raised dock tab: the top two rounded,
-/// the bottom two square so the block joins its panel body.
-fn raised_tab_corners() -> CornerRadius {
-    CornerRadius {
-        nw: DOCK_TAB_CORNER_RADIUS,
-        ne: DOCK_TAB_CORNER_RADIUS,
-        sw: 0,
-        se: 0,
-    }
-}
-
-/// One raised `egui_dock` tab face: a filled block with rounded top corners
-/// and no outline.
-fn build_raised_tab_face(bg_fill: Color32, text_color: Color32) -> egui_dock::TabInteractionStyle {
-    egui_dock::TabInteractionStyle {
-        bg_fill,
-        text_color,
-        corner_radius: raised_tab_corners(),
-        outline_color: Color32::TRANSPARENT,
-    }
-}
-
-/// One flat `egui_dock` tab face: no fill and square corners, so the text
-/// colour alone separates the states.
-fn build_flat_tab_face(bg_fill: Color32, text_color: Color32) -> egui_dock::TabInteractionStyle {
-    egui_dock::TabInteractionStyle {
-        bg_fill,
-        text_color,
-        corner_radius: CornerRadius::ZERO,
-        outline_color: Color32::TRANSPARENT,
-    }
 }
 
 // =============================================================================
@@ -1142,7 +1468,7 @@ mod tests {
         );
         assert_eq!(
             visuals.window_corner_radius,
-            CornerRadius::same(theme.shape.window_corner_radius)
+            egui::CornerRadius::same(theme.shape.window_corner_radius)
         );
         assert_eq!(visuals.extreme_bg_color, to_egui_color(theme.palette.well));
         assert_eq!(
@@ -1221,7 +1547,7 @@ mod tests {
         ] {
             assert_eq!(
                 state.corner_radius,
-                CornerRadius::same(theme.widgets.inactive.corner_radius)
+                egui::CornerRadius::same(theme.widgets.inactive.corner_radius)
             );
         }
     }
@@ -1275,7 +1601,7 @@ mod tests {
         assert_eq!(theme.palette.accent, Rgba::rgb(200, 53, 63));
         assert_eq!(theme.palette.selection_bar, theme.palette.accent);
         assert!(theme.palette.frame.0[0] < 24, "the frame is near-black");
-        assert_eq!(theme.shape.corner_radius, 3);
+        assert_eq!(theme.shape.corner_radius, 4);
         assert!(
             theme.spacing.tooltip_width > 0.0,
             "a tooltip's text wraps at this width, so a zero would show one character per line"
@@ -1437,47 +1763,6 @@ mod tests {
     }
 
     #[test]
-    fn the_dock_style_reads_the_palette_roles() {
-        let palette = Palette::from_theme(&default_theme());
-        let dock = dock_style(&egui::Style::default(), &palette);
-        assert_eq!(dock.tab_bar.bg_fill, palette.frame);
-        assert_eq!(
-            dock.tab_bar.hline_color,
-            Color32::TRANSPARENT,
-            "the tab strip draws no line along its bottom edge"
-        );
-        assert_eq!(
-            dock.tab_bar.height, 34.0,
-            "a 29 point tab under a 5 point band"
-        );
-        assert_eq!(
-            dock.tab_bar.inner_margin.top, 5,
-            "the strip leaves an empty band above the tabs"
-        );
-        assert_eq!(
-            dock.tab_bar.inner_margin.bottom, 0,
-            "a tab reaches the strip's bottom edge, so the active block meets its body"
-        );
-        assert!(
-            !dock.tab_bar.show_scroll_bar_on_overflow,
-            "the tab bar hides its scroll bar; the wheel still scrolls the tabs"
-        );
-        assert!(
-            !dock.tab.hline_below_active_tab_name,
-            "the shell paints the active tab's accent line itself"
-        );
-        assert_eq!(dock.tab.active.bg_fill, palette.panel);
-        assert_eq!(dock.tab.active.text_color, palette.text_strong);
-        assert_eq!(dock.tab.focused.bg_fill, palette.panel);
-        assert_eq!(dock.tab.inactive.bg_fill, Color32::TRANSPARENT);
-        assert_eq!(dock.tab.inactive.text_color, palette.text_muted);
-        assert_eq!(dock.tab.hovered.bg_fill, palette.panel_raised);
-        assert_eq!(dock.tab.tab_body.bg_fill, palette.panel);
-        assert_eq!(dock.separator.color_idle, palette.line);
-        assert_ne!(dock.separator.color_hovered, palette.line);
-    }
-
-    #[test]
     fn the_tab_underline_width_reads_the_theme_shape() {
         let _record_guard = record_guard();
         let _context = themed_context();
@@ -1485,35 +1770,6 @@ mod tests {
             tab_underline_width(),
             default_theme().shape.tab_underline_width
         );
-    }
-
-    #[test]
-    fn a_raised_dock_tab_rounds_only_its_top_corners() {
-        let palette = Palette::from_theme(&default_theme());
-        fn build_styled_dock(palette: &Palette) -> egui_dock::Style {
-            dock_style(&egui::Style::default(), palette)
-        }
-        let dock = build_styled_dock(&palette);
-        let raised = raised_tab_corners();
-        assert_eq!(raised.nw, DOCK_TAB_CORNER_RADIUS);
-        assert_eq!(raised.ne, DOCK_TAB_CORNER_RADIUS);
-        assert_eq!(raised.sw, 0);
-        assert_eq!(raised.se, 0);
-        for face in [
-            &dock.tab.active,
-            &dock.tab.focused,
-            &dock.tab.active_with_kb_focus,
-            &dock.tab.hovered,
-            &dock.tab.focused_with_kb_focus,
-        ] {
-            assert_eq!(face.corner_radius, raised);
-            assert_eq!(
-                face.outline_color,
-                Color32::TRANSPARENT,
-                "the block's fill alone separates the tab from the strip"
-            );
-        }
-        assert_eq!(dock.tab.spacing, 2.0, "tabs sit 2 points apart");
     }
 
     #[test]
@@ -1590,6 +1846,28 @@ mod tests {
             "the theme's body font follows it as the fallback"
         );
     }
+
+    /// The semibold family leads with Inter's variable font at the semibold
+    /// weight, then falls back to the proportional family.
+    #[test]
+    fn the_semibold_family_draws_inter_at_the_semibold_weight() {
+        let definitions =
+            kit::style::font_definitions(&kit::style::ThemeFonts::default(), append_fonts);
+
+        let semibold =
+            &definitions.families[&egui::FontFamily::Name(kit::style::SEMIBOLD_FAMILY.into())];
+        assert_eq!(
+            semibold.first().map(String::as_str),
+            Some(SEMIBOLD_FONT_KEY)
+        );
+        assert!(semibold.iter().any(|font_key| font_key == BODY_FONT_KEY));
+        let semibold_face = &definitions.font_data[SEMIBOLD_FONT_KEY];
+        assert_eq!(
+            semibold_face.tweak.coords,
+            egui::epaint::text::VariationCoords::new([(b"wght", SEMIBOLD_WEIGHT)])
+        );
+    }
+
     /// The caption has a line only while a session runs, and that line is the
     /// theme's caption accent.
     #[test]
@@ -1603,5 +1881,328 @@ mod tests {
         );
         // A blue line: it marks a live session, not the editor's own accent.
         assert!(palette.caption_accent.b() > palette.caption_accent.r());
+    }
+
+    /// The code default's floating surfaces carry the design board's values:
+    /// the half-strength overlay with its faint dark edge, the popup's shadow
+    /// and corners, the prompts' backdrop, the toasts' and the viewport
+    /// overlays' corners and a menu row's hover fill.
+    #[test]
+    fn the_default_floating_surfaces_have_the_board_values() {
+        let theme = default_theme();
+        assert_eq!(theme.palette.overlay, Rgba::with_alpha(26, 26, 29, 128));
+        assert_eq!(theme.palette.overlay_border, Rgba::with_alpha(0, 0, 0, 46));
+        assert_eq!(theme.shape.menu_corner_radius, 6);
+        assert_eq!(
+            theme.shape.popup_shadow,
+            TokenShadow::new([0, 8], 24, 0, Rgba::with_alpha(0, 0, 0, 115))
+        );
+        let editor = &theme.editor;
+        assert_eq!(
+            editor.palette.modal_backdrop,
+            Rgba::with_alpha(0, 0, 0, 102)
+        );
+        assert_eq!(editor.toasts.corner_radius, 6);
+        assert_eq!(editor.scene.overlay_corner_radius, 12);
+        assert_eq!(editor.menu_row.fill_hover, theme.palette.panel_raised);
+    }
+
+    /// The named text styles resolve to the design board's sizes and faces:
+    /// the label in the proportional face, the entity name, group headings
+    /// and axis letters in the SemiBold family.
+    #[test]
+    fn the_named_text_styles_resolve_to_their_board_faces() {
+        let egui_context = egui::Context::default();
+        apply(&egui_context);
+        let style = egui_context.global_style();
+        let semibold_family = egui::FontFamily::Name(kit::style::SEMIBOLD_FAMILY.into());
+        for (style_name, size, family) in [
+            (LABEL_TEXT_STYLE, 12.0, egui::FontFamily::Proportional),
+            (ENTITY_NAME_TEXT_STYLE, 14.0, semibold_family.clone()),
+            (SECTION_HEADING_TEXT_STYLE, 11.0, semibold_family.clone()),
+            (AXIS_LETTER_TEXT_STYLE, 11.0, semibold_family.clone()),
+        ] {
+            let font = resolve_named_text_style(&style, style_name).resolve(&style);
+            assert_eq!(font.size, size, "{style_name}");
+            assert_eq!(font.family, family, "{style_name}");
+        }
+        assert_eq!(
+            resolve_named_text_style(&egui::Style::default(), LABEL_TEXT_STYLE),
+            egui::TextStyle::Body,
+            "a style without the editor's names falls back to the body style"
+        );
+    }
+
+    /// The code default's icon sizes are the design board's, the tab's icon
+    /// included: 15 points over an 11.5 point title.
+    #[test]
+    fn the_default_icon_sizes_have_the_board_values() {
+        let theme = default_theme();
+        let icons = &theme.editor.icons;
+        assert_eq!(icons.header, 15.0);
+        assert_eq!(icons.caret, 12.0);
+        assert_eq!(icons.toolbar, 15.0);
+        assert_eq!(icons.combo_chevron, 9.0);
+        assert_eq!(icons.inline_mark, 12.0);
+        assert_eq!(icons.tag, 8.0);
+        let panel_title = &theme.editor.panel_title;
+        let tab_title_size = theme.text_styles["button"].size - panel_title.text_size_decrease;
+        assert_eq!(tab_title_size, 11.5);
+        assert_eq!(tab_title_size + panel_title.icon_size_increase, 15.0);
+    }
+
+    /// The code default's heights and gaps are the design board's.
+    #[test]
+    fn the_default_sizes_have_the_board_values() {
+        let theme = default_theme();
+        let editor = &theme.editor;
+        assert_eq!(editor.field.height, 25.0);
+        assert_eq!(editor.metrics.row_height, 31.0);
+        assert_eq!(editor.metrics.list_row_height, 28.0);
+        assert_eq!(editor.metrics.list_row_gap, 1.0);
+        assert_eq!(editor.metrics.tool_row_height, 30.0);
+        assert_eq!(editor.metrics.label_column_min_width, 84.0);
+        assert_eq!(editor.metrics.icon_label_gap, 6.0);
+        assert_eq!(editor.section.header_height, 28.0);
+        assert_eq!(editor.menu_row.height, 24.0);
+        assert_eq!(editor.menu_row.gap, 2.0);
+        assert_eq!(editor.icon_button.size, 22.0);
+        assert_eq!(editor.icon_button.row_size, 20.0);
+        assert_eq!(editor.toolbar.item_height, 24.0);
+        assert_eq!(editor.toolbar.margin, 4.0);
+        assert_eq!(editor.assets.tree_first_indent, 8.0);
+        assert_eq!(editor.assets.tree_indent, 16.0);
+        assert_eq!(editor.panel_title.icon_gap, 6.0);
+        assert_eq!(theme.spacing.menu_margin, 4.0);
+        assert_eq!(theme.spacing.window_margin, 10.0);
+    }
+
+    /// A list row scope makes egui's selectable row the list row's height,
+    /// and a tool row is the tool row's height.
+    #[test]
+    fn a_list_row_and_a_tool_row_take_their_heights() {
+        let egui_context = egui::Context::default();
+        apply(&egui_context);
+        let mut list_row_rect = egui::Rect::NOTHING;
+        let mut tool_row_rect = egui::Rect::NOTHING;
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                list_row_rect =
+                    draw_in_list_row_style(ui, |ui| ui.selectable_label(false, "folder").rect);
+                tool_row_rect = ui
+                    .scope(|ui| draw_tool_row(ui, |ui| ui.label("12 entries")))
+                    .response
+                    .rect;
+            });
+        });
+        frame_output.textures_delta.clear();
+        assert_eq!(list_row_rect.height(), metrics().list_row_height);
+        assert_eq!(tool_row_rect.height(), metrics().tool_row_height);
+    }
+
+    /// The egui style the code default builds, before any kind's look.
+    fn build_shared_style() -> egui::Style {
+        kit::style::build_style(&default_theme(), &egui::Style::default())
+    }
+
+    /// The field look writes each state's token fill, border, text and
+    /// corners, the text box's fill, the typing border and the field's height.
+    #[test]
+    fn the_field_look_writes_the_field_tokens() {
+        let field = default_theme().editor.field;
+        let mut field_style = build_shared_style();
+        apply_field_style(&mut field_style, &field);
+        let widgets = &field_style.visuals.widgets;
+        assert_eq!(widgets.inactive.weak_bg_fill, to_egui_color(field.fill));
+        assert_eq!(widgets.inactive.bg_stroke, egui::Stroke::NONE);
+        assert_eq!(widgets.inactive.fg_stroke.color, to_egui_color(field.text));
+        assert_eq!(
+            widgets.hovered.weak_bg_fill,
+            to_egui_color(field.fill_hover)
+        );
+        assert_eq!(
+            widgets.hovered.bg_stroke,
+            egui::Stroke::new(field.border_width, to_egui_color(field.border_hover))
+        );
+        assert_eq!(
+            widgets.hovered.fg_stroke.color,
+            to_egui_color(field.text_hover)
+        );
+        assert_eq!(
+            widgets.active.weak_bg_fill,
+            to_egui_color(field.fill_active)
+        );
+        assert_eq!(
+            widgets.open.bg_stroke.color,
+            to_egui_color(field.border_open)
+        );
+        assert_eq!(
+            widgets.inactive.corner_radius,
+            egui::CornerRadius::same(field.corner_radius)
+        );
+        assert_eq!(
+            field_style.visuals.text_edit_bg_color,
+            Some(to_egui_color(field.fill))
+        );
+        assert_eq!(
+            field_style.visuals.selection.stroke.color,
+            to_egui_color(field.border_focused)
+        );
+        assert_eq!(field_style.spacing.interact_size.y, field.height);
+    }
+
+    /// A check box keeps its resting fills while it is clear and its ticked
+    /// fill in every state while it is ticked; its border follows the pointer
+    /// either way.
+    #[test]
+    fn a_ticked_check_box_keeps_its_ticked_fill() {
+        let check_box = default_theme().editor.check_box;
+        let mut clear_style = build_shared_style();
+        apply_check_box_style(&mut clear_style, &check_box, false);
+        let clear_widgets = &clear_style.visuals.widgets;
+        assert_eq!(
+            clear_widgets.inactive.bg_fill,
+            to_egui_color(check_box.fill)
+        );
+        assert_eq!(
+            clear_widgets.hovered.bg_fill,
+            to_egui_color(check_box.fill_hover)
+        );
+
+        let mut ticked_style = build_shared_style();
+        apply_check_box_style(&mut ticked_style, &check_box, true);
+        let ticked_widgets = &ticked_style.visuals.widgets;
+        for widget_state in [
+            &ticked_widgets.inactive,
+            &ticked_widgets.hovered,
+            &ticked_widgets.active,
+        ] {
+            assert_eq!(widget_state.bg_fill, to_egui_color(check_box.fill_checked));
+        }
+        assert_eq!(
+            ticked_widgets.hovered.bg_stroke.color,
+            to_egui_color(check_box.border_hover)
+        );
+        assert_eq!(ticked_style.spacing.icon_width, check_box.size);
+    }
+
+    /// The editor's menu style is egui's own menu style with the menu row's
+    /// fills, text, height and gap written over it.
+    #[test]
+    fn the_editor_menu_style_writes_the_menu_row_tokens() {
+        let menu_row = default_theme().editor.menu_row;
+        let mut menu_style = build_shared_style();
+        egui::containers::menu::menu_style(&mut menu_style);
+        let mut editor_menu_style = build_shared_style();
+        let _record_guard = record_guard();
+        themed_context();
+        apply_editor_menu_style(&mut editor_menu_style);
+        let widgets = &editor_menu_style.visuals.widgets;
+        assert_eq!(
+            widgets.inactive.weak_bg_fill,
+            menu_style.visuals.widgets.inactive.weak_bg_fill
+        );
+        assert_eq!(
+            widgets.hovered.weak_bg_fill,
+            to_egui_color(menu_row.fill_hover)
+        );
+        assert_eq!(
+            widgets.hovered.fg_stroke.color,
+            to_egui_color(menu_row.text_hover)
+        );
+        assert_eq!(editor_menu_style.spacing.interact_size.y, menu_row.height);
+        assert_eq!(editor_menu_style.spacing.item_spacing.y, menu_row.gap);
+    }
+
+    /// A `.theme` document that changes the field's fill changes the field
+    /// alone: a button, which keeps the shared widget states, and a check box
+    /// keep their fill.
+    #[test]
+    fn a_field_override_changes_only_the_field() {
+        let mut theme = default_theme();
+        let overrides: pill_ui_theme::EditorTokensOverrides =
+            serde_json::from_value(serde_json::json!({"field": {"fill": "#ff0000"}})).unwrap();
+        theme.editor.merge_overrides(&overrides).unwrap();
+        let button_style = kit::style::build_style(&theme, &egui::Style::default());
+
+        let mut field_style = button_style.clone();
+        apply_field_style(&mut field_style, &theme.editor.field);
+        let red = to_egui_color(Rgba::rgb(255, 0, 0));
+        assert_eq!(field_style.visuals.widgets.inactive.weak_bg_fill, red);
+        assert_eq!(field_style.visuals.text_edit_bg_color, Some(red));
+
+        let shared_style = build_shared_style();
+        assert_eq!(button_style.visuals, shared_style.visuals);
+        assert_eq!(button_style.spacing, shared_style.spacing);
+        let mut check_box_style = button_style.clone();
+        apply_check_box_style(&mut check_box_style, &theme.editor.check_box, false);
+        assert_eq!(
+            check_box_style.visuals.widgets.inactive.bg_fill,
+            to_egui_color(default_theme().editor.check_box.fill)
+        );
+    }
+
+    /// A border colour with zero alpha is no border, width included, so a
+    /// state without an outline keeps egui's inner margin.
+    #[test]
+    fn a_transparent_border_is_no_border() {
+        assert_eq!(
+            build_border_stroke(1.0, Rgba::with_alpha(10, 20, 30, 0)),
+            egui::Stroke::NONE
+        );
+        assert_eq!(
+            build_border_stroke(1.0, Rgba::rgb(10, 20, 30)),
+            egui::Stroke::new(1.0, to_egui_color(Rgba::rgb(10, 20, 30)))
+        );
+    }
+
+    /// A scope's look reaches only what it adds: the `Ui` has its own style
+    /// back afterwards.
+    #[test]
+    fn a_scope_gives_the_ui_its_style_back() {
+        let _record_guard = record_guard();
+        let context = themed_context();
+        let mut inside_fill = None;
+        let mut after_fill = None;
+        let mut theme = default_theme();
+        theme.editor.field.fill = Rgba::rgb(255, 0, 0);
+        apply_theme(
+            &context,
+            &theme,
+            &[ThemeLayerInfo::code()],
+            2,
+            &kit::style::ThemeFonts::default(),
+        );
+        let outer_fill = context.global_style().visuals.widgets.inactive.weak_bg_fill;
+        let mut frame_output = context.run_ui(egui::RawInput::default(), |ui| {
+            draw_in_field_style(ui, |ui| {
+                inside_fill = Some(ui.visuals().widgets.inactive.weak_bg_fill);
+            });
+            after_fill = Some(ui.visuals().widgets.inactive.weak_bg_fill);
+        });
+        frame_output.textures_delta.clear();
+        // The record is shared, so the code default goes back before the
+        // checks can fail.
+        themed_context();
+        assert_eq!(inside_fill, Some(to_egui_color(Rgba::rgb(255, 0, 0))));
+        assert_eq!(after_fill, Some(outer_fill));
+    }
+
+    /// A linear scene colour converts to the sRGB colour egui paints with and
+    /// back inside one step's rounding, so the marquee and the scene marks
+    /// agree on the selection orange.
+    #[test]
+    fn a_linear_scene_colour_round_trips_through_egui() {
+        let selection_color = pill_renderer_api::editor::SELECTION_COLOR;
+        let painted = from_linear(selection_color);
+        let linear_again = linear(painted);
+        for axis in 0..4 {
+            assert!(
+                (linear_again[axis] - selection_color[axis]).abs() < 0.01,
+                "channel {axis} round-tripped to {} from {}",
+                linear_again[axis],
+                selection_color[axis]
+            );
+        }
     }
 }

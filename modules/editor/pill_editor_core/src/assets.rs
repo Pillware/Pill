@@ -100,7 +100,7 @@ pub fn selected_row<'a>(
     selection: &EditorSelection,
     assets: &'a [AssetListing],
 ) -> Option<&'a AssetListing> {
-    let key = selection.asset.as_deref()?;
+    let key = selection.asset()?;
     assets.iter().find(|row| row.key() == key)
 }
 
@@ -140,15 +140,10 @@ pub fn open_create(
     // Step 1: work out the target folder from the selection.
     let folder = match assets
         .iter()
-        .find(|row| Some(row.key().as_str()) == selection.asset.as_deref())
+        .find(|row| Some(row.key().as_str()) == selection.asset())
     {
         Some(row) if browser::is_folder(row) => row.key(),
-        Some(row) => {
-            let key = row.key();
-            key.rsplit_once('/')
-                .map(|(parent, _)| parent.to_string())
-                .unwrap_or_default()
-        }
+        Some(row) => browser::parent_folder(&row.key()).to_string(),
         None => String::new(),
     };
     // Step 2: refuse a target inside a module's resources, because the create
@@ -280,7 +275,7 @@ pub fn open_rename(
         );
         return;
     };
-    let file_name = row.path.rsplit('/').next().unwrap_or(&row.path);
+    let file_name = browser::file_name(&row.path);
     let stem = file_name.split('.').next().unwrap_or(file_name);
     *dialog = Some(AssetDialog::Rename {
         from: row.path.clone(),
@@ -417,7 +412,7 @@ pub fn submit_rename(
         return false;
     }
     // Step 2: work out the new file name and the path it moves to.
-    let file_name = from.rsplit('/').next().unwrap_or(&from);
+    let file_name = browser::file_name(&from);
     let extension = file_name
         .split_once('.')
         .map(|(_, extension)| extension.to_owned());
@@ -431,10 +426,7 @@ pub fn submit_rename(
         }
         _ => typed_name.clone(),
     };
-    let folder = from
-        .rsplit_once('/')
-        .map(|(folder, _)| folder.to_string())
-        .unwrap_or_default();
+    let folder = browser::parent_folder(&from);
     let to = if folder.is_empty() {
         new_file_name.clone()
     } else {
@@ -627,7 +619,7 @@ pub fn write_meta_selection(
 /// `None` when the file already lives there, so a drop that changes nothing
 /// queues no command.
 pub fn drop_destination(from: &str, folder: &str) -> Option<String> {
-    let file_name = from.rsplit('/').next().unwrap_or(from);
+    let file_name = browser::file_name(from);
     let to = if folder.is_empty() {
         file_name.to_string()
     } else {
@@ -676,17 +668,13 @@ pub fn reveal_target_in(
     }
     // Step 3: refuse a path that leaves the roots, then return the root that
     // holds the file.
-    if below.starts_with('/') || Path::new(below).is_absolute() {
-        return Err(format!("`{path}` is not a path below the extension's root"));
-    }
-    if below.split('/').any(|segment| segment == "..") {
-        return Err(format!("`{path}` climbs out of the extension's root"));
-    }
-    if below.is_empty() {
+    let checked_path = check_reveal_path(below)
+        .map_err(|_| format!("`{path}` is not a path inside the extension's root"))?;
+    if checked_path.as_os_str().is_empty() {
         return Ok(directories[0].clone());
     }
     for directory in directories {
-        let target = directory.join(below);
+        let target = directory.join(&checked_path);
         if target.exists() {
             return Ok(target);
         }
@@ -709,22 +697,29 @@ pub fn reveal_target_in(
 /// of the asset directory, or is not on disk. The executable logs the message
 /// instead of opening anything.
 pub fn reveal_target(asset_root: &Path, path: &str) -> Result<PathBuf, String> {
-    let relative = path.trim().replace('\\', "/");
-    if relative.starts_with('/') || Path::new(&relative).is_absolute() {
-        return Err(format!("`{path}` is not a path below the asset directory"));
-    }
-    if relative.split('/').any(|segment| segment == "..") {
-        return Err(format!("`{path}` climbs out of the asset directory"));
-    }
-    let target = if relative.is_empty() {
+    let checked_path = check_reveal_path(path)?;
+    let target = if checked_path.as_os_str().is_empty() {
         asset_root.to_path_buf()
     } else {
-        asset_root.join(&relative)
+        asset_root.join(&checked_path)
     };
     if !target.exists() {
         return Err(format!("`{path}` is not on disk"));
     }
     Ok(target)
+}
+
+/// Returns the path a reveal joins below its root.
+///
+/// The empty path names the root itself; every other path goes through the
+/// engine's containment check, so an absolute path or one that climbs out is
+/// refused before it reaches the file system.
+fn check_reveal_path(path: &str) -> Result<PathBuf, String> {
+    let trimmed_path = path.trim().replace('\\', "/");
+    if trimmed_path.is_empty() {
+        return Ok(PathBuf::new());
+    }
+    pill_engine::asset_metadata::checked_relative(&trimmed_path)
 }
 
 /// Closes the dialog and logs it under `dialog_kind`.
@@ -784,8 +779,10 @@ mod tests {
         );
         // Escapes, absolute paths and missing files are all refusals.
         assert!(reveal_target(&root, "../outside").is_err());
+        assert!(reveal_target(&root, "models/../outside").is_err());
         assert!(reveal_target(&root, "models/../../outside").is_err());
         assert!(reveal_target(&root, "/etc").is_err());
+        assert!(reveal_target(&root, "C:x").is_err());
         assert!(reveal_target(&root, "models/missing.obj").is_err());
         std::fs::remove_dir_all(&root).ok();
     }
@@ -878,7 +875,7 @@ mod tests {
         ];
         let select = |path: &str| {
             let mut selection = EditorSelection::default();
-            selection.asset = Some(path.to_string());
+            selection.select_asset(path.to_string());
             selection
         };
         let mut pending = PendingEditorCommands::default();
@@ -922,7 +919,7 @@ mod tests {
         ];
         let select = |path: &str| {
             let mut selection = EditorSelection::default();
-            selection.asset = Some(path.to_string());
+            selection.select_asset(path.to_string());
             selection
         };
         let folder = select("materials");
@@ -986,7 +983,7 @@ mod tests {
             "pill_rendering::Material",
         )];
         let mut selection = EditorSelection::default();
-        selection.asset = Some("extensions/pill_rendering/materials/pill.pbr.material".to_string());
+        selection.select_asset("extensions/pill_rendering/materials/pill.pbr.material".to_string());
         assert!(selected_row(&selection, &rows).is_some(), "found by key");
 
         let mut pending = PendingEditorCommands::default();
@@ -1039,14 +1036,14 @@ mod tests {
             })
         );
         // A selected folder is the target.
-        selection.asset = Some("textures".to_string());
+        selection.select_asset("textures".to_string());
         open_create(&mut dialog, &selection, &assets, &types());
         match dialog.as_ref() {
             Some(AssetDialog::Create { folder, .. }) => assert_eq!(folder, "textures"),
             other => panic!("expected a create dialog, got {other:?}"),
         }
         // A selected file targets its folder.
-        selection.asset = Some("textures/rock.png".to_string());
+        selection.select_asset("textures/rock.png".to_string());
         open_create(&mut dialog, &selection, &assets, &types());
         match dialog.as_ref() {
             Some(AssetDialog::Create { folder, .. }) => assert_eq!(folder, "textures"),
@@ -1086,7 +1083,7 @@ mod tests {
     fn a_scene_dialog_needs_the_scene_type_and_chooses_it() {
         let assets = vec![listing("scenes", "folder", false, false)];
         let mut selection = EditorSelection::default();
-        selection.asset = Some("scenes".to_string());
+        selection.select_asset("scenes".to_string());
         let mut scene_types = types();
         scene_types.push(StandaloneTypeInfo {
             type_name: "pill_engine::Scene".to_string(),
@@ -1237,14 +1234,14 @@ mod tests {
         assert!(!delete_selection(&mut pending, &selection, &assets));
         assert!(!write_meta_selection(&mut pending, &selection, &assets));
         // A folder refuses the delete.
-        selection.asset = Some("textures".to_string());
+        selection.select_asset("textures".to_string());
         assert!(!delete_selection(&mut pending, &selection, &assets));
         // A file deletes; a file with a sidecar refuses the meta write.
-        selection.asset = Some("textures/rock.png".to_string());
+        selection.select_asset("textures/rock.png".to_string());
         assert!(delete_selection(&mut pending, &selection, &assets));
         assert!(!write_meta_selection(&mut pending, &selection, &assets));
         // A sourced file without a sidecar takes the meta write.
-        selection.asset = Some("sourced.ini".to_string());
+        selection.select_asset("sourced.ini".to_string());
         assert!(write_meta_selection(&mut pending, &selection, &assets));
         let labels: Vec<&str> = pending
             .batches

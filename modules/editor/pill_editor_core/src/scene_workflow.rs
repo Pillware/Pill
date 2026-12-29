@@ -31,6 +31,7 @@ use pill_engine::{
 };
 
 // Current crate
+use crate::browser;
 use crate::editor_state::{EditorCommand, EditorSelection};
 
 // =============================================================================
@@ -71,10 +72,7 @@ impl SceneSession {
     /// Register the resource, and keep the value already in the world, so a
     /// reload does not reset the open scene.
     pub fn ensure(world: &mut World) {
-        world.register_resource::<SceneSession>();
-        if world.get_resource::<SceneSession>().is_none() {
-            world.insert_resource(Self::default());
-        }
+        crate::commands::ensure_resource::<SceneSession>(world);
     }
 
     /// The open scene's display name: the scene's file name, or `untitled`,
@@ -82,12 +80,7 @@ impl SceneSession {
     #[must_use]
     pub fn title(&self) -> String {
         let display_name = match &self.open {
-            Some(open) => open
-                .path
-                .rsplit('/')
-                .next()
-                .unwrap_or(open.path.as_str())
-                .to_string(),
+            Some(open) => browser::file_name(&open.path).to_string(),
             None => "untitled".to_string(),
         };
         if self.dirty {

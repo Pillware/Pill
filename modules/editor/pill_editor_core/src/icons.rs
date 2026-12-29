@@ -19,7 +19,7 @@
 //! the `@phosphor-icons/web` package. The duotone font holds each icon twice:
 //! the fill shape at the codepoint and the line art one codepoint further.
 //! The package's stylesheet overlays the pair at one fifth of the opacity;
-//! [`paint_duotone`] draws the fill at [`DUOTONE_FILL_ALPHA`] from the same
+//! [`paint_duotone`] draws the fill at the theme's `editor.icons.duotone_fill_alpha` from the same
 //! origin as the line art and gets the same look with no image atlas. The
 //! icons take the theme's colour and need no texture of their own.
 //!
@@ -48,21 +48,6 @@ pub const FAMILY: &str = "phosphor";
 
 /// The family of the duotone icons, falling back to the UI font.
 pub const DUOTONE_FAMILY: &str = "phosphor.duotone";
-
-/// How strongly a duotone icon's fill shows under its line art.
-pub const DUOTONE_FILL_ALPHA: f32 = 0.2;
-
-/// An icon's height relative to the button text it sits beside.
-const ICON_TEXT_RATIO: f32 = 1.15;
-
-/// The gap between an icon and its label, in points.
-const ICON_LABEL_GAP: f32 = 6.0;
-
-/// The gap between a button's label and its count, in points.
-const ICON_COUNT_GAP: f32 = 4.0;
-
-/// How much the hovered fill of a row floating over a scene brightens.
-const HOVER_BRIGHTEN_AMOUNT: u8 = 14;
 
 /// The regular-weight font, as the package shipped it.
 pub(crate) const REGULAR_FONT: &[u8] = include_bytes!("../assets/Phosphor.ttf");
@@ -397,19 +382,26 @@ impl Icon {
 /// A button carrying a duotone icon and a label, drawn across the editor's
 /// menus, tab headers and toolbars.
 ///
-/// It uses the theme's button visuals: the hover and press feedback, and the
-/// selected fill that marks the current choice. The icon sits before the
-/// label. A row whose rectangle a panel has already fixed takes exactly that
-/// rectangle through [`IconButton::fixed_size`].
+/// A button with a label uses the theme's button visuals: the hover and press
+/// feedback, and the selected fill that marks the current choice. A button
+/// with no label is an icon button (`editor.icon_button`): it has no fill
+/// until the pointer is over it, and its icon is muted at rest and strong
+/// under the pointer or while it is on. The icon sits before the label. A row
+/// whose rectangle a panel has already fixed takes exactly that rectangle
+/// through [`IconButton::fixed_size`].
 pub struct IconButton<'a> {
     icon: Icon,
     label: &'a str,
     active: bool,
+    is_filled_at_rest: bool,
     fill_override: Option<Color32>,
+    hover_fill_override: Option<Color32>,
+    active_fill_override: Option<Color32>,
     fixed_size: Option<Vec2>,
     small_framed: bool,
     count: Option<usize>,
     corner_radius_override: Option<CornerRadius>,
+    icon_size_override: Option<f32>,
 }
 
 impl<'a> IconButton<'a> {
@@ -420,11 +412,15 @@ impl<'a> IconButton<'a> {
             icon,
             label,
             active: false,
+            is_filled_at_rest: false,
             fill_override: None,
+            hover_fill_override: None,
+            active_fill_override: None,
             fixed_size: None,
             small_framed: false,
             count: None,
             corner_radius_override: None,
+            icon_size_override: None,
         }
     }
 
@@ -442,11 +438,21 @@ impl<'a> IconButton<'a> {
         self
     }
 
-    /// Draws the button as a small framed button, the look egui's
-    /// [`egui::Button::small`] gives: the theme's button fill, outline and
-    /// corners with no vertical padding, so the button is one text line tall.
+    /// Draws the button as a small framed button, the size egui's
+    /// [`egui::Button::small`] gives: no vertical padding, so the button is
+    /// one text line tall, with the theme's button corners. A button with a
+    /// label, or one [`Self::filled_at_rest`], also takes the small button's
+    /// fill and outline; an icon button keeps its own look.
     pub fn small_framed(mut self) -> Self {
         self.small_framed = true;
+        self
+    }
+
+    /// Gives a button with no label the theme's button fill at rest, as a
+    /// button with a label has: an icon that stands on its own as a panel's
+    /// main action, such as the Inspector's Add Component button.
+    pub fn filled_at_rest(mut self) -> Self {
+        self.is_filled_at_rest = true;
         self
     }
 
@@ -454,6 +460,22 @@ impl<'a> IconButton<'a> {
     /// over the scene can keep its own palette.
     pub fn fill(mut self, fill: Color32) -> Self {
         self.fill_override = Some(fill);
+        self
+    }
+
+    /// Fills an icon button with `hover_fill` under the pointer instead of
+    /// `editor.icon_button.fill_hover`, so a cell over the scene can take the
+    /// overlay's hover colour.
+    pub fn hover_fill(mut self, hover_fill: Color32) -> Self {
+        self.hover_fill_override = Some(hover_fill);
+        self
+    }
+
+    /// Fills the button with `active_fill` while it is on instead of the
+    /// selection's fill, so a chevron over the scene can show its open popup
+    /// in the overlay's colours.
+    pub fn active_fill(mut self, active_fill: Color32) -> Self {
+        self.active_fill_override = Some(active_fill);
         self
     }
 
@@ -472,10 +494,101 @@ impl<'a> IconButton<'a> {
         self
     }
 
+    /// Draws the icon `icon_size` points tall instead of in proportion to the
+    /// button text (`editor.icons.text_ratio`), for a surface whose icons
+    /// have a size of their own, such as the viewport toolbar's.
+    pub fn icon_size(mut self, icon_size: f32) -> Self {
+        self.icon_size_override = Some(icon_size);
+        self
+    }
+
     /// Returns the label the button shows, empty for an icon on its own.
     pub fn label_text(&self) -> &'a str {
         self.label
     }
+
+    /// Works out the fill, border, corners and icon and text colour the
+    /// button paints with in the state `response` reports.
+    ///
+    /// A button that is on takes the selection's fill, and its hover fill
+    /// under the pointer. A disabled button with a label takes the disabled
+    /// control fill and text; a disabled icon button keeps no fill and takes
+    /// the disabled icon colour.
+    fn resolve_look(&self, ui: &Ui, response: &Response) -> IconButtonLook {
+        let visuals = ui.style().interact_selectable(response, self.active);
+        let is_pointed = response.hovered() || response.is_pointer_button_down_on();
+        let is_icon_only = self.label.is_empty() && !self.is_filled_at_rest;
+        let icon_button = crate::style::editor_tokens().icon_button;
+        let mut look = IconButtonLook {
+            fill: visuals.weak_bg_fill,
+            border: visuals.bg_stroke,
+            corner_radius: match self.corner_radius_override {
+                Some(override_radius) => override_radius,
+                None if self.small_framed => visuals.corner_radius,
+                None if is_icon_only => CornerRadius::same(icon_button.corner_radius),
+                None => ui.style().visuals.widgets.inactive.corner_radius,
+            },
+            content_color: visuals.fg_stroke.color,
+        };
+        // Step 1: The fill, from the most specific source: a floating panel's
+        // own fill, then the on state, then the icon button's.
+        if let Some(override_fill) = self.fill_override {
+            look.fill = if response.hovered() {
+                brighten(
+                    override_fill,
+                    crate::style::editor_tokens().icons.hover_brighten,
+                )
+            } else {
+                override_fill
+            };
+        } else if let (true, Some(active_fill)) = (self.active, self.active_fill_override) {
+            look.fill = active_fill;
+        } else if self.active {
+            look.fill = if is_pointed {
+                crate::style::selection_hover()
+            } else {
+                crate::style::selection()
+            };
+        } else if is_icon_only {
+            look.fill = if is_pointed {
+                self.hover_fill_override
+                    .unwrap_or_else(|| crate::style::to_egui_color(icon_button.fill_hover))
+            } else {
+                Color32::TRANSPARENT
+            };
+            look.border = egui::Stroke::NONE;
+        }
+        // Step 2: The icon and text colour, and the disabled look.
+        if is_icon_only {
+            look.content_color = if self.active || is_pointed {
+                crate::style::text_strong()
+            } else {
+                crate::style::text_muted()
+            };
+        } else if self.active {
+            look.content_color = crate::style::text_strong();
+        }
+        if !ui.is_enabled() {
+            if is_icon_only {
+                look.fill = Color32::TRANSPARENT;
+                look.content_color = crate::style::icon_disabled();
+            } else {
+                look.fill = crate::style::control_disabled();
+                look.content_color = crate::style::line_hover();
+            }
+            look.border = egui::Stroke::NONE;
+        }
+        look
+    }
+}
+
+/// What one [`IconButton`] paints with in one state.
+struct IconButtonLook {
+    fill: Color32,
+    border: egui::Stroke,
+    corner_radius: CornerRadius,
+    /// The icon's and the label's colour.
+    content_color: Color32,
 }
 
 impl Widget for IconButton<'_> {
@@ -486,10 +599,13 @@ impl Widget for IconButton<'_> {
             .text_styles
             .get(&TextStyle::Button)
             .cloned()
-            .unwrap_or_else(|| FontId::proportional(13.0));
+            .unwrap_or_else(|| FontId::proportional(crate::style::metrics().fallback_text_size));
         let padding = style.spacing.button_padding;
         let color = style.visuals.text_color();
-        let icon_size = font.size * ICON_TEXT_RATIO;
+        let tokens = crate::style::editor_tokens();
+        let icon_size = self
+            .icon_size_override
+            .unwrap_or(font.size * tokens.icons.text_ratio);
         let label_galley = ui
             .painter()
             .layout_no_wrap(self.label.to_owned(), font.clone(), color);
@@ -497,13 +613,13 @@ impl Widget for IconButton<'_> {
         let count_galley = self
             .count
             .map(|count| ui.painter().layout_no_wrap(count.to_string(), font, color));
-        let count_width = count_galley
-            .as_ref()
-            .map_or(0.0, |galley| ICON_COUNT_GAP + galley.size().x);
+        let count_width = count_galley.as_ref().map_or(0.0, |galley| {
+            tokens.metrics.icon_count_gap + galley.size().x
+        });
         let gap = if self.label.is_empty() {
             0.0
         } else {
-            ICON_LABEL_GAP
+            tokens.metrics.icon_label_gap
         };
         // Step 2: Measure the icon, label and count and work out the button's
         // size.
@@ -516,32 +632,39 @@ impl Widget for IconButton<'_> {
         } else {
             padding
         };
-        let button_size = self
-            .fixed_size
-            .unwrap_or(content_size + button_padding * 2.0);
+        // An icon with no label or count is a square of the icon button's
+        // side - the row size inside a field or a row, the plain size
+        // elsewhere - or of the icon, when the icon is larger.
+        let is_icon_only = self.label.is_empty() && self.count.is_none();
+        let least_side = if self.small_framed {
+            tokens.icon_button.row_size
+        } else {
+            tokens.icon_button.size
+        };
+        let button_size = self.fixed_size.unwrap_or_else(|| {
+            if is_icon_only {
+                content_size.max(Vec2::splat(least_side))
+            } else {
+                content_size + button_padding * 2.0
+            }
+        });
         // Step 3: Allocate the rectangle and draw the button when it is visible.
         let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
         if ui.is_rect_visible(rect) {
-            let visuals = ui.style().interact_selectable(&response, self.active);
-            let button_fill = self
-                .fill_override
-                .map_or(visuals.weak_bg_fill, |override_fill| {
-                    if response.hovered() {
-                        brighten(override_fill, HOVER_BRIGHTEN_AMOUNT)
-                    } else {
-                        override_fill
-                    }
-                });
-            let corner_radius = match self.corner_radius_override {
-                Some(override_radius) => override_radius,
-                None if self.small_framed => visuals.corner_radius,
-                None => ui.style().visuals.widgets.inactive.corner_radius,
-            };
-            ui.painter().rect(
+            let look = self.resolve_look(ui, &response);
+            // egui fades a disabled widget's whole painter; the disabled look
+            // carries its own colours, so it is painted at full strength.
+            let mut painter = ui.painter().clone();
+            if !ui.is_enabled() {
+                painter.set_opacity(
+                    painter.opacity() / ui.visuals().disabled_alpha().max(f32::EPSILON),
+                );
+            }
+            painter.rect(
                 rect,
-                corner_radius,
-                button_fill,
-                visuals.bg_stroke,
+                look.corner_radius,
+                look.fill,
+                look.border,
                 StrokeKind::Inside,
             );
             let icon_rect = Rect::from_center_size(
@@ -551,19 +674,19 @@ impl Widget for IconButton<'_> {
                 ),
                 Vec2::splat(icon_size),
             );
-            paint_duotone(ui.painter(), icon_rect, self.icon, visuals.fg_stroke.color);
+            paint_duotone(&painter, icon_rect, self.icon, look.content_color);
             let text_left = icon_rect.right() + gap;
             if !self.label.is_empty() {
-                ui.painter().galley(
+                painter.galley(
                     egui::pos2(text_left, rect.center().y - label_galley.size().y * 0.5),
                     label_galley,
-                    visuals.fg_stroke.color,
+                    look.content_color,
                 );
             }
             if let Some(count_galley) = count_galley {
-                ui.painter().galley(
+                painter.galley(
                     egui::pos2(
-                        text_left + label_width + ICON_COUNT_GAP,
+                        text_left + label_width + tokens.metrics.icon_count_gap,
                         rect.center().y - count_galley.size().y * 0.5,
                     ),
                     count_galley,
@@ -748,7 +871,8 @@ pub fn with_alpha(color: Color32, opacity_factor: f32) -> Color32 {
 }
 
 /// Paints `icon`'s duotone form centred in `rect`, tinted `color`. The fill
-/// shape is drawn at [`DUOTONE_FILL_ALPHA`] with the line art over it.
+/// shape is drawn at the theme's `editor.icons.duotone_fill_alpha` with the
+/// line art over it.
 pub fn paint_duotone(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let icon_size = rect.width().min(rect.height());
     if icon_size <= 0.0 {
@@ -761,9 +885,10 @@ pub fn paint_duotone(painter: &Painter, rect: Rect, icon: Icon, color: Color32) 
     // the line, whatever shape each glyph has.
     let line_galley = painter.layout_no_wrap(line.to_string(), font.clone(), color);
     let origin = rect.center() - line_galley.size() * 0.5;
-    let faded = with_alpha(color, DUOTONE_FILL_ALPHA);
-    let fill_galley = painter.layout_no_wrap(fill.to_string(), font, faded);
-    painter.galley(origin, fill_galley, faded);
+    let duotone_fill_alpha = crate::style::icon_metrics().duotone_fill_alpha;
+    let fill_color = with_alpha(color, duotone_fill_alpha);
+    let fill_galley = painter.layout_no_wrap(fill.to_string(), font, fill_color);
+    painter.galley(origin, fill_galley, fill_color);
     painter.galley(origin, line_galley, color);
 }
 
@@ -939,15 +1064,18 @@ mod tests {
         assert_eq!(Icon::ArrowArcLeft.duotone(), ('\u{e014}', '\u{e015}'));
     }
 
-    /// A small framed icon button stands in for egui's small button: one text
-    /// line tall, painted with the same button fill, and dimmed while
-    /// disabled.
+    /// A small framed icon button, the one a field or a row holds, is the
+    /// icon button's row size on each side, and a plain one its standalone
+    /// size. With no label it has no fill at rest, as every icon button;
+    /// filled at rest it takes the small button's fill.
     #[test]
-    fn a_small_framed_icon_button_matches_a_small_button() {
+    fn a_small_framed_icon_button_is_the_row_size() {
         let egui_context = egui::Context::default();
         crate::style::apply(&egui_context);
         let mut small_rect = Rect::NOTHING;
         let mut framed_rect = Rect::NOTHING;
+        let mut filled_rect = Rect::NOTHING;
+        let mut standalone_rect = Rect::NOTHING;
         let mut frame_output = egui_context.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
@@ -962,20 +1090,87 @@ mod tests {
                     framed_rect = ui
                         .add(IconButton::new(Icon::ArrowArcLeft, "").small_framed())
                         .rect;
+                    filled_rect = ui
+                        .add(
+                            IconButton::new(Icon::ArrowArcLeft, "")
+                                .small_framed()
+                                .filled_at_rest(),
+                        )
+                        .rect;
+                    standalone_rect = ui.add(IconButton::new(Icon::ArrowArcLeft, "")).rect;
                 });
             },
         );
         frame_output.textures_delta.clear();
-        assert!(
-            (framed_rect.height() - small_rect.height()).abs() < 0.01,
-            "the framed icon button is {} tall, the small button {}",
-            framed_rect.height(),
-            small_rect.height()
+        let icon_button_style = crate::style::editor_tokens().icon_button;
+        assert_eq!(
+            framed_rect.size(),
+            Vec2::splat(icon_button_style.row_size),
+            "a framed icon button inside a row"
+        );
+        assert_eq!(
+            standalone_rect.size(),
+            Vec2::splat(icon_button_style.size),
+            "an icon button on its own"
         );
         assert_eq!(
             find_painted_rect_fill(&frame_output.shapes, framed_rect),
+            Some(Color32::TRANSPARENT),
+            "an icon button has no fill at rest"
+        );
+        assert_eq!(
+            find_painted_rect_fill(&frame_output.shapes, filled_rect),
             find_painted_rect_fill(&frame_output.shapes, small_rect),
-            "the framed icon button does not take the small button's fill"
+            "the filled icon button does not take the small button's fill"
+        );
+    }
+
+    /// A disabled button with a label paints the disabled control fill at
+    /// full strength, not egui's faded rest fill; a disabled icon button
+    /// paints no fill.
+    #[test]
+    fn a_disabled_button_paints_the_disabled_look() {
+        let egui_context = egui::Context::default();
+        crate::style::apply(&egui_context);
+        let mut labeled_rect = Rect::NOTHING;
+        let mut icon_only_rect = Rect::NOTHING;
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            labeled_rect = ui
+                .add_enabled(false, IconButton::new(Icon::Trash, "Delete"))
+                .rect;
+            icon_only_rect = ui.add_enabled(false, IconButton::new(Icon::Trash, "")).rect;
+        });
+        frame_output.textures_delta.clear();
+        assert_eq!(
+            find_painted_rect_fill(&frame_output.shapes, labeled_rect),
+            Some(crate::style::control_disabled())
+        );
+        assert_eq!(
+            find_painted_rect_fill(&frame_output.shapes, icon_only_rect),
+            Some(Color32::TRANSPARENT)
+        );
+    }
+
+    /// A button that is on paints its active fill override instead of the
+    /// selection's fill, the way a toolbar chevron shows its open popup.
+    #[test]
+    fn an_active_fill_replaces_the_selection_fill() {
+        let egui_context = egui::Context::default();
+        crate::style::apply(&egui_context);
+        let mut open_rect = Rect::NOTHING;
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            open_rect = ui
+                .add(
+                    IconButton::new(Icon::CaretDown, "")
+                        .active(true)
+                        .active_fill(crate::style::overlay_open()),
+                )
+                .rect;
+        });
+        frame_output.textures_delta.clear();
+        assert_eq!(
+            find_painted_rect_fill(&frame_output.shapes, open_rect),
+            Some(crate::style::overlay_open())
         );
     }
 

@@ -9,7 +9,11 @@
 //! - Declare the gizmo override that replaces the drawing of
 //!   [`DirectionalLightComponent`] on the entities the editor has selected.
 //! - Draw the figure: a ring around the entity and eight short spokes leaving
-//!   it along the direction the light travels, in the light's own colour.
+//!   it along the direction the light travels, in the scene's selection orange.
+//! - Declare and draw the gizmo override that shows a selected camera's
+//!   frustum: a perspective frustum from the vertical field of view, or the
+//!   orthographic box, both with a fixed 16:9 aperture, in the scene's
+//!   selection orange.
 //! - Register both on every generation, so a reload points them at the
 //!   arriving image.
 //! - Answer the editor's asset previews: what each kind of asset draws, the
@@ -46,7 +50,7 @@ use pill_core::math::Vector3f;
 use pill_editor_core::editor_icons::{self, Icon};
 use pill_engine::{gizmo_override, pill_module, Engine};
 use pill_renderer_api::gizmos::transform_point;
-use pill_renderer_api::{GizmoContext, GizmoDraw};
+use pill_renderer_api::{CameraComponent, GizmoContext, GizmoDraw};
 use pill_rendering::DirectionalLightComponent;
 
 // The build script scans this crate and writes one entry per function into
@@ -82,9 +86,19 @@ pub const SPOKE_LENGTH: f32 = 0.9;
 /// How many spokes the figure carries.
 pub const SPOKE_COUNT: usize = 8;
 
-/// The share of the light's colour the ring keeps, so the spokes read as the
+/// The share of the figure's colour the ring keeps, so the spokes read as the
 /// direction over it.
 const RING_ALPHA: f32 = 0.45;
+
+/// The width-to-height ratio every camera frustum figure is drawn at.
+///
+/// `CameraComponent` has no aspect field and the gizmo context no viewport
+/// size, so the figure uses the common 16:9 aperture.
+pub const FRUSTUM_APERTURE: f32 = 16.0 / 9.0;
+
+/// How many edges the camera frustum figure draws: four on the near rectangle,
+/// four on the far one and four joining their corners.
+pub const FRUSTUM_EDGE_COUNT: usize = 12;
 
 /// The stored type name of the camera the renderer draws through.
 pub const CAMERA_TYPE: &str = "pill_rendering::CameraComponent";
@@ -159,8 +173,8 @@ pub fn direction_spokes(
     spokes
 }
 
-/// Draws the figure in the light's colour: the ring at `center`, then the spokes
-/// leaving it along `direction`.
+/// Draws the figure in `color`: the ring at `center`, then the spokes leaving it
+/// along `direction`.
 pub fn draw_light_figure(
     center: [f32; 3],
     direction: [f32; 3],
@@ -195,6 +209,101 @@ fn plane_basis(direction: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 }
 
 // =============================================================================
+// The camera frustum figure
+// =============================================================================
+
+/// Returns the eight corners of the camera's frustum in the entity's own space:
+/// the four near corners first, then the four far ones.
+///
+/// The camera looks down its own `-Z` axis, the axis a directional light
+/// travels along. A perspective view's rectangle half heights follow the
+/// vertical field of view at the near and far planes; an orthographic view's
+/// come from `orthographic_height`. Both widths use [`FRUSTUM_APERTURE`]. A
+/// value the projection cannot use falls back to the component's own default,
+/// matching what the renderer substitutes while building the matrix.
+pub fn compute_frustum_corners(camera: &CameraComponent) -> [[f32; 3]; 8] {
+    let defaults = CameraComponent::default();
+    let near = if camera.near.is_finite() && camera.near > 0.0 {
+        camera.near
+    } else {
+        defaults.near
+    };
+    let far = if camera.far.is_finite() && camera.far > near {
+        camera.far
+    } else {
+        near + defaults.far
+    };
+    let (near_half_height, far_half_height) = if camera.orthographic {
+        let height = if camera.orthographic_height.is_finite() && camera.orthographic_height > 0.0 {
+            camera.orthographic_height
+        } else {
+            defaults.orthographic_height
+        };
+        (height * 0.5, height * 0.5)
+    } else {
+        let vertical_fov = if camera.vertical_fov.is_finite()
+            && camera.vertical_fov > 0.0
+            && camera.vertical_fov < 180.0
+        {
+            camera.vertical_fov
+        } else {
+            defaults.vertical_fov
+        };
+        let half_fov_tangent = (vertical_fov.to_radians() * 0.5).tan();
+        (half_fov_tangent * near, half_fov_tangent * far)
+    };
+    let near_half_width = near_half_height * FRUSTUM_APERTURE;
+    let far_half_width = far_half_height * FRUSTUM_APERTURE;
+    [
+        [-near_half_width, -near_half_height, -near],
+        [near_half_width, -near_half_height, -near],
+        [-near_half_width, near_half_height, -near],
+        [near_half_width, near_half_height, -near],
+        [-far_half_width, -far_half_height, -far],
+        [far_half_width, -far_half_height, -far],
+        [-far_half_width, far_half_height, -far],
+        [far_half_width, far_half_height, -far],
+    ]
+}
+
+/// Returns the twelve edges of the frustum in world space: each near rectangle
+/// edge, each far rectangle edge and the four lines joining their corners.
+pub fn compute_frustum_edges(
+    camera: &CameraComponent,
+    to_world: &[[f32; 4]; 4],
+) -> [([f32; 3], [f32; 3]); FRUSTUM_EDGE_COUNT] {
+    const EDGE_CORNERS: [(usize, usize); FRUSTUM_EDGE_COUNT] = [
+        (0, 1),
+        (1, 3),
+        (3, 2),
+        (2, 0),
+        (4, 5),
+        (5, 7),
+        (7, 6),
+        (6, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    let world_corners =
+        compute_frustum_corners(camera).map(|corner| transform_point(to_world, corner));
+    EDGE_CORNERS.map(|(start, end)| (world_corners[start], world_corners[end]))
+}
+
+/// Draws the camera's frustum in `color`.
+pub fn draw_camera_frustum(
+    camera: &CameraComponent,
+    to_world: &[[f32; 4]; 4],
+    color: [f32; 4],
+    draw: &mut GizmoDraw,
+) {
+    for (start, end) in compute_frustum_edges(camera, to_world) {
+        draw.line(start, end, color);
+    }
+}
+
+// =============================================================================
 // The gizmo override
 // =============================================================================
 
@@ -203,7 +312,8 @@ fn plane_basis(direction: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 ///
 /// The component declares none, so `Replace` here means this drawing is the
 /// only one for its type. `when = Selected` keeps it to the entity the editor
-/// has selected.
+/// has selected. The figure draws in the scene's selection orange, so it reads
+/// as part of the same selection as the outline and badge.
 #[gizmo_override(
     type = DirectionalLightComponent,
     mode = Replace,
@@ -211,14 +321,47 @@ fn plane_basis(direction: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     order = 500
 )]
 fn light_figure(
-    light: &DirectionalLightComponent,
+    _light: &DirectionalLightComponent,
     gizmo_context: &GizmoContext<'_>,
     draw: &mut GizmoDraw,
 ) {
     draw_light_figure(
         gizmo_context.translation(),
         light_direction(&gizmo_context.to_world()),
-        light.color,
+        selection_orange(),
+        draw,
+    );
+}
+
+/// Returns the shared selection orange as the three colour channels the
+/// figures draw with.
+pub fn selection_orange() -> [f32; 3] {
+    let [red, green, blue, _alpha] = pill_renderer_api::editor::SELECTION_COLOR;
+    [red, green, blue]
+}
+
+/// Draws a selected camera's frustum in place of the gizmo the component would
+/// declare.
+///
+/// The component declares none, so `Replace` here means this drawing is the
+/// only one for its type. `when = Selected` keeps it to the entity the editor
+/// has selected, and it draws in the scene's selection orange. Nothing here is
+/// pickable: interaction belongs to a tool, not to a drawing.
+#[gizmo_override(
+    type = CameraComponent,
+    mode = Replace,
+    when = Selected,
+    order = 500
+)]
+fn draw_selected_camera_frustum(
+    camera: &CameraComponent,
+    gizmo_context: &GizmoContext<'_>,
+    draw: &mut GizmoDraw,
+) {
+    draw_camera_frustum(
+        camera,
+        &gizmo_context.to_world(),
+        pill_renderer_api::editor::SELECTION_COLOR,
         draw,
     );
 }
@@ -256,7 +399,10 @@ pub fn register(engine: &mut Engine) -> u32 {
     pill_renderer_api::gizmos::override_gizmos(
         engine.world_mut(),
         env!("CARGO_PKG_NAME"),
-        &[light_figure_override()],
+        &[
+            light_figure_override(),
+            draw_selected_camera_frustum_override(),
+        ],
     );
     0
 }

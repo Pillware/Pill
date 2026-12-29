@@ -17,7 +17,7 @@ DESCRIPTION
 
     The checks are the `section()` titles `main()` prints, in run order:
     module headers, safety comments, public docs, import groups, tests
-    placement, egui state, colour literals, shell patch openings, shell
+    placement, egui state, colour literals, style literals, shell patch openings, shell
     re-export blocks, log calls (the logging guide's string and long
     targets, value-only messages, trailing periods, `message` fields and
     prints) and thread spawns. That list is the single source; this header does not repeat it.
@@ -330,11 +330,6 @@ COLOUR_LITERAL_ALLOWLIST = (
         "the token-to-egui conversion",
     ),
     (
-        "pill_editor_core/src/style.rs",
-        "Color32::TRANSPARENT",
-        "an unfilled tab or an outline the fill alone replaces",
-    ),
-    (
         "pill_editor_core/src/icons.rs",
         "Color32::from_rgba_unmultiplied",
         "the duotone layers' alpha maths",
@@ -343,6 +338,11 @@ COLOUR_LITERAL_ALLOWLIST = (
         "pill_editor_core/src/icons.rs",
         "Color32::from_rgb(200, 100, 50)",
         "an icon test's sample colour",
+    ),
+    (
+        "pill_editor_core/src/icons.rs",
+        "Color32::TRANSPARENT",
+        "an icon button has no fill at rest",
     ),
     (
         "pill_editor_core/src/icons.rs",
@@ -373,6 +373,11 @@ COLOUR_LITERAL_ALLOWLIST = (
         "shell/window/bar.rs",
         "Color32::TRANSPARENT",
         "clearing a fill",
+    ),
+    (
+        "shell/chrome/dock_style.rs",
+        "Color32::TRANSPARENT",
+        "an unfilled tab or an outline the fill alone replaces",
     ),
     (
         "shell/window/caption.rs",
@@ -408,6 +413,101 @@ COLOUR_LITERAL_ALLOWLIST = (
         "pill_ui_kit/src/widgets.rs",
         "Color32::from_rgba_unmultiplied",
         "the token-to-egui conversion",
+    ),
+)
+
+# The editor's sizes, gaps, radii and stroke widths live in the theme's
+# `editor` section, read through `pill_editor_core::style`. A number written in
+# the editor's paint code is a style value the next restyle will miss, so a
+# `const` of a style type set to a number and a number passed to a style
+# constructor are refused in the editor's own UI crates. A lint cannot tell a
+# style number from a maths number: the constructor list keeps the rule
+# narrow, and the neutral numbers (none, one, a half, a double) pass.
+STYLE_LITERAL_AREAS = (
+    "modules/editor/pill_editor_core/src",
+    "modules/editor/pill_editor_shell/",
+)
+# Where a style `const` is refused: the shell, and the core modules that paint
+# widgets. The rest of the core holds camera maths, the 3D gizmo's geometry,
+# layout fractions and preference defaults, whose numbers are not the theme's.
+STYLE_CONSTANT_AREAS = (
+    "modules/editor/pill_editor_shell/",
+    "modules/editor/pill_editor_core/src/combo_button.rs",
+    "modules/editor/pill_editor_core/src/floating_panel.rs",
+    "modules/editor/pill_editor_core/src/icons.rs",
+    "modules/editor/pill_editor_core/src/menubar.rs",
+    "modules/editor/pill_editor_core/src/navigation.rs",
+    "modules/editor/pill_editor_core/src/popup.rs",
+    "modules/editor/pill_editor_core/src/reference_field.rs",
+    "modules/editor/pill_editor_core/src/section.rs",
+    "modules/editor/pill_editor_core/src/slider.rs",
+    "modules/editor/pill_editor_core/src/splash",
+    "modules/editor/pill_editor_core/src/style.rs",
+    "modules/editor/pill_editor_core/src/toggle.rs",
+    "modules/editor/pill_editor_core/src/value_field.rs",
+)
+STYLE_CONSTANT_PATTERN = re.compile(
+    r"^\s*(?:pub(?:\([a-z]+\))?\s+)?const\s+([A-Z][A-Z0-9_]*)\s*:\s*(?:f32|u8|i8)\s*=\s*-?[0-9][0-9_]*(?:\.[0-9]+)?\s*;"
+)
+STYLE_CONSTRUCTOR_PATTERN = re.compile(
+    r"\b(CornerRadius::same|Margin::same|Margin::symmetric|Stroke::new|"
+    r"FontId::proportional|FontId::monospace|add_space|desired_width|"
+    r"fixed_size\(\s*egui::vec2)\s*\(([^()]*)"
+)
+STYLE_NUMBER_PATTERN = re.compile(r"(?<![\w.])([0-9]+(?:\.[0-9]+)?)(?![\w.])")
+STYLE_NEUTRAL_NUMBERS = {"0", "0.0", "1", "1.0", "2", "2.0", "0.5"}
+
+# (path suffix, line fragment, why the value is not a style value).
+STYLE_LITERAL_ALLOWLIST = (
+    (
+        "pill_editor_core/src/style.rs",
+        "const SEMIBOLD_WEIGHT",
+        "the SemiBold face's weight axis value, which defines the font",
+    ),
+    (
+        "pill_editor_core/src/value_field.rs",
+        "const COLOR_PICKER_MATCH_TOLERANCE",
+        "a colour comparison tolerance",
+    ),
+    (
+        "shell/common/rows.rs",
+        "const WIDEST_LABEL_TOLERANCE",
+        "a measurement tolerance",
+    ),
+    (
+        "",
+        "_SECONDS: f32",
+        "an animation timing, not a size",
+    ),
+    (
+        "shell/window/toasts.rs",
+        "const TOAST_CLOCK_STEP_MAX",
+        "a clock clamp",
+    ),
+    (
+        "pill_editor_core/src/navigation.rs",
+        "const NAVIGATION_ZOOM_LINES_PER_POINT",
+        "an input rate, not a size",
+    ),
+    (
+        "pill_editor_core/src/splash/pill_spinner.rs",
+        "const ICON_SIZE",
+        "the side of the mark's drawing box, in the drawing's own units",
+    ),
+    (
+        "pill_editor_core/src/splash/pill_spinner.rs",
+        "const AXIS_DEGREES",
+        "the mark's axis, part of its drawing",
+    ),
+    (
+        "pill_editor_core/src/splash/pill_spinner.rs",
+        "const SPARK_",
+        "a spark's proportions, shares of the mark's box",
+    ),
+    (
+        "shell/module_panels/demo_panel.rs",
+        "const SLOW_MULTIPLE",
+        "a demo panel's frame-time multiple",
     ),
 )
 
@@ -1074,6 +1174,65 @@ def check_colour_literals(
         )
 
 
+# Flags a style value written as a number in the editor's UI code; see
+# `STYLE_LITERAL_AREAS`.
+def check_style_literals(
+    lines: List[str], display_path: str, collector: ViolationCollector
+) -> None:
+    """Flags style constants and numbers passed to style constructors.
+
+    Test code is skipped: a test file, the shared test helpers and everything
+    from a file's `#[cfg(test)]` line on. The allowlist is per line fragment,
+    so an exempt site cannot cover the file it sits in.
+    """
+    if not any(display_path.startswith(area) for area in STYLE_LITERAL_AREAS):
+        return
+    if display_path.endswith("_tests.rs") or display_path.endswith("test_support.rs"):
+        return
+    for index, line in enumerate(lines):
+        # The test module sits at the bottom of the file, so nothing after it
+        # is paint code.
+        if line.strip() == "#[cfg(test)]":
+            return
+        if COMMENT_LINE_PATTERN.match(line):
+            continue
+        allowed = any(
+            display_path.endswith(suffix) and fragment in line
+            for suffix, fragment, _reason in STYLE_LITERAL_ALLOWLIST
+        )
+        if allowed:
+            continue
+        constant_match = STYLE_CONSTANT_PATTERN.match(line)
+        refuses_constants = any(
+            display_path.startswith(area) for area in STYLE_CONSTANT_AREAS
+        )
+        if constant_match is not None and refuses_constants:
+            collector.record(
+                display_path,
+                "style literal",
+                f"line {index + 1}: `{constant_match.group(1)}` is a style value "
+                "outside the theme; add a row to the theme's `editor` section and "
+                "read it through `pill_editor_core::style`",
+            )
+            continue
+        # A constructor call with a number other than the neutral ones.
+        for constructor_match in STYLE_CONSTRUCTOR_PATTERN.finditer(line):
+            numbers = [
+                number
+                for number in STYLE_NUMBER_PATTERN.findall(constructor_match.group(2))
+                if number not in STYLE_NEUTRAL_NUMBERS
+            ]
+            if numbers:
+                collector.record(
+                    display_path,
+                    "style literal",
+                    f"line {index + 1}: `{constructor_match.group(1)}` is given "
+                    f"{', '.join(numbers)}; read the value from the theme's "
+                    "`editor` section through `pill_editor_core::style`",
+                )
+                break
+
+
 # =============================================================================
 # Check - log calls follow the logging guide
 # =============================================================================
@@ -1561,6 +1720,60 @@ def self_test() -> int:
     for description, display_path, source, expected in colour_cases:
         collector = SilentCollector()
         check_colour_literals(source.splitlines(), display_path, collector)
+        outcome = "PASS" if collector.violation_count == expected else "FAIL"
+        passed &= outcome == "PASS"
+        print(f"  {outcome}  {description}")
+
+    # Style literals: a size constant or a number in a style constructor in
+    # the editor's UI code fails; the allowlist, neutral numbers, test code and
+    # code outside the editor pass.
+    style_cases = (
+        (
+            "a size constant in the shell fails",
+            "modules/editor/pill_editor_shell/src/shell/window/bar.rs",
+            "pub const PANEL_GAP: f32 = 4.0;\n",
+            1,
+        ),
+        (
+            "a number in a style constructor fails",
+            "modules/editor/pill_editor_core/src/section.rs",
+            "let radius = egui::CornerRadius::same(5);\n",
+            1,
+        ),
+        (
+            "an allowlisted constant passes",
+            "modules/editor/pill_editor_core/src/style.rs",
+            "pub const SEMIBOLD_WEIGHT: f32 = 600.0;\n",
+            0,
+        ),
+        (
+            "a neutral number passes",
+            "modules/editor/pill_editor_shell/src/shell/scene/views.rs",
+            "egui::Stroke::new(1.0, style::overlay_border()),\n",
+            0,
+        ),
+        (
+            "a constant in the test module passes",
+            "modules/editor/pill_editor_shell/src/shell/scene/views.rs",
+            "#[cfg(test)]\nmod tests {\n    const TAB_WIDTH: f32 = 400.0;\n}\n",
+            0,
+        ),
+        (
+            "a maths constant in a core module that paints nothing passes",
+            "modules/editor/pill_editor_core/src/camera.rs",
+            "pub const MIN_DISTANCE: f32 = 0.5;\n",
+            0,
+        ),
+        (
+            "a size constant outside the editor passes",
+            "modules/ui/pill_project_ui/src/lib.rs",
+            "pub const PANEL_GAP: f32 = 4.0;\n",
+            0,
+        ),
+    )
+    for description, display_path, source, expected in style_cases:
+        collector = SilentCollector()
+        check_style_literals(source.splitlines(), display_path, collector)
         outcome = "PASS" if collector.violation_count == expected else "FAIL"
         passed &= outcome == "PASS"
         print(f"  {outcome}  {description}")
@@ -2125,6 +2338,7 @@ def main() -> int:
         ("Tests at the bottom",                                    tests_at_bottom),
         ("egui state (reloadable crates)",                         lambda path, lines, _: check_egui_context_storage(lines, path, collector)),
         ("colour literals (editor UI)",                            lambda path, lines, _: check_colour_literals(lines, path, collector)),
+        ("style literals (editor UI)",                             lambda path, lines, _: check_style_literals(lines, path, collector)),
         ("shell patch openings (editor shell)",                    lambda path, lines, _: check_shell_patch_openings(lines, path, collector)),
         ("shell re-export blocks (editor shell)",                  lambda path, lines, _: check_shell_reexport_blocks(lines, path, collector)),
         ("log calls and prints (modules/)",                        lambda path, lines, text: check_log_calls(text, lines, path, collector)),

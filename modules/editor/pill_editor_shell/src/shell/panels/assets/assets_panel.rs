@@ -21,26 +21,6 @@ use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
 // =============================================================================
-// Constants
-// =============================================================================
-
-/// The width the tree pane starts at, in points.
-pub const ASSETS_TREE_WIDTH: f32 = 176.0;
-
-/// The widths the splitter drags the tree pane through, in points.
-pub const ASSETS_TREE_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 96.0..=320.0;
-
-/// The indent one tree level adds, in points.
-pub const ASSETS_TREE_INDENT: f32 = 12.0;
-
-/// The width a row's caret slot takes, in points: either the caret, or the
-/// empty space that keeps a childless row's label in line with the others.
-pub const ASSETS_TREE_CARET_WIDTH: f32 = 14.0;
-
-/// The caret glyph's size, in points.
-pub const ASSETS_TREE_CARET_SIZE: f32 = 10.0;
-
-// =============================================================================
 // Free Functions
 // =============================================================================
 
@@ -57,7 +37,9 @@ pub fn assets_panel(
     snapshot: &EditorSnapshot,
     browser: &mut ProjectBrowser,
     writes: &mut AssetTileWrites<'_>,
+    reveal: &mut RevealSession,
 ) {
+    let assets_metrics = style::editor_tokens().assets;
     // Step 1: move the open folder to the nearest one the listing still
     // holds, so the grid never lists a path that is gone. That happens when
     // the folder was deleted or renamed, or the project reloaded onto another
@@ -77,11 +59,12 @@ pub fn assets_panel(
         ui.id().with("pill_editor_shell.assets_panel"),
         egui::Sense::click_and_drag(),
     );
-    if let Some(dragged) = tab_body_response.dnd_release_payload::<String>() {
-        if let Some(to) = assets::drop_destination(&dragged, &browser.folder) {
-            assets::queue_move(writes.pending, &dragged, &to);
-        }
-    }
+    accept_asset_drop(
+        &tab_body_response,
+        &browser.folder,
+        assets::is_read_only_key(&snapshot.assets, &browser.folder),
+        writes.pending,
+    );
     context_menu(
         "assets",
         &tab_body_response,
@@ -101,14 +84,14 @@ pub fn assets_panel(
     // management buttons - a folder's menu creates an asset in it or opens it
     // in the file manager, and a file's menu renames and deletes it - so all
     // that is left there is the count of entries the listing walk found.
-    ui.horizontal_wrapped(|ui| {
+    style::draw_tool_row(ui, |ui| {
         ui.label(egui::RichText::new(format!("{} entries", snapshot.assets.len())).weak());
     });
     ui.separator();
     egui::Panel::left("pill_editor_shell.assets_tree")
         .resizable(true)
-        .default_size(ASSETS_TREE_WIDTH)
-        .size_range(ASSETS_TREE_WIDTH_RANGE)
+        .default_size(assets_metrics.tree_width)
+        .size_range(assets_metrics.tree_width_min..=assets_metrics.tree_width_max)
         .show(ui, |ui| {
             assets_tree(
                 ui,
@@ -127,7 +110,7 @@ pub fn assets_panel(
         assets_zoom_bar(ui, &snapshot.assets, browser);
     });
     egui::CentralPanel::default().show(ui, |ui| {
-        assets_grid(ui, snapshot, browser, writes);
+        assets_grid(ui, snapshot, browser, writes, reveal);
     });
 }
 
@@ -154,49 +137,45 @@ pub fn assets_tree(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for root in browser::ROOTS {
-                // Both roots sit at the panel's own level: every extension's
-                // resources are listed beside the project's tree, not inside
-                // it.
-                let root_row = widgets::record_response(
-                    ElementRole::ListRow,
-                    Some(root.label),
-                    ui.selectable_label(
-                        browser.folder == root.key,
-                        icons::rich(icons::Icon::Folder, root.label),
-                    ),
-                );
-                if root_row.clicked() {
-                    browser.open(root.key);
-                }
-                if let Some(dragged) = root_row.dnd_release_payload::<String>() {
-                    if !root.read_only {
-                        if let Some(to) = assets::drop_destination(&dragged, root.key) {
-                            assets::queue_move(pending, &dragged, &to);
-                        }
+            style::draw_in_list_row_style(ui, |ui| {
+                for root in browser::ROOTS {
+                    // Both roots sit at the panel's own level: every extension's
+                    // resources are listed beside the project's tree, not inside
+                    // it.
+                    let root_row = widgets::record_response(
+                        ElementRole::ListRow,
+                        Some(root.label),
+                        ui.selectable_label(
+                            browser.folder == root.key,
+                            icons::rich(icons::Icon::Folder, root.label),
+                        ),
+                    );
+                    if root_row.clicked() {
+                        browser.open(root.key);
                     }
+                    accept_asset_drop(&root_row, root.key, root.read_only, pending);
+                    kit::tooltip::on_hover_text(
+                        root_row,
+                        if root.read_only {
+                            "The extensions' resources: listed and inspected, never written"
+                        } else {
+                            "The project's asset root"
+                        },
+                    );
+                    folder_tree_rows(
+                        ui,
+                        &snapshot.assets,
+                        browser,
+                        selection,
+                        dialog,
+                        pending,
+                        overlay_regions,
+                        snapshot,
+                        root.key,
+                        1,
+                    );
                 }
-                kit::tooltip::on_hover_text(
-                    root_row,
-                    if root.read_only {
-                        "The extensions' resources: listed and inspected, never written"
-                    } else {
-                        "The project's asset root"
-                    },
-                );
-                folder_tree_rows(
-                    ui,
-                    &snapshot.assets,
-                    browser,
-                    selection,
-                    dialog,
-                    pending,
-                    overlay_regions,
-                    snapshot,
-                    root.key,
-                    1,
-                );
-            }
+            });
             // The spare space under the rows opens the same container menu,
             // for the folder the grid has open.
             let spare_space_rect = ui.available_rect_before_wrap();
@@ -233,6 +212,7 @@ pub fn folder_tree_rows(
     parent: &str,
     depth: usize,
 ) {
+    let assets_metrics = style::editor_tokens().assets;
     for folder in browser::child_folders(assets, parent) {
         let key = folder.key();
         let path = key.as_str();
@@ -241,9 +221,13 @@ pub fn folder_tree_rows(
         let has_children = !browser::child_folders(assets, path).is_empty();
         let mut caret_clicked = false;
         let mut row_clicked = false;
-        let mut dropped_asset = None;
         ui.horizontal(|ui| {
-            ui.add_space(ASSETS_TREE_INDENT * depth as f32);
+            // A first-level folder sits `tree_first_indent` in; each level
+            // below it adds `tree_indent`.
+            ui.add_space(
+                assets_metrics.tree_first_indent
+                    + assets_metrics.tree_indent * depth.saturating_sub(1) as f32,
+            );
             if has_children {
                 let icon = if expanded {
                     icons::Icon::CaretDown
@@ -252,7 +236,7 @@ pub fn folder_tree_rows(
                 };
                 let caret = egui::RichText::new(icon.glyph().to_string())
                     .family(egui::FontFamily::Name(icons::FAMILY.into()))
-                    .size(ASSETS_TREE_CARET_SIZE);
+                    .size(assets_metrics.tree_caret_size);
                 if widgets::record_response(
                     ElementRole::Button,
                     None,
@@ -263,7 +247,7 @@ pub fn folder_tree_rows(
                     caret_clicked = true;
                 }
             } else {
-                ui.add_space(ASSETS_TREE_CARET_WIDTH);
+                ui.add_space(assets_metrics.tree_caret_width);
             }
             let folder_label = browser::file_name(path);
             let label = widgets::record_response(
@@ -284,11 +268,7 @@ pub fn folder_tree_rows(
             });
             // A module's resource tree takes no drops, because nothing may be
             // written into it.
-            if let Some(dragged) = label.dnd_release_payload::<String>() {
-                if !read_only {
-                    dropped_asset = Some(dragged);
-                }
-            }
+            accept_asset_drop(&label, path, read_only, pending);
             let row_rect = label.rect;
             kit::tooltip::on_hover_text(label, path);
             remember_tree_row_rect(browser, path, row_rect);
@@ -299,11 +279,6 @@ pub fn folder_tree_rows(
         if row_clicked {
             browser.open(path);
             select_asset(selection, path);
-        }
-        if let Some(dragged) = dropped_asset {
-            if let Some(to) = assets::drop_destination(&dragged, path) {
-                assets::queue_move(pending, &dragged, &to);
-            }
         }
         if expanded {
             folder_tree_rows(
@@ -385,12 +360,19 @@ pub fn assets_grid(
     snapshot: &EditorSnapshot,
     browser: &mut ProjectBrowser,
     writes: &mut AssetTileWrites<'_>,
+    reveal: &mut RevealSession,
 ) {
+    let assets_metrics = style::editor_tokens().assets;
     let cell = egui::vec2(
-        browser.tile_size + ASSETS_TILE_GAP,
-        browser.tile_size + ASSETS_TILE_LABEL_HEIGHT,
+        browser.tile_size + assets_metrics.tile_gap,
+        browser.tile_size + assets_metrics.tile_label_height,
     );
     let open_folder = browser.folder.clone();
+    let mut flash = reveal.poll_flash(pill_core::platform::Instant::now());
+    if flash.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(REVEAL_REPAINT_MILLIS));
+    }
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -426,11 +408,12 @@ pub fn assets_grid(
                 egui::Sense::click_and_drag(),
             );
             remember_pane_rect(browser, covered_rect);
-            if let Some(dragged) = pane_response.dnd_release_payload::<String>() {
-                if let Some(to) = assets::drop_destination(&dragged, &open_folder) {
-                    assets::queue_move(writes.pending, &dragged, &to);
-                }
-            }
+            accept_asset_drop(
+                &pane_response,
+                &open_folder,
+                assets::is_read_only_key(&snapshot.assets, &open_folder),
+                writes.pending,
+            );
             context_menu(
                 "assets",
                 &pane_response,
@@ -454,7 +437,10 @@ pub fn assets_grid(
             for row in child_rows.chunks(column_count) {
                 ui.horizontal(|ui| {
                     for entry in row {
-                        asset_tile(ui, entry, cell, browser, snapshot, writes);
+                        let tile_flash = flash
+                            .as_mut()
+                            .map(|(flash, part_left)| (&mut **flash, *part_left));
+                        asset_tile(ui, entry, cell, browser, snapshot, writes, tile_flash);
                     }
                 });
             }
@@ -468,7 +454,6 @@ pub fn assets_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::assets_tiles::ASSETS_TILE_REVEAL_STROKE_WIDTH;
     use crate::shell::test_support::*;
     use pill_engine::Engine;
 
@@ -523,7 +508,7 @@ mod tests {
     #[test]
     fn the_assets_panel_wraps_a_long_tile_caption_and_queues_nothing() {
         let engine = Engine::new();
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         snapshot.assets = browser_fixture();
         let mut browser = ProjectBrowser::default();
         assert!(browser.open("models"));
@@ -558,8 +543,6 @@ mod tests {
                         overlay_regions: &mut regions,
                         drag_out: &mut drag_out,
                         previews: &mut previews,
-                        unsaved_paths: &[],
-                        reveal: &mut RevealSession::default(),
                         placements: &mut PlacementHost {
                             commands: &[],
                             states: &pill_editor_core::placements::CommandStates::default(),
@@ -567,7 +550,13 @@ mod tests {
                             invocations: &mut Vec::new(),
                         },
                     };
-                    assets_grid(ui, &snapshot, &mut browser, &mut writes);
+                    assets_grid(
+                        ui,
+                        &snapshot,
+                        &mut browser,
+                        &mut writes,
+                        &mut RevealSession::default(),
+                    );
                 }
                 let font = egui::TextStyle::Small.resolve(ui.style());
                 let job = tile_name_job(
@@ -606,8 +595,9 @@ mod tests {
     /// was.
     #[test]
     fn a_flashing_asset_tile_is_outlined_and_the_selection_stays() {
+        let row_metrics = style::metrics();
         let engine = Engine::new();
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         snapshot.assets = browser_fixture();
         let mut browser = ProjectBrowser::default();
         assert!(browser.open("models"));
@@ -635,8 +625,6 @@ mod tests {
                         overlay_regions: &mut regions,
                         drag_out: &mut drag_out,
                         previews: &mut previews,
-                        unsaved_paths: &[],
-                        reveal: &mut reveal,
                         placements: &mut PlacementHost {
                             commands: &[],
                             states: &pill_editor_core::placements::CommandStates::default(),
@@ -644,30 +632,25 @@ mod tests {
                             invocations: &mut Vec::new(),
                         },
                     };
-                    assets_grid(ui, &snapshot, &mut browser, &mut writes);
+                    assets_grid(ui, &snapshot, &mut browser, &mut writes, &mut reveal);
                 });
             });
             frame_output.textures_delta.clear();
             strokes = collect_painted_stroke_rects(&frame_output.shapes);
         }
-        let corners = browser
+        let tile_rect = browser
             .tile_rects
-            .iter()
-            .find(|(path, _)| path == "models/cube.obj")
-            .map(|(_, corners)| *corners)
+            .get(&"models/cube.obj".to_string())
             .expect("the tile records its rectangle");
-        let tile_rect = egui::Rect::from_min_max(
-            egui::pos2(corners[0], corners[1]),
-            egui::pos2(corners[2], corners[3]),
-        );
         assert!(
             strokes.iter().any(
-                |(rect, width)| *rect == tile_rect && *width == ASSETS_TILE_REVEAL_STROKE_WIDTH
+                |(rect, width)| *rect == tile_rect && *width == row_metrics.reveal_stroke_width
             ),
             "the flashing tile is outlined: {strokes:?} against {tile_rect:?}"
         );
         assert_eq!(
-            selection.asset, None,
+            selection.asset(),
+            None,
             "the reveal leaves the selection alone"
         );
         assert!(

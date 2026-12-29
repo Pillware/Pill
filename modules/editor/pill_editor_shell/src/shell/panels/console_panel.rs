@@ -61,13 +61,6 @@ pub const CONSOLE_EMPTY_LABEL: &str = "No lines match";
 /// The Copy row of a console line's context menu.
 pub const CONSOLE_COPY_LABEL: &str = "Copy";
 
-/// The search field's width in the filter row, in points.
-pub const CONSOLE_SEARCH_WIDTH: f32 = 180.0;
-
-/// The margin an unwrapped row adds past its widest line, in points, so the
-/// longest line keeps a little air at the right edge.
-pub const CONSOLE_UNWRAPPED_MARGIN: f32 = 16.0;
-
 /// Draws the Console tab: the filter row and the counts line above, the
 /// newest rows below.
 pub fn console_panel(
@@ -106,7 +99,7 @@ pub fn console_panel(
     draw_rows(ui, view, session, clipboard, regions);
 }
 
-/// Draws the filter row in one [`ROW_HEIGHT`] line: the four level toggles
+/// Draws the filter row in one `editor.metrics.row_height` line: the four level toggles
 /// with their counts, the two channel toggles, the search field, and the wrap
 /// and clear buttons at the right edge.
 pub fn draw_filter_row(
@@ -115,8 +108,10 @@ pub fn draw_filter_row(
     filters: &mut ConsoleFilterSettings,
     session: &mut ConsoleSession,
 ) {
+    let console_metrics = style::editor_tokens().console;
+    let row_metrics = style::metrics();
     let (row_rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), ROW_HEIGHT),
+        egui::vec2(ui.available_width(), row_metrics.row_height),
         egui::Sense::hover(),
     );
     // The left group carries the filters' toggles and the search field; a
@@ -161,9 +156,12 @@ pub fn draw_filter_row(
     left_row.separator();
     left_row.label("Search");
     let search_id = left_row.make_persistent_id("console.search");
-    left_row.allocate_ui(egui::vec2(CONSOLE_SEARCH_WIDTH, ROW_HEIGHT), |ui| {
-        value_field::draw_text_field(ui, search_id, &mut filters.search, None);
-    });
+    left_row.allocate_ui(
+        egui::vec2(console_metrics.search_width, row_metrics.row_height),
+        |ui| {
+            value_field::draw_text_field(ui, search_id, &mut filters.search, None);
+        },
+    );
 
     let mut right_row = ui.new_child(
         egui::UiBuilder::new()
@@ -290,7 +288,9 @@ pub fn draw_console_row(
 /// The content width of the unwrapped layout: the widest row's columns at the
 /// monospace advance plus the right margin, and never narrower than the panel.
 pub fn measure_unwrapped_content_width(ui: &egui::Ui, view: &ConsoleView) -> f32 {
-    ((view.widest_columns as f32) * measure_monospace_advance(ui) + CONSOLE_UNWRAPPED_MARGIN)
+    let console_metrics = style::editor_tokens().console;
+    ((view.widest_columns as f32) * measure_monospace_advance(ui)
+        + console_metrics.unwrapped_margin)
         .max(ui.available_width())
 }
 
@@ -469,7 +469,9 @@ pub fn measure_monospace_advance(ui: &egui::Ui) -> f32 {
         .text_styles
         .get(&egui::TextStyle::Monospace)
         .cloned()
-        .unwrap_or_else(|| egui::FontId::monospace(12.0));
+        .unwrap_or_else(|| {
+            egui::FontId::monospace(style::editor_tokens().console.fallback_text_size)
+        });
     ui.painter()
         .layout_no_wrap("M".to_string(), font, style::text())
         .size()
@@ -491,7 +493,9 @@ pub fn build_row_job(
         .text_styles
         .get(&egui::TextStyle::Monospace)
         .cloned()
-        .unwrap_or_else(|| egui::FontId::monospace(12.0));
+        .unwrap_or_else(|| {
+            egui::FontId::monospace(style::editor_tokens().console.fallback_text_size)
+        });
     let format_for = |color: egui::Color32| egui::TextFormat {
         font_id: font.clone(),
         color,
@@ -666,31 +670,19 @@ mod tests {
     fn collect_text_colours(
         shapes: &[egui::epaint::ClippedShape],
     ) -> Vec<(String, Vec<egui::Color32>)> {
-        fn collect_nested(
-            nested_shapes: &[egui::Shape],
-            collected: &mut Vec<(String, Vec<egui::Color32>)>,
-        ) {
-            for shape in nested_shapes {
-                match shape {
-                    egui::Shape::Text(text) => {
-                        let colours = text
-                            .galley
-                            .job
-                            .sections
-                            .iter()
-                            .map(|section| section.format.color)
-                            .collect();
-                        collected.push((text.galley.text().to_string(), colours));
-                    }
-                    egui::Shape::Vec(children) => collect_nested(children, collected),
-                    _ => {}
-                }
-            }
-        }
         let mut painted = Vec::new();
-        for clipped in shapes {
-            collect_nested(std::slice::from_ref(&clipped.shape), &mut painted);
-        }
+        visit_painted_shapes(shapes, |shape| {
+            if let egui::Shape::Text(text) = shape {
+                let colours = text
+                    .galley
+                    .job
+                    .sections
+                    .iter()
+                    .map(|section| section.format.color)
+                    .collect();
+                painted.push((text.galley.text().to_string(), colours));
+            }
+        });
         painted
     }
 

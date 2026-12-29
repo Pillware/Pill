@@ -532,8 +532,13 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
         "the second viewport's rects after the tab switch",
     )
     second_rect = logged_scene_rect(session, 1)
-    corner_x = second_rect[0] + 6
-    corner_y = second_rect[1] + 6
+    # The bottom-left corner holds no overlay: the toolbar runs along the top
+    # and the selection counter sits bottom-right. The view's left and bottom
+    # edges are dock separators whose grab bands reach up to 16 points into
+    # the view (the splitter probes above find them there), so the click
+    # is made 24 points in from both.
+    corner_x = second_rect[0] + 24
+    corner_y = second_rect[1] + second_rect[3] - 24
     begin = session.length()
     session.send(f"click {corner_x} {corner_y}")
     session.wait(
@@ -651,7 +656,9 @@ def run_scene_views_and_toolbar_steps(state: StepState) -> None:
     # it; the other two keep their cameras.
     before_third = viewport_cameras()
     begin = session.length()
-    session.send(f"click {third_rect[0] + 6} {third_rect[1] + 6}")
+    # The view's free bottom-left corner, past the separators' grab bands, as
+    # for the second view.
+    session.send(f"click {third_rect[0] + 24} {third_rect[1] + third_rect[3] - 24}")
     session.wait(
         log_layout.message_then_fields_pattern(re.escape(ACTIVE_VIEWPORT_TOKEN), r"\s+view=2"),
         30,

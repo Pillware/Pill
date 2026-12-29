@@ -17,6 +17,7 @@
 // External crates
 use egui::{pos2, Rect, Vec2};
 use pill_engine::RunMode;
+use pill_ui_theme::editor_tokens::MenuBarMetrics;
 
 // Current crate
 use crate::assets;
@@ -30,39 +31,6 @@ use crate::systems;
 // =============================================================================
 // Constants
 // =============================================================================
-
-/// The bar's height in points. The menu row's band is centred in it, and the
-/// play controls, the window buttons and the project's name are centred on the
-/// same middle line.
-pub const MENU_BAR_HEIGHT: f32 = 32.0;
-
-/// The height of the band the menu row is laid out in, in points: one row of
-/// menu buttons and the mark.
-pub const MENU_BAR_ROW_HEIGHT: f32 = 22.0;
-
-/// How far below the bar's top the menu row's band starts, in points: the
-/// room that centres the band in the bar.
-pub const MENU_BAR_ROW_TOP: f32 = (MENU_BAR_HEIGHT - MENU_BAR_ROW_HEIGHT) * 0.5;
-
-/// The mark's height in points: the logo font's em, so the wordmark's letters
-/// come out the same size as the titles beside them.
-pub const MENU_MARK_HEIGHT: f32 = 21.0;
-
-/// The mark's width in points, at the logo's own aspect: the capsule and the
-/// wordmark are wider than they are tall.
-pub const MENU_MARK_WIDTH: f32 = MENU_MARK_HEIGHT * crate::brand::MARK_ASPECT;
-
-/// The gap between the bar's left edge and the mark.
-pub const MENU_MARK_LEFT: f32 = 10.0;
-
-/// The gap between the mark and the first title.
-pub const MENU_MARK_GAP: f32 = 10.0;
-
-/// How far below the top of the bar's content band the menu titles stand on
-/// their baseline, in points. The band is centred in the bar and the titles
-/// hang below its middle by the space their descenders need, so the mark is
-/// placed on this line rather than on the band's middle.
-pub const MENU_TITLE_BASELINE: f32 = 17.0;
 
 /// How many titles the bar carries.
 pub const MENU_TITLE_COUNT: usize = Menu::ALL.len();
@@ -222,16 +190,33 @@ pub enum MenuAction {
 // Free Functions
 // =============================================================================
 
+/// Returns how far below the bar's top the menu row's band starts: the room
+/// that centres the band in the bar.
+pub fn measure_row_top(menu_bar_metrics: &MenuBarMetrics) -> f32 {
+    (menu_bar_metrics.height - menu_bar_metrics.row_height) * 0.5
+}
+
+/// Returns the mark's width at the logo's own aspect: the capsule and the
+/// wordmark are wider than they are tall, and the mark's height is the logo
+/// font's em.
+pub fn measure_mark_width(menu_bar_metrics: &MenuBarMetrics) -> f32 {
+    menu_bar_metrics.mark_height * crate::brand::MARK_ASPECT
+}
+
 /// Returns the mark's rectangle inside the bar's content band `band`: the
-/// logo box's own width and height, [`MENU_MARK_LEFT`] in from the band's left
-/// edge, with the wordmark's baseline on the titles' baseline
-/// ([`MENU_TITLE_BASELINE`] below the band's top).
+/// logo box's own width and height, `editor.menu_bar.mark_left` in from the
+/// band's left edge, with the wordmark's baseline on the titles' baseline
+/// (`editor.menu_bar.title_baseline` below the band's top).
 pub fn mark_rect(band: Rect) -> Rect {
-    let baseline = band.top() + MENU_TITLE_BASELINE;
-    let top = baseline - MENU_MARK_HEIGHT * crate::brand::MARK_BASELINE_SHARE;
+    let menu_bar_metrics = crate::style::editor_tokens().menu_bar;
+    let baseline = band.top() + menu_bar_metrics.title_baseline;
+    let top = baseline - menu_bar_metrics.mark_height * crate::brand::MARK_BASELINE_SHARE;
     Rect::from_min_size(
-        pos2(band.left() + MENU_MARK_LEFT, top),
-        Vec2::new(MENU_MARK_WIDTH, MENU_MARK_HEIGHT),
+        pos2(band.left() + menu_bar_metrics.mark_left, top),
+        Vec2::new(
+            measure_mark_width(&menu_bar_metrics),
+            menu_bar_metrics.mark_height,
+        ),
     )
 }
 
@@ -290,8 +275,7 @@ pub fn action_for(
 /// Scene loads. `None` means the selection is not a scene file.
 fn selected_scene_path(selection: &EditorSelection) -> Option<String> {
     selection
-        .asset
-        .as_deref()
+        .asset()
         .filter(|path| path.to_ascii_lowercase().ends_with(".scene"))
         .map(str::to_string)
 }
@@ -309,10 +293,19 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
         gizmo: view.snapshot.gizmo,
         grid: view.snapshot.viewport.is_grid_visible(),
         grid_colour: view.snapshot.viewport.grid_colour,
-        gizmos: view.snapshot.gizmos_enabled,
         frame: view.snapshot.gizmo_frame.as_deref(),
         component_tools: &view.snapshot.component_tools,
     };
+    if let Some(control) = find_gizmo_control(command.id.as_str()) {
+        let (control_label, action, control_checked) =
+            build_gizmo_control_menu_row(control, &controls_state);
+        return Some(MenuEntry::Action {
+            label: control_label,
+            action,
+            enabled: true,
+            checked: control_checked,
+        });
+    }
     let mut enabled = true;
     let mut checked = None;
     let mut label = command.title.clone();
@@ -328,7 +321,7 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
         "editor.entity_delete" => match view.selection.primary() {
             Some(entity) => {
                 let (commands, label) =
-                    entities::entity_delete(entity, view.selection.asset.clone());
+                    entities::entity_delete(entity, view.selection.asset().map(str::to_string));
                 MenuAction::Queue { label, commands }
             }
             None => {
@@ -395,48 +388,6 @@ fn menu_entry_for_command(command: &CommandView, view: &MenuView<'_>) -> Option<
         "editor.scene_new_view" => MenuAction::NewSceneView,
         "editor.quit" => MenuAction::Quit,
         "editor.about" => MenuAction::About,
-        "editor.tool_translate" => {
-            let (translate_label, translate_action, translate_checked) =
-                build_gizmo_control_menu_row(GizmoControl::Translate, &controls_state);
-            label = translate_label;
-            checked = translate_checked;
-            translate_action
-        }
-        "editor.tool_rotate" => {
-            let (rotate_label, rotate_action, rotate_checked) =
-                build_gizmo_control_menu_row(GizmoControl::Rotate, &controls_state);
-            label = rotate_label;
-            checked = rotate_checked;
-            rotate_action
-        }
-        "editor.tool_scale" => {
-            let (scale_label, scale_action, scale_checked) =
-                build_gizmo_control_menu_row(GizmoControl::Scale, &controls_state);
-            label = scale_label;
-            checked = scale_checked;
-            scale_action
-        }
-        "editor.tool_space_toggle" => {
-            let (space_label, space_action, space_checked) =
-                build_gizmo_control_menu_row(GizmoControl::Space, &controls_state);
-            label = space_label;
-            checked = space_checked;
-            space_action
-        }
-        "editor.tool_snap_toggle" => {
-            let (snap_label, snap_action, snap_checked) =
-                build_gizmo_control_menu_row(GizmoControl::Snap, &controls_state);
-            label = snap_label;
-            checked = snap_checked;
-            snap_action
-        }
-        "editor.grid_toggle" => {
-            let (grid_label, grid_action, grid_checked) =
-                build_gizmo_control_menu_row(GizmoControl::Grid, &controls_state);
-            label = grid_label;
-            checked = grid_checked;
-            grid_action
-        }
         // The play row shows the action a press takes, so it reads `Play`
         // while the editor is being edited and `Stop` while a game runs.
         "editor.play_toggle" => {
@@ -497,6 +448,19 @@ pub fn play_toggle_command(run_mode: RunMode) -> EditorCommand {
     }
 }
 
+/// Returns the gizmo control a built-in command id names, if it names one.
+fn find_gizmo_control(command_id: &str) -> Option<GizmoControl> {
+    match command_id {
+        "editor.tool_translate" => Some(GizmoControl::Translate),
+        "editor.tool_rotate" => Some(GizmoControl::Rotate),
+        "editor.tool_scale" => Some(GizmoControl::Scale),
+        "editor.tool_space_toggle" => Some(GizmoControl::Space),
+        "editor.tool_snap_toggle" => Some(GizmoControl::Snap),
+        "editor.grid_toggle" => Some(GizmoControl::Grid),
+        _ => None,
+    }
+}
+
 /// Returns a gizmo control row as menu data: the label it shows for the current
 /// state, the recorded command a click queues, and whether it reads as active.
 fn build_gizmo_control_menu_row(
@@ -538,28 +502,31 @@ mod tests {
 
     #[test]
     fn the_mark_sits_left_in_the_band_and_stands_on_the_title_baseline() {
+        let menu_bar_metrics = crate::style::editor_tokens().menu_bar;
         let band = Rect::from_min_size(
-            pos2(0.0, MENU_BAR_ROW_TOP),
-            Vec2::new(1280.0, MENU_BAR_ROW_HEIGHT),
+            pos2(0.0, measure_row_top(&menu_bar_metrics)),
+            Vec2::new(1280.0, menu_bar_metrics.row_height),
         );
         let rect = mark_rect(band);
-        assert!((rect.width() - MENU_MARK_WIDTH).abs() < 0.01);
-        assert!((rect.height() - MENU_MARK_HEIGHT).abs() < 0.01);
-        assert!((rect.min.x - (band.left() + MENU_MARK_LEFT)).abs() < 0.01);
-        let baseline = rect.top() + MENU_MARK_HEIGHT * crate::brand::MARK_BASELINE_SHARE;
-        assert!((baseline - (band.top() + MENU_TITLE_BASELINE)).abs() < 0.01);
+        assert!((rect.width() - measure_mark_width(&menu_bar_metrics)).abs() < 0.01);
+        assert!((rect.height() - menu_bar_metrics.mark_height).abs() < 0.01);
+        assert!((rect.min.x - (band.left() + menu_bar_metrics.mark_left)).abs() < 0.01);
+        let baseline =
+            rect.top() + menu_bar_metrics.mark_height * crate::brand::MARK_BASELINE_SHARE;
+        assert!((baseline - (band.top() + menu_bar_metrics.title_baseline)).abs() < 0.01);
     }
 
     #[test]
     fn the_mark_stays_inside_the_band_it_is_drawn_in() {
+        let menu_bar_metrics = crate::style::editor_tokens().menu_bar;
         // The band the shell lays the titles out in: the bar minus the frame
         // margins that centre the band in it.
         let band = Rect::from_min_size(
-            pos2(0.0, MENU_BAR_ROW_TOP),
-            Vec2::new(1280.0, MENU_BAR_ROW_HEIGHT),
+            pos2(0.0, measure_row_top(&menu_bar_metrics)),
+            Vec2::new(1280.0, menu_bar_metrics.row_height),
         );
         assert!(
-            (band.center().y - MENU_BAR_HEIGHT * 0.5).abs() < 0.01,
+            (band.center().y - menu_bar_metrics.height * 0.5).abs() < 0.01,
             "the band is centred in the bar"
         );
         let rect = mark_rect(band);
@@ -570,7 +537,7 @@ mod tests {
         // The logo's box keeps room under its baseline that reaches a little
         // past the band, so the bottom is held to the bar.
         assert!(
-            rect.bottom() <= MENU_BAR_HEIGHT,
+            rect.bottom() <= menu_bar_metrics.height,
             "the mark leaves the bar: {rect:?}"
         );
     }
@@ -1039,6 +1006,6 @@ mod tests {
     fn snapshot_fixture() -> EditorSnapshot {
         let mut engine = pill_engine::Engine::new();
         engine.set_run_mode(RunMode::Editing);
-        EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new())
+        EditorSnapshot::capture_engine_tiers(&engine, 0)
     }
 }

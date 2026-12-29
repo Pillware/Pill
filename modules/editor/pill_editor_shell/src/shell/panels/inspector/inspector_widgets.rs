@@ -14,10 +14,9 @@
 //!   its editor. Both use a fixed width, so a long value is cropped inside its
 //!   field instead of widening the row.
 //! - `enum_edit`: a declared enum's variant dropdown.
-//! - `scalar_edit` and `component_rows`: the plain editor, and a component's
-//!   fields as plain display rows.
-//! - The read-only row and the value formatters, which the inspector's rows
-//!   and the asset settings rows draw.
+//! - `scalar_edit`: the plain editor for one scalar field.
+//! - The read-only row, which the inspector's rows and the asset settings rows
+//!   draw.
 //! - `draw_inspector_color_field`: the shared colour field, with its picker claimed as an
 //!   overlay region so a press inside it is never a scene pick.
 //!
@@ -26,9 +25,6 @@
 
 // Current crate
 use pill_editor_core::hooks::FieldEditPhase;
-use pill_editor_shell::shell::panels::inspector::inspector_panel::{
-    INSPECTOR_VECTOR_FIELD_HEIGHT, INSPECTOR_VECTOR_LABEL_WIDTH,
-};
 #[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
@@ -236,12 +232,19 @@ pub fn scalar_edit_decorated(
 /// slot keeps every component's editor the same width, whatever width its own
 /// glyph takes.
 pub fn axis_slot(ui: &mut egui::Ui, axis: usize) {
+    let inspector_metrics = style::editor_tokens().inspector;
     ui.add_sized(
-        egui::vec2(INSPECTOR_VECTOR_LABEL_WIDTH, INSPECTOR_VECTOR_FIELD_HEIGHT),
+        egui::vec2(
+            inspector_metrics.vector_label_width,
+            style::metrics().row_height,
+        ),
         egui::Label::new(
             egui::RichText::new(inspector::axis_label(axis))
                 .color(inspector::axis_color(axis))
-                .small(),
+                .text_style(style::resolve_named_text_style(
+                    ui.style(),
+                    style::AXIS_LETTER_TEXT_STYLE,
+                )),
         ),
     );
 }
@@ -263,7 +266,7 @@ pub fn fixed_width_field(
     widget: Option<&inspector::FieldWidget>,
 ) -> Option<FieldEditResponse> {
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), INSPECTOR_VECTOR_FIELD_HEIGHT),
+        egui::vec2(ui.available_width(), style::metrics().row_height),
         egui::Sense::hover(),
     );
     let mut field = ui.new_child(
@@ -389,57 +392,16 @@ pub fn enum_edit(
 }
 
 /// Draws one read-only (name, value) row: the shared label column, then the
-/// value.
+/// value in the muted text colour, so it reads as a value nobody can edit.
 ///
 /// The label is also its own tooltip, because the fixed label column truncates
 /// a long name. A value too long for the row is truncated with its own
 /// tooltip, so it never pushes the row wider.
 pub fn read_only_row(ui: &mut egui::Ui, label: &str, value: &str) {
     row(ui, label, Some(label), &mut |ui| {
-        kit::tooltip::on_hover_text(ui.add(egui::Label::new(value).truncate()), value);
+        let value_text = egui::RichText::new(value).color(style::text_muted());
+        kit::tooltip::on_hover_text(ui.add(egui::Label::new(value_text).truncate()), value);
     });
-}
-
-/// Returns a field value as display text. Kinds without their own formatting
-/// fall back to their debug form.
-pub fn format_field_value(value: &FieldValue) -> String {
-    match value {
-        FieldValue::F32(number) => format!("{number}"),
-        FieldValue::F64(number) => format!("{number}"),
-        FieldValue::I8(number) => format!("{number}"),
-        FieldValue::I16(number) => format!("{number}"),
-        FieldValue::I32(number) => format!("{number}"),
-        FieldValue::I64(number) => format!("{number}"),
-        FieldValue::U8(number) => format!("{number}"),
-        FieldValue::U16(number) => format!("{number}"),
-        FieldValue::U32(number) => format!("{number}"),
-        FieldValue::U64(number) => format!("{number}"),
-        FieldValue::Usize(number) => format!("{number}"),
-        FieldValue::Bool(current) => format!("{current}"),
-        FieldValue::Text(text) => text.clone(),
-        FieldValue::Enum { discriminant, .. } => value
-            .enum_variant_name()
-            .map_or_else(|| discriminant.to_string(), str::to_string),
-        other => format!("{other:?}"),
-    }
-}
-
-/// Returns the Inspector's rows for `detail`: one (type name, field rows) pair
-/// per component, and each field row a (name, formatted value) pair.
-pub fn component_rows(detail: &EntityDetail) -> Vec<(String, Vec<(String, String)>)> {
-    detail
-        .components
-        .iter()
-        .map(|component| {
-            let fields = component
-                .fields
-                .iter()
-                .zip(&component.values)
-                .map(|(descriptor, value)| (descriptor.name.to_string(), format_field_value(value)))
-                .collect();
-            (component.type_name.clone(), fields)
-        })
-        .collect()
 }
 
 /// Draws the shared colour field (`value_field::draw_color_field`) and adds its open
@@ -470,17 +432,6 @@ mod tests {
     use super::*;
     use crate::shell::test_support::*;
 
-    #[test]
-    fn field_values_format_for_display() {
-        assert_eq!(format_field_value(&FieldValue::F32(1.5)), "1.5");
-        assert_eq!(format_field_value(&FieldValue::U32(7)), "7");
-        assert_eq!(format_field_value(&FieldValue::Bool(true)), "true");
-        assert_eq!(
-            format_field_value(&FieldValue::Text("hi".to_string())),
-            "hi"
-        );
-    }
-
     /// A stretched drag value takes the whole width it is given rather than
     /// sitting centred in it at its natural size, so a vector's fields and a
     /// scalar row's field reach the edge of their slot.
@@ -494,7 +445,7 @@ mod tests {
         run_pass(&context, &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.allocate_ui_with_layout(
-                    egui::vec2(SLOT_WIDTH, INSPECTOR_VECTOR_FIELD_HEIGHT),
+                    egui::vec2(SLOT_WIDTH, style::metrics().row_height),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         field_width =
@@ -515,6 +466,7 @@ mod tests {
     /// room above and below it, so no field is cut at its top or bottom edge.
     #[test]
     fn a_field_fits_its_row_with_even_padding() {
+        let row_metrics = style::metrics();
         let context = egui::Context::default();
         style::apply(&context);
         let mut slot_rect = egui::Rect::NOTHING;
@@ -523,7 +475,7 @@ mod tests {
         run_pass(&context, &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 let response = ui.allocate_ui_with_layout(
-                    egui::vec2(120.0, ROW_HEIGHT),
+                    egui::vec2(120.0, row_metrics.row_height),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| add_stretched_drag_value(ui, egui::DragValue::new(&mut value)).rect,
                 );
@@ -548,6 +500,7 @@ mod tests {
     /// its own.
     #[test]
     fn a_colour_field_fills_its_column_and_edits_nothing_by_itself() {
+        let row_metrics = style::metrics();
         const COLUMN_WIDTH: f32 = 160.0;
         let egui_context = egui::Context::default();
         style::apply(&egui_context);
@@ -558,7 +511,7 @@ mod tests {
         run_pass(&egui_context, &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 let response = ui.allocate_ui_with_layout(
-                    egui::vec2(COLUMN_WIDTH, ROW_HEIGHT),
+                    egui::vec2(COLUMN_WIDTH, row_metrics.row_height),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         is_changed = draw_inspector_color_field(

@@ -10,9 +10,9 @@
 //!   registered, drawn at the right end of their component's header bar.
 //! - `addable_components`: the components the Add popup and the component menu
 //!   offer.
-//! - The vector row metrics (`INSPECTOR_VECTOR_FIELD_WIDTH`,
-//!   `INSPECTOR_VECTOR_LABEL_WIDTH`, `INSPECTOR_VECTOR_FIELD_HEIGHT`) the
-//!   field rows size each axis group with.
+//! - The vector row metrics (`editor.inspector.vector_field_width`,
+//!   `editor.inspector.vector_label_width`) the field rows size each axis group with;
+//!   a vector field is the shared row height (`metrics.row_height`) tall.
 //!
 //! The globs below are absolute paths, so a patch crate resolves them too.
 
@@ -20,41 +20,6 @@
 #[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
-
-// =============================================================================
-// Constants
-// =============================================================================
-
-/// A vector element's group in a typical panel, in points: the axis letter and
-/// its field together. The groups really share the control column equally
-/// ([`vector_slot_width`]); this is the size the shell's tests lay one at.
-pub const INSPECTOR_VECTOR_FIELD_WIDTH: f32 = 58.0;
-
-/// The width of the slot that holds an axis letter inside its group, in
-/// points. The slot is fixed, so every component's editor gets the same width
-/// however wide the letter's glyph is.
-pub const INSPECTOR_VECTOR_LABEL_WIDTH: f32 = 10.0;
-
-/// The narrowest a vector component's slot (its axis letter and field) may be
-/// beside the label, in points. A narrower panel moves the components to their
-/// own line under the label.
-pub const VECTOR_SLOT_MIN_WIDTH: f32 = 46.0;
-
-/// How far a vector's own line of components is indented, in points, so it
-/// reads as belonging to the label above it.
-pub const VECTOR_OWN_LINE_INDENT: f32 = 12.0;
-
-/// The space in points the row leaves after each vector component's slot.
-pub const VECTOR_SLOT_GAP: f32 = 2.0;
-
-/// The height of one vector field, in points: the shared row height, so a
-/// vector row has the same padding as every other row. The field's editor and
-/// the group that holds it are both this tall.
-pub const INSPECTOR_VECTOR_FIELD_HEIGHT: f32 = ROW_HEIGHT;
-
-/// The side of the square each Inspector header action gets on a component's
-/// header bar, in points.
-pub const INSPECTOR_ACTION_SIZE: f32 = 16.0;
 
 // =============================================================================
 // Types
@@ -86,7 +51,28 @@ pub fn inspector_panel(
 ) {
     // This tab has no scroll area of its own. The dock already wraps the tab
     // body in one, and a nested area sizes itself to its content instead of
-    // the body, so its rows would fall outside the scrolled region.
+    // the body, so its rows would fall outside the scrolled region. The
+    // dock's area clips to the visible body, which is logged once per
+    // placement for a scripted run to aim at.
+    let body_rect = ui.clip_rect();
+    if log_rect_once(
+        &mut session.body_rect,
+        session.log_rects,
+        (),
+        body_rect,
+        true,
+    )
+    .is_some()
+    {
+        pill_core::debug!(
+            target: telemetry_target::EDITOR,
+            min_x = body_rect.min.x,
+            min_y = body_rect.min.y,
+            max_x = body_rect.max.x,
+            max_y = body_rect.max.y,
+            "inspector body rect"
+        );
+    }
     let subject = selection.inspector_state();
     // The row log and the remembered rectangles belong to the subject on
     // screen. When the subject changes, forget both: a stale row model could
@@ -183,7 +169,15 @@ pub fn asset_inspector(
         ui.label(format!("asset {key} is not listed"));
         return;
     };
-    ui.label(egui::RichText::new(format!("asset {}", detail.key())).strong());
+    // The asset is the panel's subject, as an entity is, so its name takes
+    // the same `entity_name` style as the entity header.
+    let name_text_style =
+        style::resolve_named_text_style(ui.style(), style::ENTITY_NAME_TEXT_STYLE);
+    ui.label(
+        egui::RichText::new(format!("asset {}", detail.key()))
+            .text_style(name_text_style)
+            .strong(),
+    );
     read_only_row(ui, "kind", detail.row.kind.text());
     if detail.row.standalone {
         read_only_row(ui, "standalone", "yes");
@@ -237,9 +231,9 @@ pub fn asset_inspector(
 /// popup that lists the components it can attach.
 ///
 /// The row is the panel's subject rather than one more row, so the name takes
-/// the theme's heading style - a project's `.theme` decides its size - and the
-/// circle is drawn at that size beside it, in the same duotone form the
-/// component sections use.
+/// the theme's `entity_name` style - a project's `.theme` decides its size and
+/// face - and the circle is drawn at that size beside it, in the same duotone
+/// form the component sections use.
 pub fn inspector_header(
     ui: &mut egui::Ui,
     snapshot: &EditorSnapshot,
@@ -250,9 +244,11 @@ pub fn inspector_header(
 ) {
     let mut row_geometry = None;
     ui.horizontal(|ui| {
-        // Step 1: the entity's mark, sized to the heading so the two line up
-        // when a theme changes the heading.
-        let heading = egui::TextStyle::Heading.resolve(ui.style());
+        // Step 1: the entity's mark, sized to the name so the two line up
+        // when a theme changes the name's style.
+        let name_text_style =
+            style::resolve_named_text_style(ui.style(), style::ENTITY_NAME_TEXT_STYLE);
+        let heading = name_text_style.resolve(ui.style());
         let (icon_rect, _) =
             ui.allocate_exact_size(egui::vec2(heading.size, heading.size), egui::Sense::hover());
         icons::paint_duotone(
@@ -261,11 +257,11 @@ pub fn inspector_header(
             icons::Icon::Circle,
             ui.visuals().text_color(),
         );
-        // Step 2: the name, in the heading style and strong enough to read as
-        // the panel's title.
+        // Step 2: the name, in its own style and strong enough to read as the
+        // panel's title.
         let name = ui.label(
             egui::RichText::new(format!("entity {}", detail.entity))
-                .text_style(egui::TextStyle::Heading)
+                .text_style(name_text_style)
                 .strong(),
         );
         row_geometry = Some((icon_rect.union(name.rect), icon_rect.width(), heading.size));
@@ -274,16 +270,15 @@ pub fn inspector_header(
                 icons::add_icon_button(
                     ui,
                     icons::IconButton::new(icons::Icon::Plus, "")
-                        .fixed_size(egui::vec2(24.0, 18.0))
+                        .filled_at_rest()
+                        .fixed_size(egui::Vec2::from(
+                            style::editor_tokens().inspector.add_button_size,
+                        ))
                         .active(session.add_open),
                 ),
                 "Add Component",
             );
-            if session
-                .add_rect
-                .is_none_or(|logged| !LoggedRects::<String>::same_placement(logged, button.rect))
-            {
-                session.add_rect = Some(button.rect);
+            if log_rect_once(&mut session.add_rect, true, "add", button.rect, true).is_some() {
                 pill_core::debug!(
                     target: telemetry_target::EDITOR,
                     x = button.rect.min.x,
@@ -345,7 +340,7 @@ pub fn inspector_add_popup(
     overlay_regions: &mut Vec<ShellRect>,
     session: &mut InspectorSession,
 ) {
-    let Some(anchor) = session.add_rect else {
+    let Some(anchor) = session.add_rect.get(&"add") else {
         return;
     };
     let addable = addable_components(snapshot, detail);
@@ -360,9 +355,9 @@ pub fn inspector_add_popup(
                 "component menu",
                 egui::Frame::popup(ui.style()),
                 |ui| {
-                    ui.set_min_width(220.0);
+                    ui.set_min_width(style::editor_tokens().inspector.add_popup_min_width);
                     egui::ScrollArea::vertical()
-                        .max_height(260.0)
+                        .max_height(style::editor_tokens().inspector.add_popup_max_height)
                         .show(ui, |ui| {
                             if addable.is_empty() {
                                 ui.label(egui::RichText::new("every component is attached").weak());
@@ -378,9 +373,14 @@ pub fn inspector_add_popup(
                                         inspector::component_label(type_name),
                                     ),
                                 );
-                                if session
-                                    .add_entries
-                                    .remember_exact(type_name.to_string(), response.rect)
+                                if log_rect_once(
+                                    &mut session.add_entries,
+                                    true,
+                                    type_name.to_string(),
+                                    response.rect,
+                                    false,
+                                )
+                                .is_some()
                                 {
                                     pill_core::debug!(
                                         target: telemetry_target::EDITOR,
@@ -507,7 +507,7 @@ pub fn entity_inspector(
         }
         if !component.editable {
             ui.label(egui::RichText::new("no editable fields").weak().italics());
-            ui.add_space(4.0);
+            ui.add_space(style::editor_tokens().inspector.read_only_gap);
             continue;
         }
         let (mut rows, targets) = inspector::take_component_rows(
@@ -535,18 +535,8 @@ pub fn entity_inspector(
             );
         }
         inspector::store_component_rows(session, component.type_name.as_str(), rows, targets);
-        ui.add_space(6.0);
+        ui.add_space(style::editor_tokens().inspector.component_gap);
     }
-}
-
-/// Returns the entities one component's edit reaches: the primary first, then
-/// every other selected entity that carries the component.
-pub fn inspector_targets(
-    snapshot: &EditorSnapshot,
-    primary: Entity,
-    component: &str,
-) -> Vec<Entity> {
-    inspector::selection_targets(&snapshot.selected_details, primary, component)
 }
 
 /// Draws one component section's header through the shared section header
@@ -565,10 +555,11 @@ pub fn inspector_section_header(
     session: &mut InspectorSession,
     action_count: usize,
 ) -> (egui::Response, Option<egui::Rect>) {
+    let inspector_metrics = style::editor_tokens().inspector;
     // The actions sit side by side, each one square, with the row's spacing
     // between them.
     let actions_width = if action_count > 0 {
-        action_count as f32 * INSPECTOR_ACTION_SIZE
+        action_count as f32 * inspector_metrics.action_size
             + (action_count - 1) as f32 * ui.spacing().item_spacing.x
     } else {
         0.0
@@ -586,9 +577,14 @@ pub fn inspector_section_header(
         actions_width,
     );
     let rect = header.response.rect;
-    if session
-        .section_rects
-        .remember_exact(component.type_name.clone(), rect)
+    if log_rect_once(
+        &mut session.section_rects,
+        true,
+        component.type_name.clone(),
+        rect,
+        false,
+    )
+    .is_some()
     {
         pill_core::debug!(
             target: telemetry_target::EDITOR,
@@ -630,36 +626,16 @@ pub fn inspector_section_commands(
         entity,
         component: Some(component_type_name.to_string()),
     };
-    let placed: Vec<(String, UiSlot)> = header_commands(commands.commands, component_type_name)
-        .filter_map(|command| {
-            command
-                .placements
-                .iter()
-                .find(|slot| {
-                    matches!(slot, UiSlot::InspectorComponentHeader { .. })
-                        && slot.matches_component(component_type_name)
-                })
-                .map(|slot| (command.id.clone(), slot.clone()))
-        })
-        .collect();
-    for (command_id, slot) in placed {
-        let Some(command) = commands
-            .commands
-            .iter()
-            .find(|command| command.id == command_id)
-        else {
+    let matches = |slot: &UiSlot| {
+        matches!(slot, UiSlot::InspectorComponentHeader { .. })
+            && slot.matches_component(component_type_name)
+    };
+    let rows = rows_for_slot(commands.commands, commands.states, &matches, &target);
+    for command in &rows {
+        let Some(slot) = command.placements.iter().find(|slot| matches(slot)) else {
             continue;
         };
-        let rect = draw_placed_command(
-            &mut buttons_ui,
-            command,
-            &slot,
-            &target,
-            commands.states,
-            commands.draws,
-            commands.invocations,
-        );
-        let Some(rect) = rect else {
+        let Some(rect) = commands.draw(&mut buttons_ui, command, slot, &target) else {
             continue;
         };
         let key = format!("{component_type_name}@{}", command.id);
@@ -668,7 +644,7 @@ pub fn inspector_section_commands(
             session.log_rects,
             &key,
             &command.id,
-            &slot,
+            slot,
             rect,
         );
     }
@@ -710,7 +686,7 @@ mod tests {
             .create_entity()
             .build()
             .expect("entity builds");
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         snapshot.detail = Some(EntityDetail {
             entity,
             components: vec![ComponentView {
@@ -753,7 +729,7 @@ mod tests {
             .create_entity()
             .build()
             .expect("entity builds");
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         snapshot.components = vec![
             pill_editor_core::editor_state::RegisteredComponent {
                 type_name: "demo::Carried".to_string(),
@@ -927,16 +903,15 @@ mod tests {
                 },
             ],
         };
-        let rows = component_rows(&detail);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].0, "tests::Health");
-        assert_eq!(rows[0].1, vec![("current".to_string(), "3".to_string())]);
+        assert_eq!(detail.components.len(), 2);
+        assert_eq!(detail.components[0].type_name, "tests::Health");
+        assert_eq!(inspector::value_text(&detail.components[0].values[0]), "3");
         // A component with no fields lists no field rows.
-        assert_eq!(rows[1].0, "tests::Marker");
-        assert!(rows[1].1.is_empty());
+        assert_eq!(detail.components[1].type_name, "tests::Marker");
+        assert!(detail.components[1].fields.is_empty());
 
         // The tab draws each subject without panicking.
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         snapshot.detail = Some(detail);
         snapshot.asset_detail = Some(pill_editor_core::editor_state::AssetDetail {
             row: pill_editor_core::editor_state::AssetListing {
@@ -1022,7 +997,7 @@ mod tests {
                 values: vec![FieldValue::F32(0.0)],
             }],
         };
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         snapshot.detail = Some(detail);
         let mut selection = EditorSelection::default();
         selection.select_only(entity);
@@ -1157,7 +1132,7 @@ mod tests {
                 },
             ],
         };
-        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
+        let mut snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0);
         snapshot.detail = Some(detail);
         snapshot.asset_detail = Some(AssetDetail {
             row: AssetListing {
