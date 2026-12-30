@@ -64,7 +64,9 @@ pub fn should_render_previews(editor_settings_document: &Map<String, Value>) -> 
 ///
 /// A material and a mesh are drawn from the asset store. The material is named
 /// by the guid the listing holds for it. The mesh is named by its file's path
-/// below the root it comes from, which is the name the store holds it under.
+/// below the root it comes from, which is the name the store holds it under. A
+/// file refused because another one holds its guid has no preview of those two
+/// kinds: loading it would take the guid from the file that owns it.
 pub fn select_preview_asset(
     listing_row: &AssetListing,
     asset_root: &Path,
@@ -75,6 +77,7 @@ pub fn select_preview_asset(
                 .to_string_lossy()
                 .into_owned(),
         }),
+        Some("Material" | "Mesh") if listing_row.guid_owner.is_some() => None,
         Some("Material") => Some(pill_renderer_api::editor::PreviewAsset::Material {
             guid: listing_row.guid.clone()?,
         }),
@@ -164,6 +167,24 @@ mod tests {
             standalone: false,
             has_meta: guid.is_some(),
             guid: guid.map(str::to_string),
+            guid_owner: None,
+        }
+    }
+
+    /// A refused copy is never loaded for its preview. A texture's preview reads
+    /// the file itself, so it stays.
+    #[test]
+    fn a_refused_copy_is_not_loaded_for_a_preview() {
+        for (path, kind, has_preview) in [
+            ("models/copy.obj", "pill_rendering::Mesh", false),
+            ("materials/copy.material", "pill_rendering::Material", false),
+            ("textures/copy.png", "pill_rendering::Texture", true),
+        ] {
+            let mut listing_row = build_listing_row(path, kind, Some("a1"));
+            assert!(select_preview_asset(&listing_row, Path::new("res")).is_some());
+            listing_row.guid_owner = Some("models/original.obj".to_string());
+            let preview_asset = select_preview_asset(&listing_row, Path::new("res"));
+            assert_eq!(preview_asset.is_some(), has_preview, "{path}");
         }
     }
 

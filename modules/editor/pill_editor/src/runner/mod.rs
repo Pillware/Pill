@@ -6807,6 +6807,7 @@ mod tests {
             standalone: false,
             has_meta: guid.is_some(),
             guid: guid.map(str::to_string),
+            guid_owner: None,
         };
         let listing = [
             row("materials/pill.pbr.material", None),

@@ -467,6 +467,10 @@ pub struct AssetListing {
     /// header. A settings document's reference writes this value, and it is
     /// the key that names the asset behind such a reference.
     pub guid: Option<String>,
+    /// The path of the asset that holds this file's guid, when the file was
+    /// refused because it claims a guid another file already has. A reference
+    /// by that guid finds the other file.
+    pub guid_owner: Option<String>,
 }
 
 impl AssetListing {

@@ -452,6 +452,7 @@ def main() -> int:
             "textures/s16_renamed*",
             "textures/s16_pipeline*",
             "models/s16_moved*",
+            "models/s16_copied*",
         ):
             for path in asset_root.glob(pattern):
                 path.unlink(missing_ok=True)

@@ -419,6 +419,7 @@ mod tests {
             standalone: kind_label == "Material",
             has_meta: false,
             guid: None,
+            guid_owner: None,
         }
     }
 
@@ -449,6 +450,7 @@ mod tests {
             standalone: false,
             has_meta: false,
             guid: None,
+            guid_owner: None,
         }
     }
 

@@ -235,12 +235,43 @@ fn text_and_list_fields_survive_a_scene_file() {
     )
     .unwrap();
 
-    // Step 4: a fresh engine reads the file back.
+    // Step 4: when the entity they name is missing, the references inside a
+    // list of structs and a fixed array are reported by the field holding them.
+    let scene_text = String::from_utf8(scene_file_bytes.clone()).unwrap();
+    let missing_id = EntityId::from_name("missing").to_string();
+    let host_definition = format!(" id: {host_id}");
+    assert_eq!(scene_text.matches(&host_definition).count(), 1);
+    std::fs::write(
+        scratch_directory.root_path.join("broken.scene"),
+        scene_text.replace(&host_definition, &format!(" id: {missing_id}")),
+    )
+    .unwrap();
+    let broken_report = build_engine().load_scene_file("broken.scene").unwrap();
+    let broken_fields: Vec<(EntityId, &str, EntityId)> = broken_report
+        .unresolved_references
+        .iter()
+        .map(|reference| {
+            (
+                reference.entity_id,
+                reference.field.as_str(),
+                reference.referenced_id,
+            )
+        })
+        .collect();
+    assert_eq!(
+        broken_fields,
+        [
+            (full_id, "companions", host_id),
+            (full_id, "route", host_id)
+        ]
+    );
+
+    // Step 5: a fresh engine reads the file back.
     let mut loaded_engine = build_engine();
     let load_report = loaded_engine.load_scene_file("main.scene").unwrap();
     assert!(load_report.skipped_fields.is_empty(), "{load_report:?}");
     assert!(load_report.failed_components.is_empty(), "{load_report:?}");
-    assert_eq!(load_report.unresolved_references, 0);
+    assert_eq!(load_report.unresolved_references, []);
 
     let world = loaded_engine.world();
     let loaded_host = world.entity_by_id(host_id).unwrap();

@@ -757,6 +757,20 @@ fn close_dialog(dialog: &mut Option<AssetDialog>, dialog_kind: &str) {
     );
 }
 
+/// Returns the sentence that explains why `row` is refused, or `None` when its
+/// guid is its own.
+pub fn describe_guid_conflict(row: &AssetListing) -> Option<String> {
+    let guid_owner = row.guid_owner.as_deref()?;
+    let remedy = if row.standalone {
+        "Give this file a guid of its own."
+    } else {
+        "Delete this file's .meta to give it a guid of its own."
+    };
+    Some(format!(
+        "References cannot find this file, because {guid_owner} has the same guid. {remedy}"
+    ))
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -893,10 +907,26 @@ mod tests {
             standalone,
             has_meta,
             guid: None,
+            guid_owner: None,
         }
     }
 
     /// A row of a module's read-only resource tree.
+    /// Only a refused file is explained, with the path that holds the guid.
+    #[test]
+    fn a_refused_file_names_the_asset_that_holds_its_guid() {
+        let mut copied_row = build_listing("models/copy.obj", "file", false, true);
+        assert_eq!(describe_guid_conflict(&copied_row), None);
+        copied_row.guid_owner = Some("models/cube.obj".to_string());
+        let sourced_description = describe_guid_conflict(&copied_row).unwrap();
+        assert!(sourced_description.contains("models/cube.obj"));
+        assert!(sourced_description.contains(".meta"));
+        copied_row.standalone = true;
+        assert!(!describe_guid_conflict(&copied_row)
+            .unwrap()
+            .contains(".meta"));
+    }
+
     fn build_module_row(root: &str, path: &str, kind: &str) -> AssetListing {
         AssetListing {
             root: root.to_string(),
@@ -906,6 +936,7 @@ mod tests {
             standalone: kind == "pill_rendering::Material",
             has_meta: kind == "pill_rendering::Material",
             guid: None,
+            guid_owner: None,
         }
     }
 

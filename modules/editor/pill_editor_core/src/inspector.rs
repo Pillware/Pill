@@ -3122,6 +3122,7 @@ mod tests {
             standalone: false,
             has_meta: true,
             guid: None,
+            guid_owner: None,
         };
         let asset_listings = vec![
             build_asset_listing("models", "folder"),
@@ -3150,6 +3151,7 @@ mod tests {
             standalone: true,
             has_meta: true,
             guid: Some(format!("file-{path}")),
+            guid_owner: None,
         };
         let build_engine_asset = |name: &str, kind: &str| EngineAsset {
             type_name: kind.to_owned(),

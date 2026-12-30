@@ -54,6 +54,8 @@ pub struct AssetCellContent<'a> {
     pub preview: Option<&'a egui::TextureHandle>,
     /// The colour of the name and the icon.
     pub color: egui::Color32,
+    /// Whether the file is refused for its guid, which draws a warning.
+    pub has_guid_conflict: bool,
 }
 
 /// The handles a grid tile writes through: the selection a click moves, the
@@ -284,12 +286,15 @@ pub fn draw_asset_tile(
     } else {
         browser::split_asset_name(&asset_key)
     };
+    // A file refused for its guid carries a warning; the tooltip says why.
+    let guid_conflict = assets::describe_guid_conflict(row);
     let content = AssetCellContent {
         shown_name,
         extension,
         icon: asset_icon(row, &snapshot.icons),
         preview: preview_texture.as_ref(),
         color: content_color,
+        has_guid_conflict: guid_conflict.is_some(),
     };
     if snapshot.editor_settings.assets_list_view {
         paint_list_row_content(ui, tile_rect, &content);
@@ -389,7 +394,11 @@ pub fn draw_asset_tile(
             );
         }
     }
-    tooltip::on_hover_text(response, asset_key.as_str());
+    let hover_text = match guid_conflict {
+        Some(conflict_description) => format!("{asset_key}\n{conflict_description}"),
+        None => asset_key,
+    };
+    tooltip::on_hover_text(response, hover_text.as_str());
 }
 
 /// Paints a grid tile's content into `tile_rect`: the preview or the type icon,
@@ -419,6 +428,20 @@ pub fn paint_tile_content(ui: &egui::Ui, tile_rect: egui::Rect, content: &AssetC
             icons::paint_duotone(ui.painter(), badge_rect, content.icon, content.color);
         }
         None => icons::paint_duotone(ui.painter(), icon_rect, content.icon, content.color),
+    }
+    // The warning takes the corner opposite the type icon's.
+    if content.has_guid_conflict {
+        let badge_size = style::icon_metrics().asset_badge;
+        let conflict_badge_rect = egui::Rect::from_min_size(
+            egui::pos2(icon_rect.max.x - badge_size, icon_rect.min.y),
+            egui::Vec2::splat(badge_size),
+        );
+        icons::paint_duotone(
+            ui.painter(),
+            conflict_badge_rect,
+            icons::Icon::Warning,
+            style::warning(),
+        );
     }
     // An extension that does not fit beside the name goes whole onto the second
     // row, because the wrap would otherwise break inside it.
@@ -472,7 +495,22 @@ pub fn paint_list_row_content(ui: &egui::Ui, row_rect: egui::Rect, content: &Ass
         }
         None => icons::paint_duotone(ui.painter(), icon_rect, content.icon, content.color),
     }
-    // Step 2: the name, in the room the picture leaves.
+    // Step 2: the warning of a file refused for its guid, at the right edge.
+    let mut name_right = content_rect.right();
+    if content.has_guid_conflict {
+        let conflict_badge_rect = egui::Align2::RIGHT_CENTER.align_size_within_rect(
+            egui::Vec2::splat(style::icon_metrics().asset_badge),
+            content_rect,
+        );
+        icons::paint_duotone(
+            ui.painter(),
+            conflict_badge_rect,
+            icons::Icon::Warning,
+            style::warning(),
+        );
+        name_right = conflict_badge_rect.left() - assets_metrics.list_part_gap;
+    }
+    // Step 3: the name, in the room the picture and the warning leave.
     let name_left = icon_rect.right() + assets_metrics.list_part_gap;
     let mut name_layout_job = build_asset_name_layout(
         content.shown_name,
@@ -481,7 +519,7 @@ pub fn paint_list_row_content(ui: &egui::Ui, row_rect: egui::Rect, content: &Ass
         content.color,
     );
     name_layout_job.wrap =
-        egui::text::TextWrapping::truncate_at_width((content_rect.right() - name_left).max(0.0));
+        egui::text::TextWrapping::truncate_at_width((name_right - name_left).max(0.0));
     let name_galley = ui.painter().layout_job(name_layout_job);
     let name_top = content_rect.center().y - name_galley.size().y * 0.5;
     ui.painter()
@@ -955,6 +993,7 @@ mod tests {
             standalone: false,
             has_meta: false,
             guid: None,
+            guid_owner: None,
         };
         let icons_declared = editor_icons::IconRegistry::default();
         assert_eq!(
@@ -1010,6 +1049,7 @@ mod tests {
             standalone: false,
             has_meta: false,
             guid: None,
+            guid_owner: None,
         };
         assert_eq!(asset_icon(&row, &icons_declared), icons::Icon::Play);
         // An undeclared type takes the icon its last name segment names.
@@ -1069,6 +1109,7 @@ mod tests {
             standalone: false,
             has_meta: false,
             guid: None,
+            guid_owner: None,
         }];
         let mut selection = EditorSelection::default();
         selection.select_asset(asset_key.to_string());

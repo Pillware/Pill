@@ -1736,6 +1736,7 @@ mod tests {
             standalone: true,
             has_meta: guid.is_some(),
             guid: guid.map(str::to_owned),
+            guid_owner: None,
         }
     }
 

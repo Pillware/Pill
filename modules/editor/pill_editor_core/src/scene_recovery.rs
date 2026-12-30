@@ -41,7 +41,9 @@ use serde::{Deserialize, Serialize};
 use crate::browser;
 use crate::scene_file::SceneFileWatch;
 use crate::scene_revision::SceneRevisionTracker;
-use crate::scene_workflow::{clear_world, reset_document_state, OpenScene, SceneSession};
+use crate::scene_workflow::{
+    clear_world, report_load_losses, reset_document_state, OpenScene, SceneSession,
+};
 
 // =============================================================================
 // Constants
@@ -283,7 +285,6 @@ pub fn recover_scene(engine: &mut Engine) -> Result<(), String> {
     clear_world(engine.world_mut());
     let scene_load = load_scene(engine, &asset_database, &copy.scene);
     let scene_name = describe_copy(&copy).scene_name;
-    scene_load.log_losses(&scene_name);
     // Step 3: Record the scene as the open document, with edits no undo step
     // reverses.
     let world = engine.world_mut();
@@ -301,6 +302,7 @@ pub fn recover_scene(engine: &mut Engine) -> Result<(), String> {
         components = scene_load.components,
         "unsaved scene recovered"
     );
+    report_load_losses(world, &scene_name, &scene_load);
     Ok(())
 }
 

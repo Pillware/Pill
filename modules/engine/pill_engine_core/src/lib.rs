@@ -231,7 +231,8 @@ pub use scene::saved_references::{
     SavedEntityLinks, SavedReference,
 };
 pub use scene::scene::{
-    load_scene, save_scene, Scene, SceneDocument, SceneEntity, SceneLoad, SceneSave, SCENE_VERSION,
+    load_scene, save_scene, Scene, SceneDocument, SceneEntity, SceneLoad, SceneSave,
+    UnresolvedReference, SCENE_VERSION,
 };
 pub use scene::startup_scene::{apply_startup_scene, queue_startup_scene, StartupScene};
 pub use services::cursor::{CursorMode, CursorRequest};

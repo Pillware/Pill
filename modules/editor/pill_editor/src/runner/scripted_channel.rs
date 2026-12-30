@@ -149,8 +149,8 @@ impl EditorWindow {
             "[test] assets"
         );
         for row in &self.asset_entries {
-            // The suites' log patterns match these fields in this order, so
-            // the root and the read-only flag come last.
+            // The suites' log patterns match these fields in this order, so a
+            // new field goes last.
             info!(
                 target: telemetry_target::EDITOR,
                 path = row.key().as_str(),
@@ -159,6 +159,7 @@ impl EditorWindow {
                 has_meta = row.has_meta,
                 root = row.root.as_str(),
                 read_only = row.read_only,
+                guid_owner = row.guid_owner.as_deref().unwrap_or_default(),
                 "[test] asset"
             );
         }

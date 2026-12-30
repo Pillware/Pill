@@ -33,9 +33,20 @@ use pill_engine::{
 // Current crate
 use crate::browser;
 use crate::editor_state::{EditorCommand, EditorSelection};
+use crate::hooks::HookNotices;
+use crate::inspector::shorten_type_name;
+use crate::notices::Notification;
 use crate::play_session::EditorPlaySession;
 use crate::scene_file::{has_foreign_content, SceneFileWatch};
 use crate::scene_revision::SceneRevisionTracker;
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// How many broken references the notification about an opened scene names. The
+/// log names all of them.
+const REFERENCES_IN_NOTIFICATION: usize = 3;
 
 // =============================================================================
 // Types
@@ -213,10 +224,47 @@ pub fn open_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, String> 
         entities = scene_load.entities,
         components = scene_load.components,
         unknown_components = scene_load.unknown_components.len(),
-        unresolved_references = scene_load.unresolved_references,
+        unresolved_references = scene_load.unresolved_references.len(),
         "scene opened"
     );
+    report_load_losses(world, path, &scene_load);
     Ok(scene_load)
+}
+
+/// Logs what the load of `scene_name` lost, and queues a notification that
+/// names the first entity references it could not restore.
+pub(crate) fn report_load_losses(world: &mut World, scene_name: &str, scene_load: &SceneLoad) {
+    scene_load.log_losses(scene_name);
+    let unresolved_references = &scene_load.unresolved_references;
+    if unresolved_references.is_empty() {
+        return;
+    }
+    let mut reference_descriptions: Vec<String> = unresolved_references
+        .iter()
+        .take(REFERENCES_IN_NOTIFICATION)
+        .map(|reference| {
+            format!(
+                "{}.{} on entity {}",
+                shorten_type_name(&reference.component),
+                reference.field,
+                reference.entity_id
+            )
+        })
+        .collect();
+    if unresolved_references.len() > REFERENCES_IN_NOTIFICATION {
+        reference_descriptions.push(format!(
+            "and {} more, listed in the Console",
+            unresolved_references.len() - REFERENCES_IN_NOTIFICATION
+        ));
+    }
+    crate::commands::ensure_resource::<HookNotices>(world).push(
+        Notification::warning(format!("Broken entity references in {scene_name}")).with_detail(
+            format!(
+                "The entities they name could not be found: {}.",
+                reference_descriptions.join(", ")
+            ),
+        ),
+    );
 }
 
 /// Write the world to the open scene, or to `save_as_path` for a save-as.

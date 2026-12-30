@@ -253,6 +253,7 @@ pub fn browser_fixture() -> Vec<AssetListing> {
             standalone: false,
             has_meta: false,
             guid: None,
+            guid_owner: None,
         },
         AssetListing {
             root: String::new(),
@@ -262,6 +263,7 @@ pub fn browser_fixture() -> Vec<AssetListing> {
             standalone: false,
             has_meta: false,
             guid: None,
+            guid_owner: None,
         },
         AssetListing {
             root: String::new(),
@@ -271,6 +273,7 @@ pub fn browser_fixture() -> Vec<AssetListing> {
             standalone: false,
             has_meta: true,
             guid: None,
+            guid_owner: None,
         },
         AssetListing {
             root: String::new(),
@@ -280,6 +283,7 @@ pub fn browser_fixture() -> Vec<AssetListing> {
             standalone: false,
             has_meta: false,
             guid: None,
+            guid_owner: None,
         },
     ]
 }

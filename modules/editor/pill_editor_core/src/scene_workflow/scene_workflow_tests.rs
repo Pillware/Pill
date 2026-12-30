@@ -4,16 +4,21 @@
 //!
 //! - Drive edits, undo, redo and prunes through the drain, the path the editor
 //!   takes, and read the scene session's unsaved state after each.
+//! - Check the notification about what a scene load could not restore.
 
 // External crates
-use pill_engine::{component, Engine, Entity, FieldValue};
+use pill_engine::{
+    component, Engine, Entity, EntityId, FieldValue, SceneLoad, UnresolvedReference,
+};
 
 // Current crate
-use super::SceneSession;
+use super::{report_load_losses, SceneSession};
 use crate::commands::{ensure_command_resources, PendingEditorCommands};
 use crate::drain::{self, HistoryDirection};
 use crate::editor_state::{ComponentSeed, EditorCommand, ElementSelection};
 use crate::history::CommandHistory;
+use crate::hooks::HookNotices;
+use crate::notices::NoticeLevel;
 
 // =============================================================================
 // Fixtures
@@ -394,4 +399,38 @@ fn a_failed_undo_leaves_the_scene_unsaved() {
     assert!(engine.world_mut().destroy_entity(entity));
     walk_history(&mut engine, HistoryDirection::Undo);
     assert!(is_scene_unsaved(&engine));
+}
+
+/// One notification names the first broken references and counts the rest. A
+/// load that lost none raises no notification.
+#[test]
+fn broken_references_raise_one_notification_with_a_short_list() {
+    let mut engine = Engine::new();
+    let world = engine.world_mut();
+    let unresolved_references = (0..5)
+        .map(|index| UnresolvedReference {
+            entity_id: EntityId::from_name(&format!("holder {index}")),
+            component: "demo::Follower".to_string(),
+            field: "target".to_string(),
+            referenced_id: EntityId::from_name("missing"),
+        })
+        .collect();
+    let scene_load = SceneLoad {
+        unresolved_references,
+        ..SceneLoad::default()
+    };
+
+    report_load_losses(world, "level.scene", &SceneLoad::default());
+    report_load_losses(world, "level.scene", &scene_load);
+
+    let notifications = world
+        .get_resource_mut::<HookNotices>()
+        .expect("the queue exists")
+        .drain();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0].level, NoticeLevel::Warning);
+    assert!(notifications[0].title.contains("level.scene"));
+    let detail = &notifications[0].detail;
+    assert_eq!(detail.matches("Follower.target on entity").count(), 3);
+    assert!(detail.contains("and 2 more"), "{detail}");
 }

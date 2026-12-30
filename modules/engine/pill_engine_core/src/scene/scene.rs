@@ -332,6 +332,30 @@ pub fn save_scene(
 // Loading
 // =============================================================================
 
+/// One entity reference of a scene that a load could not restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedReference {
+    /// The id, in the scene, of the entity whose component holds the reference.
+    pub entity_id: EntityId,
+    /// The component's name, as the scene spells it.
+    pub component: String,
+    /// The component's field. For a reference inside a list or a nested value
+    /// this is the field that holds the whole value.
+    pub field: String,
+    /// The id the reference names.
+    pub referenced_id: EntityId,
+}
+
+impl std::fmt::Display for UnresolvedReference {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}: {}.{} names {}",
+            self.entity_id, self.component, self.field, self.referenced_id
+        )
+    }
+}
+
 /// What [`load_scene`] made of a document.
 ///
 /// The counts say how much the load restored. The lists say what it lost,
@@ -349,7 +373,7 @@ pub struct SceneLoad {
     pub failed_components: Vec<String>,
     /// Entity references that were not written, because the id names no
     /// entity of the document or the field refused the write.
-    pub unresolved_references: usize,
+    pub unresolved_references: Vec<UnresolvedReference>,
     /// Document entries whose entity was not created, with the reason.
     pub skipped_entities: Vec<String>,
     /// Fields that could not be written, by `<entity>: <component>.<field>`.
@@ -363,6 +387,20 @@ pub struct SceneLoad {
 impl SceneLoad {
     /// Logs one warning per kind of loss the load of `path` reported in detail.
     pub fn log_losses(&self, path: &str) {
+        if !self.unresolved_references.is_empty() {
+            let reference_descriptions: Vec<String> = self
+                .unresolved_references
+                .iter()
+                .map(UnresolvedReference::to_string)
+                .collect();
+            pill_core::warn!(
+                target: telemetry_target::ENGINE,
+                path,
+                count = self.unresolved_references.len(),
+                references = reference_descriptions.join(", ").as_str(),
+                "scene references name entities that could not be found; the fields are empty"
+            );
+        }
         if !self.unsupported_sub_assets.is_empty() {
             pill_core::warn!(
                 target: telemetry_target::ENGINE,
@@ -535,7 +573,10 @@ fn load_scene_in_current_origin(
                         database,
                         registry: &registry,
                         report: &mut report,
-                        field_label: format!("{entity}: {component_name}.{field_name}"),
+                        entity: *entity,
+                        entity_id: scene_entity.id,
+                        component_name,
+                        field_name,
                     },
                 );
                 let field_value = match decoded_value {
@@ -564,7 +605,19 @@ fn load_scene_in_current_origin(
     // Step 4: write the entity references, once every entity of the document
     // exists.
     let (_, unresolved_links) = links.resolve(engine.world_mut());
-    report.unresolved_references = unresolved_links.len();
+    for link in unresolved_links {
+        let holding_entity_id = created_entities
+            .iter()
+            .find(|(entity, _)| *entity == link.entity)
+            .map(|(_, scene_entity)| scene_entity.id)
+            .expect("a link's entity is one this load created");
+        report.unresolved_references.push(UnresolvedReference {
+            entity_id: holding_entity_id,
+            component: link.component,
+            field: link.field,
+            referenced_id: link.id,
+        });
+    }
     report
 }
 
@@ -588,8 +641,24 @@ struct LoadedReferenceReader<'a> {
     registry: &'a ImportRegistry,
     /// Where losses are reported.
     report: &'a mut SceneLoad,
+    /// The entity the field belongs to.
+    entity: Entity,
+    /// The id the document gives that entity.
+    entity_id: EntityId,
+    /// The component's name, as the document spells it.
+    component_name: &'a str,
+    /// The field's name.
+    field_name: &'a str,
+}
+
+impl LoadedReferenceReader<'_> {
     /// The entity, component and field, as a report names them.
-    field_label: String,
+    fn field_label(&self) -> String {
+        format!(
+            "{}: {}.{}",
+            self.entity, self.component_name, self.field_name
+        )
+    }
 }
 
 impl SavedReferenceReader for LoadedReferenceReader<'_> {
@@ -597,7 +666,7 @@ impl SavedReferenceReader for LoadedReferenceReader<'_> {
         if let Some(sub_asset) = &saved_asset_reference.sub_asset {
             self.report
                 .unsupported_sub_assets
-                .push(format!("{} names {sub_asset}", self.field_label));
+                .push(format!("{} names {sub_asset}", self.field_label()));
         }
         let assets = self
             .engine
@@ -610,7 +679,12 @@ impl SavedReferenceReader for LoadedReferenceReader<'_> {
     fn read_entity(&mut self, saved_id: EntityId) -> FieldValue {
         let referenced_entity = self.engine.world().entity_by_id(saved_id);
         if referenced_entity.is_none() {
-            self.report.unresolved_references += 1;
+            self.report.unresolved_references.push(UnresolvedReference {
+                entity_id: self.entity_id,
+                component: self.component_name.to_owned(),
+                field: self.field_name.to_owned(),
+                referenced_id: saved_id,
+            });
         }
         let entity = referenced_entity.unwrap_or(Entity::NULL);
         FieldValue::Entity {
@@ -622,7 +696,7 @@ impl SavedReferenceReader for LoadedReferenceReader<'_> {
     fn report_partial_loss(&mut self, reason: String) {
         self.report
             .skipped_fields
-            .push(format!("{} {reason}", self.field_label));
+            .push(format!("{} {reason}", self.field_label()));
     }
 }
 
@@ -975,7 +1049,7 @@ mod tests {
             "{:?}",
             report.skipped_fields
         );
-        assert_eq!(report.unresolved_references, 0);
+        assert_eq!(report.unresolved_references, []);
 
         let world = scratch.engine.world_mut();
         let hero = world
@@ -1438,6 +1512,42 @@ mod tests {
             "the entry carries the field layer's reason: {failure_message}"
         );
         assert_eq!(report.components, 0);
+    }
+
+    /// A reference to an entity the scene does not hold is reported with the
+    /// entity, the component, the field and the id it names.
+    #[test]
+    fn a_reference_to_a_missing_entity_is_reported_in_full() {
+        let mut scratch = Scratch::new("missing-target");
+        let hero_id = EntityId::from_name("hero");
+        let missing_id = EntityId::from_name("missing");
+        let fields = BTreeMap::from([(
+            "target".to_string(),
+            serde_json::json!(missing_id.to_string()),
+        )]);
+        let document = SceneDocument {
+            entities: vec![SceneEntity {
+                id: hero_id,
+                components: BTreeMap::from([(actor_component_name(), fields)]),
+            }],
+        };
+
+        let report = load_scene(&mut scratch.engine, &AssetDatabase::new(), &document);
+
+        let unresolved_reference = UnresolvedReference {
+            entity_id: hero_id,
+            component: actor_component_name(),
+            field: "target".to_string(),
+            referenced_id: missing_id,
+        };
+        assert_eq!(report.unresolved_references, [unresolved_reference.clone()]);
+        assert_eq!(
+            unresolved_reference.to_string(),
+            format!(
+                "{hero_id}: {}.target names {missing_id}",
+                actor_component_name()
+            )
+        );
     }
 
     /// A document that repeats an entity id reports the dropped entry as an

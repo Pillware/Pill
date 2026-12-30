@@ -125,7 +125,7 @@ fn load_startup_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, Stri
         entities = scene_load.entities,
         components = scene_load.components,
         unknown_components = scene_load.unknown_components.len(),
-        unresolved_references = scene_load.unresolved_references,
+        unresolved_references = scene_load.unresolved_references.len(),
         "startup scene loaded"
     );
     scene_load.log_losses(path);
