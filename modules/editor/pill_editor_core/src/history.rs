@@ -472,7 +472,7 @@ impl CommandHistory {
         for (entity_create, (previous, entity_id)) in
             entity_creates.into_iter().zip(undone_identities)
         {
-            if let EditorCommand::CreateEntity { components }
+            if let EditorCommand::CreateEntity { components, .. }
             | EditorCommand::RestoreEntity { components, .. } = entity_create
             {
                 *entity_create = EditorCommand::RestoreEntity {
@@ -633,7 +633,7 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
             EditorCommand::AddComponent { component, .. }
             | EditorCommand::RemoveComponent { component, .. }
             | EditorCommand::RestoreComponent { component, .. } => component.len(),
-            EditorCommand::CreateEntity { components }
+            EditorCommand::CreateEntity { components, .. }
             | EditorCommand::RestoreEntity { components, .. } => components
                 .iter()
                 .map(|seed| {

@@ -31,7 +31,7 @@ use std::hash::{Hash, Hasher};
 
 // External crates
 use pill_core::telemetry::telemetry_target;
-use pill_engine::{Engine, World};
+use pill_engine::{Engine, Entity, World};
 
 // Current crate
 use crate::commands::PendingEditorCommands;
@@ -230,6 +230,23 @@ pub fn apply_pending_batches(engine: &mut Engine, now_millis: u64) -> DrainOutco
                     assigned = %assigned,
                     "history remap"
                 );
+            }
+            // An entity this batch created may have had a placeholder, which
+            // the recorded commands still name. A redo needs the real handle.
+            let placeholders: Vec<Entity> = batch
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    EditorCommand::CreateEntity { placeholder, .. } => *placeholder,
+                    _ => None,
+                })
+                .collect();
+            for (previous, assigned) in &recorded_apply.entity_remaps {
+                if placeholders.contains(previous) {
+                    for command in &mut batch.commands {
+                        command.remap_entity(*previous, *assigned);
+                    }
+                }
             }
             // An edit batch becomes one undo step, unless it failed or could not
             // be fully inverted. A step that cannot be undone would be worse than

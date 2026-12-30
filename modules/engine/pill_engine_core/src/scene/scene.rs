@@ -62,13 +62,11 @@ use crate::asset_database::AssetDatabase;
 use crate::asset_import_registry::ImportRegistry;
 use crate::asset_standalone::StandaloneAsset;
 use crate::commands::CommandError;
-use crate::component_field::{FieldValue, ListElement};
+use crate::component_field::{build_cleared_references, FieldValue, ListElement};
 use crate::engine::Engine;
 use crate::entity::{Entity, EntityId};
 use crate::saved_references::{restore_asset_reference, SavedAssetReference, SavedEntityLinks};
-use crate::scene::field_encoding::{
-    build_cleared_references, decode_field_value, encode_field_value, SavedReferenceReader,
-};
+use crate::scene::field_encoding::{decode_field_value, encode_field_value, SavedReferenceReader};
 use crate::world::{ChangeOrigin, World};
 
 // =============================================================================

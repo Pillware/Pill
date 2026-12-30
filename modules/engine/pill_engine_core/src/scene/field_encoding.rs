@@ -25,10 +25,10 @@ use std::fmt::Write as _;
 use crate::asset::AssetManager;
 use crate::asset_import_registry::ImportRegistry;
 use crate::component_field::{
-    is_handle_tag, parse_enum_tag, EnumFieldTag, FieldValue, ListElement,
+    build_cleared_reference, is_handle_tag, parse_enum_tag, EnumFieldTag, FieldValue, ListElement,
 };
 use crate::component_registry::ComponentFieldDescriptor;
-use crate::entity::{Entity, EntityId};
+use crate::entity::EntityId;
 use crate::saved_references::{saved_reference, SavedAssetReference, SavedReference};
 use crate::world::World;
 
@@ -453,32 +453,6 @@ fn read_legacy_opaque_discriminant(
         (8, false) => i64::try_from(u64::from_ne_bytes(bytes.try_into().ok()?)).ok()?,
         _ => return None,
     })
-}
-
-/// The value that clears a field of references: a single reference, or a fixed
-/// array of `element_count` of them. Returns `None` for any other field.
-pub(super) fn build_cleared_references(type_tag: &str, element_count: usize) -> Option<FieldValue> {
-    let is_reference_tag = |tag: &str| is_handle_tag(tag) || tag == "entity";
-    match type_tag.strip_prefix("array:") {
-        Some(element_tag) if is_reference_tag(element_tag) => Some(FieldValue::Array(vec![
-            build_cleared_reference(element_tag);
-            element_count
-        ])),
-        None if is_reference_tag(type_tag) => Some(build_cleared_reference(type_tag)),
-        _ => None,
-    }
-}
-
-/// The value of a reference that names nothing.
-fn build_cleared_reference(type_tag: &str) -> FieldValue {
-    if type_tag == "entity" {
-        FieldValue::Entity {
-            id: Entity::NULL.id(),
-            generation: Entity::NULL.generation(),
-        }
-    } else {
-        FieldValue::unset_asset()
-    }
 }
 
 // =============================================================================

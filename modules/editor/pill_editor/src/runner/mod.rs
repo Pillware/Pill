@@ -2708,23 +2708,81 @@ impl EditorWindow {
             return;
         };
         match request {
-            ClipboardRequest::Write(text) => self.write_os_clipboard(&text, true),
+            ClipboardRequest::Write(text) => {
+                self.write_os_clipboard(&text, true);
+            }
+            ClipboardRequest::CopySelection { selection, is_cut } => {
+                self.copy_selection(&selection, is_cut);
+            }
             ClipboardRequest::Read => self.apply_paste(),
         }
     }
 
-    /// Puts `clipboard_text` on the OS clipboard and reports the outcome.
+    /// Puts what `selection` holds on the OS clipboard, and queues the delete
+    /// when it is a cut.
+    ///
+    /// Every field the payload cannot hold is named in a notice. A cut whose
+    /// clipboard write failed deletes nothing, because the copy would be lost.
+    fn copy_selection(&mut self, selection: &EditorSelection, is_cut: bool) {
+        // Step 1: encode the selection as it is in the world now.
+        let world = self.host.host_mut().engine_mut().world();
+        let encoded_payload = match clipboard::encode_selection(world, selection) {
+            Ok(Some(encoded_payload)) => encoded_payload,
+            Ok(None) => return,
+            Err(message) => {
+                warn!(
+                    target: telemetry_target::EDITOR,
+                    error = message.as_str(),
+                    "clipboard copy failed"
+                );
+                self.push_toast(Notification::warning("Clipboard").with_detail(message));
+                return;
+            }
+        };
+        if !self.write_os_clipboard(&encoded_payload.document_text, true) {
+            return;
+        }
+        // Step 2: name what the clipboard does not hold.
+        if !encoded_payload.uncarried_identifiers.is_empty() {
+            let identifiers = encoded_payload.uncarried_identifiers.join(", ");
+            warn!(
+                target: telemetry_target::EDITOR,
+                identifiers = identifiers.as_str(),
+                "clipboard copy is incomplete"
+            );
+            self.push_toast(
+                Notification::warning("Clipboard")
+                    .with_detail(format!("not copied: {identifiers}")),
+            );
+        }
+        // Step 3: a cut deletes the entities it copied, as one recorded step.
+        if !is_cut {
+            return;
+        }
+        if let Some((commands, label)) = clipboard::build_cut_commands(selection) {
+            let world = self.host.host_mut().engine_mut().world_mut();
+            if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
+                pending.push_recorded(commands, label, None);
+            }
+        }
+    }
+
+    /// Puts `clipboard_text` on the OS clipboard, reports the outcome and
+    /// returns whether the clipboard holds the text.
     ///
     /// A failed write warns with the reason and, when `should_report_failure`
     /// is true, raises a toast for the person.
-    fn write_os_clipboard(&mut self, clipboard_text: &str, should_report_failure: bool) {
+    fn write_os_clipboard(&mut self, clipboard_text: &str, should_report_failure: bool) -> bool {
         match crate::clipboard::write(clipboard_text) {
-            Ok(()) => debug!(
-                target: telemetry_target::EDITOR,
-                bytes = clipboard_text.len(),
-                writer = crate::clipboard::process_id(),
-                "clipboard written"
-            ),
+            Ok(()) => {
+                debug!(
+                    target: telemetry_target::EDITOR,
+                    bytes = clipboard_text.len(),
+                    writer = crate::clipboard::process_id(),
+                    "clipboard written"
+                );
+                true
+            }
             Err(message) => {
                 warn!(
                     target: telemetry_target::EDITOR,
@@ -2734,6 +2792,7 @@ impl EditorWindow {
                 if should_report_failure {
                     self.push_toast(Notification::warning("Clipboard").with_detail(message));
                 }
+                false
             }
         }
     }
@@ -2784,20 +2843,23 @@ impl EditorWindow {
             .get_resource::<EditorSnapshot>()
             .cloned()
             .unwrap_or_default();
-        let plan = match clipboard::build_paste_plan(&clipboard_payload, &selection, &snapshot) {
-            Ok(plan) => plan,
-            Err(message) => {
-                warn!(
-                    target: telemetry_target::EDITOR,
-                    error = message.as_str(),
-                    "clipboard paste refused"
-                );
-                self.push_toast(Notification::warning("Clipboard").with_detail(message));
-                return;
-            }
-        };
+        let engine = self.host.host_mut().engine_mut();
+        let plan =
+            match clipboard::build_paste_plan(engine, &clipboard_payload, &selection, &snapshot) {
+                Ok(plan) => plan,
+                Err(message) => {
+                    warn!(
+                        target: telemetry_target::EDITOR,
+                        error = message.as_str(),
+                        "clipboard paste refused"
+                    );
+                    self.push_toast(Notification::warning("Clipboard").with_detail(message));
+                    return;
+                }
+            };
         // Step 3: Queue the paste as one recorded step, and report what could
         // not be pasted.
+        let world = self.host.host_mut().engine_mut().world_mut();
         if !plan.commands.is_empty() {
             if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
                 pending.push_recorded(plan.commands, plan.label.clone(), None);

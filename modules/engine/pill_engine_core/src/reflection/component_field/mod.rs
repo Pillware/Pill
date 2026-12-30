@@ -74,6 +74,7 @@ mod row;
 // Current crate
 use codec::ScalarKind;
 
+pub(crate) use codec::{build_cleared_reference, build_cleared_references};
 pub(crate) use container::RecordedContainerField;
 pub use container::{ContainerField, ContainerFieldFunctions, ListElement};
 pub use expand::MAX_EXPANDED_ELEMENTS;

@@ -120,6 +120,7 @@ fn build_field_write(entity: Entity, field: &str, written_value: f32) -> EditorC
 fn every_entity_and_component_edit_marks_the_scene() {
     let build_edits: [fn(Entity) -> EditorCommand; 7] = [
         |_| EditorCommand::CreateEntity {
+            placeholder: None,
             components: vec![ComponentSeed {
                 type_name: probe_component_name(),
                 fields: Vec::new(),

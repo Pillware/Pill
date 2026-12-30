@@ -321,6 +321,7 @@ fn redoing_a_create_keeps_the_later_steps_working() {
     apply_step(
         &mut engine,
         vec![EditorCommand::CreateEntity {
+            placeholder: None,
             components: vec![ComponentSeed {
                 type_name: probe_component_name(),
                 fields: Vec::new(),

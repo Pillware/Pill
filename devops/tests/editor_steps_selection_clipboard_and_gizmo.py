@@ -233,7 +233,7 @@ def run_selection_clipboard_and_gizmo_steps(state: StepState) -> None:
         assert payload.get("kind") == "entity", (
             "the registered format does not carry an entity payload: {}".format(payload)
         )
-        assert payload.get("pill") == 1, "the payload's version is not 1"
+        assert payload.get("pill") == 2, "the payload's version is not 2"
         print_ok("the copy reached the OS clipboard as an entity payload")
 
         # The chords the Edit menu shows run the same actions.
@@ -250,9 +250,9 @@ def run_selection_clipboard_and_gizmo_steps(state: StepState) -> None:
         print_ok("Ctrl+C copied the selected entity")
 
         component_payload = {
-            "pill": 1,
+            "pill": 2,
             "kind": "component",
-            "component": {"type": SHOWCASE_TYPE_NAME, "fields": [["frame", "7.25f"]]},
+            "component": {"type": SHOWCASE_TYPE_NAME, "fields": {"frame": 7.25}},
         }
         win_clipboard.write_payload(json.dumps(component_payload))
         begin = session.length()

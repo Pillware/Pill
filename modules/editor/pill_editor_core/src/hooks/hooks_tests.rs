@@ -631,6 +631,7 @@ fn the_component_and_entity_events_name_what_changed() {
     queue_unrecorded_commands(
         &mut engine,
         vec![EditorCommand::CreateEntity {
+            placeholder: None,
             components: Vec::new(),
         }],
     );

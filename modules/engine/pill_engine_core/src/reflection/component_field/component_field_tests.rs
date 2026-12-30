@@ -20,7 +20,7 @@
 //! test rather than against what the derive would generate.
 
 // Current crate
-use super::codec::{decode_scalar, encode_scalar, is_scalar_tag, scalar_size};
+use super::codec::{decode_field, decode_scalar, encode_scalar, is_scalar_tag, scalar_size};
 use super::*;
 use crate::component::{Component, ComponentId};
 use crate::component_registry::ComponentFieldDescriptor;
@@ -580,6 +580,46 @@ fn captured_opaque_payloads_round_trip_and_are_pinned_to_their_field() {
             expected: "struct:NoSuchTypeExists",
             found: "opaque",
         })
+    );
+}
+
+/// A component without a recorded default starts with its references unset.
+///
+/// Its image starts from zeros, and a zeroed reference is a valid reference to
+/// entity 0, not an unset one.
+#[test]
+fn a_component_built_without_a_default_starts_with_unset_references() {
+    static FOLLOWER_FIELDS: &[ComponentFieldDescriptor] = &[ComponentFieldDescriptor {
+        name: "target",
+        type_tag: "entity",
+        offset: 0,
+        size: std::mem::size_of::<Entity>(),
+        align: std::mem::align_of::<Entity>(),
+        element_count: 0,
+        decorators: std::borrow::Cow::Borrowed(&[]),
+    }];
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    struct Follower {
+        target: Entity,
+    }
+    impl Component for Follower {}
+
+    let mut world = World::new();
+    world.register_component_with_layout::<Follower>(FOLLOWER_FIELDS);
+    let component_name = crate::component::ComponentRegistry::registered_name::<Follower>();
+
+    let image_bytes = world
+        .build_component_image(&component_name, &[])
+        .expect("the image builds")
+        .into_plain_bytes();
+    assert_eq!(
+        decode_field(&image_bytes, &FOLLOWER_FIELDS[0]),
+        FieldValue::Entity {
+            id: Entity::NULL.id(),
+            generation: Entity::NULL.generation(),
+        }
     );
 }
 

@@ -651,16 +651,14 @@ pub fn run_menu_action(
             menubar_session.is_factory_reset_prompt_open = true
         }
         menubar::MenuAction::Quit => viewer.deferred_frame_requests.quit_requested = true,
-        // The shell cannot reach the OS clipboard. This call builds the
-        // payload and queues a request; the executable carries it out at the
-        // frame boundary.
+        // The shell cannot reach the OS clipboard. This call queues a request;
+        // the executable carries it out at the frame boundary.
         menubar::MenuAction::Clipboard(clipboard_action) => {
-            let payload_summary = pill_editor_core::clipboard::queue_action(
+            let payload_summary = pill_editor_core::clipboard::queue_request(
                 viewer.clipboard,
                 clipboard_action,
                 viewer.selection,
                 viewer.snapshot,
-                viewer.pending_editor_commands,
             );
             pill_core::debug!(
                 target: telemetry_target::EDITOR,

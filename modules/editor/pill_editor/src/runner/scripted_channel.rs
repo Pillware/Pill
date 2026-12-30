@@ -1820,16 +1820,6 @@ impl EditorWindow {
             Some(clipboard) => clipboard::queue_request(clipboard, action, &selection, &snapshot),
             None => None,
         };
-        // The cut's delete is queued in its own borrow, because the two
-        // resources cannot be held mutably at once.
-        if action == ClipboardAction::Cut {
-            if let (Some((commands, label)), Some(pending)) = (
-                clipboard::build_cut_commands(&selection),
-                world.get_resource_mut::<PendingEditorCommands>(),
-            ) {
-                pending.push_recorded(commands, label, None);
-            }
-        }
         info!(
             target: telemetry_target::EDITOR,
             action = match action {

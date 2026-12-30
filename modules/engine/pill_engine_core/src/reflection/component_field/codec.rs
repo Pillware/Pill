@@ -704,3 +704,29 @@ fn encode_tagged(
     }
     Ok(encoded_bytes)
 }
+
+/// The value that clears a field of references: a single reference, or a fixed
+/// array of `element_count` of them. Returns `None` for any other field.
+pub(crate) fn build_cleared_references(type_tag: &str, element_count: usize) -> Option<FieldValue> {
+    let is_reference_tag = |tag: &str| is_handle_tag(tag) || tag == "entity";
+    match type_tag.strip_prefix("array:") {
+        Some(element_tag) if is_reference_tag(element_tag) => Some(FieldValue::Array(vec![
+            build_cleared_reference(element_tag);
+            element_count
+        ])),
+        None if is_reference_tag(type_tag) => Some(build_cleared_reference(type_tag)),
+        _ => None,
+    }
+}
+
+/// The value of a reference that names nothing.
+pub(crate) fn build_cleared_reference(type_tag: &str) -> FieldValue {
+    if type_tag == "entity" {
+        FieldValue::Entity {
+            id: Entity::NULL.id(),
+            generation: Entity::NULL.generation(),
+        }
+    } else {
+        FieldValue::unset_asset()
+    }
+}

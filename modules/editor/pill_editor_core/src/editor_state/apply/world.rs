@@ -90,7 +90,10 @@ pub(super) fn apply(
     command: &EditorCommand,
 ) -> Result<CommandOutcome, String> {
     match command {
-        EditorCommand::CreateEntity { components } => {
+        EditorCommand::CreateEntity {
+            components,
+            placeholder,
+        } => {
             // Step 1: Build and check every component image before touching
             // the world, so one bad seed leaves the world unchanged.
             let mut native_components: Vec<Box<dyn pill_engine::commands::ComponentAdder>> =
@@ -130,9 +133,17 @@ pub(super) fn apply(
                     engine.flush_deferred_commands()
                 })
                 .map_err(|errors| format!("{command:?}: {errors:?}"))?;
-            Ok(CommandOutcome::with_inverse(EditorCommand::DestroyEntity {
-                entity: assigned,
-            }))
+            // The new entity's own fields and the entities created before it
+            // may name it by its placeholder.
+            if let Some(placeholder) = placeholder {
+                engine
+                    .world_mut()
+                    .replace_entity_references(*placeholder, assigned);
+            }
+            Ok(CommandOutcome {
+                entity_remap: placeholder.map(|placeholder| (placeholder, assigned)),
+                ..CommandOutcome::with_inverse(EditorCommand::DestroyEntity { entity: assigned })
+            })
         }
 
         EditorCommand::DestroyEntity { entity } => {
@@ -259,6 +270,7 @@ pub(super) fn apply(
             // never becomes one.
             let create_command = EditorCommand::CreateEntity {
                 components: components.clone(),
+                placeholder: None,
             };
             let create_outcome = engine
                 .with_change_origin(ChangeOrigin::HistoryRestore, |engine| {

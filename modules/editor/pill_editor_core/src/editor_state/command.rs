@@ -41,6 +41,10 @@ pub enum EditorCommand {
     CreateEntity {
         /// Components to attach; each must have a registered field layout.
         components: Vec<ComponentSeed>,
+        /// The handle the other commands of the batch, and the components'
+        /// own fields, name this entity by before it exists. The apply moves
+        /// every such reference to the handle the world assigns.
+        placeholder: Option<Entity>,
     },
     /// Destroy one entity.
     DestroyEntity {
@@ -699,7 +703,7 @@ impl EditorCommand {
             | EditorCommand::RestoreComponent { component, .. } => {
                 identifiers.push(component.clone());
             }
-            EditorCommand::CreateEntity { components }
+            EditorCommand::CreateEntity { components, .. }
             | EditorCommand::RestoreEntity { components, .. } => {
                 for seed in components {
                     identifiers.push(seed.type_name.clone());
@@ -810,7 +814,15 @@ impl EditorCommand {
                 }
                 remap_component_seeds(components, previous, assigned);
             }
-            EditorCommand::CreateEntity { components } => {
+            EditorCommand::CreateEntity {
+                components,
+                placeholder,
+            } => {
+                // The entity exists once its placeholder is moved, so nothing
+                // may be moved for it again.
+                if *placeholder == Some(previous) {
+                    *placeholder = None;
+                }
                 remap_component_seeds(components, previous, assigned);
             }
             EditorCommand::SetSelection { entities, .. } => {
@@ -1002,7 +1014,8 @@ pub(super) struct CommandOutcome {
     /// The command that reverses this one, when one exists.
     pub(super) inverse: Option<EditorCommand>,
     /// A `(previous, assigned)` handle pair, when the command re-created an
-    /// entity. The history moves its older entries to the new handle.
+    /// entity or created one that had a placeholder. The rest of the batch and
+    /// the history's older entries move to the new handle.
     pub(super) entity_remap: Option<(Entity, Entity)>,
     /// Whether the command left everything as it was, such as a write of the
     /// value a field already holds.

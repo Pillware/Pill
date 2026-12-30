@@ -690,7 +690,7 @@ pub enum InspectorState {
 /// state may
 /// name more than one subject, which [`Self::restore`] recreates and
 /// [`Self::inspector_state`] resolves in a fixed order.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EditorSelection {
     /// The selected entities, in the order they were selected. The last one is
     /// the primary.
@@ -3038,6 +3038,7 @@ mod tests {
         let failures = EditorCommand::apply(
             &mut engine,
             &[EditorCommand::CreateEntity {
+                placeholder: None,
                 components: vec![ComponentSeed {
                     type_name: component_type_name.clone(),
                     fields: vec![
@@ -3450,6 +3451,7 @@ mod tests {
 
         // Create: the inverse destroys the very handle the creation took.
         let create = EditorCommand::CreateEntity {
+            placeholder: None,
             components: vec![ComponentSeed {
                 type_name: component_type_name.clone(),
                 fields: vec![

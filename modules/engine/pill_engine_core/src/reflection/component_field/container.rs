@@ -188,6 +188,41 @@ pub(crate) struct RecordedContainerField {
     element: Option<ListElement>,
 }
 
+impl RecordedContainerField {
+    /// The shape of one element, when it can be read.
+    pub(super) fn element(&self) -> Option<&ListElement> {
+        self.element.as_ref()
+    }
+
+    /// Calls `visit` with the address of each element of the container at
+    /// `container_address`.
+    ///
+    /// # Safety
+    ///
+    /// `container_address` must hold a live container of the type this record
+    /// was made for, which nothing else reads or writes meanwhile. `visit` may
+    /// write an element's bytes only while they stay a valid element.
+    pub(super) unsafe fn visit_elements(
+        &self,
+        container_address: *mut u8,
+        mut visit: impl FnMut(*mut u8),
+    ) {
+        // SAFETY: the caller guarantees a live container of this type. A resize
+        // to the current length changes nothing and yields a writable address.
+        let (first_element, element_count) = unsafe {
+            let (_, element_count) = (self.functions.view)(container_address);
+            (
+                (self.functions.resize)(container_address, element_count),
+                element_count,
+            )
+        };
+        for index in 0..element_count {
+            // SAFETY: `index` is below the element count.
+            visit(unsafe { first_element.add(index * self.functions.element_size) });
+        }
+    }
+}
+
 // =============================================================================
 // OwnedContainer
 // =============================================================================

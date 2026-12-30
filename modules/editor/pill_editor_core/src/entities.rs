@@ -28,6 +28,7 @@ pub fn build_entity_create_step() -> (EditorCommand, String) {
     (
         EditorCommand::CreateEntity {
             components: Vec::new(),
+            placeholder: None,
         },
         "new entity".to_string(),
     )
@@ -69,7 +70,8 @@ mod tests {
         assert_eq!(
             command,
             EditorCommand::CreateEntity {
-                components: Vec::new()
+                components: Vec::new(),
+                placeholder: None,
             }
         );
         assert_eq!(history_label, "new entity");
