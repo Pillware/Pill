@@ -332,6 +332,7 @@ impl Renderer {
         Ok(())
     }
 
+    /// The traced roles, G-buffer view and prepass this frame asks of the light pipeline.
     pub(super) fn light_options(&self, frame: &RenderFrame) -> LightOptions {
         LightOptions {
             roles: TracedRoles::wanted(&self.state.provider_host, frame),
@@ -381,7 +382,11 @@ impl Renderer {
                     .record_if_changed(failure.clone())
                 {
                     if let Some(reason) = failure {
-                        pill_core::warn!(target: telemetry_target::RENDERING, "{reason}");
+                        pill_core::warn!(
+                            target: telemetry_target::RENDERING,
+                            reason = %reason,
+                            "the acceleration structures did not build"
+                        );
                     }
                 }
             }

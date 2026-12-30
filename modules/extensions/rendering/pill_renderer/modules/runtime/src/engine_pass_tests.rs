@@ -598,7 +598,7 @@ fn an_edited_pass_file_or_shader_never_leaves_a_frame_out() {
                 .get_resource_mut::<AssetManager>()
                 .expect("a store"),
         );
-        let started = std::time::Instant::now();
+        let started = pill_core::platform::Instant::now();
         let mut seen = Vec::new();
         while seen.last().is_none_or(|picture| *picture == last) {
             assert!(started.elapsed() < LONGEST_COMPILE, "no change");

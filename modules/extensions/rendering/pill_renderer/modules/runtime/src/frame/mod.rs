@@ -141,14 +141,12 @@ fn decide_sky(
         return SkyDecision::MaterialUnusable;
     }
     match files_sky {
-        None => {}
         Some(RenderingChainSky::None) => return SkyDecision::NoPass,
         Some(RenderingChainSky::SwitchedOff { .. }) => return SkyDecision::PassSwitchedOff,
-        Some(RenderingChainSky::Pass { shader, .. }) => {
-            if *shader != Some(material.shader) {
-                return SkyDecision::ShaderMismatch;
-            }
+        Some(RenderingChainSky::Pass { shader, .. }) if *shader != Some(material.shader) => {
+            return SkyDecision::ShaderMismatch;
         }
+        None | Some(RenderingChainSky::Pass { .. }) => {}
     }
     let Some(panorama) = material.textures.get(sky::SKY_SLOT) else {
         return SkyDecision::NoPanorama;
