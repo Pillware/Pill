@@ -492,6 +492,8 @@ impl HookSession {
                 coalesce_key: None,
                 replay_direction: None,
                 replay_label: None,
+                replay_revision_step: None,
+                replay_step_number: None,
                 field_edit_phase: FieldEditPhase::Committed,
             });
         }
@@ -508,6 +510,8 @@ impl HookSession {
                 coalesce_key: None,
                 replay_direction: None,
                 replay_label: None,
+                replay_revision_step: None,
+                replay_step_number: None,
                 field_edit_phase: FieldEditPhase::Committed,
             });
         }

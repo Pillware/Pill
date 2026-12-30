@@ -42,6 +42,7 @@ use crate::drain::HistoryDirection;
 use crate::editor_state::EditorCommand;
 use crate::hooks::events::FieldEditPhase;
 use crate::layout::EditorPanel;
+use crate::scene_revision::SceneRevisionStep;
 
 // =============================================================================
 // Keys and chords
@@ -1701,6 +1702,8 @@ impl PendingEditorCommands {
             coalesce_key: None,
             replay_direction: None,
             replay_label: None,
+            replay_revision_step: None,
+            replay_step_number: None,
             field_edit_phase: FieldEditPhase::Committed,
         });
     }
@@ -1711,12 +1714,16 @@ impl PendingEditorCommands {
     /// its commands run. When a replay fails, the executable puts the step back
     /// on the side it came from; without that, the history would claim an edit
     /// that never happened. `history_label` is the step's own label, which the
-    /// editor API's history callback reports.
+    /// editor API's history callback reports. `replay_revision_step` is the
+    /// scene state change in the direction of the replay, when the step has one,
+    /// and `replay_step_number` says which step it is.
     pub fn push_replay(
         &mut self,
         commands: Vec<EditorCommand>,
         replay_direction: HistoryDirection,
         history_label: Option<&str>,
+        replay_revision_step: Option<SceneRevisionStep>,
+        replay_step_number: u64,
     ) {
         self.batches.push(PendingCommandBatch {
             commands,
@@ -1725,6 +1732,8 @@ impl PendingEditorCommands {
             coalesce_key: None,
             replay_direction: Some(replay_direction),
             replay_label: history_label.map(str::to_string),
+            replay_revision_step,
+            replay_step_number: Some(replay_step_number),
             field_edit_phase: FieldEditPhase::Committed,
         });
     }
@@ -1847,6 +1856,8 @@ impl PendingEditorCommands {
             coalesce_key,
             replay_direction: None,
             replay_label: None,
+            replay_revision_step: None,
+            replay_step_number: None,
             field_edit_phase,
         });
     }
@@ -1869,6 +1880,11 @@ pub struct PendingCommandBatch {
     /// The label of the history step this batch replays, when the replay
     /// came from one.
     pub replay_label: Option<String>,
+    /// The scene states this replay moves between, when the step it replays
+    /// changes the scene.
+    pub replay_revision_step: Option<SceneRevisionStep>,
+    /// The number of the history step this batch replays, when it is one.
+    pub replay_step_number: Option<u64>,
     /// The interaction phase its field edits report to the editor API's
     /// callbacks.
     pub field_edit_phase: FieldEditPhase,

@@ -1225,6 +1225,9 @@ pub struct EditorSnapshot {
     /// The open scene's name without its extension, or `None` when no scene
     /// file is open.
     pub scene_name: Option<String>,
+    /// Whether the scene has edits that were not saved. The title bar draws an
+    /// asterisk after the scene's name while it has.
+    pub is_scene_unsaved: bool,
     /// Whether a scene file is open. Save greys out when nothing is.
     pub scene_open: bool,
     /// Where Save As writes by default: the open scene's path, or
@@ -1411,6 +1414,10 @@ impl EditorSnapshot {
                 .world()
                 .get_resource::<crate::scene_workflow::SceneSession>()
                 .and_then(crate::scene_workflow::SceneSession::scene_name),
+            is_scene_unsaved: engine
+                .world()
+                .get_resource::<crate::scene_workflow::SceneSession>()
+                .is_some_and(crate::scene_workflow::SceneSession::is_unsaved),
             scene_open: engine
                 .world()
                 .get_resource::<crate::scene_workflow::SceneSession>()
@@ -1579,6 +1586,7 @@ impl EditorSnapshot {
         }
         if previous.scene_title != current.scene_title
             || previous.scene_name != current.scene_name
+            || previous.is_scene_unsaved != current.is_scene_unsaved
             || previous.scene_open != current.scene_open
             || previous.scene_save_path != current.scene_save_path
         {
@@ -2066,7 +2074,7 @@ mod tests {
                 .world()
                 .get_resource::<crate::scene_workflow::SceneSession>()
                 .unwrap()
-                .dirty,
+                .is_unsaved(),
             "a settings edit is not the scene's to own"
         );
 
@@ -4297,7 +4305,7 @@ mod tests {
             !engine
                 .world_mut()
                 .get_resource_mut::<crate::scene_workflow::SceneSession>()
-                .map(|session| session.dirty)
+                .map(|session| session.is_unsaved())
                 .unwrap_or(false),
             "arming an entity pick marked the scene dirty"
         );

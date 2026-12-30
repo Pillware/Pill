@@ -29,6 +29,8 @@
 //!   lookup by name across the whole registry can find several registrations
 //!   under one name. No pointer into the row is handed to the caller.
 //! - `codec.rs`: turns a row's bytes into a [`FieldValue`] and back.
+//! - `entity_references.rs`: moves every `Entity` field that names one handle
+//!   to another handle.
 //! - `expand.rs`: flattens a nested `struct:` field into leaf rows while a
 //!   component registers.
 //!
@@ -61,6 +63,7 @@
 // expansion done at registration. The two `pub use` lines keep the public
 // paths of the items those files own.
 mod codec;
+mod entity_references;
 mod expand;
 mod row;
 

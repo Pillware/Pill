@@ -19,7 +19,7 @@
 //! [`CommandFamily`].
 
 // External crates
-use pill_engine::Entity;
+use pill_engine::{Entity, EntityId};
 
 // Current crate
 use super::*;
@@ -65,13 +65,16 @@ pub enum EditorCommand {
     /// Re-create a destroyed entity from the component values captured when
     /// it was destroyed.
     ///
-    /// The world assigns a fresh handle. The recording layer reports the
+    /// The world assigns a fresh handle, and every component field that named
+    /// the destroyed entity is moved to it. The recording layer reports the
     /// `(previous, assigned)` pair so the history can move its older entries
     /// to the new handle. A component without a field layout cannot be
     /// rebuilt, so it is left out and the entity comes back without it.
     RestoreEntity {
         /// The handle the entity had before it was destroyed.
         previous: Entity,
+        /// The id a saved scene knows the entity by, which it gets back.
+        entity_id: EntityId,
         /// The components to put back, with their type names and values.
         components: Vec<ComponentSeed>,
     },
@@ -596,11 +599,10 @@ impl EditorCommand {
     /// so it does not record. The selection restore does record, and is a step
     /// of its own.
     ///
-    /// Two checks in [`Self::apply_recorded`] rely on this answer. A batch
-    /// becomes one history step only when every command records, and a command
-    /// that applied marks the document unsaved only when it records. A command
-    /// that must mark the document unsaved without being undoable needs its
-    /// own predicate, not another arm here.
+    /// [`Self::apply_recorded`] relies on this answer: a batch becomes one
+    /// history step only when every command records. Whether a command makes
+    /// the open scene unsaved is a separate question, which
+    /// [`Self::edits_scene`] answers.
     pub fn recordable(&self) -> bool {
         matches!(
             self,
@@ -637,22 +639,30 @@ impl EditorCommand {
         )
     }
 
-    /// Whether this command edits a project settings file rather than the
-    /// scene.
+    /// Whether this command changes what the open scene's file would hold.
     ///
-    /// The settings edits are undoable, so they enter the history, but the
-    /// document they change is not the open scene: applying one must leave the
-    /// unsaved marker alone.
-    pub fn edits_settings(&self) -> bool {
+    /// A `.scene` file stores entities and their components and nothing else,
+    /// so only the commands that write those count. Selections, system toggles,
+    /// editor resources, asset files and settings files are undoable too, but
+    /// they live outside the scene and leave its unsaved marker alone. The
+    /// restores count although they are not undoable edits, because replaying
+    /// one changes the world.
+    pub fn edits_scene(&self) -> bool {
         matches!(
             self,
-            EditorCommand::SetProjectSetting { .. }
-                | EditorCommand::ResetProjectSetting { .. }
-                | EditorCommand::AddBuildTarget { .. }
-                | EditorCommand::RenameBuildTarget { .. }
-                | EditorCommand::DeleteBuildTarget { .. }
-                | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
-                | EditorCommand::RestoreSettingsFiles { .. }
+            EditorCommand::CreateEntity { .. }
+                | EditorCommand::DestroyEntity { .. }
+                | EditorCommand::RestoreEntity { .. }
+                | EditorCommand::AddComponent { .. }
+                | EditorCommand::RemoveComponent { .. }
+                | EditorCommand::RestoreComponent { .. }
+                | EditorCommand::SetComponentField { .. }
+                | EditorCommand::SetFieldAsset { .. }
+                | EditorCommand::SetFieldEntity { .. }
+                | EditorCommand::SetArrayElement { .. }
+                | EditorCommand::SetElementTransforms { .. }
+                | EditorCommand::InsertElements { .. }
+                | EditorCommand::RemoveElements { .. }
         )
     }
 
@@ -748,29 +758,58 @@ impl EditorCommand {
     /// to its new handle, or a later undo would target the dead one.
     pub fn remap_entity(&mut self, previous: Entity, assigned: Entity) {
         match self {
+            EditorCommand::SetComponentField { entity, value, .. }
+            | EditorCommand::SetArrayElement { entity, value, .. } => {
+                if *entity == previous {
+                    *entity = assigned;
+                }
+                remap_field_value(value, previous, assigned);
+            }
+            EditorCommand::SetResourceField { value, .. } => {
+                remap_field_value(value, previous, assigned);
+            }
+            EditorCommand::RestoreComponent { entity, fields, .. } => {
+                if *entity == previous {
+                    *entity = assigned;
+                }
+                for (_, field_value) in fields {
+                    remap_field_value(field_value, previous, assigned);
+                }
+            }
+            EditorCommand::SetFieldEntity {
+                entity, reference, ..
+            } => {
+                if *entity == previous {
+                    *entity = assigned;
+                }
+                if *reference == Some(previous) {
+                    *reference = Some(assigned);
+                }
+            }
             EditorCommand::DestroyEntity { entity }
             | EditorCommand::AddComponent { entity, .. }
             | EditorCommand::RemoveComponent { entity, .. }
-            | EditorCommand::RestoreComponent { entity, .. }
-            | EditorCommand::SetComponentField { entity, .. }
             | EditorCommand::SetFieldAsset { entity, .. }
-            | EditorCommand::SetFieldEntity { entity, .. }
             | EditorCommand::ArmEntityPick { entity, .. }
             | EditorCommand::SetElementTransforms { entity, .. }
             | EditorCommand::InsertElements { entity, .. }
-            | EditorCommand::RemoveElements { entity, .. }
-            | EditorCommand::SetArrayElement { entity, .. } => {
+            | EditorCommand::RemoveElements { entity, .. } => {
                 if *entity == previous {
                     *entity = assigned;
                 }
             }
             EditorCommand::RestoreEntity {
                 previous: carried_previous,
+                components,
                 ..
             } => {
                 if *carried_previous == previous {
                     *carried_previous = assigned;
                 }
+                remap_component_seeds(components, previous, assigned);
+            }
+            EditorCommand::CreateEntity { components } => {
+                remap_component_seeds(components, previous, assigned);
             }
             EditorCommand::SetSelection { entities, .. } => {
                 for entity in entities.iter_mut() {
@@ -802,8 +841,7 @@ impl EditorCommand {
                     }
                 }
             }
-            EditorCommand::CreateEntity { .. }
-            | EditorCommand::SetSystemEnabled { .. }
+            EditorCommand::SetSystemEnabled { .. }
             | EditorCommand::SetPaused { .. }
             | EditorCommand::EnterPlay
             | EditorCommand::ExitPlay
@@ -831,7 +869,6 @@ impl EditorCommand {
             | EditorCommand::MoveAssetFile { .. }
             | EditorCommand::WriteAssetMeta { .. }
             | EditorCommand::SetAssetSettings { .. }
-            | EditorCommand::SetResourceField { .. }
             | EditorCommand::SelectResource { .. }
             | EditorCommand::SceneNew
             | EditorCommand::SceneOpen { .. }
@@ -905,6 +942,34 @@ impl EditorCommand {
     }
 }
 
+/// Replaces `previous` with `assigned` in the values of `component_seeds`.
+fn remap_component_seeds(
+    component_seeds: &mut [ComponentSeed],
+    previous: Entity,
+    assigned: Entity,
+) {
+    for (_, field_value) in component_seeds.iter_mut().flat_map(|seed| &mut seed.fields) {
+        remap_field_value(field_value, previous, assigned);
+    }
+}
+
+/// Replaces `previous` with `assigned` when `field_value` is a reference to it,
+/// or an array that holds one.
+fn remap_field_value(field_value: &mut FieldValue, previous: Entity, assigned: Entity) {
+    match field_value {
+        FieldValue::Entity { id, generation } if Entity::from_raw(*id, *generation) == previous => {
+            *id = assigned.id();
+            *generation = assigned.generation();
+        }
+        FieldValue::Array(elements) => {
+            for array_element in elements {
+                remap_field_value(array_element, previous, assigned);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// What one applied command hands back to the recording layer.
 pub(super) struct CommandOutcome {
     /// The command that reverses this one, when one exists.
@@ -912,6 +977,9 @@ pub(super) struct CommandOutcome {
     /// A `(previous, assigned)` handle pair, when the command re-created an
     /// entity. The history moves its older entries to the new handle.
     pub(super) entity_remap: Option<(Entity, Entity)>,
+    /// Whether the command left everything as it was, such as a write of the
+    /// value a field already holds.
+    pub(super) is_unchanged: bool,
 }
 
 impl CommandOutcome {
@@ -920,7 +988,14 @@ impl CommandOutcome {
         Self {
             inverse: Some(inverse),
             entity_remap: None,
+            is_unchanged: false,
         }
+    }
+
+    /// The same outcome, marked as having changed nothing when `is_unchanged`.
+    pub(super) fn with_unchanged(mut self, is_unchanged: bool) -> Self {
+        self.is_unchanged = is_unchanged;
+        self
     }
 
     /// A successful command that has no inverse, such as an engine control or
@@ -929,6 +1004,7 @@ impl CommandOutcome {
         Self {
             inverse: None,
             entity_remap: None,
+            is_unchanged: false,
         }
     }
 }
@@ -947,6 +1023,8 @@ pub struct RecordedApplyOutcome {
     pub fully_invertible: bool,
     /// The `(previous, assigned)` handle pairs that entity restores produced.
     pub entity_remaps: Vec<(Entity, Entity)>,
+    /// Whether an applied command changed the open scene.
+    pub scene_changed: bool,
 }
 
 /// The family a command belongs to, which is also the applier module that

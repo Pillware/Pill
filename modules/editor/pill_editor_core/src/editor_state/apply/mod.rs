@@ -54,8 +54,20 @@ impl EditorCommand {
     /// history entries are. Without that, undoing a delete would restore the
     /// entity under a new handle while the selection restore still named the
     /// destroyed one, and the selection would come back pointing at nothing.
+    ///
+    /// The caller owns the history, so nothing here can connect the batch to an
+    /// undo step. A scene change is therefore settled as one no undo reverses.
     pub fn apply_recorded(engine: &mut Engine, commands: &[EditorCommand]) -> RecordedApplyOutcome {
-        Self::apply_recorded_observed(engine, commands, &mut NoopObserver)
+        let revision_before = crate::scene_workflow::read_current_revision(engine.world());
+        let recorded = Self::apply_recorded_observed(engine, commands, &mut NoopObserver);
+        if recorded.scene_changed {
+            if let Some(scene_revisions) =
+                crate::scene_workflow::scene_revisions_mut(engine.world_mut())
+            {
+                scene_revisions.settle_unrecorded_change(revision_before);
+            }
+        }
+        recorded
     }
 
     /// [`Self::apply_recorded`], reporting each applied command to `observer`.
@@ -64,6 +76,11 @@ impl EditorCommand {
     /// may queue follow-up commands. A follow-up runs right after the command
     /// that queued it, inside the same history step, and never reaches the
     /// observer again, so a callback cannot re-enter itself.
+    ///
+    /// Every command that changes the scene gives it a new revision. When
+    /// [`RecordedApplyOutcome::scene_changed`] is set, the caller must settle
+    /// that revision: as an undo step, as a replay, or as a change no undo
+    /// reverses.
     pub(crate) fn apply_recorded_observed(
         engine: &mut Engine,
         commands: &[EditorCommand],
@@ -83,17 +100,16 @@ impl EditorCommand {
             }
             match Self::apply_one(engine, &working_commands[index]) {
                 Ok(command_outcome) => {
-                    // Only an undoable edit makes the document unsaved. Pause,
-                    // step, the gizmo tool and the grid leave the marker
-                    // alone, and the scene commands clear it themselves.
-                    if working_commands[index].recordable()
-                        && !working_commands[index].edits_settings()
-                    {
-                        crate::scene_workflow::mark_dirty(engine.world_mut());
-                    }
+                    Self::record_scene_change(
+                        engine,
+                        &working_commands[index],
+                        &command_outcome,
+                        &mut recorded,
+                    );
                     let CommandOutcome {
                         inverse,
                         entity_remap: remap,
+                        is_unchanged: _,
                     } = command_outcome;
                     if let Some(inverse) = &inverse {
                         recorded.inverses.push(inverse.clone());
@@ -152,9 +168,7 @@ impl EditorCommand {
         }
         match Self::apply_one(engine, command) {
             Ok(outcome) => {
-                if command.recordable() {
-                    crate::scene_workflow::mark_dirty(engine.world_mut());
-                }
+                Self::record_scene_change(engine, command, &outcome, recorded);
                 match outcome.inverse {
                     Some(inverse) => recorded.inverses.push(inverse),
                     None => recorded.fully_invertible = false,
@@ -169,6 +183,24 @@ impl EditorCommand {
                     .push((command_index, format!("follow-up {command:?}: {message}")));
                 recorded.fully_invertible = false;
             }
+        }
+    }
+
+    /// Gives the scene a new revision when an applied command changed it.
+    fn record_scene_change(
+        engine: &mut Engine,
+        command: &EditorCommand,
+        command_outcome: &CommandOutcome,
+        recorded: &mut RecordedApplyOutcome,
+    ) {
+        if !command.edits_scene() || command_outcome.is_unchanged {
+            return;
+        }
+        recorded.scene_changed = true;
+        if let Some(scene_revisions) =
+            crate::scene_workflow::scene_revisions_mut(engine.world_mut())
+        {
+            scene_revisions.record_edit();
         }
     }
 

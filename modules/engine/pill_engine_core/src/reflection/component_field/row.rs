@@ -446,8 +446,8 @@ impl World {
     /// variants [`Self::read_component_field`] reports. It also fails when the
     /// value is refused: [`ComponentFieldError::AssetTypeMismatch`] for an asset
     /// value of another type, and [`ComponentFieldError::UnsupportedField`] for
-    /// a heap-backed field, a tag the write path cannot edit, or a fixed array
-    /// of non-scalars. [`ComponentFieldError::TypeMismatch`] follows when the
+    /// a heap-backed field, or a tag the write path cannot edit, on the field or
+    /// on a fixed array's elements. [`ComponentFieldError::TypeMismatch`] follows when the
     /// value does not match the field's tag, and
     /// [`ComponentFieldError::ArrayLengthMismatch`] when a whole array has the
     /// wrong element count. A payload that would extend past the row reports

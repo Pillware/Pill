@@ -825,6 +825,29 @@ impl World {
         self.storage.entity_handles.contains_key(&id)
     }
 
+    /// Gives a live entity the id `id` in place of the one it was created with.
+    ///
+    /// An entity that is created again after it was destroyed gets its old id
+    /// back this way, so saved data that names the id still finds it.
+    ///
+    /// Returns `false`, and changes nothing, when `entity` is not alive or when
+    /// another live entity already has the id.
+    pub fn assign_entity_id(&mut self, entity: Entity, id: EntityId) -> bool {
+        let Some(replaced_id) = self.entity_id(entity) else {
+            return false;
+        };
+        if replaced_id == id {
+            return true;
+        }
+        if self.entity_id_is_taken(id) {
+            return false;
+        }
+        self.storage.entity_handles.remove(&replaced_id);
+        self.storage.entity_handles.insert(id, entity);
+        self.storage.entity_ids.insert(entity, id);
+        true
+    }
+
     /// Makes a fresh id for an entity that is about to be inserted.
     ///
     /// The id is random, so it says nothing about the order entities were

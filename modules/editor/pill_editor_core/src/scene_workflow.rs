@@ -4,9 +4,9 @@
 //!
 //! # Responsibilities
 //!
-//! - [`SceneSession`]: the open scene's path and guid, and the unsaved marker
-//!   an undoable scene edit sets. A world resource, so reloading the editor
-//!   shell keeps the open document.
+//! - [`SceneSession`]: the open scene's path and guid, and whether the world
+//!   differs from that file. A world resource, so reloading the editor shell
+//!   keeps the open document.
 //! - [`start_new_scene`], [`open_scene`], [`write_scene`]: the scene commands
 //!   behind New, Open and Save. Open and Save go through the engine's
 //!   [`import_scene_document`], [`load_scene`] and [`save_scene`].
@@ -33,6 +33,7 @@ use pill_engine::{
 // Current crate
 use crate::browser;
 use crate::editor_state::{EditorCommand, EditorSelection};
+use crate::scene_revision::SceneRevisionTracker;
 
 // =============================================================================
 // Types
@@ -48,16 +49,16 @@ pub struct OpenScene {
     pub guid: AssetGuid,
 }
 
-/// The editor's document state: the scene file that is open and the unsaved
-/// marker.
-#[derive(Default)]
+/// The editor's document state: the scene file that is open, and which state of
+/// it the world shows.
+#[derive(Clone, Default)]
 pub struct SceneSession {
     /// The scene file the world came from, or `None` when no file backs it
     /// (a new scene).
     pub open_scene: Option<OpenScene>,
-    /// Whether an undoable command has run since the scene was last saved or
-    /// opened.
-    pub dirty: bool,
+    /// The state the world shows and the state the file holds, which the
+    /// unsaved marker compares.
+    pub scene_revisions: SceneRevisionTracker,
 }
 
 impl Resource for SceneSession {
@@ -75,6 +76,12 @@ impl SceneSession {
         crate::commands::ensure_resource::<SceneSession>(world);
     }
 
+    /// Whether the world differs from what was last saved or opened.
+    #[must_use]
+    pub fn is_unsaved(&self) -> bool {
+        self.scene_revisions.is_unsaved()
+    }
+
     /// The open scene's name as a person reads it: the file name without its
     /// extension, or `None` when no scene file is open.
     #[must_use]
@@ -87,14 +94,14 @@ impl SceneSession {
     }
 
     /// The open scene's display name: the scene's file name, or `untitled`,
-    /// with ` *` appended while the scene is marked dirty.
+    /// with ` *` appended while the scene has unsaved edits.
     #[must_use]
     pub fn scene_title(&self) -> String {
         let display_name = match &self.open_scene {
             Some(open) => browser::split_file_name(&open.path).to_string(),
             None => "untitled".to_string(),
         };
-        if self.dirty {
+        if self.is_unsaved() {
             format!("{display_name} *")
         } else {
             display_name
@@ -106,16 +113,19 @@ impl SceneSession {
 // Free Functions
 // =============================================================================
 
-/// Mark the document as changed since it was last saved or opened.
-///
-/// Called after every undoable command that applied except the project
-/// settings edits, which change a settings file rather than the scene.
-/// Selection and asset-file commands do mark the document. The scene commands
-/// clear the marker themselves when they start, open or save a scene.
-pub fn mark_dirty(world: &mut World) {
-    if let Some(session) = world.get_resource_mut::<SceneSession>() {
-        session.dirty = true;
-    }
+/// The scene's revision tracker, or `None` in a world without a scene session.
+pub(crate) fn scene_revisions_mut(world: &mut World) -> Option<&mut SceneRevisionTracker> {
+    world
+        .get_resource_mut::<SceneSession>()
+        .map(|session| &mut session.scene_revisions)
+}
+
+/// The revision the world shows now, or zero in a world without a scene
+/// session.
+pub(crate) fn read_current_revision(world: &World) -> u64 {
+    world
+        .get_resource::<SceneSession>()
+        .map_or(0, |session| session.scene_revisions.current_revision())
 }
 
 /// Start an empty scene: every entity is removed, no file is open, and the
@@ -127,7 +137,7 @@ pub fn start_new_scene(engine: &mut Engine) -> usize {
     let world = engine.world_mut();
     if let Some(session) = world.get_resource_mut::<SceneSession>() {
         session.open_scene = None;
-        session.dirty = false;
+        session.scene_revisions.mark_saved();
     }
     reset_document_state(world);
     removed_entity_count
@@ -161,7 +171,7 @@ pub fn open_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, String> 
             path: path.to_string(),
             guid,
         });
-        session.dirty = false;
+        session.scene_revisions.mark_saved();
     }
     reset_document_state(world);
     pill_core::debug!(
@@ -285,7 +295,7 @@ pub fn write_scene(engine: &mut Engine, save_as_path: Option<&str>) -> Result<Op
     let world = engine.world_mut();
     if let Some(session) = world.get_resource_mut::<SceneSession>() {
         session.open_scene = Some(saved_scene.clone());
-        session.dirty = false;
+        session.scene_revisions.mark_saved();
     }
     pill_core::debug!(
         target: telemetry_target::EDITOR,
@@ -343,7 +353,7 @@ fn reset_document_state(world: &mut World) {
 }
 
 /// Whether `command` changes which scene document is open. The scene commands
-/// are not undoable edits and never mark the document dirty.
+/// are not undoable edits and never mark it unsaved.
 #[must_use]
 pub fn is_document_command(command: &EditorCommand) -> bool {
     matches!(
@@ -396,7 +406,10 @@ mod tests {
             path: "scenes/first.level.scene".to_string(),
             guid: AssetGuid::random().unwrap(),
         });
-        session.dirty = true;
+        session.scene_revisions.record_edit();
         assert_eq!(session.scene_name().as_deref(), Some("first.level"));
     }
 }
+
+#[cfg(test)]
+mod scene_workflow_tests;
