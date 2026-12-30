@@ -4,11 +4,11 @@
 //!
 //! # Responsibilities
 //!
-//! - [`ValueSlider`]: the widget, which turns the pointer's position across
-//!   the track into a value in its range and paints the track, its fill, the
-//!   grip and the value text.
+//! - [`ValueSlider`]: the widget, which adds the distance the pointer drags to
+//!   the value and paints the track, its fill, the grip and the value text.
 //! - [`add_value_slider`]: adds a slider from the shell and records it for the
-//!   editor UI debugger.
+//!   editor UI debugger. A click turns the slider into a number field until
+//!   the typing ends.
 
 // Standard library
 use std::ops::RangeInclusive;
@@ -17,8 +17,11 @@ use std::ops::RangeInclusive;
 use egui::{Color32, FontId, Pos2, Rect, Response, Sense, StrokeKind, TextStyle, Ui, Vec2, Widget};
 
 // Current crate
+use crate::hooks::FieldEditPhase;
+use crate::number_field::{add_number_field, is_typing_number};
 use crate::preview::{apply_preview_state, PreviewState};
 use crate::ui_debugger::{record_element, ElementRole, HelperOrigin};
+use crate::value_field::{read_continuous_phase, NumberShape};
 
 // =============================================================================
 // Constants
@@ -31,12 +34,24 @@ const DEFAULT_MAX_DECIMALS: usize = 3;
 // ValueSlider
 // =============================================================================
 
+/// Where a running drag began.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SliderDragStart {
+    /// The slider's value when the drag began.
+    start_value: f64,
+    /// The pointer's horizontal position just before the move that began the
+    /// drag, in points.
+    pointer_x: f32,
+}
+
 /// A slider that fills its rounded track up to the value and shows the value
 /// as text at the track's right end.
 ///
-/// Pressing or dragging anywhere on the track picks the value under the
-/// pointer, rounded to the slider's digits and kept inside its range. The
-/// response reports `changed` only when the value moved.
+/// Dragging anywhere on the track adds the distance the pointer moved since
+/// the drag began, as a share of the track, to the value the slider had then.
+/// The value is rounded to the slider's digits and kept inside its range. A
+/// press or a click alone leaves the value as it was. The response reports
+/// `changed` only when the value moved.
 pub struct ValueSlider<'a> {
     /// The number the slider reads and writes.
     current_value: &'a mut f64,
@@ -106,22 +121,43 @@ impl<'a> ValueSlider<'a> {
         (((*self.current_value - lowest_value) / value_span) as f32).clamp(0.0, 1.0)
     }
 
-    /// Returns the value under `pointer_x` on `track_rect`, rounded to the
-    /// slider's digits and kept inside its range.
-    fn pick_value(&self, pointer_x: f32, track_rect: Rect) -> f64 {
+    /// Returns the value a drag from `drag_start` reaches with the pointer at
+    /// `pointer_x`, on a track `track_width` points wide. The value is rounded
+    /// to the slider's digits and kept inside its range.
+    fn compute_dragged_value(
+        &self,
+        drag_start: SliderDragStart,
+        pointer_x: f32,
+        track_width: f32,
+    ) -> f64 {
+        let pointer_offset = pointer_x - drag_start.pointer_x;
+        // The start value may have more digits than the slider keeps, so a
+        // pointer back where it began returns it without rounding.
+        if pointer_offset == 0.0 || track_width <= 0.0 {
+            return drag_start.start_value;
+        }
         let lowest_value = *self.value_range.start();
         let highest_value = *self.value_range.end();
-        let pointer_fraction = if track_rect.width() > 0.0 {
-            ((f64::from(pointer_x) - f64::from(track_rect.left())) / f64::from(track_rect.width()))
-                .clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let unrounded_value = drag_start.start_value
+            + f64::from(pointer_offset) / f64::from(track_width) * (highest_value - lowest_value);
         let rounding_scale = 10_f64.powi(self.max_decimals as i32);
-        let unrounded_value = lowest_value + pointer_fraction * (highest_value - lowest_value);
         ((unrounded_value * rounding_scale).round() / rounding_scale)
             .max(lowest_value)
             .min(highest_value)
+    }
+
+    /// Returns how a number field edits the slider's value: the same range and
+    /// digits.
+    fn build_number_shape(&self) -> NumberShape {
+        let unbounded_shape = if self.max_decimals == 0 {
+            NumberShape::WHOLE
+        } else {
+            NumberShape::FRACTIONAL.with_max_decimals(self.max_decimals)
+        };
+        unbounded_shape.with_bounds(
+            Some(*self.value_range.start()),
+            Some(*self.value_range.end()),
+        )
     }
 }
 
@@ -142,7 +178,7 @@ impl Widget for ValueSlider<'_> {
                 FontId::proportional(crate::style::editor_metrics().fallback_text_size)
             });
         let text_padding = ui.style().spacing.button_padding.x;
-        // Step 2: Claim the track and write the value under the pointer.
+        // Step 2: Claim the track and add the running drag to the value.
         let track_width = self
             .track_width
             .unwrap_or_else(|| ui.available_width())
@@ -151,10 +187,29 @@ impl Widget for ValueSlider<'_> {
             Vec2::new(track_width, slider_height),
             Sense::click_and_drag(),
         );
-        if let Some(pointer) = response.interact_pointer_pos() {
-            let picked_value = self.pick_value(pointer.x, track_rect);
-            if picked_value != *self.current_value {
-                *self.current_value = picked_value;
+        if let Some(pointer) = response
+            .interact_pointer_pos()
+            .filter(|_| response.dragged())
+        {
+            let drag_start_id = response.id.with("slider_drag_start");
+            if response.drag_started() {
+                // The move that begins the drag counts too, or a quick drag
+                // would lose its first part.
+                let drag_start = SliderDragStart {
+                    start_value: *self.current_value,
+                    pointer_x: pointer.x - response.drag_delta().x,
+                };
+                ui.data_mut(|memory_data| memory_data.insert_temp(drag_start_id, drag_start));
+            }
+            let dragged_value = ui
+                .data(|memory_data| memory_data.get_temp::<SliderDragStart>(drag_start_id))
+                .map(|drag_start| {
+                    self.compute_dragged_value(drag_start, pointer.x, track_rect.width())
+                });
+            if let Some(dragged_value) =
+                dragged_value.filter(|dragged_value| *dragged_value != *self.current_value)
+            {
+                *self.current_value = dragged_value;
                 response.mark_changed();
             }
         }
@@ -254,25 +309,55 @@ fn format_decimals(shown_value: f64, max_decimals: usize) -> String {
     }
 }
 
-/// Adds `slider` to `ui` and records the slider it drew for the editor UI
-/// debugger, labelled with the value text it shows.
+/// Adds `slider` to `ui`, records the slider it drew for the editor UI
+/// debugger, labelled with the value text it shows, and reports the phase of
+/// the edit it made.
+///
+/// A click gives the slider the keyboard focus, and while it has it a number
+/// field stands in the slider's place. The number typed there is written once,
+/// when the typing ends, and kept inside the slider's range. A slider that
+/// shows no value text, has a fixed width or is drawn in a preview state stays
+/// a slider.
 ///
 /// See [`crate::icons::add_icon_button`] for why sliders are added through a
 /// `#[track_caller]` helper.
 #[track_caller]
-pub fn add_value_slider(ui: &mut Ui, slider: ValueSlider<'_>) -> Response {
+pub fn add_value_slider(
+    ui: &mut Ui,
+    slider: ValueSlider<'_>,
+) -> (Response, Option<FieldEditPhase>) {
+    let caller = std::panic::Location::caller();
+    let can_type_value =
+        slider.should_show_value && slider.track_width.is_none() && slider.preview_state.is_none();
+    if can_type_value && is_typing_number(ui, ui.next_auto_id(), *slider.current_value) {
+        let number_shape = slider.build_number_shape();
+        let shown_text = number_shape.format(*slider.current_value);
+        let (response, phase) = add_number_field(ui, slider.current_value, &number_shape);
+        record_element(
+            ElementRole::TextField,
+            Some(&shown_text),
+            response.rect,
+            caller,
+            HelperOrigin::new("add_value_slider", file!(), line!()),
+        );
+        return (response, phase);
+    }
     let shown_text = slider
         .should_show_value
         .then(|| format_decimals(*slider.current_value, slider.max_decimals));
     let response = ui.add(slider);
+    if can_type_value && response.clicked() {
+        response.request_focus();
+    }
     record_element(
         ElementRole::Slider,
         shown_text.as_deref(),
         response.rect,
-        std::panic::Location::caller(),
+        caller,
         HelperOrigin::new("add_value_slider", file!(), line!()),
     );
-    response
+    let phase = read_continuous_phase(&response);
+    (response, phase)
 }
 
 // =============================================================================
@@ -381,126 +466,156 @@ mod tests {
         slider_frame.changed
     }
 
-    /// Clicks the track at `click_fraction` of its width, starting from
-    /// `start_value`, and answers the value the slider ended with and whether
-    /// the click reported a change.
-    fn click_slider_track(
-        start_value: f64,
-        click_fraction: f32,
-        value_range: RangeInclusive<f64>,
-        max_decimals: usize,
-    ) -> (f64, bool) {
-        let egui_context = Context::default();
-        let mut current_value = start_value;
-        let track_rect = find_slider_track(
-            &egui_context,
-            &mut current_value,
-            value_range.clone(),
-            max_decimals,
-        );
-        let click_position = pos2(
-            track_rect.left() + track_rect.width() * click_fraction,
+    /// Returns the point at `track_fraction` of the width of `track_rect`.
+    fn locate_on_track(track_rect: Rect, track_fraction: f32) -> Pos2 {
+        pos2(
+            track_rect.left() + track_rect.width() * track_fraction,
             track_rect.center().y,
-        );
-        let changed = draw_and_detect_change(
-            &egui_context,
-            &mut current_value,
-            value_range,
-            max_decimals,
+        )
+    }
+
+    /// A press and release anywhere on the track leaves the value alone.
+    #[test]
+    fn clicking_the_track_keeps_the_value() {
+        let egui_context = Context::default();
+        let mut current_value = 0.25;
+        let track_rect = find_slider_track(&egui_context, &mut current_value, 0.0..=1.0, 2);
+        let click_position = locate_on_track(track_rect, 0.9);
+        for events in [
             vec![
                 Event::PointerMoved(click_position),
                 build_button_event(click_position, true),
-                build_button_event(click_position, false),
             ],
-        );
-        (current_value, changed)
+            vec![build_button_event(click_position, false)],
+        ] {
+            assert!(!draw_and_detect_change(
+                &egui_context,
+                &mut current_value,
+                0.0..=1.0,
+                2,
+                events
+            ));
+        }
+        assert_eq!(current_value, 0.25);
     }
 
-    /// A click picks the value under the pointer, rounded to the slider's
-    /// digits and kept inside its range.
+    /// A drag adds the distance the pointer moved to the value it started
+    /// from, wherever on the track it began, and stops at the range's ends.
     #[test]
-    fn clicking_the_track_picks_the_value_under_the_pointer() {
-        assert_eq!(
-            click_slider_track(0.0, 0.3, 0.0..=1.0, 3),
-            (0.3, true),
-            "a click at 30% of a 0 to 1 track picks 0.3"
-        );
-        assert_eq!(
-            click_slider_track(0.0, 1.0, 0.0..=1.0, 3),
-            (1.0, true),
-            "a click on the right edge picks the top of the range"
-        );
-        assert_eq!(
-            click_slider_track(0.0, 0.3, 0.0..=10.0, 0),
-            (3.0, true),
-            "a slider with no digits picks whole numbers"
-        );
-        assert_eq!(
-            click_slider_track(2.0, 1.0 / 3.0, 0.0..=1.0, 3),
-            (0.333, true),
-            "a click at a third of the track picks a third to three digits"
-        );
-    }
-
-    /// A click on the value the slider already holds leaves it alone and
-    /// reports no change.
-    #[test]
-    fn clicking_the_current_value_changes_nothing() {
-        assert_eq!(
-            click_slider_track(0.5, 0.5, 0.0..=1.0, 2),
-            (0.5, false),
-            "a click at the value already held keeps the value"
-        );
-    }
-
-    /// Pressing on the track and dragging across it moves the value with the
-    /// pointer, one change per frame the value moved, and the release keeps
-    /// it.
-    #[test]
-    fn dragging_sweeps_the_value_across_the_track() {
+    fn dragging_adds_the_pointer_distance_to_the_value() {
         let egui_context = Context::default();
-        let mut current_value = 0.0;
+        let mut current_value = 0.5;
         let track_rect = find_slider_track(&egui_context, &mut current_value, 0.0..=1.0, 2);
-        let press_position = pos2(
-            track_rect.left() + track_rect.width() * 0.2,
-            track_rect.center().y,
-        );
-        let drag_position = pos2(
-            track_rect.left() + track_rect.width() * 0.8,
-            track_rect.center().y,
-        );
         let drag_steps = [
             (
-                "the press picks the value under the pointer",
+                "the press keeps the value",
                 vec![
-                    Event::PointerMoved(press_position),
-                    build_button_event(press_position, true),
+                    Event::PointerMoved(locate_on_track(track_rect, 0.1)),
+                    build_button_event(locate_on_track(track_rect, 0.1), true),
                 ],
-                0.2,
-                true,
+                0.5,
             ),
             (
-                "the drag carries the value with the pointer",
-                vec![Event::PointerMoved(drag_position)],
-                0.8,
-                true,
+                "the move that begins the drag counts",
+                vec![Event::PointerMoved(locate_on_track(track_rect, 0.2))],
+                0.6,
             ),
             (
-                "the release keeps the value and reports no change",
-                vec![build_button_event(drag_position, false)],
+                "the drag adds three tenths of the range",
+                vec![Event::PointerMoved(locate_on_track(track_rect, 0.4))],
                 0.8,
-                false,
+            ),
+            (
+                "the drag stops at the top of the range",
+                vec![Event::PointerMoved(locate_on_track(track_rect, 1.5))],
+                1.0,
+            ),
+            (
+                "the pointer back where the drag began restores the value",
+                vec![Event::PointerMoved(locate_on_track(track_rect, 0.1))],
+                0.5,
+            ),
+            (
+                "the release keeps the value",
+                vec![build_button_event(locate_on_track(track_rect, 0.1), false)],
+                0.5,
             ),
         ];
-        for (reason, events, expected_value, expected_changed) in drag_steps {
+        for (reason, events, expected_value) in drag_steps {
+            let value_before = current_value;
             let changed =
                 draw_and_detect_change(&egui_context, &mut current_value, 0.0..=1.0, 2, events);
-            assert_eq!(
-                (current_value, changed),
-                (expected_value, expected_changed),
-                "{reason}"
-            );
+            assert_eq!(current_value, expected_value, "{reason}");
+            assert_eq!(changed, value_before != expected_value, "{reason}");
         }
+    }
+
+    /// A click puts a number field in the slider's place. The typed number is
+    /// kept inside the range, and the slider returns when the typing ends.
+    #[test]
+    fn a_clicked_slider_is_typed_into() {
+        let egui_context = Context::default();
+        crate::style::apply_current_theme(&egui_context);
+        let mut current_value = 0.25;
+        let mut draw_pass = |events: Vec<Event>| {
+            let mut debugger = EditorUiDebugger::default();
+            debugger.set_enabled(true);
+            begin_pass(&debugger);
+            let mut drawn_slider = None;
+            let mut frame_output = egui_context.run_ui(
+                RawInput {
+                    screen_rect: Some(screen_rect()),
+                    events,
+                    ..RawInput::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        drawn_slider = Some(add_value_slider(
+                            ui,
+                            ValueSlider::new(&mut current_value, 0.0..=1.0).with_max_decimals(2),
+                        ));
+                    });
+                },
+            );
+            frame_output.textures_delta.clear();
+            end_pass(&mut debugger);
+            let (response, phase) = drawn_slider.expect("the pass drew the slider");
+            (
+                response.rect,
+                phase,
+                debugger.elements[0].role,
+                current_value,
+            )
+        };
+        let (track_rect, ..) = draw_pass(Vec::new());
+        let click_position = locate_on_track(track_rect, 0.9);
+        draw_pass(vec![
+            Event::PointerMoved(click_position),
+            build_button_event(click_position, true),
+        ]);
+        let (_, edit_phase, _, slider_value) =
+            draw_pass(vec![build_button_event(click_position, false)]);
+        assert_eq!(
+            (edit_phase, slider_value),
+            (None, 0.25),
+            "the click keeps the value"
+        );
+        let (field_rect, _, role, _) = draw_pass(Vec::new());
+        assert_eq!(role, ElementRole::TextField);
+        assert_eq!(field_rect.width(), track_rect.width());
+        draw_pass(vec![Event::Text("7".to_string())]);
+        let (_, edit_phase, _, slider_value) = draw_pass(vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        }]);
+        assert_eq!(
+            (edit_phase, slider_value),
+            (Some(FieldEditPhase::Committed), 1.0)
+        );
+        assert_eq!(draw_pass(Vec::new()).2, ElementRole::Slider);
     }
 
     /// Adding a slider through the helper records it with the value text it
@@ -557,7 +672,7 @@ mod tests {
                 PreviewState::Active,
             ] {
                 let mut slider_value = 1.0;
-                let response = add_value_slider(
+                let (response, _) = add_value_slider(
                     ui,
                     ValueSlider::new(&mut slider_value, 0.0..=1.0)
                         .with_preview_state(preview_state),

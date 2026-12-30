@@ -25,9 +25,10 @@
 //!
 //! Handle ids are stable numbers: `1..=3` for translate axes, `4..=6` for
 //! translation planes, `11..=13` for rotate rings and `21..=23` for scale
-//! axes. A pick answers with the id alone, and [`handle_kind`] decodes it into
-//! the mode and the axis it belongs to (or the axis pair a plane spans), so
-//! the renderer never needs to know what a handle means.
+//! axes, and `24` for the cube that scales every axis. A pick answers with the
+//! id alone, and [`handle_kind`] decodes it into the mode and the axis it
+//! belongs to (or the axis pair a plane spans), so the renderer never needs to
+//! know what a handle means.
 
 // External crates
 use pill_engine::{Entity, FieldValue};
@@ -463,6 +464,10 @@ pub const fn plane_handle_id(first_axis: usize, second_axis: usize) -> u32 {
     4 + plane_index as u32
 }
 
+/// The handle id of the cube at the scale gizmo's origin, which scales every
+/// axis by the same factor.
+pub const ALL_AXES_SCALE_HANDLE_ID: u32 = 24;
+
 /// What a handle id addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandleKind {
@@ -480,22 +485,25 @@ pub enum HandleKind {
         /// The second axis of the plane.
         second: usize,
     },
+    /// The cube at the scale gizmo's origin: it scales every axis.
+    AllAxesScale,
 }
 
 impl HandleKind {
-    /// The axis a single-axis handle drags along; `None` for a plane.
+    /// The axis a single-axis handle drags along; `None` for a plane and for
+    /// the cube that scales every axis.
     pub fn axis(self) -> Option<(GizmoMode, usize)> {
         match self {
             HandleKind::Axis { mode, axis } => Some((mode, axis)),
-            HandleKind::Plane { .. } => None,
+            HandleKind::Plane { .. } | HandleKind::AllAxesScale => None,
         }
     }
 
-    /// The axis pair a plane handle spans; `None` for a single axis.
+    /// The axis pair a plane handle spans; `None` for any other handle.
     pub fn plane(self) -> Option<(usize, usize)> {
         match self {
             HandleKind::Plane { first, second } => Some((first, second)),
-            HandleKind::Axis { .. } => None,
+            HandleKind::Axis { .. } | HandleKind::AllAxesScale => None,
         }
     }
 }
@@ -503,7 +511,8 @@ impl HandleKind {
 /// What a handle id addresses; `None` for an id this module never issues.
 ///
 /// Ids are stable numbers: `1..=3` translate axes, `4..=6` translation
-/// planes, `11..=13` rotate rings, `21..=23` scale axes.
+/// planes, `11..=13` rotate rings, `21..=23` scale axes and `24` every scale
+/// axis at once.
 pub fn handle_kind(handle_id: u32) -> Option<HandleKind> {
     match handle_id {
         1..=3 => Some(HandleKind::Axis {
@@ -525,12 +534,13 @@ pub fn handle_kind(handle_id: u32) -> Option<HandleKind> {
             mode: GizmoMode::Scale,
             axis: (handle_id - 21) as usize,
         }),
+        ALL_AXES_SCALE_HANDLE_ID => Some(HandleKind::AllAxesScale),
         _ => None,
     }
 }
 
 /// Which mode and axis a handle belongs to; `None` for an id this module never
-/// issues, or for a plane handle.
+/// issues, for a plane handle, or for the cube that scales every axis.
 pub fn handle_axis(handle_id: u32) -> Option<(GizmoMode, usize)> {
     handle_kind(handle_id).and_then(HandleKind::axis)
 }
@@ -541,7 +551,7 @@ pub fn handle_axis(handle_id: u32) -> Option<(GizmoMode, usize)> {
 
 /// The first handle id an element handle may occupy.
 ///
-/// The transform gizmo owns `1..=23`, and a pick answers with only the id it
+/// The transform gizmo owns `1..=24`, and a pick answers with only the id it
 /// was drawn with, so the element band starts well above them: no element can
 /// ever be read as a gizmo handle, and no gizmo handle as an element.
 pub const ELEMENT_HANDLE_BASE: u32 = 1000;
@@ -638,6 +648,13 @@ pub const AXIS_COLORS: [[f32; 4]; 3] = [
     [0.35, 0.80, 0.30, 1.0],
     [0.30, 0.50, 0.95, 1.0],
 ];
+
+/// The colour the cube that scales every axis draws in: a light grey, so it
+/// does not read as one of the axes.
+pub const ALL_AXES_COLOR: [f32; 4] = [0.72, 0.72, 0.74, 1.0];
+
+/// Half of a scale cube's side, as a fraction of the gizmo's length.
+pub const SCALE_CUBE_HALF_SIZE: f32 = 0.08;
 
 /// The factor a hovered handle's colour is multiplied by.
 pub const HOVER_COLOR_FACTOR: f32 = 1.35;
@@ -783,7 +800,8 @@ pub fn build_geometry(
 /// A scale drag passes the length [`scale_handle_lengths`] gives for the
 /// dragged axis, so that handle grows and shrinks with the object's scale. The
 /// translation tool also builds its three plane squares here, one between each
-/// pair of axes.
+/// pair of axes, and the scale tool the cube at the origin that scales every
+/// axis.
 pub fn build_geometry_styled(
     mode: GizmoMode,
     origin: [f32; 3],
@@ -819,7 +837,7 @@ pub fn build_geometry_styled(
                     &mut geometry.triangles,
                     tip,
                     *axis,
-                    length * 0.08,
+                    length * SCALE_CUBE_HALF_SIZE,
                     color,
                     handle_id,
                 );
@@ -875,6 +893,20 @@ pub fn build_geometry_styled(
                 handle_id,
             );
         }
+    }
+    // Step 3: the cube at the origin, which only the scale tool has. Its size
+    // follows the middle length, so stretching one axis leaves it as it was.
+    if mode == GizmoMode::Scale {
+        let mut sorted_lengths = lengths;
+        sorted_lengths.sort_by(f32::total_cmp);
+        push_cube_triangles(
+            &mut geometry.triangles,
+            origin,
+            basis[0],
+            sorted_lengths[1].max(1e-4) * SCALE_CUBE_HALF_SIZE,
+            style_handle_color(ALL_AXES_COLOR, ALL_AXES_SCALE_HANDLE_ID, handle_states),
+            ALL_AXES_SCALE_HANDLE_ID,
+        );
     }
     geometry
 }
@@ -1103,6 +1135,26 @@ pub fn ray_plane_point(
     Some(add(ray_origin, scale(ray_direction, ray_distance)))
 }
 
+/// Returns how far right and up of `origin` the cursor ray points, added into
+/// one distance in world units. It is measured on the plane through `origin`
+/// that faces the camera, whose axes are `camera_right` and `camera_forward`.
+/// `None` when the ray does not meet that plane.
+///
+/// The drag that scales every axis reads this: moving the pointer right or up
+/// makes the value larger, and left or down makes it smaller.
+pub fn measure_view_plane_offset(
+    origin: [f32; 3],
+    camera_right: [f32; 3],
+    camera_forward: [f32; 3],
+    ray_origin: [f32; 3],
+    ray_direction: [f32; 3],
+) -> Option<f32> {
+    let point = ray_plane_point(origin, camera_forward, ray_origin, ray_direction)?;
+    let camera_up = cross(camera_right, camera_forward);
+    let (offset_right, offset_up) = plane_coordinates(origin, camera_right, camera_up, point);
+    Some(offset_right + offset_up)
+}
+
 /// Returns the angle of `point` around `axis`, in radians, measured in the
 /// basis of the axis's rotation ring.
 ///
@@ -1207,13 +1259,15 @@ pub fn basis_from_rotation(rotation: [f32; 4]) -> [[f32; 3]; 3] {
 
 /// The value one drag move produced, before it becomes transforms.
 ///
-/// A translate or scale drag measures a distance along its axis, a rotate drag
+/// A translate or scale drag measures a distance along its axis, or across the
+/// view for the cube that scales every axis, a rotate drag
 /// an angle around it, and a plane drag two distances inside its plane. The
 /// caller takes the measurement; turning it into transforms is this module's
 /// job.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DragValue {
-    /// A distance along the dragged axis, in world units.
+    /// A distance along the dragged axis, or across the view for the cube that
+    /// scales every axis, in world units.
     Distance(f32),
     /// A turn around the dragged axis, in radians.
     Angle(f32),
@@ -1253,7 +1307,7 @@ pub enum DragReadout {
         /// The snapped turn around the dragged axis, in degrees.
         degrees: f32,
     },
-    /// One axis scaled by `factor`.
+    /// One axis, or every axis, scaled by `factor`.
     Scale {
         /// The snapped scale factor against the press: 1 leaves it unchanged.
         factor: f32,
@@ -1373,7 +1427,7 @@ pub fn compute_element_moves(
             },
             DragValue::Distance(distance),
         ) => {
-            let scale_factor = (1.0 + distance / reference_handle_length.max(1e-4)).max(0.01);
+            let scale_factor = compute_scale_factor(distance, reference_handle_length);
             element_transforms
                 .iter()
                 .map(|(element_id, transform)| {
@@ -1399,6 +1453,25 @@ pub fn compute_element_moves(
                 })
                 .collect()
         }
+        (HandleKind::AllAxesScale, DragValue::Distance(distance)) => {
+            let scale_factor = compute_scale_factor(distance, reference_handle_length);
+            element_transforms
+                .iter()
+                .map(|(element_id, transform)| ElementMove {
+                    element_id: *element_id,
+                    transform: ElementTransform {
+                        translation: add(
+                            origin,
+                            scale(subtract(transform.translation, origin), scale_factor),
+                        ),
+                        rotation: transform.rotation,
+                        scale: transform
+                            .scale
+                            .map(|axis_scale| (axis_scale * scale_factor).max(0.01)),
+                    },
+                })
+                .collect()
+        }
         (HandleKind::Plane { first, second }, DragValue::Plane(first_value, second_value)) => {
             let translation_delta = add(
                 scale(basis[first], first_value),
@@ -1419,6 +1492,12 @@ pub fn compute_element_moves(
         // drag never reports a distance, and an axis drag never reports two.
         _ => Vec::new(),
     }
+}
+
+/// Returns the factor a scale drag of `drag_distance` applies: 1 at the press,
+/// 2 after one handle length, and never below 0.01.
+fn compute_scale_factor(drag_distance: f32, reference_handle_length: f32) -> f32 {
+    (1.0 + drag_distance / reference_handle_length.max(1e-4)).max(0.01)
 }
 
 /// The point the gizmo sits on for a set of elements: the average of their
@@ -1629,13 +1708,28 @@ pub fn hit_radius(handle_length: f32, radius_fraction: f32, world_per_pixel: f32
 /// The test runs on the geometry the frame draws, the same numbers the
 /// renderer turns into pixels, so the highlight cannot disagree with what is
 /// on screen. `pick_radius` carries the pixel padding, so a widened handle
-/// still wins over one further along the ray.
+/// still wins over one further along the ray. The scale tool's centre cube is
+/// the exception: it wins wherever the ray enters it with no other triangle in
+/// front, because the axis lines start inside it.
 pub fn hit_test(
     geometry: &GizmoGeometry,
     ray_origin: [f32; 3],
     ray_direction: [f32; 3],
     pick_radius: f32,
 ) -> Option<u32> {
+    // Step 1: the centre cube, when it is the first triangle the ray enters.
+    let first_entered_handle_id = geometry
+        .triangles
+        .iter()
+        .filter_map(|(corners, _, handle_id)| {
+            ray_triangle_intersection(ray_origin, ray_direction, *corners)
+                .map(|distance_along_ray| (distance_along_ray, *handle_id))
+        })
+        .min_by(|left, right| left.0.total_cmp(&right.0))
+        .map(|(_, handle_id)| handle_id);
+    if first_entered_handle_id == Some(ALL_AXES_SCALE_HANDLE_ID) {
+        return first_entered_handle_id;
+    }
     let mut nearest_hit: Option<(f32, u32)> = None;
     let mut keep_if_nearer = |distance_along_ray: f32, handle_id: u32| {
         let is_nearer = match nearest_hit {
@@ -1646,7 +1740,7 @@ pub fn hit_test(
             nearest_hit = Some((distance_along_ray, handle_id));
         }
     };
-    // Step 1: the handle lines, within the pick radius of the ray.
+    // Step 2: the handle lines, within the pick radius of the ray.
     for (start, end, _, handle_id) in &geometry.lines {
         if let Some((distance_along_ray, distance_from_ray)) =
             ray_segment_distances(ray_origin, ray_direction, *start, *end)
@@ -1656,7 +1750,7 @@ pub fn hit_test(
             }
         }
     }
-    // Step 2: the handle triangles: the ray enters one, or passes within the
+    // Step 3: the handle triangles: the ray enters one, or passes within the
     // pick radius of one of its edges.
     for (corners, _, handle_id) in &geometry.triangles {
         if let Some(distance_along_ray) =
@@ -2749,6 +2843,78 @@ mod tests {
             "scale stays positive"
         );
         assert!(shrunk_element_moves[0].transform.translation[0] > 0.0);
+    }
+
+    /// The scale tool's centre cube scales every axis and the offset from the
+    /// pivot by one factor.
+    #[test]
+    fn the_centre_cube_scales_every_axis() {
+        let element_transforms = build_point_elements(&[(0, [1.0, 2.0, 0.0])]);
+        for (drag_distance, scale_factor) in [(2.0, 2.0), (-10.0, 0.01)] {
+            let element_moves = compute_element_moves(
+                HandleKind::AllAxesScale,
+                [0.0; 3],
+                AXES,
+                2.0,
+                &element_transforms,
+                DragValue::Distance(drag_distance),
+            );
+            let moved_transform = element_moves[0].transform;
+            assert_eq!(moved_transform.scale, [scale_factor; 3]);
+            assert_eq!(
+                moved_transform.translation,
+                [scale_factor, 2.0 * scale_factor, 0.0]
+            );
+        }
+    }
+
+    /// A ray into the centre cube grabs it although the axis lines start
+    /// inside it, a tip cube in front of it wins, and the axes stay grabbable
+    /// beside it. The other tools have no such cube.
+    #[test]
+    fn the_centre_cube_is_grabbed_at_the_origin() {
+        let geometry = build_geometry(GizmoMode::Scale, [0.0; 3], AXES, 2.0);
+        assert_eq!(
+            handle_kind(ALL_AXES_SCALE_HANDLE_ID),
+            Some(HandleKind::AllAxesScale)
+        );
+        let camera_position = [4.0, 5.0, 6.0];
+        let aim_at = |target: [f32; 3]| {
+            let ray_direction = subtract(target, camera_position);
+            hit_test(&geometry, camera_position, ray_direction, 0.05)
+        };
+        assert_eq!(aim_at([0.0; 3]), Some(ALL_AXES_SCALE_HANDLE_ID));
+        assert_eq!(aim_at([1.0, 0.0, 0.0]), Some(21));
+        assert_eq!(
+            hit_test(&geometry, [0.01, 0.02, 9.0], [0.0, 0.0, -1.0], 0.05),
+            Some(23),
+            "the Z tip stands in front of the centre"
+        );
+        for mode in [GizmoMode::Translate, GizmoMode::Rotate] {
+            assert!(build_geometry(mode, [0.0; 3], AXES, 2.0)
+                .triangles
+                .iter()
+                .all(|(_, _, handle_id)| *handle_id != ALL_AXES_SCALE_HANDLE_ID));
+        }
+    }
+
+    /// Moving the pointer right and up both raise the centre cube's measure.
+    #[test]
+    fn the_view_plane_offset_grows_right_and_up() {
+        // A camera on +Z looks along -Z, with X to its right and Y up.
+        let measure_at = |x: f32, y: f32| {
+            measure_view_plane_offset(
+                [0.0; 3],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0],
+                [x, y, 5.0],
+                [0.0, 0.0, -1.0],
+            )
+        };
+        assert_eq!(measure_at(0.0, 0.0), Some(0.0));
+        assert_eq!(measure_at(1.0, 0.0), Some(1.0));
+        assert_eq!(measure_at(0.0, 1.0), Some(1.0));
+        assert_eq!(measure_at(-1.0, -1.0), Some(-2.0));
     }
 
     /// A plane drag moves by both of its distances, along its own two axes.

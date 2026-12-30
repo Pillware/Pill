@@ -1,5 +1,5 @@
-//! The Inspector's top header: the selected subject's icon on a tile, its name
-//! and a second line under the name.
+//! The Inspector's top header: the selected subject's icon, its name and a
+//! second line under the name.
 //!
 //! # Responsibilities
 //!
@@ -23,7 +23,7 @@ use pill_editor_shell::shell::*;
 /// What the Inspector's top header shows.
 #[derive(Clone, Copy, Debug)]
 pub struct SubjectHeader<'a> {
-    /// The icon on the tile.
+    /// The icon at the left of the name.
     pub icon: icons::Icon,
     /// The subject's name.
     pub name: &'a str,
@@ -36,10 +36,8 @@ pub struct SubjectHeader<'a> {
 /// Where [`draw_subject_header`] put the header's parts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SubjectHeaderPlacement {
-    /// The rounded tile behind the icon.
-    pub tile_rect: egui::Rect,
-    /// The icon's side, in points.
-    pub icon_size: f32,
+    /// The icon's rectangle.
+    pub icon_rect: egui::Rect,
     /// The name's text rectangle.
     pub name_rect: egui::Rect,
     /// The name's text size, in points.
@@ -50,7 +48,7 @@ pub struct SubjectHeaderPlacement {
 // Free Functions
 // =============================================================================
 
-/// Draws the Inspector's top header across the panel: the icon tile at the
+/// Draws the Inspector's top header across the panel: the icon at the
 /// left, the name with a second line under it, and the subject's buttons at
 /// the right.
 ///
@@ -67,11 +65,11 @@ pub fn draw_subject_header(
 ) -> SubjectHeaderPlacement {
     let inspector_header_metrics = style::editor_tokens().inspector_header;
 
-    // Step 1: reserve the row, tall enough for the tile and for both lines.
+    // Step 1: reserve the row, tall enough for the icon and for both lines.
     let lines_height = inspector_header_metrics.name_line_height
         + inspector_header_metrics.line_gap
         + subject_header.second_line_height;
-    let content_height = lines_height.max(inspector_header_metrics.tile_size);
+    let content_height = lines_height.max(inspector_header_metrics.icon_size);
     let (row_rect, _) = ui.allocate_exact_size(
         egui::vec2(
             ui.available_width(),
@@ -94,52 +92,41 @@ pub fn draw_subject_header(
             ),
     );
 
-    // Step 2: the tile with the icon in its middle.
-    let tile_rect = egui::Rect::from_min_size(
+    // Step 2: the icon, straight on the panel.
+    let icon_rect = egui::Rect::from_min_size(
         egui::pos2(
             content_rect.left(),
-            content_rect.center().y - inspector_header_metrics.tile_size / 2.0,
+            content_rect.center().y - inspector_header_metrics.icon_size / 2.0,
         ),
-        egui::Vec2::splat(inspector_header_metrics.tile_size),
-    );
-    ui.painter().rect(
-        tile_rect,
-        inspector_header_metrics.tile_corner_radius,
-        style::control(),
-        egui::Stroke::new(inspector_header_metrics.tile_border_width, style::line()),
-        egui::StrokeKind::Inside,
-    );
-    let icon_rect = egui::Rect::from_center_size(
-        tile_rect.center(),
-        egui::Vec2::splat(inspector_header_metrics.tile_icon_size),
+        egui::Vec2::splat(inspector_header_metrics.icon_size),
     );
     icons::paint_duotone(ui.painter(), icon_rect, subject_header.icon, style::text());
 
     // Step 3: the buttons, which decide how much width the text gets.
-    let beside_tile_rect =
-        content_rect.with_min_x(tile_rect.right() + inspector_header_metrics.tile_gap);
+    let beside_icon_rect =
+        content_rect.with_min_x(icon_rect.right() + inspector_header_metrics.part_gap);
     let mut actions_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(beside_tile_rect)
+            .max_rect(beside_icon_rect)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     draw_actions(&mut actions_ui);
     let actions_rect = actions_ui.min_rect();
     let text_right = if actions_rect.width() > 0.0 {
-        actions_rect.left() - inspector_header_metrics.tile_gap
+        actions_rect.left() - inspector_header_metrics.part_gap
     } else {
-        beside_tile_rect.right()
+        beside_icon_rect.right()
     };
 
     // Step 4: the two lines, centred in the row as one block.
     let line_layout = egui::Layout::left_to_right(egui::Align::Center);
     let name_line_rect = egui::Rect::from_min_max(
         egui::pos2(
-            beside_tile_rect.left(),
+            beside_icon_rect.left(),
             content_rect.center().y - lines_height / 2.0,
         ),
         egui::pos2(
-            text_right.max(beside_tile_rect.left()),
+            text_right.max(beside_icon_rect.left()),
             content_rect.center().y - lines_height / 2.0
                 + inspector_header_metrics.name_line_height,
         ),
@@ -181,8 +168,7 @@ pub fn draw_subject_header(
     draw_second_line(&mut second_line_ui);
 
     SubjectHeaderPlacement {
-        tile_rect,
-        icon_size: icon_rect.width(),
+        icon_rect,
         name_rect: name_response.rect,
         name_text_size,
     }
@@ -275,20 +261,19 @@ mod tests {
     }
 
     #[test]
-    fn the_tile_is_thirty_points_and_starts_the_row() {
+    fn the_icon_starts_the_row_beside_the_name() {
         let (panel_rect, _, subject_header_placement) = draw_header_in_panel(280.0, "entity 1v0");
         assert_eq!(
-            subject_header_placement.tile_rect.size(),
-            egui::Vec2::splat(30.0)
+            subject_header_placement.icon_rect.size(),
+            egui::Vec2::splat(22.0)
         );
         assert_eq!(
-            subject_header_placement.tile_rect.left(),
+            subject_header_placement.icon_rect.left(),
             panel_rect.left() + 2.0
         );
-        assert!(subject_header_placement.icon_size < subject_header_placement.tile_rect.width());
         assert!(
             subject_header_placement.name_rect.left()
-                >= subject_header_placement.tile_rect.right() + 10.0
+                >= subject_header_placement.icon_rect.right() + 10.0
         );
     }
 

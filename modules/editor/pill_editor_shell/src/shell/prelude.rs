@@ -23,6 +23,7 @@ pub use pill_editor_core::boundary::{
     SCENE_VIEWS_MAX,
 };
 pub use pill_editor_core::browser::{self, ProjectBrowser};
+pub use pill_editor_core::check_box;
 pub use pill_editor_core::combo_button;
 pub use pill_editor_core::commands::{
     find_command_shortcut, CommandInvocation, CommandTarget, CommandView, PendingEditorCommands,

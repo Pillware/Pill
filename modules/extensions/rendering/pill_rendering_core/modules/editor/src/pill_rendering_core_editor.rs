@@ -96,6 +96,19 @@ const RING_ALPHA: f32 = 0.45;
 /// size, so the figure uses the common 16:9 aperture.
 pub const FRUSTUM_APERTURE: f32 = 16.0 / 9.0;
 
+/// How far the camera frustum figure reaches, in world units.
+///
+/// A camera's own far plane is often hundreds of units away, and a figure drawn
+/// to it would cover the whole scene.
+pub const FRUSTUM_DEPTH_LIMIT: f32 = 1.5;
+
+/// The most the figure extends above and below the view axis, in world units.
+pub const FRUSTUM_HALF_HEIGHT_LIMIT: f32 = 0.525;
+
+/// The most of the figure's depth its near rectangle may stand away from the
+/// entity, so a distant near plane still leaves a figure with some depth.
+pub const FRUSTUM_NEAR_SHARE_LIMIT: f32 = 0.5;
+
 /// How many edges the camera frustum figure draws: four on the near rectangle,
 /// four on the far one and four joining their corners.
 pub const FRUSTUM_EDGE_COUNT: usize = 12;
@@ -212,34 +225,40 @@ fn plane_basis(direction: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 // The camera frustum figure
 // =============================================================================
 
-/// Returns the eight corners of the camera's frustum in the entity's own space:
-/// the four near corners first, then the four far ones.
+/// Returns the eight corners of the camera's frustum figure in the entity's own
+/// space: the four near corners first, then the four far ones.
 ///
 /// The camera looks down its own `-Z` axis, the axis a directional light
 /// travels along. A perspective view's rectangle half heights follow the
-/// vertical field of view at the near and far planes; an orthographic view's
-/// come from `orthographic_height`. Both widths use [`FRUSTUM_APERTURE`]. A
-/// value the projection cannot use falls back to the component's own default,
-/// matching what the renderer substitutes while building the matrix.
+/// vertical field of view; an orthographic view's come from
+/// `orthographic_height`. Both widths use [`FRUSTUM_APERTURE`]. A value the
+/// projection cannot use falls back to the component's own default, matching
+/// what the renderer substitutes while building the matrix.
+///
+/// The figure stays within [`FRUSTUM_DEPTH_LIMIT`] and
+/// [`FRUSTUM_HALF_HEIGHT_LIMIT`]. A perspective view that is too tall is cut
+/// nearer to the entity rather than narrowed, which keeps its opening angle.
 pub fn compute_frustum_corners(camera: &CameraComponent) -> [[f32; 3]; 8] {
     let defaults = CameraComponent::default();
-    let near = if camera.near.is_finite() && camera.near > 0.0 {
+    let near_plane = if camera.near.is_finite() && camera.near > 0.0 {
         camera.near
     } else {
         defaults.near
     };
-    let far = if camera.far.is_finite() && camera.far > near {
+    let far_plane = if camera.far.is_finite() && camera.far > near_plane {
         camera.far
     } else {
-        near + defaults.far
+        near_plane + defaults.far
     };
-    let (near_half_height, far_half_height) = if camera.orthographic {
+    let depth_limit = far_plane.min(FRUSTUM_DEPTH_LIMIT);
+    // The far rectangle: how far away it stands, and its half height there.
+    let (figure_far, far_half_height) = if camera.orthographic {
         let height = if camera.orthographic_height.is_finite() && camera.orthographic_height > 0.0 {
             camera.orthographic_height
         } else {
             defaults.orthographic_height
         };
-        (height * 0.5, height * 0.5)
+        (depth_limit, (height * 0.5).min(FRUSTUM_HALF_HEIGHT_LIMIT))
     } else {
         let vertical_fov = if camera.vertical_fov.is_finite()
             && camera.vertical_fov > 0.0
@@ -250,19 +269,28 @@ pub fn compute_frustum_corners(camera: &CameraComponent) -> [[f32; 3]; 8] {
             defaults.vertical_fov
         };
         let half_fov_tangent = (vertical_fov.to_radians() * 0.5).tan();
-        (half_fov_tangent * near, half_fov_tangent * far)
+        let cut_distance = depth_limit.min(FRUSTUM_HALF_HEIGHT_LIMIT / half_fov_tangent);
+        (cut_distance, half_fov_tangent * cut_distance)
+    };
+    let figure_near = near_plane.min(figure_far * FRUSTUM_NEAR_SHARE_LIMIT);
+    // A perspective view's edges meet at the entity, so its near rectangle
+    // shrinks with its distance; an orthographic view's edges are parallel.
+    let near_half_height = if camera.orthographic {
+        far_half_height
+    } else {
+        far_half_height * figure_near / figure_far
     };
     let near_half_width = near_half_height * FRUSTUM_APERTURE;
     let far_half_width = far_half_height * FRUSTUM_APERTURE;
     [
-        [-near_half_width, -near_half_height, -near],
-        [near_half_width, -near_half_height, -near],
-        [-near_half_width, near_half_height, -near],
-        [near_half_width, near_half_height, -near],
-        [-far_half_width, -far_half_height, -far],
-        [far_half_width, -far_half_height, -far],
-        [-far_half_width, far_half_height, -far],
-        [far_half_width, far_half_height, -far],
+        [-near_half_width, -near_half_height, -figure_near],
+        [near_half_width, -near_half_height, -figure_near],
+        [-near_half_width, near_half_height, -figure_near],
+        [near_half_width, near_half_height, -figure_near],
+        [-far_half_width, -far_half_height, -figure_far],
+        [far_half_width, -far_half_height, -figure_far],
+        [-far_half_width, far_half_height, -figure_far],
+        [far_half_width, far_half_height, -figure_far],
     ]
 }
 

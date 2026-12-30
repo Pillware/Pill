@@ -13,6 +13,9 @@
 //!   `AssetRowInput` and `EntityRowInput` carry what those rows draw from.
 //! - `queue_field_edit` and `queue_element_edit`: the one recorded step a row's
 //!   edit becomes, for every selected entity that carries the component.
+//! - `draw_vector_row`: the label, the lock button of a row whose components
+//!   can be linked, and one field per component. `queue_vector_edit` queues
+//!   the edit of one component, or of all of them while they are linked.
 //! - `draw_inspector_row` and `is_scalar_field`: the shared label/control row,
 //!   and whether a value has a widget of its own.
 //! - `field_widget_name` and the row's `LoggedRowLines` memory: the once-per-row log
@@ -26,6 +29,7 @@
 
 // Current crate
 use pill_editor_core::hooks::FieldEditPhase;
+use pill_editor_core::vector_link::{is_row_held, VectorLink};
 #[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
@@ -82,6 +86,35 @@ pub struct EntityRowInput<'a> {
     pub entity_details: &'a [EntityDetail],
     /// The scene's entities, as the Entities tab lists them.
     pub scene_entities: &'a [EntityListEntry],
+}
+
+/// What one vector row shows, and whether its components can be linked.
+#[derive(Clone, Copy, Debug)]
+pub struct VectorRow<'a> {
+    /// The row's label.
+    pub label: &'a str,
+    /// The field's `[Tooltip]`, if it declared one.
+    pub tooltip: Option<&'a str>,
+    /// How many components the row draws.
+    pub component_count: usize,
+    /// Whether the row draws the lock button beside its label. While the lock
+    /// is closed, an edit of one component changes the others too. When this
+    /// is `false` the row has no such button and a kept link is ignored.
+    pub can_link_components: bool,
+    /// The id the row's link state is kept under.
+    pub link_id: egui::Id,
+}
+
+/// Where the edits of one vector row go.
+pub struct VectorEditTarget<'a> {
+    /// Every entity the edit reaches (the primary first).
+    pub target_entities: &'a [Entity],
+    /// The primary entity the row describes.
+    pub primary_entity: Entity,
+    /// The component section the row belongs to.
+    pub component: &'a ComponentView,
+    /// The row's components, in the order it draws them.
+    pub leaves: &'a [inspector::RowLeaf],
 }
 
 // =============================================================================
@@ -230,6 +263,7 @@ pub fn draw_inspector_field_row(
             field_index: index,
             field_name: field,
             element_count: elements,
+            can_link_components,
             tooltip,
             ..
         } => {
@@ -259,31 +293,42 @@ pub fn draw_inspector_field_row(
                 field = field.as_str(),
                 tooltip = tooltip.as_deref().unwrap_or_default(),
             );
-            draw_vector_row(
-                ui,
-                field,
-                tooltip.as_deref(),
-                (*elements).min(array_elements.len()),
-                &mut |ui, element_index| {
-                    if let Some(edited) = draw_fixed_width_field(
-                        ui,
-                        &array_elements[element_index],
-                        None,
-                        Some(element_index),
-                    ) {
-                        queue_element_edit(
-                            pending,
+            let vector_row = VectorRow {
+                label: field,
+                tooltip: tooltip.as_deref(),
+                component_count: (*elements).min(array_elements.len()),
+                can_link_components: *can_link_components,
+                link_id: build_vector_link_id(type_name, field),
+            };
+            draw_vector_row(ui, &vector_row, &mut |ui, element_index| {
+                if let Some(edited) = draw_fixed_width_field(
+                    ui,
+                    &array_elements[element_index],
+                    None,
+                    Some(element_index),
+                ) {
+                    let leaves: Vec<inspector::RowLeaf> = (0..vector_row.component_count)
+                        .map(|element_index| inspector::RowLeaf {
+                            field_index: *index,
+                            field_name: field.clone(),
+                            element_index: Some(element_index),
+                        })
+                        .collect();
+                    queue_vector_edit(
+                        ui.ctx(),
+                        pending,
+                        &vector_row,
+                        &VectorEditTarget {
                             target_entities,
                             primary_entity,
-                            type_name,
-                            field,
-                            element_index,
-                            edited.field_value,
-                            edited.phase,
-                        );
-                    }
-                },
-            );
+                            component,
+                            leaves: &leaves,
+                        },
+                        element_index,
+                        edited,
+                    );
+                }
+            });
         }
         inspector::FieldRow::Color {
             leaves,
@@ -370,6 +415,7 @@ pub fn draw_inspector_field_row(
             leaves,
             widget,
             row_label: field,
+            can_link_components,
             tooltip,
         } => {
             // A grouped vector and a `[f32; 3]` field are two rows, and each
@@ -385,31 +431,36 @@ pub fn draw_inspector_field_row(
             );
             // This draws the same row as a `[f32; 3]` field, but the three
             // values come from three scalar fields of their own.
-            draw_vector_row(
-                ui,
-                field,
-                tooltip.as_deref(),
-                leaves.len(),
-                &mut |ui, axis_index| {
-                    let leaf = &leaves[axis_index];
-                    let Some(field_value) = component.field_values.get(leaf.field_index) else {
-                        return;
-                    };
-                    if let Some(edited) =
-                        draw_fixed_width_field(ui, field_value, Some(widget), Some(axis_index))
-                    {
-                        queue_field_edit(
-                            pending,
+            let vector_row = VectorRow {
+                label: field,
+                tooltip: tooltip.as_deref(),
+                component_count: leaves.len(),
+                can_link_components: *can_link_components,
+                link_id: build_vector_link_id(type_name, field),
+            };
+            draw_vector_row(ui, &vector_row, &mut |ui, axis_index| {
+                let leaf = &leaves[axis_index];
+                let Some(field_value) = component.field_values.get(leaf.field_index) else {
+                    return;
+                };
+                if let Some(edited) =
+                    draw_fixed_width_field(ui, field_value, Some(widget), Some(axis_index))
+                {
+                    queue_vector_edit(
+                        ui.ctx(),
+                        pending,
+                        &vector_row,
+                        &VectorEditTarget {
                             target_entities,
                             primary_entity,
-                            type_name,
-                            &leaf.field_name,
-                            edited.field_value,
-                            edited.phase,
-                        );
-                    }
-                },
-            );
+                            component,
+                            leaves,
+                        },
+                        axis_index,
+                        edited,
+                    );
+                }
+            });
         }
         inspector::FieldRow::Asset {
             field_index: index,
@@ -1086,6 +1137,105 @@ pub fn queue_element_edit(
     pending.push_recorded_with_phase(commands, label, Some(coalesce_key), phase);
 }
 
+/// Returns the id the link state of the vector field `field_name` of the
+/// component `type_name` is kept under. Every entity shares it, so a scale
+/// stays linked while the selection changes.
+pub fn build_vector_link_id(type_name: &str, field_name: &str) -> egui::Id {
+    egui::Id::new(("vector_link", type_name, field_name))
+}
+
+/// Queues the edit of the component `edited_index` of `vector_row`.
+///
+/// While the row's components are linked, the edit writes all of them as one
+/// recorded step: a typed number goes to every component, and a drag adds the
+/// same distance to each. Otherwise it writes the edited component alone.
+pub fn queue_vector_edit(
+    egui_context: &egui::Context,
+    pending: &mut PendingEditorCommands,
+    vector_row: &VectorRow<'_>,
+    edit_target: &VectorEditTarget<'_>,
+    edited_index: usize,
+    edited: FieldEditResponse,
+) {
+    let type_name = edit_target.component.type_name.as_str();
+    let mut vector_link = VectorLink::load(egui_context, vector_row.link_id);
+    let current_field_values = leaf_values(edit_target.component, edit_target.leaves);
+    let current_numbers: Option<Vec<f64>> = current_field_values.iter().map(read_number).collect();
+    // Step 1: all the components, when they are linked and all hold numbers.
+    if let (true, Some(current_numbers), Some(edited_number)) = (
+        vector_row.can_link_components && vector_link.modify_linked,
+        current_numbers.filter(|numbers| numbers.len() == edit_target.leaves.len()),
+        read_number(&edited.field_value),
+    ) {
+        let linked_field_values: Vec<FieldValue> = vector_link
+            .compute_component_values(&current_numbers, edited_index, edited_number, edited.phase)
+            .into_iter()
+            .zip(&current_field_values)
+            .map(|(number, field_value)| replace_number(field_value, number))
+            .collect();
+        vector_link.store(egui_context, vector_row.link_id);
+        let (commands, label, coalesce_key) = inspector::build_selection_leaf_edit(
+            edit_target.target_entities,
+            edit_target.primary_entity,
+            type_name,
+            edit_target.leaves,
+            &linked_field_values,
+        );
+        pending.push_recorded_with_phase(commands, label, Some(coalesce_key), edited.phase);
+        return;
+    }
+    // Step 2: the edited component alone.
+    let leaf = &edit_target.leaves[edited_index];
+    match leaf.element_index {
+        Some(element_index) => queue_element_edit(
+            pending,
+            edit_target.target_entities,
+            edit_target.primary_entity,
+            type_name,
+            &leaf.field_name,
+            element_index,
+            edited.field_value,
+            edited.phase,
+        ),
+        None => queue_field_edit(
+            pending,
+            edit_target.target_entities,
+            edit_target.primary_entity,
+            type_name,
+            &leaf.field_name,
+            edited.field_value,
+            edited.phase,
+        ),
+    }
+}
+
+/// Returns the number `field_value` holds, or `None` for a kind without one.
+pub fn read_number(field_value: &FieldValue) -> Option<f64> {
+    match field_value {
+        FieldValue::F32(number) => Some(f64::from(*number)),
+        FieldValue::F64(number) => Some(*number),
+        other => Number::from_field_value(other).map(|number| number.current_value),
+    }
+}
+
+/// Returns `field_value` holding `number` instead, in its own kind. A whole
+/// kind takes the nearest number inside its bounds, and a value that holds no
+/// number is returned as it was.
+pub fn replace_number(field_value: &FieldValue, number: f64) -> FieldValue {
+    match field_value {
+        FieldValue::F32(_) => FieldValue::F32(number as f32),
+        FieldValue::F64(_) => FieldValue::F64(number),
+        other => match Number::from_field_value(other) {
+            Some(whole_number) => (whole_number.rebuild_field_value)(
+                number
+                    .round()
+                    .clamp(whole_number.kind_min, whole_number.kind_max),
+            ),
+            None => other.clone(),
+        },
+    }
+}
+
 /// Returns whether the selected entities disagree on this row's value.
 pub fn row_is_mixed(
     entity_details: &[EntityDetail],
@@ -1155,6 +1305,10 @@ pub fn vector_slot_width(ui: &egui::Ui, component_count: usize) -> f32 {
 /// sharing the control column equally. `draw_component` draws component
 /// `index`'s field in its slot.
 ///
+/// A row whose components can be linked has a lock button right after the
+/// label's text, which links and unlinks them. While they are linked and one of
+/// them is dragged or typed into, every component draws its active look.
+///
 /// When the control column is too narrow to give every component
 /// `editor.inspector.vector_slot_min_width`, the fields move to their own line
 /// under the label and share the panel's whole width there, the way Unity lays
@@ -1163,9 +1317,7 @@ pub fn vector_slot_width(ui: &egui::Ui, component_count: usize) -> f32 {
 #[track_caller]
 pub fn draw_vector_row(
     ui: &mut egui::Ui,
-    label: &str,
-    tooltip: Option<&str>,
-    component_count: usize,
+    vector_row: &VectorRow<'_>,
     draw_component: &mut dyn FnMut(&mut egui::Ui, usize),
 ) {
     let inspector_metrics = style::editor_tokens().inspector;
@@ -1175,7 +1327,7 @@ pub fn draw_vector_row(
     let row_container = begin_container(|| {
         RecordedContainer::new(
             ElementRole::VectorRow,
-            label.to_string(),
+            vector_row.label.to_string(),
             Some(SourceLocation::from_caller(caller)),
             Some(drawn_by),
         )
@@ -1183,35 +1335,138 @@ pub fn draw_vector_row(
     let spacing = ui.spacing().item_spacing.x;
     let control_width =
         ui.available_width() - label_column_width(ui) - row_metrics.row_label_gap - spacing;
-    let beside_label = slot_width_within(control_width, component_count)
+    let beside_label = slot_width_within(control_width, vector_row.component_count)
         >= inspector_metrics.vector_slot_min_width;
     if beside_label {
         let response = ui.horizontal(|ui| {
-            draw_attributed_label_cell(
-                ui,
-                label_column_width(ui),
-                label,
-                tooltip,
-                caller,
-                drawn_by,
-            );
+            draw_vector_label_cell(ui, vector_row, caller, drawn_by);
             add_label_gap(ui);
-            draw_vector_slots(ui, component_count, draw_component);
+            draw_linked_slots(ui, vector_row, draw_component);
         });
         end_container(row_container, response.response.rect);
         return;
     }
     let label_line = ui.horizontal(|ui| {
-        draw_attributed_label_cell(ui, label_column_width(ui), label, tooltip, caller, drawn_by);
+        draw_vector_label_cell(ui, vector_row, caller, drawn_by);
     });
     let control_line = ui.horizontal(|ui| {
         ui.add_space(inspector_metrics.vector_own_line_indent);
-        draw_vector_slots(ui, component_count, draw_component);
+        draw_linked_slots(ui, vector_row, draw_component);
     });
     end_container(
         row_container,
         label_line.response.rect.union(control_line.response.rect),
     );
+}
+
+/// Draws a vector row's label cell, with the lock button right after the
+/// label's text when the row's components can be linked. The cell is as wide as
+/// any other row's, and a long label is cut before the button.
+pub fn draw_vector_label_cell(
+    ui: &mut egui::Ui,
+    vector_row: &VectorRow<'_>,
+    caller: &'static std::panic::Location<'static>,
+    drawn_by: HelperOrigin,
+) {
+    let column_width = label_column_width(ui);
+    if !vector_row.can_link_components {
+        draw_attributed_label_cell(
+            ui,
+            column_width,
+            vector_row.label,
+            vector_row.tooltip,
+            caller,
+            drawn_by,
+        );
+        return;
+    }
+    // Step 1: the label, in a cell that leaves room for the button.
+    let inspector_metrics = style::editor_tokens().inspector;
+    let button_size = inspector_metrics.link_button_size;
+    let button_room = button_size + inspector_metrics.link_button_gap;
+    let (cell_rect, _) = ui.allocate_exact_size(
+        egui::vec2(column_width, style::editor_metrics().row_height),
+        egui::Sense::hover(),
+    );
+    let mut cell_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(cell_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let label_response = draw_attributed_label_cell(
+        &mut cell_ui,
+        (column_width - button_room).max(0.0),
+        vector_row.label,
+        vector_row.tooltip,
+        caller,
+        drawn_by,
+    );
+    // Step 2: the button, whose icon is a closed lock while the components are
+    // linked.
+    let button_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            label_response.rect.right() + inspector_metrics.link_button_gap,
+            cell_rect.center().y - button_size / 2.0,
+        ),
+        egui::Vec2::splat(button_size),
+    );
+    let mut vector_link = VectorLink::load(ui.ctx(), vector_row.link_id);
+    let (lock_icon, button_tooltip) = if vector_link.modify_linked {
+        (icons::Icon::LockSimple, "Unlink the components")
+    } else {
+        (icons::Icon::LockSimpleOpen, "Link the components")
+    };
+    let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(button_rect));
+    let button_response = tooltip::on_hover_text(
+        icons::add_icon_button(
+            &mut button_ui,
+            icons::IconButton::new(lock_icon, "")
+                .fixed_size(button_rect.size())
+                .icon_size(inspector_metrics.link_icon_size),
+        ),
+        button_tooltip,
+    );
+    if button_response.clicked() {
+        vector_link.modify_linked = !vector_link.modify_linked;
+        pill_core::debug!(
+            target: telemetry_target::EDITOR,
+            field = vector_row.label,
+            linked = vector_link.modify_linked,
+            "inspector vector link"
+        );
+        vector_link.store(ui.ctx(), vector_row.link_id);
+    }
+}
+
+/// Draws the row's slots ([`draw_vector_slots`]), and keeps the row's link
+/// state when its components can be linked.
+pub fn draw_linked_slots(
+    ui: &mut egui::Ui,
+    vector_row: &VectorRow<'_>,
+    draw_component: &mut dyn FnMut(&mut egui::Ui, usize),
+) {
+    let component_count = vector_row.component_count;
+    if !vector_row.can_link_components {
+        draw_vector_slots(ui, component_count, draw_component);
+        return;
+    }
+    let slots_left = ui.cursor().left();
+    let vector_link = VectorLink::load(ui.ctx(), vector_row.link_id);
+    if vector_link.modify_linked && vector_link.is_held {
+        draw_vector_slots(ui, component_count, &mut |ui, component_index| {
+            preview::draw_in_preview_state(PreviewState::Active, || {
+                draw_component(ui, component_index);
+            });
+        });
+    } else {
+        draw_vector_slots(ui, component_count, draw_component);
+    }
+    // Drawing a component may have stored a new state, so it is read again.
+    let slots_rect = ui.min_rect().with_min_x(slots_left);
+    let is_held = is_row_held(ui.ctx(), slots_rect);
+    let mut vector_link = VectorLink::load(ui.ctx(), vector_row.link_id);
+    vector_link.finish_row(ui.ctx(), is_held);
+    vector_link.store(ui.ctx(), vector_row.link_id);
 }
 
 /// Draws `component_count` slots across the width left in the row, each
@@ -1547,6 +1802,155 @@ mod tests {
         );
     }
 
+    /// A row of three components with `label`.
+    fn build_test_row(label: &str, can_link_components: bool) -> VectorRow<'_> {
+        VectorRow {
+            label,
+            tooltip: None,
+            component_count: 3,
+            can_link_components,
+            link_id: build_vector_link_id("tests::Transform", label),
+        }
+    }
+
+    /// Queues an edit of the second component of a `[1.0, 2.0, 3.0]` scale to
+    /// `edited_value` on a row whose link is closed, and returns the commands
+    /// it queued.
+    fn queue_test_edit(
+        can_link_components: bool,
+        edited_value: f32,
+        phase: FieldEditPhase,
+    ) -> Vec<EditorCommand> {
+        let egui_context = egui::Context::default();
+        let mut engine = Engine::new();
+        let entity = engine
+            .world_mut()
+            .create_entity()
+            .build()
+            .expect("entity builds");
+        let component = ComponentView {
+            asset_labels: Vec::new(),
+            entity_labels: Vec::new(),
+            type_name: "tests::Transform".to_string(),
+            persistable: true,
+            editable: true,
+            fields: Vec::new(),
+            field_values: vec![FieldValue::Array(
+                [1.0, 2.0, 3.0].map(FieldValue::F32).to_vec(),
+            )],
+        };
+        let leaves: Vec<inspector::RowLeaf> = (0..3)
+            .map(|element_index| inspector::RowLeaf {
+                field_index: 0,
+                field_name: "scale".to_string(),
+                element_index: Some(element_index),
+            })
+            .collect();
+        let vector_row = build_test_row("scale", can_link_components);
+        let mut vector_link = VectorLink::default();
+        vector_link.modify_linked = true;
+        vector_link.store(&egui_context, vector_row.link_id);
+        let mut pending = PendingEditorCommands::default();
+        queue_vector_edit(
+            &egui_context,
+            &mut pending,
+            &vector_row,
+            &VectorEditTarget {
+                target_entities: &[entity],
+                primary_entity: entity,
+                component: &component,
+                leaves: &leaves,
+            },
+            1,
+            FieldEditResponse {
+                field_value: FieldValue::F32(edited_value),
+                phase,
+            },
+        );
+        assert_eq!(pending.batches.len(), 1, "one edit is one recorded step");
+        pending.batches[0].commands.clone()
+    }
+
+    /// Reads the element values a list of array writes holds, in order.
+    fn read_written_elements(commands: &[EditorCommand]) -> Vec<(usize, FieldValue)> {
+        commands
+            .iter()
+            .map(|command| match command {
+                EditorCommand::SetArrayElement { index, value, .. } => (*index, value.clone()),
+                other => panic!("the edit writes array elements, not {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A linked row writes a typed number to every component and adds a drag's
+    /// distance to each. A row that cannot be linked ignores a kept link.
+    #[test]
+    fn a_linked_edit_writes_every_component() {
+        for (can_link_components, edited_value, phase, expected_elements) in [
+            (
+                true,
+                5.0,
+                FieldEditPhase::Committed,
+                vec![(0, 5.0), (1, 5.0), (2, 5.0)],
+            ),
+            (
+                true,
+                2.5,
+                FieldEditPhase::Interactive,
+                vec![(0, 1.5), (1, 2.5), (2, 3.5)],
+            ),
+            (false, 5.0, FieldEditPhase::Committed, vec![(1, 5.0)]),
+        ] {
+            let commands = queue_test_edit(can_link_components, edited_value, phase);
+            let expected_elements: Vec<(usize, FieldValue)> = expected_elements
+                .into_iter()
+                .map(|(component_index, number)| (component_index, FieldValue::F32(number)))
+                .collect();
+            assert_eq!(read_written_elements(&commands), expected_elements);
+        }
+    }
+
+    /// The lock button stands right after the label's text, and a click on it
+    /// links the components. A row that cannot be linked has no button.
+    #[test]
+    fn the_lock_button_links_the_components() {
+        let egui_context = egui::Context::default();
+        style::apply_current_theme(&egui_context);
+        let draw_and_find_buttons = |can_link_components: bool, events: Vec<egui::Event>| {
+            let mut debugger = EditorUiDebugger::default();
+            debugger.set_enabled(true);
+            begin_pass(&debugger);
+            run_pass_with(&egui_context, events, &mut |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_vector_row(
+                        ui,
+                        &build_test_row("scale", can_link_components),
+                        &mut |ui, axis| {
+                            draw_fixed_width_field(ui, &FieldValue::F32(1.0), None, Some(axis));
+                        },
+                    );
+                });
+            });
+            end_pass(&mut debugger);
+            debugger
+                .elements
+                .iter()
+                .filter(|recorded_element| recorded_element.role == ElementRole::IconButton)
+                .map(|recorded_element| recorded_element.rect)
+                .collect::<Vec<_>>()
+        };
+        assert!(draw_and_find_buttons(false, Vec::new()).is_empty());
+        let button_rects = draw_and_find_buttons(true, Vec::new());
+        assert_eq!(button_rects.len(), 1);
+        let read_link =
+            || VectorLink::load(&egui_context, build_test_row("scale", true).link_id).modify_linked;
+        assert!(!read_link());
+        for expected_link in [true, false] {
+            draw_and_find_buttons(true, click_events_at(button_rects[0].center()));
+            assert_eq!(read_link(), expected_link);
+        }
+    }
+
     /// A vector row's component field fills its slot and keeps its number at the
     /// left, right after the axis tab.
     #[test]
@@ -1566,16 +1970,25 @@ mod tests {
         let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.allocate_ui(egui::vec2(420.0, 80.0), |ui| {
-                    draw_vector_row(ui, "Position", None, 3, &mut |slot_ui, axis| {
-                        field_rects.push(egui::Rect::from_min_size(
-                            slot_ui.cursor().min,
-                            egui::vec2(
-                                slot_ui.available_width(),
-                                style::editor_metrics().row_height,
-                            ),
-                        ));
-                        draw_fixed_width_field(slot_ui, &component_values[axis], None, Some(axis));
-                    });
+                    draw_vector_row(
+                        ui,
+                        &build_test_row("Position", false),
+                        &mut |slot_ui, axis| {
+                            field_rects.push(egui::Rect::from_min_size(
+                                slot_ui.cursor().min,
+                                egui::vec2(
+                                    slot_ui.available_width(),
+                                    style::editor_metrics().row_height,
+                                ),
+                            ));
+                            draw_fixed_width_field(
+                                slot_ui,
+                                &component_values[axis],
+                                None,
+                                Some(axis),
+                            );
+                        },
+                    );
                 });
             });
         });
@@ -1633,9 +2046,7 @@ mod tests {
                     let vector_rows = ui.vertical(|ui| {
                         draw_vector_row(
                             ui,
-                            "linear_velocity",
-                            None,
-                            field_values.len(),
+                            &build_test_row("linear_velocity", true),
                             &mut |ui, axis| {
                                 draw_fixed_width_field(ui, &field_values[axis], None, Some(axis));
                             },

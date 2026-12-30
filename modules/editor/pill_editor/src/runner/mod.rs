@@ -1768,7 +1768,8 @@ impl EditorWindow {
     /// shows at most [`pill_editor_core::boundary::BADGES_PER_VIEW_MAX`]
     /// badges. An entity behind the camera or outside the viewport is left
     /// out, so the overlay stays readable instead of covering the scene with
-    /// chips.
+    /// chips. A badge on the scale gizmo's centre cube is left out too: it
+    /// would hide the cube and take the presses meant for it.
     ///
     /// The icon and the colour come from the same snapshot the shell draws
     /// from, so a badge and an Inspector section never disagree about a type's
@@ -1791,6 +1792,7 @@ impl EditorWindow {
             pressed_badge,
         };
         let badge_size_pixels = self.badge_size_pixels();
+        let scale_cube_position = self.scale_cube_position();
         self.report_badge_state(&badge_state, &selected_entities);
         let mut quads: std::collections::BTreeMap<SurfaceId, Vec<IconQuad>> =
             std::collections::BTreeMap::new();
@@ -1808,6 +1810,8 @@ impl EditorWindow {
             };
             let (width, height) = projection.size();
             let (origin_x, origin_y) = self.view_origin(view);
+            let scale_cube_pixel =
+                scale_cube_position.and_then(|position| projection.project(position));
             let mut drawn_count = 0usize;
             for &(entity, translation) in &entity_translations {
                 if drawn_count >= pill_editor_core::boundary::BADGES_PER_VIEW_MAX {
@@ -1817,6 +1821,12 @@ impl EditorWindow {
                     continue;
                 };
                 if x < 0.0 || y < 0.0 || x > width || y > height {
+                    continue;
+                }
+                let covers_scale_cube = scale_cube_pixel.is_some_and(|(cube_x, cube_y)| {
+                    (x - cube_x).hypot(y - cube_y) < badge_size_pixels / 2.0
+                });
+                if covers_scale_cube {
                     continue;
                 }
                 self.badges.push(ShellBadge {
@@ -2974,7 +2984,7 @@ impl EditorWindow {
             .iter()
             .map(navigation::SceneCameraView::from_camera)
             .collect();
-        snapshot.preferences = PreferencesView::from_document_with_stored_keys(
+        snapshot.preferences = PreferencesView::from_effective_and_stored_documents(
             &self.preferences_document,
             &self.preferences_file_document,
             self.gizmo_project_name.as_deref(),
@@ -4841,26 +4851,24 @@ struct BadgeState {
 const IDLE_BADGE_BRIGHTNESS: f32 = 0.8;
 /// How much of its colour a badge under the pointer keeps.
 const HOVERED_BADGE_BRIGHTNESS: f32 = 1.0;
-/// How much of its colour a badge being pressed keeps: more than a hover, so
-/// the press is the brightest the mark ever is.
-const PRESSED_BADGE_BRIGHTNESS: f32 = 1.25;
+/// How much of its colour a badge being pressed keeps: less than an idle one,
+/// so the press reads as the mark being pushed in.
+const PRESSED_BADGE_BRIGHTNESS: f32 = 0.45;
 
 /// The style one badge is drawn in: the colour of its mark, and how much of
 /// that colour it keeps.
 ///
 /// A selected entity keeps the scene's selection orange whatever the pointer
-/// does. Otherwise a press takes the accent colour, a hover the strong text
-/// colour and the rest the ordinary one. The brightness carries the rest of
-/// the state: an idle mark is the faintest, a hovered one full and a pressed
-/// one stronger still. That keeps the pointer's answer readable where two of
-/// those colours are close. Where scene geometry covers a badge, the
-/// renderer's dimmed pass draws it dimmer.
+/// does. Otherwise a hover takes the strong text colour and the rest the
+/// ordinary one. The brightness carries the rest of the state: a hovered mark
+/// is full, an idle one fainter and a pressed one a darker grey still. Where
+/// scene geometry covers a badge, the renderer's dimmed pass draws it dimmer.
 fn build_badge_style(badge_state: &BadgeState, entity: Entity, selected: bool) -> ([f32; 4], f32) {
     if selected {
         return (pill_renderer_api::editor::SELECTION_COLOR, 1.0);
     }
     let (colour, brightness) = if badge_state.pressed_badge == Some(entity) {
-        (pill_editor_core::style::accent(), PRESSED_BADGE_BRIGHTNESS)
+        (pill_editor_core::style::text(), PRESSED_BADGE_BRIGHTNESS)
     } else if badge_state.hot_badge == Some(entity) {
         (
             pill_editor_core::style::text_strong(),
@@ -6098,8 +6106,9 @@ struct GizmoDrag {
     /// frame, or the object's rotated ones): a drag follows these for its
     /// whole life.
     basis: [[f32; 3]; 3],
-    /// The axis parameter (translate, scale) or ring angle (rotate) at the
-    /// press; unused by a plane drag.
+    /// The axis parameter (translate, scale), ring angle (rotate) or distance
+    /// across the view (scaling every axis) at the press; unused by a plane
+    /// drag.
     start_measurement: f32,
     /// The in-plane coordinates at the press; `None` for a single axis.
     start_plane: Option<(f32, f32)>,
@@ -6151,12 +6160,20 @@ struct PressPick {
     request_id: u64,
 }
 
-/// The tool mode a handle's drag edits: a plane square translates.
+/// The tool mode a handle's drag edits: a plane square translates, and the
+/// cube at the origin scales.
 fn gizmo_drag_mode(kind: HandleKind) -> GizmoMode {
     match kind {
         HandleKind::Axis { mode, .. } => mode,
         HandleKind::Plane { .. } => GizmoMode::Translate,
+        HandleKind::AllAxesScale => GizmoMode::Scale,
     }
+}
+
+/// The name the drag logs give the axis a handle drags: `all` for a handle
+/// that has no axis of its own.
+fn find_dragged_axis_name(kind: HandleKind) -> &'static str {
+    kind.axis().map_or("all", |(_, axis)| gizmo_axis_name(axis))
 }
 
 /// The display name of a plane handle, as the axis pair it spans.
@@ -6999,9 +7016,9 @@ mod tests {
         assert_eq!(snapshot.changed_fields(&titled), "scene");
     }
 
-    /// A badge's style follows the pointer: idle is the faintest, a hover is
-    /// full, a press is stronger still, and the selection's colour answers
-    /// whatever the pointer does.
+    /// A badge's style follows the pointer: a hover brightens the idle mark, a
+    /// press darkens it without changing its colour, and the selection's
+    /// colour answers whatever the pointer does.
     #[test]
     fn a_badge_style_follows_the_pointer() {
         let entity = Entity::from_raw(7, 0);
@@ -7040,8 +7057,8 @@ mod tests {
             pill_editor_core::style::to_linear_color(pill_editor_core::style::text())
         );
         assert!(
-            idle.1 < hovered.1 && hovered.1 < pressed.1,
-            "a hover brightens the mark and a press brightens it further: {} {} {}",
+            pressed.1 < idle.1 && idle.1 < hovered.1,
+            "a hover brightens the mark and a press darkens it: {} {} {}",
             idle.1,
             hovered.1,
             pressed.1
@@ -7050,10 +7067,7 @@ mod tests {
             hovered.0,
             pill_editor_core::style::to_linear_color(pill_editor_core::style::text_strong())
         );
-        assert_eq!(
-            pressed.0,
-            pill_editor_core::style::to_linear_color(pill_editor_core::style::accent())
-        );
+        assert_eq!(pressed.0, idle.0, "a press keeps the mark's own grey");
 
         // The selection outranks both, so a selected mark never changes colour
         // under the pointer.

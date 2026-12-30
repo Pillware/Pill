@@ -194,41 +194,74 @@ fn the_declaration_replaces_the_types_drawing_for_the_selection_only() {
 
 #[test]
 fn a_perspective_frustum_follows_the_field_of_view_and_the_16_9_aperture() {
+    // Both planes are inside the figure's limits, so neither is moved.
     let camera = CameraComponent {
         vertical_fov: 60.0,
-        near: 0.5,
-        far: 10.0,
+        near: 0.1,
+        far: 0.5,
         ..CameraComponent::default()
     };
-    let corners = compute_frustum_corners(&camera);
     let half_fov_tangent = 30.0_f32.to_radians().tan();
-    let near_half_height = half_fov_tangent * camera.near;
-    let far_half_height = half_fov_tangent * camera.far;
-    for (index, corner) in corners.iter().take(4).enumerate() {
-        let expected_z = -camera.near;
-        let expected_x =
-            if index % 2 == 0 { -1.0 } else { 1.0 } * near_half_height * FRUSTUM_APERTURE;
-        let expected_y = if index < 2 { -1.0 } else { 1.0 } * near_half_height;
-        assert!((corner[2] - expected_z).abs() < 1e-5, "near corner {index}");
-        assert!(
-            (corner[0] - expected_x).abs() < 1e-5,
-            "near corner {index} x: {corner:?}"
-        );
-        assert!(
-            (corner[1] - expected_y).abs() < 1e-5,
-            "near corner {index} y: {corner:?}"
-        );
+    for (index, corner) in compute_frustum_corners(&camera).iter().enumerate() {
+        let distance = if index < 4 { camera.near } else { camera.far };
+        let half_height = half_fov_tangent * distance;
+        let expected_corner = [
+            if index % 2 == 0 { -1.0 } else { 1.0 } * half_height * FRUSTUM_APERTURE,
+            if index % 4 < 2 { -1.0 } else { 1.0 } * half_height,
+            -distance,
+        ];
+        for axis in 0..3 {
+            assert!(
+                (corner[axis] - expected_corner[axis]).abs() < 1e-5,
+                "corner {index}: {corner:?} instead of {expected_corner:?}"
+            );
+        }
     }
-    for corner in corners.iter().skip(4) {
+}
+
+/// A far plane hundreds of units away, a wide view, a distant near plane and a
+/// tall orthographic box all leave a figure of about the entity's own size.
+#[test]
+fn a_frustum_figure_stays_small_whatever_the_cameras_range() {
+    let cameras = [
+        CameraComponent::default(),
+        CameraComponent {
+            vertical_fov: 170.0,
+            far: 5000.0,
+            ..CameraComponent::default()
+        },
+        CameraComponent {
+            near: 50.0,
+            far: 5000.0,
+            ..CameraComponent::default()
+        },
+        CameraComponent {
+            orthographic: true,
+            orthographic_height: 200.0,
+            far: 5000.0,
+            ..CameraComponent::default()
+        },
+    ];
+    for (camera_index, camera) in cameras.iter().enumerate() {
+        let corners = compute_frustum_corners(camera);
+        for corner in corners {
+            assert!(
+                corner[2].abs() <= FRUSTUM_DEPTH_LIMIT + 1e-5
+                    && corner[1].abs() <= FRUSTUM_HALF_HEIGHT_LIMIT + 1e-5
+                    && corner[0].abs() <= FRUSTUM_HALF_HEIGHT_LIMIT * FRUSTUM_APERTURE + 1e-5,
+                "camera {camera_index} draws a corner at {corner:?}"
+            );
+        }
         assert!(
-            (corner[2] + camera.far).abs() < 1e-5,
-            "far corner {corner:?}"
+            corners[4][2] < corners[0][2],
+            "camera {camera_index} keeps some depth"
         );
-        assert!(
-            corner[0].abs() <= far_half_height * FRUSTUM_APERTURE + 1e-5
-                && corner[1].abs() <= far_half_height + 1e-5,
-            "far corner {corner:?} exceeds the 16:9 rectangle"
-        );
+        // The near and far rectangles subtend the same angle in perspective.
+        if !camera.orthographic {
+            let near_slope = corners[3][1] / corners[3][2];
+            let far_slope = corners[7][1] / corners[7][2];
+            assert!((near_slope - far_slope).abs() < 1e-3 * far_slope.abs());
+        }
     }
 }
 
@@ -236,9 +269,9 @@ fn a_perspective_frustum_follows_the_field_of_view_and_the_16_9_aperture() {
 fn an_orthographic_frustum_draws_the_box_tall_and_16_9_wide() {
     let camera = CameraComponent {
         orthographic: true,
-        orthographic_height: 8.0,
-        near: 1.0,
-        far: 5.0,
+        orthographic_height: 0.5,
+        near: 0.2,
+        far: 0.8,
         ..CameraComponent::default()
     };
     let corners = compute_frustum_corners(&camera);
@@ -286,22 +319,24 @@ fn unusable_camera_values_fall_back_to_the_component_defaults() {
         vertical_fov: 200.0,
         near: -1.0,
         far: 0.0,
-        ..CameraComponent::default()
+        ..defaults
     };
-    let corners = compute_frustum_corners(&perspective);
-    assert!((corners[0][2] + defaults.near).abs() < 1e-5);
-    let far_distance = corners[4][2].abs();
-    assert!(
-        (far_distance - (defaults.near + defaults.far)).abs() < 1e-3,
-        "far plane fell back to {far_distance}"
+    assert_eq!(
+        compute_frustum_corners(&perspective),
+        compute_frustum_corners(&defaults)
     );
     let orthographic = CameraComponent {
         orthographic: true,
         orthographic_height: 0.0,
-        ..CameraComponent::default()
+        ..defaults
     };
-    let orthographic_corners = compute_frustum_corners(&orthographic);
-    assert!((orthographic_corners[3][1] - defaults.orthographic_height * 0.5).abs() < 1e-5);
+    assert_eq!(
+        compute_frustum_corners(&orthographic),
+        compute_frustum_corners(&CameraComponent {
+            orthographic: true,
+            ..defaults
+        })
+    );
 }
 
 #[test]

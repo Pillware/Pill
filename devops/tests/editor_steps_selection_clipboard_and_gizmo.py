@@ -30,6 +30,7 @@ from core.editor_log_tokens import (
     ENTITY_ROW_TOKEN,
     FIELD_TOKEN,
     FILES_DROPPED_TOKEN,
+    GIZMO_ANCHOR_TOKEN,
     GIZMO_DRAG_ENDED_TOKEN,
     GIZMO_DRAG_LABEL_TOKEN,
     GIZMO_DRAG_PRESS_TOKEN,
@@ -542,6 +543,45 @@ def run_selection_clipboard_and_gizmo_steps(state: StepState) -> None:
         "the label drag undone",
         begin,
     )
+
+    # The scale tool's centre cube scales every axis by one factor.
+    before_scale = dump_field_values(session, state.gizmo_entity, "scale")
+    begin = session.length()
+    session.send("gizmo scale")
+    # The tool switch is queued, so the centre cube exists only once the scale
+    # handles are drawn.
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(GIZMO_ANCHOR_TOKEN), r'\s+entity=\S+\s+mode="scale"'
+        ),
+        60,
+        "the scale handles drawn",
+        begin,
+    )
+    session.send("gizmo drag all 40 -20")
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(GIZMO_DRAG_ENDED_TOKEN), r'\s+mode="scale"\s+axis="all"'),
+        60,
+        "the centre cube's drag ended",
+        begin,
+    )
+    after_scale = dump_field_values(session, state.gizmo_entity, "scale")
+    axis_factors = [after / before for before, after in zip(before_scale, after_scale)]
+    assert axis_factors[0] > 1.01, f"a drag right and up did not grow the scale: {after_scale}"
+    assert max(axis_factors) - min(axis_factors) < 0.001, (
+        f"the centre cube scaled the axes apart: {before_scale} -> {after_scale}"
+    )
+    print_ok(f"the centre cube scaled every axis by {axis_factors[0]:.2f}")
+    session.send("command editor.undo")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(HISTORY_UNDO_TOKEN), r'\s+label="gizmo scale"'
+        ),
+        60,
+        "the centre cube's drag undone",
+        begin,
+    )
+    session.send("gizmo translate")
 
     # A plane handle drags in its own plane: X and Y follow the drag, Z
     # keeps its value.

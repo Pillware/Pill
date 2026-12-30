@@ -75,6 +75,17 @@ impl SceneSession {
         crate::commands::ensure_resource::<SceneSession>(world);
     }
 
+    /// The open scene's name as a person reads it: the file name without its
+    /// extension, or `None` when no scene file is open.
+    #[must_use]
+    pub fn scene_name(&self) -> Option<String> {
+        let file_name = browser::split_file_name(&self.open_scene.as_ref()?.path);
+        let name = file_name
+            .rsplit_once('.')
+            .map_or(file_name, |(stem, _extension)| stem);
+        Some(name.to_string())
+    }
+
     /// The open scene's display name: the scene's file name, or `untitled`,
     /// with ` *` appended while the scene is marked dirty.
     #[must_use]
@@ -368,5 +379,24 @@ pub fn compute_default_save_path(scene_session: &SceneSession) -> String {
             .join(build_scene_file_name("untitled"))
             .to_string_lossy()
             .replace('\\', "/"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The name drops the folders and the extension and never carries the
+    /// unsaved marker, and a session with no file has none.
+    #[test]
+    fn a_scene_is_named_after_its_file() {
+        let mut session = SceneSession::default();
+        assert_eq!(session.scene_name(), None);
+        session.open_scene = Some(OpenScene {
+            path: "scenes/first.level.scene".to_string(),
+            guid: AssetGuid::random().unwrap(),
+        });
+        session.dirty = true;
+        assert_eq!(session.scene_name().as_deref(), Some("first.level"));
     }
 }

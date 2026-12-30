@@ -340,6 +340,9 @@ pub enum FieldRow {
         widget: FieldWidget,
         /// How many elements the row holds (2..=[`VECTOR_AXIS_COUNT_MAX`]).
         element_count: usize,
+        /// Whether the row offers the button that links its components
+        /// ([`has_linkable_components`]).
+        can_link_components: bool,
         /// Text the field's `[Tooltip]` declared, shown on hover of the label.
         tooltip: Option<String>,
     },
@@ -389,6 +392,9 @@ pub enum FieldRow {
         widget: FieldWidget,
         /// The name the row labels itself with.
         row_label: String,
+        /// Whether the row offers the button that links its components
+        /// ([`has_linkable_components`]).
+        can_link_components: bool,
         /// Text the first leaf's `[Tooltip]` declared, shown on hover of the
         /// label.
         tooltip: Option<String>,
@@ -513,6 +519,7 @@ pub fn build_field_rows(component: &ComponentView) -> Vec<FieldRow> {
                     // plain element widget. The tooltip still applies.
                     widget: choose_field_widget(elements.first().expect("the array is not empty")),
                     element_count: elements.len(),
+                    can_link_components: has_linkable_components(&descriptor.name),
                     tooltip,
                 }
             }
@@ -594,11 +601,22 @@ fn build_grouped_row(
         FieldRow::VectorGroup {
             leaves,
             widget,
+            can_link_components: has_linkable_components(&row_label),
             row_label,
             tooltip,
         },
         consumed_field_count,
     ))
+}
+
+/// Returns whether the components of the vector field `field_name` can be
+/// linked, so that an edit of one changes the others too.
+///
+/// Only a scale is: its components are factors of one size. A position's or a
+/// rotation's components mean different things, so changing them together has
+/// no use.
+pub fn has_linkable_components(field_name: &str) -> bool {
+    split_leaf_name(field_name).1 == "scale"
 }
 
 /// The name a grouped row labels itself with: the dotted prefix its leaves
@@ -2667,6 +2685,7 @@ mod tests {
                     field_name: "a".to_string(),
                     widget: FieldWidget::Float,
                     element_count: 3,
+                    can_link_components: false,
                     tooltip: None,
                 },
                 FieldRow::Single {
@@ -2743,6 +2762,7 @@ mod tests {
                 field_name: "a".to_string(),
                 widget: FieldWidget::Integer,
                 element_count: 2,
+                can_link_components: false,
                 tooltip: None,
             }]
         );
@@ -2982,6 +3002,7 @@ mod tests {
                 field_name: "a".to_string(),
                 widget: FieldWidget::Float,
                 element_count: 2,
+                can_link_components: false,
                 tooltip: Some("Vec".to_string()),
             }]
         );
@@ -3394,6 +3415,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_a_scale_links_its_components() {
+        for (field_name, can_link_components) in [
+            ("scale", true),
+            ("local.scale", true),
+            ("translation", false),
+            ("rotation", false),
+            ("scale.offset", false),
+        ] {
+            assert_eq!(
+                has_linkable_components(field_name),
+                can_link_components,
+                "{field_name}"
+            );
+        }
+    }
+
     /// Dotted leaves marked as a vector draw as one vector row, and a lone
     /// channel without its partner stays a plain field.
     #[test]
@@ -3443,6 +3481,7 @@ mod tests {
                     ],
                     widget: FieldWidget::Float,
                     row_label: "point".to_string(),
+                    can_link_components: false,
                     tooltip: None,
                 },
                 FieldRow::Single {

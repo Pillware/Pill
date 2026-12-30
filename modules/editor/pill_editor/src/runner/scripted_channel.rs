@@ -1305,6 +1305,7 @@ impl EditorWindow {
         match self.gizmo_drag.as_ref().map(|drag| drag.handle_kind) {
             Some(HandleKind::Plane { .. }) => "dragging-plane",
             Some(HandleKind::Axis { .. }) => "dragging-axis",
+            Some(HandleKind::AllAxesScale) => "dragging-all-axes",
             None if self.hovered_handle.is_some() => "hovering",
             None => "idle",
         }
@@ -2672,12 +2673,17 @@ impl EditorWindow {
     }
 
     /// Resolves a scripted handle name to its handle id. `x`/`y`/`z` name the
-    /// active tool's axes, and `xy`/`xz`/`yz` name the translation planes,
-    /// which only the translate tool offers.
+    /// active tool's axes, `xy`/`xz`/`yz` name the translation planes, which
+    /// only the translate tool offers, and `all` names the scale tool's cube
+    /// that scales every axis.
     pub(super) fn scripted_gizmo_handle(&mut self, handle_name: &str) -> Option<u32> {
         let gizmo_settings = self.gizmo_settings();
         if let Some(axis) = parse_gizmo_axis(handle_name) {
             return Some(gizmo::axis_handle_id(gizmo_settings.mode, axis));
+        }
+        if handle_name == "all" {
+            return (gizmo_settings.mode == GizmoMode::Scale)
+                .then_some(gizmo::ALL_AXES_SCALE_HANDLE_ID);
         }
         let (first_axis, second_axis) = match handle_name {
             "xy" => (0, 1),

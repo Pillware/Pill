@@ -1222,6 +1222,9 @@ pub struct EditorSnapshot {
     /// What the title bar shows for the open scene: the file name, or
     /// `untitled`, with a trailing `*` while it has unsaved edits.
     pub scene_title: String,
+    /// The open scene's name without its extension, or `None` when no scene
+    /// file is open.
+    pub scene_name: Option<String>,
     /// Whether a scene file is open. Save greys out when nothing is.
     pub scene_open: bool,
     /// Where Save As writes by default: the open scene's path, or
@@ -1404,6 +1407,10 @@ impl EditorSnapshot {
                 .get_resource::<crate::scene_workflow::SceneSession>()
                 .map(crate::scene_workflow::SceneSession::scene_title)
                 .unwrap_or_else(|| "untitled".to_string()),
+            scene_name: engine
+                .world()
+                .get_resource::<crate::scene_workflow::SceneSession>()
+                .and_then(crate::scene_workflow::SceneSession::scene_name),
             scene_open: engine
                 .world()
                 .get_resource::<crate::scene_workflow::SceneSession>()
@@ -1571,6 +1578,7 @@ impl EditorSnapshot {
             changed_field_names.push("history");
         }
         if previous.scene_title != current.scene_title
+            || previous.scene_name != current.scene_name
             || previous.scene_open != current.scene_open
             || previous.scene_save_path != current.scene_save_path
         {

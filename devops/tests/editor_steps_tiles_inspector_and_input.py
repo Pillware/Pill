@@ -221,7 +221,7 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     )
 
     # The pointer's answer on a mark: a hover brightens an icon and a press
-    # brightens it further, while a selected entity keeps the selection's colour
+    # darkens it, while a selected entity keeps the selection's colour
     # whatever the pointer does - so this drives a badge whose entity is not the
     # one the selection holds. The state reaches the marks a frame later (the
     # renderer builds the picture before the shell reports the pointer), so each
@@ -286,19 +286,18 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     pressed = re.search(press_pattern, session.read_since(press_begin))
     assert pressed, "the press's line carried no brightness"
     pressed_brightness = float(pressed.group(1))
-    assert pressed_brightness > hovered_brightness, (
-        "a press has to read stronger than a hover: {} -> {}".format(
+    assert pressed_brightness < hovered_brightness, (
+        "a press has to read darker than a hover: {} -> {}".format(
             hovered_brightness, pressed_brightness
         )
     )
     print_ok(
-        "pressing badge {} brightened it further, to {:.2f}".format(
+        "pressing badge {} darkened it to {:.2f}".format(
             pointer_entity, pressed_brightness
         )
     )
 
-    # The pointer leaving returns the mark to its idle style, the quietest a
-    # badge is ever drawn.
+    # The pointer leaving returns the mark to its idle style.
     clear_begin = session.length()
     session.send("hover ui 5 5")
     session.wait(

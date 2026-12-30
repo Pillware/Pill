@@ -196,11 +196,15 @@ pub enum Icon {
     Target,
     /// A window with a title bar: the editor's own settings.
     AppWindow,
+    /// A closed padlock: a vector whose components are linked.
+    LockSimple,
+    /// An open padlock: a vector whose components are edited one by one.
+    LockSimpleOpen,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 60] = [
+    pub const ALL: [Icon; 62] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -261,6 +265,8 @@ impl Icon {
         Icon::Cpu,
         Icon::Target,
         Icon::AppWindow,
+        Icon::LockSimple,
+        Icon::LockSimpleOpen,
     ];
 
     /// The icon's codepoint in the vendored fonts: the regular font draws
@@ -327,6 +333,8 @@ impl Icon {
             Icon::Cpu => 0xe610,
             Icon::Target => 0xe47c,
             Icon::AppWindow => 0xe5da,
+            Icon::LockSimple => 0xe308,
+            Icon::LockSimpleOpen => 0xe30a,
         }
     }
 
@@ -393,6 +401,8 @@ impl Icon {
             Icon::Cpu => "cpu",
             Icon::Target => "target",
             Icon::AppWindow => "app-window",
+            Icon::LockSimple => "lock-simple",
+            Icon::LockSimpleOpen => "lock-simple-open",
         }
     }
 
@@ -1177,6 +1187,8 @@ mod tests {
             (Icon::Cpu, "cpu", 0xe610),
             (Icon::Target, "target", 0xe47c),
             (Icon::AppWindow, "app-window", 0xe5da),
+            (Icon::LockSimple, "lock-simple", 0xe308),
+            (Icon::LockSimpleOpen, "lock-simple-open", 0xe30a),
         ] {
             assert_eq!(icon.name(), name);
             assert_eq!(icon.codepoint(), codepoint);

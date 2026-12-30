@@ -352,21 +352,21 @@ pub fn draw_inspector_header(
             }
         },
     );
-    // Report the row once per placement, so a suite can check the tile and the
+    // Report the row once per placement, so a suite can check the icon and the
     // name without reading pixels.
     let header_rect = subject_header_placement
-        .tile_rect
+        .icon_rect
         .union(subject_header_placement.name_rect);
     if inspector_session.header_row_geometry.is_none_or(
         |(logged_rect, logged_icon_size, logged_text_size)| {
             !LoggedRects::<String>::is_same_placement(logged_rect, header_rect)
-                || logged_icon_size != subject_header_placement.icon_size
+                || logged_icon_size != subject_header_placement.icon_rect.width()
                 || logged_text_size != subject_header_placement.name_text_size
         },
     ) {
         inspector_session.header_row_geometry = Some((
             header_rect,
-            subject_header_placement.icon_size,
+            subject_header_placement.icon_rect.width(),
             subject_header_placement.name_text_size,
         ));
         pill_core::debug!(
@@ -375,7 +375,7 @@ pub fn draw_inspector_header(
             y = header_rect.min.y,
             width = header_rect.width(),
             height = header_rect.height(),
-            icon = subject_header_placement.icon_size,
+            icon = subject_header_placement.icon_rect.width(),
             font = subject_header_placement.name_text_size,
             "inspector header"
         );
@@ -1074,10 +1074,10 @@ mod tests {
         );
     }
 
-    /// An Inspector `[Range]` field draws the value slider, and a click on its
-    /// track queues the value under the pointer.
+    /// An Inspector `[Range]` field draws the value slider, and a drag on its
+    /// track queues the value with the drag's distance added.
     #[test]
-    fn the_inspector_range_slider_queues_the_value_under_the_pointer() {
+    fn the_inspector_range_slider_queues_the_dragged_value() {
         use pill_editor_core::editor_state::{ComponentFieldView, ComponentView, EntityDetail};
         let mut engine = Engine::new();
         let entity = engine
@@ -1150,32 +1150,44 @@ mod tests {
             Some("add_value_slider")
         );
 
-        let pick_position = egui::pos2(
-            recorded_slider_element.rect.left() + recorded_slider_element.rect.width() * 0.3,
-            recorded_slider_element.rect.center().y,
-        );
-        run_pass_with(&egui_context, click_events_at(pick_position), &mut |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                draw_inspector_panel(
-                    ui,
-                    &editor_snapshot,
-                    &editor_selection,
-                    &mut pending_editor_commands,
-                    &mut overlay_regions,
-                    &mut inspector_session,
-                    &mut PlacementHost {
-                        commands: &[],
-                        states: &pill_editor_core::placements::CommandStates::default(),
-                        draws: &pill_editor_core::placements::CommandDraws::default(),
-                        invocations: &mut Vec::new(),
-                    },
-                );
+        let slider_rect = recorded_slider_element.rect;
+        let locate_on_track = |track_fraction: f32| {
+            egui::pos2(
+                slider_rect.left() + slider_rect.width() * track_fraction,
+                slider_rect.center().y,
+            )
+        };
+        // The move after the press adds three tenths of the range.
+        for events in [
+            click_events_at(locate_on_track(0.5))
+                .into_iter()
+                .filter(|event| !matches!(event, egui::Event::PointerButton { pressed: false, .. }))
+                .collect(),
+            vec![egui::Event::PointerMoved(locate_on_track(0.8))],
+        ] {
+            run_pass_with(&egui_context, events, &mut |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_inspector_panel(
+                        ui,
+                        &editor_snapshot,
+                        &editor_selection,
+                        &mut pending_editor_commands,
+                        &mut overlay_regions,
+                        &mut inspector_session,
+                        &mut PlacementHost {
+                            commands: &[],
+                            states: &pill_editor_core::placements::CommandStates::default(),
+                            draws: &pill_editor_core::placements::CommandDraws::default(),
+                            invocations: &mut Vec::new(),
+                        },
+                    );
+                });
             });
-        });
+        }
         assert_eq!(
             pending_editor_commands.batches.len(),
             1,
-            "the click queues one batch"
+            "the drag queues one batch"
         );
         assert_eq!(
             pending_editor_commands.batches[0].commands.as_slice(),

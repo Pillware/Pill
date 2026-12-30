@@ -706,9 +706,7 @@ pub fn draw_asset_dialog_window(
                         let keep_checkbox_response = widgets::record_response(
                             ElementRole::Checkbox,
                             Some("Keep the existing guid"),
-                            style::draw_in_check_box_style(ui, keep_existing_guid, |ui| {
-                                ui.checkbox(&mut keep_existing_guid, "Keep the existing guid")
-                            }),
+                            check_box::add_check_box(ui, &mut keep_existing_guid, "Keep the existing guid"),
                         );
                         if tooltip::on_hover_text(
                             keep_checkbox_response,

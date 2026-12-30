@@ -418,8 +418,11 @@ token_group! {
         corner_radius: u8 = 3,
         /// The side of the box.
         size: f32 = 15.0,
-        /// The side of the check mark inside the box.
-        check_size: f32 = 8.0,
+        /// The side of the square the check mark is drawn in, in the box's
+        /// middle.
+        check_size: f32 = 11.0,
+        /// The width of the check mark's line.
+        check_stroke_width: f32 = 1.5,
     }
 }
 
@@ -848,6 +851,15 @@ token_group! {
         drag_zone_min: f32 = 8.0,
         /// The space between the title and its neighbours.
         title_gap: f32 = 10.0,
+        /// The height of the line between the scene's and the project's name.
+        title_separator_height: f32 = 14.0,
+        /// The width of that line.
+        title_separator_width: f32 = 1.0,
+        /// The share of the project name's colour the scene's name and the
+        /// line keep.
+        scene_name_opacity: f32 = 0.75,
+        /// The narrowest room a scene's name is still drawn in.
+        scene_name_min_width: f32 = 40.0,
         /// The line under the strip while a session plays.
         accent_height: f32 = 5.0,
         /// The width of a window button glyph's lines.
@@ -965,7 +977,7 @@ token_group! {
         row_gap: f32 = 4.0,
         /// The space below the circle that its axis balls reach into, before
         /// the gap above the button row.
-        row_drop: f32 = 8.0,
+        row_drop: f32 = 18.0,
         /// The opacity of a round button the pointer is neither over nor
         /// holding.
         row_rest_opacity: f32 = 0.3,
@@ -1119,6 +1131,12 @@ token_group! {
         vector_own_line_indent: f32 = 12.0,
         /// The space between two slots of a vector row.
         vector_slot_gap: f32 = 4.0,
+        /// The side of the button that links a vector's components.
+        link_button_size: f32 = 18.0,
+        /// The side of the lock icon on that button.
+        link_icon_size: f32 = 13.0,
+        /// The space between the label's text and that button.
+        link_button_gap: f32 = 4.0,
         /// The side of a header action button.
         action_size: f32 = 16.0,
         /// How far a nested settings row is indented.
@@ -1143,20 +1161,13 @@ token_group! {
 }
 
 token_group! {
-    /// The Inspector's top header: the subject's icon tile, its name and the
-    /// line under it. The tile's fill is the palette's `control` and its
-    /// border the palette's `line`.
+    /// The Inspector's top header: the subject's icon, its name and the line
+    /// under it.
     InspectorHeaderMetrics, InspectorHeaderMetricsOverrides, "editor.inspector_header" {
-        /// The side of the tile behind the icon.
-        tile_size: f32 = 30.0,
-        /// The tile's corner radius.
-        tile_corner_radius: f32 = 7.0,
-        /// The width of the tile's border.
-        tile_border_width: f32 = 1.0,
-        /// The side of the icon on the tile.
-        tile_icon_size: f32 = 17.0,
-        /// The space between the tile, the text and the buttons.
-        tile_gap: f32 = 10.0,
+        /// The side of the icon.
+        icon_size: f32 = 22.0,
+        /// The space between the icon, the text and the buttons.
+        part_gap: f32 = 10.0,
         /// The space at the left and right of the header.
         side_padding: f32 = 2.0,
         /// The space above the header's content.

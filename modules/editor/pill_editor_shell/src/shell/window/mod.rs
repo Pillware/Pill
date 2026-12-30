@@ -29,6 +29,7 @@ pub use caption::caption_strip;
 pub use caption::caption_title_rect;
 pub use caption::drag_zones;
 pub use caption::draw_caption_bar;
+pub use caption::draw_caption_name;
 pub use caption::draw_caption_title;
 pub use caption::draw_window_button;
 pub use caption::edge_cursor;
@@ -37,6 +38,7 @@ pub use caption::paint_caption_accent_line;
 pub use caption::paint_caption_button_glyph;
 pub use caption::register_caption_edges;
 pub use caption::CaptionButton;
+pub use caption::UNTITLED_SCENE_NAME;
 
 /// The [`bar`] module: the menu bar's rows and the actions they run.
 pub mod bar;

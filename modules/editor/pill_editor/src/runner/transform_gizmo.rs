@@ -115,7 +115,7 @@ impl EditorWindow {
             hovered_handle_id: self.hovered_handle,
             active_handle_id: self.gizmo_drag.as_ref().map(|drag| drag.handle_id),
         };
-        // A scale drag grows or shrinks the dragged axis' handle with the
+        // A scale drag grows or shrinks the dragged handles with the
         // scale factor it is applying. The length is always computed from the
         // scale at the press, never from the previous frame's, so it cannot
         // drift.
@@ -130,6 +130,14 @@ impl EditorWindow {
                     transform.scale,
                     axis,
                 ),
+                HandleKind::AllAxesScale => std::array::from_fn(|axis| {
+                    gizmo::scale_handle_lengths(
+                        drag.reference_handle_length,
+                        drag.original_transform.scale,
+                        transform.scale,
+                        axis,
+                    )[axis]
+                }),
                 _ => [handle_length; 3],
             },
             None => [handle_length; 3],
@@ -259,6 +267,24 @@ impl EditorWindow {
                 );
             }
         }
+    }
+
+    /// Returns where the scale gizmo's centre cube stands in the world, or
+    /// `None` while the gizmo is not a scale gizmo or nothing it can edit is
+    /// selected.
+    pub(super) fn scale_cube_position(&mut self) -> Option<[f32; 3]> {
+        if self.gizmo_settings().mode != GizmoMode::Scale {
+            return None;
+        }
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let entity = world
+            .get_resource::<EditorSelection>()
+            .and_then(|selection| selection.primary_entity())?;
+        let translation = read_transform(world, entity)?.translation;
+        Some(match element_drag_elements(world, entity) {
+            Some((_, press)) => element_pivot(&press, translation),
+            None => translation,
+        })
     }
 
     /// Runs the command the active keymap binds to a pressed key; the tool
@@ -593,6 +619,18 @@ impl EditorWindow {
                     gizmo::plane_coordinates(gizmo_origin, basis[first], basis[second], point);
                 (0.0, Some((along_first, along_second)))
             }
+            HandleKind::AllAxesScale => {
+                let Some(press_offset) =
+                    self.measure_view_plane_offset(view, gizmo_origin, ray_origin, ray_direction)
+                else {
+                    warn!(
+                        target: telemetry_target::EDITOR,
+                        "gizmo drag refused: the ray misses the view plane"
+                    );
+                    return;
+                };
+                (press_offset, None)
+            }
         };
         let reference_handle_length = self.handle_length(view, gizmo_origin);
         self.gizmo_drag = Some(GizmoDrag {
@@ -626,13 +664,33 @@ impl EditorWindow {
             ),
             None => debug!(
                 target: telemetry_target::EDITOR,
-                mode = gizmo_mode_name(gizmo::handle_axis(handle).map(|(mode, _)| mode).unwrap_or(GizmoMode::Translate)),
-                axis = gizmo_axis_name(handle_kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
+                mode = gizmo_mode_name(gizmo_drag_mode(handle_kind)),
+                axis = find_dragged_axis_name(handle_kind),
                 entity = %entity,
                 handle,
                 "gizmo drag started"
             ),
         }
+    }
+
+    /// Returns how far right and up of `gizmo_origin` the cursor ray points in
+    /// `view`, as one distance in world units: the measure of the drag that
+    /// scales every axis.
+    fn measure_view_plane_offset(
+        &self,
+        view: usize,
+        gizmo_origin: [f32; 3],
+        ray_origin: [f32; 3],
+        ray_direction: [f32; 3],
+    ) -> Option<f32> {
+        let camera = self.cameras.get(view)?;
+        gizmo::measure_view_plane_offset(
+            gizmo_origin,
+            camera.right(),
+            camera.forward(),
+            ray_origin,
+            ray_direction,
+        )
     }
 
     /// Applies one move of the drag in flight. It reads the ray again, takes
@@ -799,6 +857,26 @@ impl EditorWindow {
                     },
                 )
             }
+            HandleKind::AllAxesScale => {
+                let Some(scale_factor) =
+                    self.measure_all_axes_scale_factor(&drag, ray_origin, ray_direction)
+                else {
+                    return;
+                };
+                // The scale stays above zero, so the mesh never becomes
+                // degenerate.
+                let updated_scale = original
+                    .scale
+                    .map(|axis_scale| (axis_scale * scale_factor).max(0.01));
+                let written = self.write_scale(entity, updated_scale);
+                (
+                    written.then_some([updated_scale[0], updated_scale[1], updated_scale[2], 0.0]),
+                    gizmo_origin,
+                    gizmo::DragReadout::Scale {
+                        factor: scale_factor,
+                    },
+                )
+            }
         };
         if let Some(drag) = self.gizmo_drag.as_mut() {
             if let Some(written) = written {
@@ -807,6 +885,32 @@ impl EditorWindow {
             }
             drag.current_pivot = pivot;
         }
+    }
+
+    /// Returns the factor the drag of the centre cube reaches with the cursor
+    /// ray, snapped when the tool snaps and never below 0.01. `None` when the
+    /// ray misses the view plane.
+    fn measure_all_axes_scale_factor(
+        &mut self,
+        drag: &GizmoDrag,
+        ray_origin: [f32; 3],
+        ray_direction: [f32; 3],
+    ) -> Option<f32> {
+        let view_plane_offset = self.measure_view_plane_offset(
+            drag.view_index,
+            drag.start_pivot,
+            ray_origin,
+            ray_direction,
+        )?;
+        let measured_factor = 1.0
+            + (view_plane_offset - drag.start_measurement) / drag.reference_handle_length.max(1e-4);
+        let gizmo_settings = self.gizmo_settings();
+        let snapped_factor = if gizmo_settings.snap_grid {
+            gizmo::snap_to_step(measured_factor, gizmo_settings.scale_step)
+        } else {
+            measured_factor
+        };
+        Some(snapped_factor.max(0.01))
     }
 
     /// Applies one move of an element drag. It measures the pointer against
@@ -929,6 +1033,19 @@ impl EditorWindow {
                         second_axis: second,
                         first: delta_first,
                         second: delta_second,
+                    },
+                )
+            }
+            HandleKind::AllAxesScale => {
+                let Some(scale_factor) =
+                    self.measure_all_axes_scale_factor(drag, ray_origin, ray_direction)
+                else {
+                    return;
+                };
+                (
+                    gizmo::DragValue::Distance((scale_factor - 1.0) * reference_handle_length),
+                    gizmo::DragReadout::Scale {
+                        factor: scale_factor,
                     },
                 )
             }
@@ -1180,7 +1297,7 @@ impl EditorWindow {
             (None, Some(value)) => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(mode),
-                axis = gizmo_axis_name(drag.handle_kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
+                axis = find_dragged_axis_name(drag.handle_kind),
                 entity = %drag.entity,
                 value = ?value,
                 snapped = gizmo_settings.is_snapping(mode),
@@ -1189,7 +1306,7 @@ impl EditorWindow {
             (None, None) => debug!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(mode),
-                axis = gizmo_axis_name(drag.handle_kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
+                axis = find_dragged_axis_name(drag.handle_kind),
                 entity = %drag.entity,
                 "gizmo drag ended without a move"
             ),
@@ -1329,7 +1446,8 @@ impl EditorWindow {
         // Each handle is grabbed where its geometry carries it. A rotation
         // ring is grabbed at its radius on the diagonal between two axes,
         // clear of the other two rings. A plane square is grabbed at its
-        // centre, and a straight handle just short of its tip.
+        // centre, a straight handle just short of its tip, and the cube that
+        // scales every axis at the origin.
         let handle_length = self.handle_length(view, origin);
         let grab_point = match handle_kind {
             HandleKind::Axis { axis, .. } => match gizmo_drag_mode(handle_kind) {
@@ -1353,6 +1471,7 @@ impl EditorWindow {
                     gizmo::scale(basis[second], handle_length * gizmo::PLANE_OFFSET),
                 ),
             ),
+            HandleKind::AllAxesScale => origin,
         };
         let Some((x, y)) = self.project_to_screen_in_view(view, grab_point) else {
             warn!(
@@ -1374,7 +1493,7 @@ impl EditorWindow {
             ),
             None => debug!(
                 target: telemetry_target::EDITOR,
-                axis = gizmo_axis_name(handle_kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
+                axis = find_dragged_axis_name(handle_kind),
                 x,
                 y,
                 "gizmo drag press"

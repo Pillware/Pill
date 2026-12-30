@@ -269,8 +269,7 @@ pub fn add_stretched_drag_value(ui: &mut Ui, drag_value: egui::DragValue<'_>) ->
 /// Draws a checkbox for `is_checked`. A click reports one committed edit.
 #[track_caller]
 pub fn draw_bool_field(ui: &mut Ui, is_checked: &mut bool) -> Option<FieldEditPhase> {
-    let response =
-        crate::style::draw_in_check_box_style(ui, *is_checked, |ui| ui.checkbox(is_checked, ""));
+    let response = crate::check_box::add_check_box(ui, is_checked, "");
     record_element(
         ElementRole::Checkbox,
         Some(if *is_checked { "true" } else { "false" }),
@@ -349,7 +348,7 @@ fn draw_number_field_with_preview(
             // A slider's fill starts at its left edge, so the tab stands
             // before it instead of covering the fill.
             if let Some(axis_index) = shape.axis_index {
-                match preview_state {
+                match preview_state.or_else(crate::preview::active_preview_state) {
                     Some(preview_state) => {
                         add_axis_tab_cell_in_state(ui, axis_index, preview_state);
                     }
@@ -363,10 +362,9 @@ fn draw_number_field_with_preview(
             if let Some(preview_state) = preview_state {
                 slider = slider.with_preview_state(preview_state);
             }
-            let slider_response = crate::style::draw_in_field_style(ui, |ui| {
-                crate::slider::add_value_slider(ui, slider)
-            });
-            read_continuous_phase(&slider_response)
+            crate::style::draw_in_field_style(ui, |ui| {
+                crate::slider::add_value_slider(ui, slider).1
+            })
         }
         None => {
             let (field_response, field_phase) = match preview_state {
@@ -1211,14 +1209,19 @@ mod tests {
     /// writes once on release.
     #[test]
     fn a_dragged_stored_number_previews_and_writes_once_on_release() {
+        let bounded_shape = NumberShape::FRACTIONAL
+            .with_bounds(Some(0.0), Some(10.0))
+            .with_max_decimals(2);
+        assert_drag_writes_on_release(&ValueKind::Number(bounded_shape));
+        assert_drag_writes_on_release(&ValueKind::Number(bounded_shape.with_slider(0.0, 10.0)));
+    }
+
+    /// Drags the stored value `5` drawn as `kind`, and checks that the drag
+    /// only previews and that the release writes the dragged value once.
+    fn assert_drag_writes_on_release(kind: &ValueKind) {
         let egui_context = Context::default();
         crate::style::apply_current_theme(&egui_context);
         let row_id = egui::Id::new("value_field_preview_test");
-        let kind = ValueKind::Number(
-            NumberShape::FRACTIONAL
-                .with_bounds(Some(0.0), Some(10.0))
-                .with_max_decimals(2),
-        );
         let stored_text = "5";
         let draw_frame = |events: Vec<egui::Event>| -> (Option<StoredValueEdit>, Rect) {
             let mut edit = None;
@@ -1238,7 +1241,7 @@ mod tests {
                                 edit = draw_stored_value_row(
                                     ui,
                                     row_id,
-                                    &kind,
+                                    kind,
                                     stored_text,
                                     true,
                                     "reset",

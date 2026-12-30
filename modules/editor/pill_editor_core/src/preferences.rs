@@ -412,14 +412,14 @@ pub struct PreferenceField {
 /// badges are drawn with, and the project's remembered gizmo entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreferencesView {
-    /// One display string per editable field, keyed like the fields.
+    /// One display string per editable field, keyed like the fields. It is
+    /// the file's value, without any live preview.
     pub row_text_by_key: BTreeMap<String, String>,
     /// The editable keys the file holds a value for. A key outside it shows
     /// its field's fallback, and its row has nothing to reset.
     pub stored_keys: BTreeSet<String>,
     /// The scene badges' icon size, in points. The shell draws with the number
-    /// rather than with the row's text, so the view parses it from the same
-    /// document the rows come from.
+    /// rather than with the row's text, and the number follows a live preview.
     pub gizmo_icon_size: f32,
     /// The project key the per-project entry is remembered under.
     pub project_name: Option<String>,
@@ -451,17 +451,8 @@ impl PreferencesView {
     /// `project_gizmo_preferences` at its defaults and `project_remembered`
     /// false.
     pub fn from_document(document: &Map<String, Value>, project_name: Option<&str>) -> Self {
-        // Step 1: build one display text per editable row, or use the row's
-        // fallback.
-        let row_text_by_key = PREFERENCE_FIELDS
-            .iter()
-            .map(|field| {
-                let row_text = lookup(document, field.key)
-                    .map(format_json_value)
-                    .unwrap_or_else(|| field.fallback.to_string());
-                (field.key.to_string(), row_text)
-            })
-            .collect();
+        // Step 1: read the editable rows' texts and which keys are stored.
+        let row_text_by_key = collect_row_texts(document);
         let stored_keys = collect_stored_keys(document);
         // Step 2: the project's own entry, when the file holds one.
         let project_entry = project_name.and_then(|name| {
@@ -482,17 +473,36 @@ impl PreferencesView {
     }
 
     /// Builds the view from the effective document (the file document with
-    /// any live preview over it), taking `stored_keys` from the file's own
-    /// document so a previewed key the file does not hold offers no reset.
-    pub fn from_document_with_stored_keys(
+    /// any live preview over it) and the file's own document.
+    ///
+    /// The row texts and `stored_keys` come from the file's own document. A
+    /// row draws its own running edit over the stored text and writes only a
+    /// text that differs from it, so a preview reported as the stored text
+    /// would make the release of a drag write nothing.
+    pub fn from_effective_and_stored_documents(
         effective_document: &Map<String, Value>,
         stored_document: &Map<String, Value>,
         project_name: Option<&str>,
     ) -> Self {
         let mut view = Self::from_document(effective_document, project_name);
+        view.row_text_by_key = collect_row_texts(stored_document);
         view.stored_keys = collect_stored_keys(stored_document);
         view
     }
+}
+
+/// Returns one display text per editable row: the value `document` holds, or
+/// the row's fallback when it holds none.
+fn collect_row_texts(document: &Map<String, Value>) -> BTreeMap<String, String> {
+    PREFERENCE_FIELDS
+        .iter()
+        .map(|field| {
+            let row_text = lookup(document, field.key)
+                .map(format_json_value)
+                .unwrap_or_else(|| field.fallback.to_string());
+            (field.key.to_string(), row_text)
+        })
+        .collect()
 }
 
 /// Returns the editable keys `document` holds a value for.
@@ -1261,14 +1271,20 @@ mod tests {
             Some(&serde_json::json!(0.5))
         );
         assert!(lookup(&file_document, FLY_SPEED_KEY).is_none());
-        let view = PreferencesView::from_document_with_stored_keys(
+        let view = PreferencesView::from_effective_and_stored_documents(
             &overlaid_document,
             &file_document,
             None,
         );
         assert!(view.is_stored(GIZMO_SCALE_KEY));
         assert!(!view.is_stored(FLY_SPEED_KEY));
-        assert_eq!(view.find_row_text(FLY_SPEED_KEY), "3.5");
+        // A running preview is not the stored text, or releasing the drag
+        // that previews it would find nothing left to write.
+        assert_eq!(view.find_row_text(GIZMO_SCALE_KEY), "0.5");
+        assert_eq!(
+            view.find_row_text(FLY_SPEED_KEY),
+            PreferencesView::from_document(&Map::new(), None).find_row_text(FLY_SPEED_KEY),
+        );
     }
 
     #[test]

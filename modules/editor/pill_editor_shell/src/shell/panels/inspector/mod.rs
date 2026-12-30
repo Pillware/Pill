@@ -59,6 +59,10 @@ pub use inspector_fields::remember_entity_row_text;
 pub use inspector_fields::slot_width_within;
 pub use inspector_fields::vector_slot_width;
 pub use inspector_fields::EntityRowInput;
+pub use inspector_fields::{
+    build_vector_link_id, draw_linked_slots, draw_vector_label_cell, queue_vector_edit,
+    read_number, replace_number, VectorEditTarget, VectorRow,
+};
 
 /// The [`inspector_widgets`] module: the inspector's field controls.
 pub mod inspector_widgets;

@@ -4,6 +4,8 @@
 //!
 //! - The three window buttons at the strip's right: minimize, maximize or
 //!   restore, and close.
+//! - The window's title before those buttons: the open scene's name and the
+//!   project's.
 //! - The drag zones on the parts of the strip nothing else draws, which move
 //!   the window and toggle maximize on a double click.
 //! - The eight resize strips along the window's own edge.
@@ -27,6 +29,13 @@
 #[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// What the window's title shows for a scene no file backs.
+pub const UNTITLED_SCENE_NAME: &str = "Untitled Scene";
 
 // =============================================================================
 // Types
@@ -173,13 +182,14 @@ pub fn draw_caption_bar(
                         .queue_window_control(WindowControl::ToggleMaximize);
                 }
             }
-            // Step 3: the project's name, where a system title bar would put
-            // it. It is painted over the last drag zone and senses nothing, so
+            // Step 3: the scene's and the project's name, where a system title
+            // bar would put a title. It is painted over the last drag zone and senses nothing, so
             // a drag that starts on it still moves the window.
             if let Some(zone) = zones.last() {
                 draw_caption_title(
                     ui,
                     caption_title_rect(caption_strip_rect, zone.left(), buttons_left),
+                    viewer.snapshot.scene_name.as_deref(),
                     &shell_input.project_name,
                 );
             }
@@ -220,13 +230,13 @@ pub fn paint_caption_accent_line(
         .rect_filled(caption_accent_rect(caption_strip_rect), 0.0, line_colour);
 }
 
-/// Returns the rectangle the project's name is right-aligned in: the room
+/// Returns the rectangle the window's title is right-aligned in: the room
 /// between what the strip already draws and the window buttons.
 ///
 /// `drawn_until_x` is where the last thing the bar drew ends - the play
-/// controls, or the last menu title when there are none - and the name takes
+/// controls, or the last menu title when there are none - and the title takes
 /// the space from there to the buttons, one gap short at each end. A strip too
-/// narrow for the gap leaves an empty rectangle, and the name is not drawn.
+/// narrow for the gap leaves an empty rectangle, and the title is not drawn.
 #[must_use]
 pub fn caption_title_rect(
     caption_strip_rect: egui::Rect,
@@ -245,25 +255,68 @@ pub fn caption_title_rect(
     )
 }
 
-/// Draws a window title's worth of text in `title_rect`, right-aligned and cut
-/// with an ellipsis when the rectangle is too narrow for it.
+/// Draws the window's title in `title_rect`, right-aligned: the open scene's
+/// name, a vertical line and the project's name.
+///
+/// The scene's name and the line are dimmer than the project's name. A
+/// `scene_name` of `None` reads "Untitled Scene". When the room is short the
+/// scene's name is cut first and then left out with its line, and a project's
+/// name too long for the rectangle is cut with an ellipsis.
 ///
 /// Nothing about it is interactive: a window's title is part of the strip a
 /// drag moves, not a control.
-pub fn draw_caption_title(ui: &mut egui::Ui, title_rect: egui::Rect, project_name: &str) {
-    if project_name.is_empty() || title_rect.width() <= 0.0 || title_rect.height() <= 0.0 {
+pub fn draw_caption_title(
+    ui: &mut egui::Ui,
+    title_rect: egui::Rect,
+    scene_name: Option<&str>,
+    project_name: &str,
+) {
+    if title_rect.width() <= 0.0 || title_rect.height() <= 0.0 {
         return;
     }
+    let caption_metrics = style::editor_tokens().caption;
     // The name reads as a title, not as a label on a panel: the strip's own
     // text colour, one step quieter than a menu title's.
-    let title_colour = ui.visuals().weak_text_color();
+    let project_name_colour = ui.visuals().weak_text_color();
+    let scene_name_colour = project_name_colour.gamma_multiply(caption_metrics.scene_name_opacity);
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(title_rect)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    child.add(
-        egui::Label::new(egui::RichText::new(project_name).color(title_colour))
+    child.spacing_mut().item_spacing.x = caption_metrics.title_gap;
+    // Step 1: the project's name, at the right.
+    if !project_name.is_empty() {
+        draw_caption_name(&mut child, project_name, project_name_colour);
+        let separator_room = caption_metrics.title_separator_width + caption_metrics.title_gap;
+        if child.available_width() < separator_room + caption_metrics.scene_name_min_width {
+            return;
+        }
+        // Step 2: the line between the two names.
+        let (separator_rect, _) = child.allocate_exact_size(
+            egui::vec2(
+                caption_metrics.title_separator_width,
+                caption_metrics.title_separator_height,
+            ),
+            egui::Sense::hover(),
+        );
+        child
+            .painter()
+            .rect_filled(separator_rect, 0.0, scene_name_colour);
+    }
+    // Step 3: the scene's name, in the room left of the line.
+    draw_caption_name(
+        &mut child,
+        scene_name.unwrap_or(UNTITLED_SCENE_NAME),
+        scene_name_colour,
+    );
+}
+
+/// Draws one name of the window's title, cut with an ellipsis when it does not
+/// fit the room `ui` has left.
+pub fn draw_caption_name(ui: &mut egui::Ui, name: &str, text_colour: egui::Color32) {
+    ui.add(
+        egui::Label::new(egui::RichText::new(name).color(text_colour))
             .selectable(false)
             .truncate(),
     );
@@ -739,6 +792,59 @@ mod tests {
             caption_title_rect(caption_strip_rect, buttons_left - 4.0, buttons_left),
             egui::Rect::NOTHING,
             "a strip with no room for the gap draws no name"
+        );
+    }
+
+    /// Draws the title in a rectangle `width` points wide and returns each text
+    /// it painted with its left edge and colour, from left to right.
+    fn collect_painted_names(
+        width: f32,
+        scene_name: Option<&str>,
+    ) -> Vec<(String, f32, egui::Color32)> {
+        let egui_context = egui::Context::default();
+        let title_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 32.0));
+        let mut frame_output = egui_context.run_ui(egui::RawInput::default(), |ui| {
+            draw_caption_title(ui, title_rect, scene_name, "cube");
+        });
+        let mut painted_names: Vec<_> = frame_output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.job.text.clone(),
+                    text.pos.x,
+                    text.galley.job.sections[0].format.color,
+                )),
+                _ => None,
+            })
+            .collect();
+        frame_output.textures_delta.clear();
+        painted_names.sort_by(|first, second| first.1.total_cmp(&second.1));
+        painted_names
+    }
+
+    /// The scene's name stands left of the project's in a dimmer colour, a
+    /// scene without a file has a placeholder name, and a title with little
+    /// room keeps the project's name alone.
+    #[test]
+    fn the_title_names_the_scene_before_the_project() {
+        let painted_names = collect_painted_names(400.0, Some("level"));
+        assert_eq!(painted_names.len(), 2, "{painted_names:?}");
+        assert_eq!(
+            (painted_names[0].0.as_str(), painted_names[1].0.as_str()),
+            ("level", "cube")
+        );
+        assert!(
+            painted_names[0].2.a() < painted_names[1].2.a(),
+            "the scene's name is the dimmer one: {painted_names:?}"
+        );
+        assert_eq!(collect_painted_names(400.0, None)[0].0, UNTITLED_SCENE_NAME);
+        assert_eq!(
+            collect_painted_names(60.0, Some("level"))
+                .iter()
+                .map(|(name, ..)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["cube"]
         );
     }
 }

@@ -30,7 +30,7 @@ use egui::{
 // Current crate
 use crate::hooks::FieldEditPhase;
 use crate::inspector::axis_label;
-use crate::preview::{draw_in_preview_state, PreviewState};
+use crate::preview::{active_preview_state, draw_in_preview_state, PreviewState};
 use crate::style;
 use crate::value_field::{add_stretched_drag_value, read_continuous_phase, NumberShape};
 
@@ -99,18 +99,31 @@ fn add_number_field_with_preview(
     preview_state: Option<PreviewState>,
 ) -> (Response, Option<FieldEditPhase>) {
     let field_id = ui.next_auto_id();
-    let draft_id = build_draft_id(field_id);
-    let is_focused = ui.memory(|memory| memory.has_focus(field_id));
-    let kept_draft = ui
-        .data(|memory_data| memory_data.get_temp::<NumberDraft>(draft_id))
-        // A text left behind belongs to the value it was typed over. Once an
-        // undo or another panel changed that value, the text is out of date.
-        .filter(|draft| is_focused || draft.original_bits == number.to_bits());
-    if is_focused || kept_draft.is_some() {
+    let kept_draft = find_number_draft(ui, field_id, *number);
+    if is_typing_number(ui, field_id, *number) {
         add_typing_field(ui, field_id, kept_draft, number, number_shape)
     } else {
         add_resting_field(ui, number, number_shape, preview_state)
     }
+}
+
+/// Returns whether the number field `field_id` holding `number` is a text box
+/// now: it has the keyboard focus, or keeps a text it could not read.
+pub(crate) fn is_typing_number(ui: &Ui, field_id: Id, number: f64) -> bool {
+    ui.memory(|memory| memory.has_focus(field_id))
+        || find_number_draft(ui, field_id, number).is_some()
+}
+
+/// Returns the text typed into the number field `field_id` that is not written
+/// yet.
+///
+/// A text left behind belongs to the value it was typed over. Once an undo or
+/// another panel changed that value, the text is out of date and is not
+/// returned.
+fn find_number_draft(ui: &Ui, field_id: Id, number: f64) -> Option<NumberDraft> {
+    let is_focused = ui.memory(|memory| memory.has_focus(field_id));
+    ui.data(|memory_data| memory_data.get_temp::<NumberDraft>(build_draft_id(field_id)))
+        .filter(|draft| is_focused || draft.original_bits == number.to_bits())
 }
 
 /// Drops the text of every number field that is being typed into, without
@@ -196,7 +209,7 @@ fn add_resting_field(
             ui,
             response.rect,
             axis_index,
-            response.dragged() || preview_state == Some(PreviewState::Active),
+            response.dragged() || active_preview_state() == Some(PreviewState::Active),
         );
     }
     if matches!(
@@ -266,7 +279,12 @@ fn add_typing_field(
             .desired_width(field_width),
     );
     if let Some(axis_index) = number_shape.axis_index {
-        paint_inner_axis_tab(ui, response.rect, axis_index, false);
+        paint_inner_axis_tab(
+            ui,
+            response.rect,
+            axis_index,
+            active_preview_state() == Some(PreviewState::Active),
+        );
     }
     let typed_number = parse_number(&draft.text);
     if typed_number.is_none() {

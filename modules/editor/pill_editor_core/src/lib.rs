@@ -113,6 +113,8 @@ pub mod browser;
 pub mod cadence;
 /// The scene viewports' orbit cameras and their navigation gestures.
 pub mod camera;
+/// The check box: an on/off value drawn as a box with a tick.
+pub mod check_box;
 /// The clipboard documents that the copy and paste commands share.
 pub mod clipboard;
 /// The combo button: an icon button with a chevron button joined to its
@@ -256,6 +258,8 @@ pub mod ui_debugger;
 /// The value fields every panel edits a value with: checkbox, number, text,
 /// choice and colour, and a stored value's row with its reset button.
 pub mod value_field;
+/// The link between a vector row's components: one edit written to all of them.
+pub mod vector_link;
 /// The viewport state a callback reads.
 pub mod viewport;
 /// The widgets gallery's content: every shared editor widget in the order the
