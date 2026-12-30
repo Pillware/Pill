@@ -232,9 +232,9 @@ pub fn write_scene(engine: &mut Engine, save_as_path: Option<&str>) -> Result<Op
             .ok_or_else(|| "the engine has no AssetManager".to_string())?;
         save_scene(world, assets, &import_registry, None)
     };
-    // Some fields cannot be written to the file: a text or list field, a float
-    // that is NaN or infinite, and a handle to an asset with no guid (game code
-    // created it instead of loading a file). Each one is a loss the author has
+    // Some fields cannot be written to the file: a list whose elements own data
+    // of their own, a float that is NaN or infinite, and a handle to an asset
+    // with no guid (game code created it instead of loading a file). Each one is a loss the author has
     // to see, so it is logged. The save still goes ahead: refusing would stop a
     // project that builds its meshes in code from saving a scene.
     if !save_report.skipped_fields.is_empty() {

@@ -71,6 +71,11 @@ impl World {
             None => crate::world::ComponentFieldLayout::from_static(fields),
         };
         self.component_field_layouts.insert(component_id, layout);
+        // The records of the fields that own data belong to the layout they
+        // were made for; the registration that brings this layout records them
+        // again.
+        self.container_fields.remove(&component_id);
+        self.unbuildable_fields.remove(&component_id);
     }
 
     /// Expands `struct:` fields into dotted leaf rows where the type's layout
@@ -83,6 +88,18 @@ impl World {
         let mut changed = false;
         self.expand_fields_into(fields, "", 0, &[], &mut expanded_fields, &mut changed);
         changed.then_some(expanded_fields)
+    }
+
+    /// The leaf rows of the struct a `struct:<path>` tag names, with offsets
+    /// from the struct's start. Returns `None` when its layout is not known.
+    pub(super) fn expand_struct_layout(
+        &self,
+        type_tag: &str,
+    ) -> Option<Vec<ComponentFieldDescriptor>> {
+        let nested_fields = self.resolve_nested_layout(type_tag.strip_prefix("struct:")?)?;
+        let mut leaf_fields = Vec::new();
+        self.expand_fields_into(&nested_fields, "", 0, &[], &mut leaf_fields, &mut false);
+        Some(leaf_fields)
     }
 
     /// Flattens `fields` into `expanded_fields`, recursing into every
@@ -234,7 +251,10 @@ impl World {
     /// whose size differs from the field's size leaves the field opaque, and so
     /// does a discriminant that does not fit the representation. Reading the
     /// field as an enum would read the wrong bytes. Handles are never enums.
-    fn resolve_enum_tag(&self, field: &ComponentFieldDescriptor) -> Option<&'static str> {
+    pub(super) fn resolve_enum_tag(
+        &self,
+        field: &ComponentFieldDescriptor,
+    ) -> Option<&'static str> {
         let path = field.type_tag.strip_prefix("struct:")?;
         if super::is_handle_tag(field.type_tag) {
             return None;

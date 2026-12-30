@@ -48,7 +48,8 @@ fn build_and_read_component<T: Copy>(
 ) -> T {
     let image = world
         .build_component_image(component_name, fields)
-        .expect("the component builds");
+        .expect("the component builds")
+        .into_plain_bytes();
     assert_eq!(image.len(), std::mem::size_of::<T>());
     // SAFETY: the image is exactly one `T`'s bytes, built by the field layer
     // for this component, and `T` is plain `Copy` data.

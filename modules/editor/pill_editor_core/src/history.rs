@@ -797,12 +797,18 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
     estimated_bytes
 }
 
-/// Returns the bytes one field value holds: a string's length, an array's
-/// elements added up, or a fixed eight for any other value.
+/// Returns the bytes one field value holds: a string's length, the elements
+/// of an array or a list and the fields of a struct added up, or a fixed eight for any other value.
 fn count_field_value_bytes(field_value: &FieldValue) -> usize {
     match field_value {
         FieldValue::Text(text) => text.len(),
-        FieldValue::Array(elements) => elements.iter().map(count_field_value_bytes).sum(),
+        FieldValue::Array(elements) | FieldValue::Elements(elements) => {
+            elements.iter().map(count_field_value_bytes).sum()
+        }
+        FieldValue::Struct(leaf_values) => leaf_values
+            .iter()
+            .map(|(leaf_name, leaf_value)| leaf_name.len() + count_field_value_bytes(leaf_value))
+            .sum(),
         _ => 8,
     }
 }

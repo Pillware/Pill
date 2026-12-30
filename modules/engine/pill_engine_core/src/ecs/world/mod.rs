@@ -545,6 +545,15 @@ pub struct World {
     /// registered the type, so a reload re-registers it with the other per-type
     /// functions.
     pub(crate) component_clone_functions: HashMap<ComponentId, crate::world::CloneColumnFn>,
+    /// The list fields of each component by name, with the functions that
+    /// reach their buffers. Compiled in the DLL that registered the type, like
+    /// the cloning functions above, and recorded again by every generation.
+    pub(crate) container_fields:
+        HashMap<ComponentId, HashMap<String, crate::component_field::RecordedContainerField>>,
+    /// The fields of each component that own data no field value describes
+    /// ([`World::record_unbuildable_fields`]). A component without an entry has
+    /// not said what it owns.
+    pub(crate) unbuildable_fields: HashMap<ComponentId, Vec<String>>,
     /// The play-mode class of every resource type, recorded at registration.
     ///
     /// A resource with no entry is game state and is restored on Stop; see
@@ -630,6 +639,8 @@ impl World {
             component_field_layouts: HashMap::new(),
             component_default_images: HashMap::new(),
             component_clone_functions: HashMap::new(),
+            container_fields: HashMap::new(),
+            unbuildable_fields: HashMap::new(),
             resource_play_states: HashMap::new(),
             resource_clone_functions: HashMap::new(),
             asset_field_types: HashMap::new(),

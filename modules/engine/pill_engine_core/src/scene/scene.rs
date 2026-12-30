@@ -24,12 +24,11 @@
 //! write numbers that mean nothing in a later run. The field layer knows what
 //! a reference is, so it is the writer.
 //!
-//! A field the field layer can describe but not read out (a `vec:` or
-//! `dynbuf:` container, or a `string`) is not written, and
-//! [`SceneSave::skipped_fields`] names it. So a save that loses data says so
-//! instead of looking complete. A `string` field is the reverse case: a load
-//! reads one from the document and writes it into the component, but a save
-//! never writes it back.
+//! A field with no saved form is not written, and
+//! [`SceneSave::skipped_fields`] names it, so a save that loses data says so
+//! instead of looking complete. That is a float that is NaN or infinite, a
+//! reference to an asset with no guid, and a list whose elements the field
+//! layer cannot read.
 //!
 //! A field the layer can find but not interpret (a `struct:` with no known
 //! layout) is saved as its raw bytes and written back unchanged. A whole
@@ -51,7 +50,6 @@
 
 // Standard library
 use std::collections::{BTreeMap, HashSet};
-use std::fmt::Write as _;
 
 // External crates
 use pill_core::telemetry::telemetry_target;
@@ -63,12 +61,13 @@ use crate::asset::{Asset, AssetLoadResult, AssetManager};
 use crate::asset_database::AssetDatabase;
 use crate::asset_import_registry::ImportRegistry;
 use crate::asset_standalone::StandaloneAsset;
-use crate::commands::{ByteComponentAdder, CommandError};
-use crate::component_field::{is_handle_tag, parse_enum_tag, EnumFieldTag, FieldValue};
+use crate::commands::CommandError;
+use crate::component_field::{FieldValue, ListElement};
 use crate::engine::Engine;
 use crate::entity::{Entity, EntityId};
-use crate::saved_references::{
-    restore_asset_reference, saved_reference, SavedAssetReference, SavedEntityLinks, SavedReference,
+use crate::saved_references::{restore_asset_reference, SavedAssetReference, SavedEntityLinks};
+use crate::scene::field_encoding::{
+    build_cleared_references, decode_field_value, encode_field_value, SavedReferenceReader,
 };
 use crate::world::{ChangeOrigin, World};
 
@@ -303,7 +302,7 @@ pub fn save_scene(
                     .push(format!("{id}: {component_name} has no field layout"));
                 continue;
             };
-            let field_values = match world.read_component_fields(entity, &component_name) {
+            let field_values = match world.read_component_fields_in_full(entity, &component_name) {
                 Ok(field_values) => field_values,
                 Err(_) => {
                     report
@@ -329,105 +328,6 @@ pub fn save_scene(
         document.entities.push(SceneEntity { id, components });
     }
     (document, report)
-}
-
-/// Returns one field value the way a scene document stores it, or `None` when
-/// it has no saved form. A heap container has none, because the field layer
-/// cannot read it out. NaN and the infinities have none either, because JSON
-/// cannot hold them, and neither does a set reference the writer cannot name.
-///
-/// `Text` and `List` both return `None` for the same reason. The field layer
-/// cannot write a heap-backed field, so a value saved here would never reach
-/// a component on load.
-fn encode_field_value(
-    world: &World,
-    assets: &AssetManager,
-    registry: &ImportRegistry,
-    field_value: &FieldValue,
-) -> Option<serde_json::Value> {
-    /// Returns `number` as a JSON number, or `None` for NaN and the infinities.
-    fn json_number(number: f64) -> Option<serde_json::Value> {
-        serde_json::Number::from_f64(number).map(serde_json::Value::Number)
-    }
-    match field_value {
-        FieldValue::F32(value) => json_number(f64::from(*value)),
-        FieldValue::F64(value) => json_number(*value),
-        FieldValue::I8(value) => Some(serde_json::json!(value)),
-        FieldValue::I16(value) => Some(serde_json::json!(value)),
-        FieldValue::I32(value) => Some(serde_json::json!(value)),
-        FieldValue::I64(value) => Some(serde_json::json!(value)),
-        FieldValue::U8(value) => Some(serde_json::json!(value)),
-        FieldValue::U16(value) => Some(serde_json::json!(value)),
-        FieldValue::U32(value) => Some(serde_json::json!(value)),
-        FieldValue::U64(value) => Some(serde_json::json!(value)),
-        FieldValue::Usize(value) => Some(serde_json::json!(value)),
-        FieldValue::Isize(value) => Some(serde_json::json!(value)),
-        FieldValue::Bool(value) => Some(serde_json::json!(value)),
-        FieldValue::Array(elements) => {
-            let mut encoded_elements = Vec::with_capacity(elements.len());
-            for element in elements {
-                encoded_elements.push(encode_field_value(world, assets, registry, element)?);
-            }
-            Some(serde_json::Value::Array(encoded_elements))
-        }
-        // An enum is saved as its variant's name, so a document survives a
-        // reordering of the declaration. A discriminant no variant declares
-        // is kept as its number rather than lost.
-        FieldValue::Enum { discriminant, .. } => Some(match field_value.enum_variant_name() {
-            Some(variant_name) => serde_json::json!(variant_name),
-            None => serde_json::json!(discriminant),
-        }),
-        FieldValue::Opaque { type_tag, bytes } => Some(serde_json::json!({
-            "opaque": hex_of(bytes),
-            "tag": type_tag,
-        })),
-        FieldValue::Text(_) | FieldValue::List { .. } => None,
-        FieldValue::Asset { .. } | FieldValue::Entity { .. } => {
-            match saved_reference(world, assets, registry, field_value) {
-                Some(SavedReference::Asset(reference)) => serde_json::to_value(reference).ok(),
-                Some(SavedReference::Entity(id)) => Some(serde_json::json!(id.to_string())),
-                // An unset reference is written as `null`, and a load reads
-                // that back as the cleared value. A set reference the writer
-                // cannot name (an asset with no guid) is left out, and the
-                // caller reports the loss.
-                None if !is_set_reference(field_value) => Some(serde_json::Value::Null),
-                None => None,
-            }
-        }
-    }
-}
-
-/// Returns whether `field_value` names an asset or an entity. Only the two
-/// reference variants can.
-fn is_set_reference(field_value: &FieldValue) -> bool {
-    match field_value {
-        FieldValue::Asset { .. } | FieldValue::Entity { .. } => !field_value.references_nothing(),
-        _ => false,
-    }
-}
-
-/// Returns `bytes` as lowercase hex, the form an opaque payload is written in.
-fn hex_of(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        // Writing into a `String` cannot fail.
-        let _ = write!(text, "{byte:02x}");
-    }
-    text
-}
-
-/// Returns the bytes `text` spells as hex, or `None` when it is not hex.
-fn bytes_of(text: &str) -> Option<Vec<u8>> {
-    let digits = text.as_bytes();
-    if !digits.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(digits.len() / 2);
-    for pair in digits.as_chunks::<2>().0 {
-        let pair_text = std::str::from_utf8(pair).ok()?;
-        bytes.push(u8::from_str_radix(pair_text, 16).ok()?);
-    }
-    Some(bytes)
 }
 
 // =============================================================================
@@ -565,10 +465,10 @@ fn load_scene_in_current_origin(
     let mut links = SavedEntityLinks::default();
     for (entity, scene_entity) in &created_entities {
         for (component_name, fields) in &scene_entity.components {
-            // The tags are copied out first, because the field loop below
+            // The shapes are copied out first, because the field loop below
             // writes through `engine.world_mut()`, which cannot run while the
             // layout borrows the world.
-            let tags: BTreeMap<String, &'static str> = {
+            let shapes: BTreeMap<String, FieldShape> = {
                 let world = engine.world();
                 let Some(component_id) = world.resolve_entity_component_id(*entity, component_name)
                 else {
@@ -579,7 +479,14 @@ fn load_scene_in_current_origin(
                 };
                 layout
                     .iter()
-                    .map(|row| (row.name.to_string(), row.type_tag))
+                    .map(|row| {
+                        let shape = FieldShape {
+                            type_tag: row.type_tag,
+                            element_count: row.element_count,
+                            list_element: world.list_element(component_id, row.name).cloned(),
+                        };
+                        (row.name.to_string(), shape)
+                    })
                     .collect()
             };
             // A freshly attached component is a zero-filled image, and a zeroed
@@ -587,18 +494,20 @@ fn load_scene_in_current_origin(
             // asset. So every reference the document does not name is cleared
             // explicitly.
             if freshly_attached.contains(&(*entity, component_name.clone())) {
-                for (field_name, tag) in &tags {
+                for (field_name, shape) in &shapes {
                     if fields.contains_key(field_name.as_str()) {
                         continue;
                     }
-                    if !is_handle_tag(tag) && tag != &"entity" {
+                    let Some(cleared_references) =
+                        build_cleared_references(shape.type_tag, shape.element_count)
+                    else {
                         continue;
-                    }
+                    };
                     if let Err(error) = engine.world_mut().write_component_field(
                         *entity,
                         component_name,
                         field_name,
-                        cleared_reference_value(tag),
+                        cleared_references,
                     ) {
                         report.skipped_fields.push(format!(
                             "{entity}: {component_name}.{field_name} was refused: {error}"
@@ -607,31 +516,32 @@ fn load_scene_in_current_origin(
                 }
             }
             for (field_name, encoded_value) in fields {
-                let Some(tag) = tags.get(field_name.as_str()).copied() else {
+                let Some(shape) = shapes.get(field_name.as_str()) else {
                     report.skipped_fields.push(format!(
                         "{entity}: {component_name}.{field_name} is not in the layout"
                     ));
                     continue;
                 };
-                let field_value = match decode_field(tag, encoded_value) {
-                    Ok(DecodedField::Plain(field_value)) => field_value,
-                    Ok(DecodedField::Asset(saved_asset_reference)) => {
-                        if let Some(sub_asset) = &saved_asset_reference.sub_asset {
-                            report.unsupported_sub_assets.push(format!(
-                                "{entity}: {component_name}.{field_name} names {sub_asset}"
-                            ));
-                        }
-                        let assets = engine
-                            .world_mut()
-                            .get_resource_mut::<AssetManager>()
-                            .expect("a world with an asset manager");
-                        restore_asset_reference(assets, database, &registry, &saved_asset_reference)
-                    }
-                    Ok(DecodedField::Entity(id)) => {
+                if shape.type_tag == "entity" {
+                    if let Some(id) = encoded_value.as_str().and_then(EntityId::parse) {
                         links.push(*entity, component_name, field_name, id);
                         continue;
                     }
-                    Ok(DecodedField::Cleared) => cleared_reference_value(tag),
+                }
+                let decoded_value = decode_field_value(
+                    shape.type_tag,
+                    shape.list_element.as_ref(),
+                    encoded_value,
+                    &mut LoadedReferenceReader {
+                        engine,
+                        database,
+                        registry: &registry,
+                        report: &mut report,
+                        field_label: format!("{entity}: {component_name}.{field_name}"),
+                    },
+                );
+                let field_value = match decoded_value {
+                    Ok(field_value) => field_value,
                     Err(reason) => {
                         report
                             .skipped_fields
@@ -658,6 +568,64 @@ fn load_scene_in_current_origin(
     let (_, unresolved_links) = links.resolve(engine.world_mut());
     report.unresolved_references = unresolved_links.len();
     report
+}
+
+/// What a load needs to know about one field to read its value.
+struct FieldShape {
+    /// The field's type tag.
+    type_tag: &'static str,
+    /// The length of a fixed array, zero for any other field.
+    element_count: usize,
+    /// The shape of a list field's elements.
+    list_element: Option<ListElement>,
+}
+
+/// Resolves the references of one field while a scene loads.
+struct LoadedReferenceReader<'a> {
+    /// The engine the scene loads into. Its entities all exist already.
+    engine: &'a mut Engine,
+    /// The index saved guids are looked up in.
+    database: &'a AssetDatabase,
+    /// The asset types that can be loaded.
+    registry: &'a ImportRegistry,
+    /// Where losses are reported.
+    report: &'a mut SceneLoad,
+    /// The entity, component and field, as a report names them.
+    field_label: String,
+}
+
+impl SavedReferenceReader for LoadedReferenceReader<'_> {
+    fn read_asset(&mut self, saved_asset_reference: &SavedAssetReference) -> FieldValue {
+        if let Some(sub_asset) = &saved_asset_reference.sub_asset {
+            self.report
+                .unsupported_sub_assets
+                .push(format!("{} names {sub_asset}", self.field_label));
+        }
+        let assets = self
+            .engine
+            .world_mut()
+            .get_resource_mut::<AssetManager>()
+            .expect("a world with an asset manager");
+        restore_asset_reference(assets, self.database, self.registry, saved_asset_reference)
+    }
+
+    fn read_entity(&mut self, saved_id: EntityId) -> FieldValue {
+        let referenced_entity = self.engine.world().entity_by_id(saved_id);
+        if referenced_entity.is_none() {
+            self.report.unresolved_references += 1;
+        }
+        let entity = referenced_entity.unwrap_or(Entity::NULL);
+        FieldValue::Entity {
+            id: entity.id(),
+            generation: entity.generation(),
+        }
+    }
+
+    fn report_partial_loss(&mut self, reason: String) {
+        self.report
+            .skipped_fields
+            .push(format!("{} {reason}", self.field_label));
+    }
 }
 
 /// Why a scene document's component could not be attached.
@@ -719,12 +687,13 @@ fn attach_component(
     // find the new row.
     engine.queue_deferred_commands(move |_world, queue| {
         if component_id.is_native_storage() {
-            queue.add_component_adder_to_entity(
-                entity,
-                Box::new(ByteComponentAdder::new(component_id, component_image)),
-            );
+            queue.add_component_adder_to_entity(entity, Box::new(component_image));
         } else {
-            queue.add_descriptor_component_to_entity(entity, component_id, component_image);
+            queue.add_descriptor_component_to_entity(
+                entity,
+                component_id,
+                component_image.into_plain_bytes(),
+            );
         }
     });
     engine
@@ -740,243 +709,6 @@ fn join_command_errors(errors: Vec<CommandError>) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("; ")
-}
-
-/// What one document value means for the field it is written into.
-enum DecodedField {
-    /// A plain value: written into the field as it is.
-    Plain(FieldValue),
-    /// An asset reference to resolve against the world's assets.
-    Asset(SavedAssetReference),
-    /// An entity reference to resolve after every entity exists.
-    Entity(EntityId),
-    /// A `null` in a reference field, meaning the cleared handle.
-    Cleared,
-}
-
-/// Decodes one document value for the field tagged `tag`.
-///
-/// `Err` carries the reason the value cannot be written, and the load report
-/// prints it next to the field. The reason is a shape the field cannot read,
-/// or a number that does not fit the field's type.
-fn decode_field(
-    tag: &'static str,
-    document_value: &serde_json::Value,
-) -> Result<DecodedField, String> {
-    if document_value.is_null() {
-        return if is_handle_tag(tag) || tag == "entity" {
-            Ok(DecodedField::Cleared)
-        } else {
-            Err("does not read".to_owned())
-        };
-    }
-    if is_handle_tag(tag) {
-        let saved_asset_reference: SavedAssetReference =
-            serde_json::from_value(document_value.clone())
-                .map_err(|_| "does not read".to_owned())?;
-        return Ok(DecodedField::Asset(saved_asset_reference));
-    }
-    if tag == "entity" {
-        return document_value
-            .as_str()
-            .and_then(EntityId::parse)
-            .map(DecodedField::Entity)
-            .ok_or_else(|| "does not read".to_owned());
-    }
-    if let Some(enum_tag) = parse_enum_tag(tag) {
-        return decode_enum_field(tag, &enum_tag, document_value).map(DecodedField::Plain);
-    }
-    if let Some(element_tag) = tag.strip_prefix("array:") {
-        // The element tag is the tail of the field's own `'static` tag, so the
-        // same decoder works for every element. This branch builds a plain
-        // array, so an element that decodes to an asset reference or an entity
-        // id is refused.
-        let elements = document_value
-            .as_array()
-            .ok_or_else(|| "does not read".to_owned())?;
-        let mut field_values = Vec::with_capacity(elements.len());
-        for element in elements {
-            match decode_field(element_tag, element)? {
-                DecodedField::Plain(element_value) => field_values.push(element_value),
-                _ => return Err("does not read".to_owned()),
-            }
-        }
-        return Ok(DecodedField::Plain(FieldValue::Array(field_values)));
-    }
-    let field_value = match tag {
-        "f32" => FieldValue::F32(narrow_to_f32(tag, document_value)?),
-        "f64" => FieldValue::F64(
-            document_value
-                .as_f64()
-                .ok_or_else(|| "does not read".to_owned())?,
-        ),
-        "i8" => FieldValue::I8(narrow_to_signed(tag, document_value)?),
-        "i16" => FieldValue::I16(narrow_to_signed(tag, document_value)?),
-        "i32" => FieldValue::I32(narrow_to_signed(tag, document_value)?),
-        "i64" => FieldValue::I64(
-            document_value
-                .as_i64()
-                .ok_or_else(|| "does not read".to_owned())?,
-        ),
-        "u8" => FieldValue::U8(narrow_to_unsigned(tag, document_value)?),
-        "u16" => FieldValue::U16(narrow_to_unsigned(tag, document_value)?),
-        "u32" => FieldValue::U32(narrow_to_unsigned(tag, document_value)?),
-        "u64" => FieldValue::U64(
-            document_value
-                .as_u64()
-                .ok_or_else(|| "does not read".to_owned())?,
-        ),
-        "usize" => FieldValue::Usize(narrow_to_unsigned(tag, document_value)?),
-        "isize" => FieldValue::Isize(narrow_to_signed(tag, document_value)?),
-        "bool" => FieldValue::Bool(
-            document_value
-                .as_bool()
-                .ok_or_else(|| "does not read".to_owned())?,
-        ),
-        "string" => FieldValue::Text(
-            document_value
-                .as_str()
-                .ok_or_else(|| "does not read".to_owned())?
-                .to_owned(),
-        ),
-        _ => {
-            return Ok(DecodedField::Plain(
-                decode_opaque_field(tag, document_value)
-                    .ok_or_else(|| "does not read".to_owned())?,
-            ));
-        }
-    };
-    Ok(DecodedField::Plain(field_value))
-}
-
-/// A whole number narrowed to a signed field's own type.
-///
-/// A value that does not fit is refused, not cast. A cast would wrap 300 into
-/// 44 with `as i8`, and leave the world holding a number the document never
-/// said. The report names the refused value.
-fn narrow_to_signed<T: TryFrom<i64>>(
-    tag: &'static str,
-    document_value: &serde_json::Value,
-) -> Result<T, String> {
-    let number = document_value
-        .as_i64()
-        .ok_or_else(|| "does not read".to_owned())?;
-    T::try_from(number).map_err(|_| format!("{document_value} does not fit a `{tag}`"))
-}
-
-/// A whole number narrowed to an unsigned field's own type, refusing a
-/// negative one and one that does not fit.
-fn narrow_to_unsigned<T: TryFrom<u64>>(
-    tag: &'static str,
-    document_value: &serde_json::Value,
-) -> Result<T, String> {
-    let number = document_value
-        .as_u64()
-        .ok_or_else(|| format!("{document_value} does not fit a `{tag}`"))?;
-    T::try_from(number).map_err(|_| format!("{document_value} does not fit a `{tag}`"))
-}
-
-/// A number narrowed to an `f32`, refusing the one cast that changes its kind:
-/// a finite value whose magnitude exceeds `f32::MAX` becomes `inf`. Rounding
-/// within range is what the type is for, so it is not a refusal.
-fn narrow_to_f32(tag: &'static str, document_value: &serde_json::Value) -> Result<f32, String> {
-    let number = document_value
-        .as_f64()
-        .ok_or_else(|| "does not read".to_owned())?;
-    let narrowed_number = number as f32;
-    if number.is_finite() && !narrowed_number.is_finite() {
-        return Err(format!("{document_value} does not fit a `{tag}`"));
-    }
-    Ok(narrowed_number)
-}
-
-/// Returns the raw bytes an opaque field was written from, tagged with the
-/// layout's own `'static` tag. A document can therefore never introduce a tag
-/// the layout does not have.
-fn decode_opaque_field(
-    tag: &'static str,
-    document_value: &serde_json::Value,
-) -> Option<FieldValue> {
-    let encoded_object = document_value.as_object()?;
-    if encoded_object.get("tag")?.as_str()? != tag {
-        return None;
-    }
-    Some(FieldValue::Opaque {
-        type_tag: tag,
-        bytes: bytes_of(encoded_object.get("opaque")?.as_str()?)?,
-    })
-}
-
-/// Decodes an enum field's document value. That is a variant name, a
-/// discriminant, or the opaque payload a document saved before the enum was
-/// declared, whose bytes hold the representation's integer.
-///
-/// # Errors
-///
-/// Returns the reason when the value has none of those shapes, or names a
-/// variant or a discriminant the enum does not declare.
-fn decode_enum_field(
-    tag: &'static str,
-    enum_tag: &EnumFieldTag,
-    document_value: &serde_json::Value,
-) -> Result<FieldValue, String> {
-    let discriminant = if let Some(variant_name) = document_value.as_str() {
-        enum_tag.discriminant_of(variant_name).ok_or_else(|| {
-            format!(
-                "`{variant_name}` is not a variant of `{}`",
-                enum_tag.type_name
-            )
-        })?
-    } else if let Some(number) = document_value.as_i64() {
-        number
-    } else {
-        legacy_opaque_discriminant(enum_tag, document_value)
-            .ok_or_else(|| "does not read".to_owned())?
-    };
-    if enum_tag.variant_name(discriminant).is_none() {
-        return Err(format!(
-            "{discriminant} is not a variant of `{}`",
-            enum_tag.type_name
-        ));
-    }
-    Ok(FieldValue::Enum {
-        type_tag: tag,
-        discriminant,
-    })
-}
-
-/// The discriminant an opaque `{ "opaque": <hex>, "tag": ... }` payload holds
-/// when its length is the enum representation's size. The bytes are
-/// native-endian, like the bytes of every component row.
-fn legacy_opaque_discriminant(
-    enum_tag: &EnumFieldTag,
-    document_value: &serde_json::Value,
-) -> Option<i64> {
-    let bytes = bytes_of(document_value.as_object()?.get("opaque")?.as_str()?)?;
-    let signed = enum_tag.representation.starts_with('i');
-    Some(match (bytes.len(), signed) {
-        (1, true) => i64::from(i8::from_ne_bytes(bytes.try_into().ok()?)),
-        (1, false) => i64::from(u8::from_ne_bytes(bytes.try_into().ok()?)),
-        (2, true) => i64::from(i16::from_ne_bytes(bytes.try_into().ok()?)),
-        (2, false) => i64::from(u16::from_ne_bytes(bytes.try_into().ok()?)),
-        (4, true) => i64::from(i32::from_ne_bytes(bytes.try_into().ok()?)),
-        (4, false) => i64::from(u32::from_ne_bytes(bytes.try_into().ok()?)),
-        (8, true) => i64::from_ne_bytes(bytes.try_into().ok()?),
-        (8, false) => i64::try_from(u64::from_ne_bytes(bytes.try_into().ok()?)).ok()?,
-        _ => return None,
-    })
-}
-
-/// The value that restores a reference field the document wrote as `null`.
-fn cleared_reference_value(tag: &str) -> FieldValue {
-    if tag == "entity" {
-        FieldValue::Entity {
-            id: Entity::NULL.id(),
-            generation: Entity::NULL.generation(),
-        }
-    } else {
-        FieldValue::unset_asset()
-    }
 }
 
 // =============================================================================
@@ -1366,13 +1098,9 @@ mod tests {
         assert!(scene_load.skipped_fields.is_empty());
     }
 
-    /// Whatever `save_scene` writes, `load_scene` restores.
-    ///
-    /// Through the field layer a heap-backed field can only be read, because
-    /// its buffer is reached through the type's own accessors and not through
-    /// the raw row bytes. So the saver leaves such a field out and reports it:
-    /// writing a `string` would put a value in the file that no load could
-    /// restore.
+    /// Whatever `save_scene` writes, `load_scene` restores, and what it cannot
+    /// write it reports. A list whose registration recorded no way to reach its
+    /// elements is such a field: only its length is known.
     #[test]
     fn a_saved_field_is_one_the_loader_accepts() {
         static LABELED_FIELDS: &[ComponentFieldDescriptor] = &[
@@ -1425,24 +1153,18 @@ mod tests {
             save_scene(world, assets, &registry, None)
         };
 
-        // Step 2: the document carries no field a load would have to refuse,
-        // and both omissions are reported rather than silent.
+        // Step 2: the text is in the document and the list is reported.
         let component_fields =
             &document.entities[0].components[&ComponentRegistry::registered_name::<Labeled>()];
-        assert!(
-            component_fields.is_empty(),
-            "a heap-backed field is never written: {component_fields:?}"
+        assert_eq!(
+            component_fields.iter().collect::<Vec<_>>(),
+            [(
+                &"label".to_owned(),
+                &serde_json::Value::from("a note's title")
+            )]
         );
-        for field in ["label", "points"] {
-            assert!(
-                save_report
-                    .skipped_fields
-                    .iter()
-                    .any(|skipped| skipped.ends_with(&format!(".{field}"))),
-                "{field} is reported as skipped: {:?}",
-                save_report.skipped_fields
-            );
-        }
+        assert_eq!(save_report.skipped_fields.len(), 1);
+        assert!(save_report.skipped_fields[0].ends_with(".points"));
     }
 
     /// A component the world knows but has no field layout for is not written,
@@ -1834,26 +1556,5 @@ mod tests {
         let damage = world.get_component::<Damage>(hero).expect("it attached");
         assert_eq!(damage.amount, 0, "300 did not wrap to 44");
         assert_eq!(damage.scale, 0.0, "1e40 did not become inf");
-    }
-
-    /// An enum field reads a variant name, a declared discriminant, or the
-    /// opaque payload a document saved before the enum was declared. A name or
-    /// number the enum does not declare is refused with a reason.
-    #[test]
-    fn an_enum_field_decodes_names_numbers_and_old_opaque_payloads() {
-        const TAG: &str = "enum:u8:Shape{Ball=0,Cuboid=1}";
-        let decoded = |document_value: serde_json::Value| match decode_field(TAG, &document_value) {
-            Ok(DecodedField::Plain(FieldValue::Enum { discriminant, .. })) => Ok(discriminant),
-            Ok(_) => Err("decoded to another kind".to_owned()),
-            Err(reason) => Err(reason),
-        };
-        assert_eq!(decoded(serde_json::json!("Cuboid")), Ok(1));
-        assert_eq!(decoded(serde_json::json!(0)), Ok(0));
-        assert_eq!(
-            decoded(serde_json::json!({ "opaque": "01", "tag": "struct:Shape" })),
-            Ok(1)
-        );
-        assert!(decoded(serde_json::json!("Pyramid")).is_err());
-        assert!(decoded(serde_json::json!(7)).is_err());
     }
 }

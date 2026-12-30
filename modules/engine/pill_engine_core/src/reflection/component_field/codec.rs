@@ -8,7 +8,7 @@
 //!   interpret.
 //! - Encode a value back into row bytes for every field the generic write path
 //!   accepts: scalars, handles, entity references and fixed arrays of scalars.
-//!   Heap containers are read-only here and every write to one is refused.
+//!   A heap container is refused here; `container.rs` builds and replaces it.
 //! - Own the size facts a row is validated against - handle size, entity
 //!   reference size, the array element size - so the reads and the writes
 //!   agree on them.
@@ -392,8 +392,8 @@ fn native_buffer_header(bytes: &[u8], offset: usize) -> Option<(*const u8, usize
 pub(super) fn decode_field(bytes: &[u8], descriptor: &ComponentFieldDescriptor) -> FieldValue {
     // Heap-backed containers are not copied out. A `vec:` or `dynbuf:` field
     // comes back as its element count, and a `string` field comes back as its
-    // text. All three are read-only here. To write one, use the accessors the
-    // derive generates for that field: they edit the live buffer in place.
+    // text. The elements of a list are read by `container.rs`, which knows
+    // their type.
     //
     // A `vec:` field and a `dynbuf:` field keep their length in different
     // words. `vec:` is a std `Vec`, whose word order the compiler chooses (see
@@ -541,8 +541,7 @@ fn decode_tagged(
 ///
 /// Returns [`ComponentFieldError::UnsupportedField`] for these refusals:
 ///
-/// - a heap-backed container, whose buffer is only writable through the
-///   field's own accessors;
+/// - a heap-backed container, which is more than bytes in a row;
 /// - a tag outside the editable vocabulary, for a field or for the elements of
 ///   a fixed array;
 /// - an enum field whose tag cannot be read, or whose value is not one of the
@@ -557,16 +556,13 @@ pub(super) fn encode_field_write(
     field_value: &FieldValue,
 ) -> Result<FieldWrite, ComponentFieldError> {
     let type_tag = descriptor.type_tag;
-    // A heap-backed container is never writable through the generic path. Its
-    // buffer is reached through the field's accessors, which edit the live
-    // container in place instead of replacing it, so an editor holding a stale
-    // copy cannot overwrite the real value here. `is_container_tag` decides
-    // which tags are heap-backed, so a container tag added there is refused
-    // here too.
+    // Writing a container's header bytes would leak the buffer it holds and
+    // could give two containers one buffer. The write paths handle these tags
+    // before they get here, so this refuses a caller that did not.
     if is_container_tag(type_tag) {
         return Err(ComponentFieldError::UnsupportedField {
             field: field_name.to_string(),
-            reason: "heap-backed fields are read-only here; edit them through the field accessors",
+            reason: "a heap-backed field cannot be written as bytes",
         });
     }
     let bytes = match (type_tag.strip_prefix("array:"), field_value) {

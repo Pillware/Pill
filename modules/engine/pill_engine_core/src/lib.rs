@@ -223,6 +223,7 @@ pub use reflection::component_field::{
 };
 pub use reflection::component_fields::{ComponentFieldId, ComponentFields};
 pub use reflection::{component_field, component_fields, component_registry, type_names};
+pub use scene::field_encoding::{decode_field_value, encode_field_value, SavedReferenceReader};
 pub use scene::saved_references::{
     restore_asset_reference, saved_reference, SavedAssetReference, SavedEntityLink,
     SavedEntityLinks, SavedReference,

@@ -31,6 +31,18 @@ struct ReferenceProbe {
     strength: f32,
 }
 
+/// A component whose fields own buffers.
+#[component]
+#[derive(Debug, Clone, PartialEq)]
+struct NotebookProbe {
+    /// A text.
+    title: String,
+    /// A list of texts.
+    pages: Vec<String>,
+    /// A list of numbers.
+    marks: Vec<f32>,
+}
+
 /// The name the world registered the probe component under.
 fn probe_component_name() -> String {
     pill_engine::component::ComponentRegistry::registered_name::<ReferenceProbe>()
@@ -248,6 +260,53 @@ fn a_recorded_reference_follows_the_restored_entity() {
     assert_eq!(read_probe(&engine, referrer).target, Entity::NULL);
     walk_history(&mut engine, HistoryDirection::Redo);
     assert_eq!(read_probe(&engine, referrer).target, restored);
+}
+
+/// Text and list fields come back with their contents, after the entity or
+/// the component alone was removed.
+#[test]
+fn undoing_a_delete_restores_text_and_list_fields() {
+    let mut engine = Engine::new();
+    pill_engine::component_registry::register_all_components(engine.world_mut())
+        .expect("registration succeeds");
+    ensure_command_resources(engine.world_mut());
+    let notebook = NotebookProbe {
+        title: "field notes".to_owned(),
+        pages: vec!["first".to_owned(), "second".to_owned()],
+        marks: vec![1.0, 2.5],
+    };
+    let entity = engine
+        .world_mut()
+        .create_entity()
+        .with(ReferenceProbe::default())
+        .with(notebook.clone())
+        .build()
+        .expect("the entity builds");
+    let entity_id = engine.world().entity_id(entity).expect("a stable id");
+    let removals = [
+        EditorCommand::RemoveComponent {
+            entity,
+            component: pill_engine::component::ComponentRegistry::registered_name::<NotebookProbe>(
+            ),
+        },
+        EditorCommand::DestroyEntity { entity },
+    ];
+    for removal in removals {
+        apply_step(&mut engine, vec![removal]);
+        assert!(engine
+            .world()
+            .get_component::<NotebookProbe>(entity)
+            .is_none());
+        walk_history(&mut engine, HistoryDirection::Undo);
+        let restored = engine
+            .world()
+            .entity_by_id(entity_id)
+            .expect("the entity is alive");
+        assert_eq!(
+            engine.world().get_component::<NotebookProbe>(restored),
+            Some(&notebook)
+        );
+    }
 }
 
 // =============================================================================

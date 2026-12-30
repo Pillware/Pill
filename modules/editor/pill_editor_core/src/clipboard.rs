@@ -202,6 +202,8 @@ pub fn format_field_value(field_value: &FieldValue) -> Option<String> {
         FieldValue::Bool(value) => value.to_string(),
         FieldValue::Array(_)
         | FieldValue::List { .. }
+        | FieldValue::Elements(_)
+        | FieldValue::Struct(_)
         | FieldValue::Text(_)
         | FieldValue::Asset { .. }
         | FieldValue::Entity { .. }

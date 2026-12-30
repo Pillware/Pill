@@ -29,6 +29,8 @@
 //!   lookup by name across the whole registry can find several registrations
 //!   under one name. No pointer into the row is handed to the caller.
 //! - `codec.rs`: turns a row's bytes into a [`FieldValue`] and back.
+//! - `container.rs`: reads and writes the contents of text and list fields.
+//! - `image.rs`: a component value built from field values, before it is in a row.
 //! - `entity_references.rs`: moves every `Entity` field that names one handle
 //!   to another handle.
 //! - `expand.rs`: flattens a nested `struct:` field into leaf rows while a
@@ -63,14 +65,19 @@
 // expansion done at registration. The two `pub use` lines keep the public
 // paths of the items those files own.
 mod codec;
+mod container;
 mod entity_references;
 mod expand;
+mod image;
 mod row;
 
 // Current crate
 use codec::ScalarKind;
 
+pub(crate) use container::RecordedContainerField;
+pub use container::{ContainerField, ContainerFieldFunctions, ListElement};
 pub use expand::MAX_EXPANDED_ELEMENTS;
+pub use image::ComponentImage;
 pub use row::format_component_debug;
 
 // =============================================================================
@@ -84,7 +91,8 @@ pub use row::format_component_debug;
 /// - the scalar primitives the engine can describe;
 /// - whole fixed-size arrays;
 /// - heap-backed containers: `List` reports a sequence's element count
-///   instead of copying it, and `Text` decodes a string;
+///   instead of copying it, `Elements` holds the whole sequence, and `Text`
+///   decodes a string;
 /// - handle and entity references;
 /// - declared enums, read as their discriminant;
 /// - `Opaque`, for a field the engine can find but not interpret (a `struct:`
@@ -93,10 +101,9 @@ pub use row::format_component_debug;
 /// `Opaque` carries the field's raw bytes so a UI can show them. The UI never
 /// builds one; it only hands back bytes it captured earlier. Those write back
 /// unchanged when their tag and size match the field's own descriptor, which
-/// is how a restore re-creates a destroyed row. `List` and `Text` are
-/// read-only here; writes go through the accessors the derive generates for
-/// the container field, which edit the live buffer instead of rebuilding the
-/// row.
+/// is how a restore re-creates a destroyed row. `List` is read-only, because
+/// it says nothing about the elements. Writing `Text` or `Elements` replaces
+/// the field's whole container.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldValue {
     /// A 32-bit IEEE-754 floating point value.
@@ -130,16 +137,22 @@ pub enum FieldValue {
     /// A heap-backed sequence field (`vec:<element_tag>` or
     /// `dynbuf:<element_tag>`), reported as its element count rather than
     /// copied. A component `Vec` can hold millions of elements, and an
-    /// inspector only needs the length. Read-only here; use the field's
-    /// accessors to edit elements.
+    /// inspector only needs the length. A write refuses it; [`Self::Elements`]
+    /// is the value that carries the contents.
     List {
         /// Element type tag from the closed vocabulary (`f32`, `struct:path`).
         element_tag: &'static str,
         /// Number of live elements in the buffer right now.
         element_count: usize,
     },
-    /// A heap-backed UTF-8 string field (`string`), decoded for display.
-    /// Read-only here; use the field's accessors to replace its contents.
+    /// Every element of a heap-backed sequence field, in order. Only the reads
+    /// that ask for the contents return it
+    /// ([`World::read_component_field_in_full`](crate::World::read_component_field_in_full)).
+    Elements(Vec<FieldValue>),
+    /// One struct inside an [`Self::Elements`] list: each of its fields by
+    /// name, a nested field by its dotted path.
+    Struct(Vec<(String, FieldValue)>),
+    /// A heap-backed UTF-8 string field (`string`).
     Text(String),
     /// A reference to an asset: a `Handle<T>` field's slot index and
     /// generation, together with the asset type the field was registered with.
@@ -281,7 +294,7 @@ impl FieldValue {
     /// The scalar variants answer with the exact `type_tag` the derive emits,
     /// so the error names both sides in the same words. The other variants
     /// answer with a short label: `asset`, `entity`, `enum`, `array`, `list`,
-    /// `text` or `opaque`. Only `entity` is also a real `type_tag`.
+    /// `elements`, `struct`, `text` or `opaque`. Only `entity` is also a real `type_tag`.
     pub(crate) fn variant_tag(&self) -> &'static str {
         match self {
             Self::F32(_) => ScalarKind::F32.tag(),
@@ -299,11 +312,36 @@ impl FieldValue {
             Self::Isize(_) => ScalarKind::Isize.tag(),
             Self::Array(_) => "array",
             Self::List { .. } => "list",
+            Self::Elements(_) => "elements",
+            Self::Struct(_) => "struct",
             Self::Text(_) => "text",
             Self::Asset { .. } => "asset",
             Self::Entity { .. } => "entity",
             Self::Enum { .. } => "enum",
             Self::Opaque { .. } => "opaque",
+        }
+    }
+
+    /// The value with `asset_type` recorded on every asset reference in it that
+    /// records none. `None` leaves the value as it is.
+    pub(crate) fn with_asset_type(self, asset_type: Option<&str>) -> Self {
+        match self {
+            Self::Asset {
+                asset_type: None,
+                index,
+                generation,
+            } => Self::Asset {
+                asset_type: asset_type.map(str::to_owned),
+                index,
+                generation,
+            },
+            Self::Array(elements) => Self::Array(
+                elements
+                    .into_iter()
+                    .map(|element| element.with_asset_type(asset_type))
+                    .collect(),
+            ),
+            other => other,
         }
     }
 
@@ -556,8 +594,7 @@ pub(crate) fn format_enum_tag(
 /// and a capacity, and reading it follows the pointer to a buffer that the
 /// value in the row owns. A descriptor row is raw bytes with no Rust value in
 /// it, so a layout that puts one of these tags on such a row claims a header
-/// the bytes never held. Storage refuses such a layout, and the generic write
-/// path refuses these tags on every row.
+/// the bytes never held. Storage refuses such a layout.
 pub(crate) fn is_container_tag(type_tag: &str) -> bool {
     type_tag == "string" || type_tag.starts_with("vec:") || type_tag.starts_with("dynbuf:")
 }

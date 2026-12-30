@@ -976,16 +976,21 @@ fn remap_component_seeds(
 }
 
 /// Replaces `previous` with `assigned` when `field_value` is a reference to it,
-/// or an array that holds one.
+/// or an array, a list or a struct that holds one.
 fn remap_field_value(field_value: &mut FieldValue, previous: Entity, assigned: Entity) {
     match field_value {
         FieldValue::Entity { id, generation } if Entity::from_raw(*id, *generation) == previous => {
             *id = assigned.id();
             *generation = assigned.generation();
         }
-        FieldValue::Array(elements) => {
-            for array_element in elements {
-                remap_field_value(array_element, previous, assigned);
+        FieldValue::Array(elements) | FieldValue::Elements(elements) => {
+            for element in elements {
+                remap_field_value(element, previous, assigned);
+            }
+        }
+        FieldValue::Struct(leaf_values) => {
+            for (_, leaf_value) in leaf_values {
+                remap_field_value(leaf_value, previous, assigned);
             }
         }
         _ => {}

@@ -221,18 +221,51 @@ impl EditorCommand {
             if !view.editable {
                 continue;
             }
-            let fields = view
-                .fields
-                .iter()
-                .map(|descriptor| descriptor.name.to_string())
-                .zip(view.field_values.iter().cloned())
-                .collect();
+            let fields = Self::capture_component_fields(engine, entity, &view.type_name)?;
             seeds.push(ComponentSeed {
                 type_name: view.type_name,
                 fields,
             });
         }
         Ok(seeds)
+    }
+
+    /// Captures every field value of one component, with lists in full, so a
+    /// restore can write them back.
+    ///
+    /// A list whose elements the engine cannot read is left out with a
+    /// warning. Writing its bare count back would fail the whole restore.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the component when its fields cannot be read.
+    fn capture_component_fields(
+        engine: &Engine,
+        entity: Entity,
+        component: &str,
+    ) -> Result<Vec<(String, FieldValue)>, String> {
+        let world = engine.world();
+        let field_values = world
+            .read_component_fields_in_full(entity, component)
+            .map_err(|error| format!("`{component}` cannot be captured: {error}"))?;
+        let layout = world
+            .resolve_entity_component_id(entity, component)
+            .and_then(|component_id| world.component_field_layout(component_id))
+            .unwrap_or_default();
+        let mut captured_fields = Vec::with_capacity(layout.len());
+        for (descriptor, field_value) in layout.iter().zip(field_values) {
+            if matches!(field_value, FieldValue::List { .. }) {
+                pill_core::warn!(
+                    target: telemetry_target::EDITOR,
+                    component = component,
+                    field = descriptor.name,
+                    "undo will bring this list back empty: its elements cannot be read"
+                );
+                continue;
+            }
+            captured_fields.push((descriptor.name.to_string(), field_value));
+        }
+        Ok(captured_fields)
     }
 
     /// Applies one command and returns the outcome the recording layer keeps.

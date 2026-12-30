@@ -58,7 +58,7 @@ fn is_field_value(
 ) -> bool {
     engine
         .world()
-        .read_component_field(entity, component, field)
+        .read_component_field_in_full(entity, component, field)
         .is_ok_and(|stored_value| stored_value == *expected_value)
 }
 
@@ -103,25 +103,11 @@ pub(super) fn apply(
                     .world()
                     .build_component_image(&seed.type_name, &seed.fields)
                     .map_err(|error| format!("{command:?}: {error}"))?;
-                // Two registrations claiming the same name is an error,
-                // not a guess, so the editor never writes into the wrong
-                // component's storage.
-                let component_id = engine
-                    .world()
-                    .resolve_component_id_by_name_any(&seed.type_name)
-                    .map_err(|error| format!("{command:?}: {error}"))?
-                    .ok_or_else(|| {
-                        format!("{command:?}: `{}` is not registered", seed.type_name)
-                    })?;
+                let component_id = component_image.component_id();
                 if component_id.is_native_storage() {
-                    native_components.push(Box::new(
-                        pill_engine::commands::ByteComponentAdder::new(
-                            component_id,
-                            component_image,
-                        ),
-                    ));
+                    native_components.push(Box::new(component_image));
                 } else {
-                    descriptor_components.push((component_id, component_image));
+                    descriptor_components.push((component_id, component_image.into_plain_bytes()));
                 }
             }
 
@@ -196,28 +182,18 @@ pub(super) fn apply(
                 .world()
                 .build_component_image(component, &[])
                 .map_err(|error| format!("{command:?}: {error}"))?;
-            let component_id = engine
-                .world()
-                .resolve_component_id_by_name_any(component)
-                .map_err(|error| format!("{command:?}: {error}"))?
-                .ok_or_else(|| format!("{command:?}: `{component}` is not registered"))?;
+            let component_id = component_image.component_id();
             let origin = resolve_editor_origin(engine, ChangeOrigin::Authoring);
             engine
                 .with_change_origin(origin, move |engine| {
                     engine.queue_deferred_commands(move |_world, queue| {
                         if component_id.is_native_storage() {
-                            queue.add_component_adder_to_entity(
-                                *entity,
-                                Box::new(pill_engine::commands::ByteComponentAdder::new(
-                                    component_id,
-                                    component_image,
-                                )),
-                            );
+                            queue.add_component_adder_to_entity(*entity, Box::new(component_image));
                         } else {
                             queue.add_descriptor_component_to_entity(
                                 *entity,
                                 component_id,
-                                component_image,
+                                component_image.into_plain_bytes(),
                             );
                         }
                     });
@@ -240,29 +216,17 @@ pub(super) fn apply(
             // Capture the field values first: the inverse re-attaches the
             // component with them. A component without a field layout has no
             // values to capture, so removing it cannot be undone.
-            let field_names: Vec<String> = engine
+            let has_field_layout = engine
                 .world()
                 .component_field_layout(component_id)
-                .map(|layout| {
-                    layout
-                        .iter()
-                        .map(|descriptor| descriptor.name.to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let captured_fields = if field_names.is_empty() {
-                None
-            } else {
-                let field_values = engine
-                    .world()
-                    .read_component_fields(*entity, component)
-                    .map_err(|error| format!("{command:?}: {error}"))?;
+                .is_some_and(|layout| !layout.is_empty());
+            let captured_fields = if has_field_layout {
                 Some(
-                    field_names
-                        .into_iter()
-                        .zip(field_values)
-                        .collect::<Vec<(String, FieldValue)>>(),
+                    super::EditorCommand::capture_component_fields(engine, *entity, component)
+                        .map_err(|error| format!("{command:?}: {error}"))?,
                 )
+            } else {
+                None
             };
             let removing_entity = *entity;
             let origin = resolve_editor_origin(engine, ChangeOrigin::Authoring);
@@ -367,7 +331,7 @@ pub(super) fn apply(
             // resolve it the same way.
             let previous = engine
                 .world()
-                .read_component_field(*entity, component, field)
+                .read_component_field_in_full(*entity, component, field)
                 .map_err(|error| format!("{command:?}: {error}"))?;
             engine
                 .world_mut()

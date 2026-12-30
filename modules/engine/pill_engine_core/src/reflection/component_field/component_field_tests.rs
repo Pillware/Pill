@@ -546,7 +546,10 @@ fn captured_opaque_payloads_round_trip_and_are_pinned_to_their_field() {
             &[("mystery".to_string(), captured_payload.clone())],
         )
         .expect("the captured image builds");
-    assert_eq!(component_image, 0xAAAA_BBBBu32.to_ne_bytes());
+    assert_eq!(
+        component_image.into_plain_bytes(),
+        0xAAAA_BBBBu32.to_ne_bytes()
+    );
 
     // A payload whose size or tag does not match the field is refused.
     let short_payload = FieldValue::Opaque {
@@ -566,10 +569,12 @@ fn captured_opaque_payloads_round_trip_and_are_pinned_to_their_field() {
         bytes: bytes.clone(),
     };
     assert_eq!(
-        world.build_component_image(
-            &component_name,
-            &[("mystery".to_string(), mistagged_payload)],
-        ),
+        world
+            .build_component_image(
+                &component_name,
+                &[("mystery".to_string(), mistagged_payload)],
+            )
+            .map(ComponentImage::into_plain_bytes),
         Err(ComponentFieldError::TypeMismatch {
             field: "mystery".to_string(),
             expected: "struct:NoSuchTypeExists",
