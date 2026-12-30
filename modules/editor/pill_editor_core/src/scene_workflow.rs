@@ -33,6 +33,7 @@ use pill_engine::{
 // Current crate
 use crate::browser;
 use crate::editor_state::{EditorCommand, EditorSelection};
+use crate::play_session::EditorPlaySession;
 use crate::scene_file::{has_foreign_content, SceneFileWatch};
 use crate::scene_revision::SceneRevisionTracker;
 
@@ -139,6 +140,21 @@ pub(crate) fn read_current_revision(world: &World) -> u64 {
     world
         .get_resource::<SceneSession>()
         .map_or(0, |session| session.scene_revisions.current_revision())
+}
+
+/// Records a scene change that no command made and no undo step reverses, such
+/// as a hot reload that reset component values. The scene then counts as
+/// unsaved until the next save.
+///
+/// During Play the change is also recorded for the scene Stop brings back,
+/// because a reload changes that scene's held copy too.
+pub fn record_irreversible_scene_change(world: &mut World) {
+    if let Some(scene_revisions) = scene_revisions_mut(world) {
+        scene_revisions.record_irreversible_change();
+    }
+    if let Some(play_session) = world.get_resource_mut::<EditorPlaySession>() {
+        play_session.record_irreversible_scene_change();
+    }
 }
 
 /// Start an empty scene: every entity is removed, no file is open, and the

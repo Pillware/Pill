@@ -743,6 +743,23 @@ impl ReloadTransaction<'_> {
                 migrated_entities = migration_report.migrated_entity_count,
                 "persistable migration complete"
             );
+            // Values that did not fit the new layout are gone, and only the
+            // person can say whether they mattered, so each type is a warning.
+            for reset_type in &migration_report.reset_types {
+                warn!(
+                    target: telemetry_target::HOT_RELOAD,
+                    module = self.subject,
+                    component = reset_type.type_name.as_str(),
+                    entities = reset_type.entity_count,
+                    "layout change reset component values to their defaults"
+                );
+            }
+            if !migration_report.reset_types.is_empty() {
+                notices::push(HostNotice::ComponentValuesReset {
+                    module: self.subject.to_string(),
+                    reset_types: migration_report.reset_types.clone(),
+                });
+            }
             if !migration_report.skipped_types.is_empty() {
                 warn!(
                     target: telemetry_target::HOT_RELOAD,

@@ -4547,6 +4547,14 @@ impl EditorWindow {
                     // install runs it.
                     self.theme_generation = self.theme_generation.wrapping_add(1);
                 }
+                // The reload changed the scene's own entities, so the scene
+                // no longer matches its file and no undo brings the values
+                // back.
+                HostNotice::ComponentValuesReset { .. } => {
+                    pill_editor_core::scene_workflow::record_irreversible_scene_change(
+                        self.host.host_mut().engine_mut().world_mut(),
+                    );
+                }
                 HostNotice::PatchFailed { function, detail } => {
                     self.notices
                         .problems
@@ -5178,8 +5186,11 @@ fn is_text_field_chord(key: KeyCode, modifiers: EngineModifiers) -> bool {
 // Editor Notices
 // =============================================================================
 
+/// How many component types a notification about reset values names.
+const RESET_TYPES_IN_NOTIFICATION: usize = 3;
+
 /// The notification a host notice becomes: a success for a reload or a live
-/// patch, a warning for a rollback and a failure for a failed build or patch,
+/// patch, a warning for a rollback or for lost component values and a failure for a failed build or patch,
 /// with what to know about it as the detail line.
 fn build_host_notification(notice: &HostNotice) -> Notification {
     match notice {
@@ -5193,6 +5204,28 @@ fn build_host_notification(notice: &HostNotice) -> Notification {
             } else {
                 Notification::success(format!("{module} reloaded in {build_ms} ms"))
             }
+        }
+        HostNotice::ComponentValuesReset {
+            module,
+            reset_types,
+        } => {
+            // The log names every component; the notification has room for a few.
+            let mut reset_descriptions: Vec<String> = reset_types
+                .iter()
+                .take(RESET_TYPES_IN_NOTIFICATION)
+                .map(|reset_type| format!("{} ({})", reset_type.type_name, reset_type.entity_count))
+                .collect();
+            if reset_types.len() > RESET_TYPES_IN_NOTIFICATION {
+                reset_descriptions.push(format!(
+                    "and {} more",
+                    reset_types.len() - RESET_TYPES_IN_NOTIFICATION
+                ));
+            }
+            Notification::warning(format!("{module} reset component values to their defaults"))
+                .with_detail(format!(
+                    "The stored values do not fit the new layout. Entities affected: {}.",
+                    reset_descriptions.join(", ")
+                ))
         }
         HostNotice::PatchApplied {
             function,

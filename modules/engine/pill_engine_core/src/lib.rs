@@ -216,7 +216,9 @@ pub use frame_breakdown::{
     FrameStepTiming, SystemTiming,
 };
 pub use hot_reload::hot_patch::{HotPatchError, HotPatchRegistry, HotSlot, PlainSlot};
-pub use hot_reload::persistence::{PersistResourceManifestEntry, ResourceSnapshot};
+pub use hot_reload::persistence::{
+    PersistResourceManifestEntry, ResetComponentType, ResourceSnapshot,
+};
 pub use pill_core::DynamicBuffer;
 pub use reflection::component_field::{
     parse_enum_tag, ComponentFieldError, EnumFieldTag, FieldValue,

@@ -34,6 +34,7 @@ use std::sync::Mutex;
 
 // External crates
 use pill_core::telemetry::telemetry_target;
+use pill_engine::ResetComponentType;
 
 // =============================================================================
 // Constants
@@ -77,6 +78,15 @@ pub enum HostNotice {
         /// not timed, as with a shader-only reload or an assembly this host
         /// did not build.
         build_ms: u64,
+    },
+    /// A reload changed the layout of component types so that the values their
+    /// entities held no longer fit, and those entities now hold the defaults.
+    ComponentValuesReset {
+        /// The module whose reload changed the layout.
+        module: String,
+        /// The component types, each with the number of entities that lost
+        /// their values.
+        reset_types: Vec<ResetComponentType>,
     },
     /// A function's body was replaced in the running game without a reload.
     PatchApplied {
@@ -138,6 +148,7 @@ fn notice_kind_log_name(notice: &HostNotice) -> &'static str {
     match notice {
         HostNotice::ModuleFailed { .. } => "module_failed",
         HostNotice::Reloaded { .. } => "module_reloaded",
+        HostNotice::ComponentValuesReset { .. } => "component_values_reset",
         HostNotice::PatchApplied { .. } => "function_patch_applied",
         HostNotice::PatchFailed { .. } => "function_patch_failed",
         HostNotice::RolledBack { .. } => "function_rolled_back",

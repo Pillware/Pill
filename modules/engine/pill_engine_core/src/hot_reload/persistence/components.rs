@@ -73,18 +73,42 @@ pub struct SkippedType {
     pub reason: String,
 }
 
+/// One component type whose stored values did not fit its new layout, so its
+/// rows were given the type's default value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetComponentType {
+    /// Registered type name of the component.
+    pub type_name: String,
+    /// Number of entities that lost their values. An entity that a play session
+    /// holds a second copy of is counted once.
+    pub entity_count: usize,
+}
+
+/// The rows one component type's migration rewrote.
+#[derive(Debug, Default)]
+pub(super) struct MigratedRows {
+    /// Number of rows whose values were carried over.
+    pub(super) migrated_row_count: usize,
+    /// The entities whose rows were given the default value instead.
+    pub(super) reset_entities: Vec<Entity>,
+}
+
 /// The result of one selective migration pass.
 ///
 /// [`World::migrate_changed_persistable_components`] returns one of these. It
 /// counts the component types and the rows that were migrated, and lists the
-/// types that had to be skipped.
+/// types whose values were lost and the types that had to be skipped.
 #[derive(Debug, Default)]
 pub struct SelectiveMigrationReport {
     /// Number of component types that were migrated.
     pub migrated_type_count: usize,
     /// Number of rows migrated across all changed types. An entity whose two
-    /// component types both changed is counted twice.
+    /// component types both changed is counted twice. Rows that were given the
+    /// default value are not counted here.
     pub migrated_entity_count: usize,
+    /// Types with rows that were given the default value, because their stored
+    /// values do not fit the new layout.
+    pub reset_types: Vec<ResetComponentType>,
     /// Types that could not be migrated selectively, with the reason.
     pub skipped_types: Vec<SkippedType>,
 }

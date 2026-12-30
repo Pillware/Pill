@@ -114,6 +114,17 @@ impl EditorPlaySession {
         });
     }
 
+    /// Records on the held scene session a change no undo step reverses, which
+    /// was made to the scene Stop brings back. Does nothing between sessions.
+    pub(crate) fn record_irreversible_scene_change(&mut self) {
+        if let Some(held_editor_state) = &mut self.held_editor_state {
+            held_editor_state
+                .scene_session
+                .scene_revisions
+                .record_irreversible_change();
+        }
+    }
+
     /// Puts the held editor state back, and drops it.
     ///
     /// Returns whether a session was holding anything. The play-time steps that
@@ -236,5 +247,19 @@ mod tests {
             None,
             "the selection comes back as it was, not where the session left it"
         );
+    }
+
+    /// A scene that a reload changed during a session comes back unsaved at
+    /// Stop, although the held copy was saved when Play started.
+    #[test]
+    fn an_irreversible_change_during_a_session_leaves_the_scene_unsaved() {
+        let mut world = World::new();
+        SceneSession::ensure(&mut world);
+        EditorPlaySession::save(&mut world);
+        crate::scene_workflow::record_irreversible_scene_change(&mut world);
+        assert!(EditorPlaySession::restore(&mut world));
+        assert!(world
+            .get_resource::<SceneSession>()
+            .is_some_and(SceneSession::is_unsaved));
     }
 }

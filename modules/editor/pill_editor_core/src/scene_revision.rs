@@ -195,6 +195,19 @@ mod tests {
         assert!(!tracker.is_unsaved());
     }
 
+    /// Undoing back to the save after a change nothing reverses, such as a
+    /// reload that reset values, does not make the scene saved again.
+    #[test]
+    fn an_undo_does_not_clear_an_irreversible_change() {
+        let mut tracker = SceneRevisionTracker::default();
+        let step = apply_recorded_edit(&mut tracker);
+        tracker.record_irreversible_change();
+        replay_step(&mut tracker, step.to_reversed());
+        assert!(tracker.is_unsaved());
+        tracker.mark_saved();
+        assert!(!tracker.is_unsaved());
+    }
+
     /// An edit applied between queueing an undo and applying it must not let
     /// the undo claim the saved state.
     #[test]

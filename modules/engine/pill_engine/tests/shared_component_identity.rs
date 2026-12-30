@@ -659,6 +659,64 @@ pub mod module_persisted {
     }
 }
 
+/// The layout a component has before a reload: the list holds fractions.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct FractionList {
+    values: Vec<f32>,
+}
+impl pill_engine::Component for FractionList {
+    fn shared_name() -> Option<&'static str> {
+        Some("reload_test::NumberList")
+    }
+}
+
+/// The layout after the reload: the list holds whole numbers, which a stored
+/// fraction does not fit.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct WholeNumberList {
+    values: Vec<u32>,
+}
+impl pill_engine::Component for WholeNumberList {
+    fn shared_name() -> Option<&'static str> {
+        Some("reload_test::NumberList")
+    }
+}
+
+/// A row whose stored values do not fit the new layout is reported as reset,
+/// apart from the rows that kept their values.
+#[test]
+fn rows_that_do_not_fit_the_new_layout_are_reported_as_reset() {
+    let mut world = World::new();
+    world.register_persistable_component::<FractionList>();
+    for values in [vec![1.5], vec![2.5, 3.5], Vec::new()] {
+        world
+            .create_entity()
+            .with(FractionList { values })
+            .build()
+            .unwrap();
+    }
+
+    let previous_metadata = world.capture_persist_type_metadata();
+    world.register_persistable_component::<WholeNumberList>();
+    let type_name = "reload_test::NumberList".to_string();
+    let changed_type_names = HashSet::from([type_name.clone()]);
+    let migration_report =
+        world.migrate_changed_persistable_components(&previous_metadata, &changed_type_names, None);
+
+    assert!(migration_report.skipped_types.is_empty());
+    assert_eq!(
+        migration_report.reset_types,
+        vec![pill_engine::ResetComponentType {
+            type_name,
+            entity_count: 2,
+        }]
+    );
+    assert_eq!(
+        migration_report.migrated_entity_count, 1,
+        "an empty list fits both layouts"
+    );
+}
+
 /// Rows survive a reload migration no matter which copy registered them.
 ///
 /// Both copies resolve to one identity, so the persist maps hold one
@@ -716,6 +774,7 @@ fn shared_rows_survive_a_migration_from_either_copy() {
         migration_report.migrated_entity_count, 2,
         "both copies' rows are carried across"
     );
+    assert!(migration_report.reset_types.is_empty());
 
     let mut query = Query::<(&ProjectPersistedSpline,)>::new(&mut world);
     let mut migrated_rows: Vec<(f32, u32)> = query
