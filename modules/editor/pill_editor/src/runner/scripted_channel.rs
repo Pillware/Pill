@@ -1536,6 +1536,10 @@ impl EditorWindow {
                 Some(path) => self.scripted_scene(EditorCommand::SceneSaveAs { path }),
                 None => self.scripted_scene(EditorCommand::SceneSave),
             },
+            ScriptedCommand::SceneReplaceFile => {
+                self.scripted_scene(EditorCommand::SceneReplaceFile)
+            }
+            ScriptedCommand::SceneKeepOpen => self.scripted_scene(EditorCommand::SceneKeepOpen),
             ScriptedCommand::DialogSetName(text) => self.scripted_dialog_set_name(&text),
             ScriptedCommand::DialogSubmit => self.scripted_dialog_submit(),
             ScriptedCommand::EditAsset(edit) => self.scripted_asset_edit(edit),

@@ -738,7 +738,10 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
             }
             // New and save are never recorded, so they cost nothing; the arm
             // only keeps the match exhaustive.
-            EditorCommand::SceneNew | EditorCommand::SceneSave => 0,
+            EditorCommand::SceneNew
+            | EditorCommand::SceneSave
+            | EditorCommand::SceneReplaceFile
+            | EditorCommand::SceneKeepOpen => 0,
             EditorCommand::SceneOpen { path } | EditorCommand::SceneSaveAs { path } => path.len(),
             // A settings write costs the directory, the path it writes and the
             // text of the value.

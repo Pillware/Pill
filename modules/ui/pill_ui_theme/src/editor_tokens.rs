@@ -891,6 +891,14 @@ token_group! {
 }
 
 token_group! {
+    /// The modal prompts the shell asks.
+    PromptMetrics, PromptMetricsOverrides, "editor.prompts" {
+        /// A prompt's width.
+        width: f32 = 420.0,
+    }
+}
+
+token_group! {
     /// The toast cards in the window's corner.
     ToastMetrics, ToastMetricsOverrides, "editor.toasts" {
         /// The space between the cards and the window's edges.
@@ -1368,6 +1376,8 @@ editor_sections! {
     caption: CaptionMetrics / CaptionMetricsOverrides,
     /// The command palette.
     command_palette: CommandPaletteMetrics / CommandPaletteMetricsOverrides,
+    /// The modal prompts.
+    prompts: PromptMetrics / PromptMetricsOverrides,
     /// The toast cards.
     toasts: ToastMetrics / ToastMetricsOverrides,
     /// The startup splash.

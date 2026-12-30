@@ -3276,6 +3276,18 @@ impl EditorWindow {
         }
     }
 
+    /// Checks the open scene's file for a change made outside the editor and
+    /// shows the notification it raises.
+    fn watch_scene_file(&mut self) {
+        let now_millis = self.started_at.elapsed().as_millis() as u64;
+        let engine = self.host.host_mut().engine_mut();
+        if let Some(notification) =
+            pill_editor_core::scene_file::watch_open_scene_file(engine, now_millis)
+        {
+            self.push_toast(notification);
+        }
+    }
+
     /// Carry out every camera request a scene view's navigation gizmo queued.
     ///
     /// The cameras are the executable's, so the shared drain cannot apply these:

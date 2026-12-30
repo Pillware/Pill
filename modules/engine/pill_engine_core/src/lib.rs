@@ -164,7 +164,7 @@ pub use assets::metadata::{
     MetadataSource, PendingReimport, ReimportOutcome, ReimportStart,
 };
 pub use assets::reference::AssetReference;
-pub use assets::standalone::{render_standalone, StandaloneAsset};
+pub use assets::standalone::{hash_file_content, render_standalone, StandaloneAsset};
 pub use assets::storage::{
     Asset, AssetBindingError, AssetBindingResult, AssetGuid, AssetLoadError, AssetLoadResult,
     AssetLoader, AssetManager, Handle,

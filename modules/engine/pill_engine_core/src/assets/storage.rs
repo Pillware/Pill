@@ -689,6 +689,21 @@ pub struct AssetManager {
     registered_names: HashMap<String, String>,
     /// The change counter that renderer upload caches compare against.
     revision: u64,
+    /// What each loaded standalone asset was built from, by its guid.
+    ///
+    /// A removed asset leaves its record behind. The next load under that guid
+    /// replaces it.
+    standalone_sources: HashMap<AssetGuid, StandaloneSource>,
+}
+
+/// The file content a loaded standalone asset was built from.
+#[derive(Clone, Copy, Debug)]
+struct StandaloneSource {
+    /// The hash of the file's bytes; see [`crate::asset_standalone::hash_file_content`].
+    content_hash: u64,
+    /// The asset's content version right after it was built. A later version
+    /// means code changed the value, so it no longer matches the file.
+    content_version: Option<u64>,
 }
 
 /// The shared name that the store's C# mirror registers the manager under
@@ -750,6 +765,48 @@ where
 }
 
 impl AssetManager {
+    /// Records that the live asset under `handle` was just built from a
+    /// standalone file whose bytes hash to `content_hash`.
+    pub(crate) fn record_standalone_source<T>(
+        &mut self,
+        handle: Handle<T>,
+        guid: AssetGuid,
+        content_hash: u64,
+    ) where
+        T: Asset + TraitAccessible<dyn Asset>,
+    {
+        let content_version = self.content_version(handle);
+        self.standalone_sources.insert(
+            guid,
+            StandaloneSource {
+                content_hash,
+                content_version,
+            },
+        );
+    }
+
+    /// The hash of the file content the standalone asset `guid` was last built
+    /// from, or `None` when no standalone file was loaded under that guid.
+    ///
+    /// Compare it with [`crate::asset_standalone::hash_file_content`] to learn
+    /// whether the file changed since.
+    pub fn find_standalone_content_hash(&self, guid: AssetGuid) -> Option<u64> {
+        Some(self.standalone_sources.get(&guid)?.content_hash)
+    }
+
+    /// Whether the standalone asset `guid`, now at `content_version`, still has
+    /// the value that content hashing to `content_hash` builds.
+    pub(crate) fn matches_standalone_source(
+        &self,
+        guid: AssetGuid,
+        content_hash: u64,
+        content_version: Option<u64>,
+    ) -> bool {
+        self.standalone_sources.get(&guid).is_some_and(|source| {
+            source.content_hash == content_hash && source.content_version == content_version
+        })
+    }
+
     /// The assets of type `T`, for a loop over many handles: finds the type's storage once, saving
     /// the hash lookups [`Self::get`] repeats per handle.
     pub fn slots<T>(&self) -> AssetSlots<'_, T>

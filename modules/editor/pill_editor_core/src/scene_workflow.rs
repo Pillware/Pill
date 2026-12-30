@@ -33,6 +33,7 @@ use pill_engine::{
 // Current crate
 use crate::browser;
 use crate::editor_state::{EditorCommand, EditorSelection};
+use crate::scene_file::{has_foreign_content, SceneFileWatch};
 use crate::scene_revision::SceneRevisionTracker;
 
 // =============================================================================
@@ -59,6 +60,17 @@ pub struct SceneSession {
     /// The state the world shows and the state the file holds, which the
     /// unsaved marker compares.
     pub scene_revisions: SceneRevisionTracker,
+    /// Whether the scene's file changed since the editor read or wrote it.
+    pub file_watch: SceneFileWatch,
+}
+
+/// What a save does when the scene's file changed outside the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangedFilePolicy {
+    /// Write nothing and ask the person.
+    Ask,
+    /// Replace the file, because the person chose to.
+    Replace,
 }
 
 impl Resource for SceneSession {
@@ -76,10 +88,11 @@ impl SceneSession {
         crate::commands::ensure_resource::<SceneSession>(world);
     }
 
-    /// Whether the world differs from what was last saved or opened.
+    /// Whether the world differs from the scene's file: it was edited since the
+    /// last save, or the file was changed or deleted outside the editor.
     #[must_use]
     pub fn is_unsaved(&self) -> bool {
-        self.scene_revisions.is_unsaved()
+        self.scene_revisions.is_unsaved() || self.file_watch.change().is_some()
     }
 
     /// The open scene's name as a person reads it: the file name without its
@@ -137,6 +150,7 @@ pub fn start_new_scene(engine: &mut Engine) -> usize {
     let world = engine.world_mut();
     if let Some(session) = world.get_resource_mut::<SceneSession>() {
         session.open_scene = None;
+        session.file_watch = SceneFileWatch::default();
         session.scene_revisions.mark_saved();
     }
     reset_document_state(world);
@@ -160,6 +174,7 @@ pub fn open_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, String> 
     // A standalone scene carries its guid in the file's own header; the editor
     // needs it to save the file back under the same identity.
     let guid = guid.ok_or_else(|| format!("the scene file `{path}` carries no guid"))?;
+    let file_watch = SceneFileWatch::from_content_hash(read_loaded_content_hash(engine, guid));
     // Step 2: Replace the world.
     let asset_database = scene_database(engine);
     clear_world(engine.world_mut());
@@ -171,6 +186,7 @@ pub fn open_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, String> 
             path: path.to_string(),
             guid,
         });
+        session.file_watch = file_watch;
         session.scene_revisions.mark_saved();
     }
     reset_document_state(world);
@@ -197,15 +213,24 @@ pub fn open_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, String> 
 /// is on disk, and a file the engine cannot read is reported here instead of at
 /// the next open.
 ///
+/// When the open scene's file changed outside the editor, `changed_file_policy`
+/// decides whether it is replaced. Asking sets the question in the session's
+/// [`SceneFileWatch`] and writes nothing.
+///
 /// # Errors
 ///
-/// Returns an error when no asset types are registered, when no scene is open
+/// Returns an error when the open scene's file changed outside the editor and
+/// the person has to be asked first, when no asset types are registered, when no scene is open
 /// and `save_as_path` is `None`, when no asset directory is mounted, or when
 /// the engine has no [`AssetManager`].
 ///
 /// It also fails when the document cannot be rendered or written, or when the
 /// written file does not read back with the guid chosen for it.
-pub fn write_scene(engine: &mut Engine, save_as_path: Option<&str>) -> Result<OpenScene, String> {
+pub fn write_scene(
+    engine: &mut Engine,
+    save_as_path: Option<&str>,
+    changed_file_policy: ChangedFilePolicy,
+) -> Result<OpenScene, String> {
     // Step 1: Find the open scene and the file to write.
     let import_registry = engine
         .world()
@@ -223,6 +248,10 @@ pub fn write_scene(engine: &mut Engine, save_as_path: Option<&str>) -> Result<Op
     let asset_directory = pill_engine::asset_store::mounted_directory()
         .ok_or("no asset directory is mounted".to_owned())?;
     let scene_file_path = asset_directory.join(&target);
+    let is_open_scene_target = open_scene.as_ref().is_some_and(|open| open.path == target);
+    if is_open_scene_target && changed_file_policy == ChangedFilePolicy::Ask {
+        refuse_changed_file(engine, &target, &scene_file_path)?;
+    }
 
     // Step 2: Build the document and report what the file cannot hold.
     let (document, save_report) = {
@@ -293,9 +322,11 @@ pub fn write_scene(engine: &mut Engine, save_as_path: Option<&str>) -> Result<Op
         ));
     }
     let saved_scene = OpenScene { path: target, guid };
+    let file_watch = SceneFileWatch::from_content_hash(read_loaded_content_hash(engine, guid));
     let world = engine.world_mut();
     if let Some(session) = world.get_resource_mut::<SceneSession>() {
         session.open_scene = Some(saved_scene.clone());
+        session.file_watch = file_watch;
         session.scene_revisions.mark_saved();
     }
     pill_core::debug!(
@@ -307,6 +338,38 @@ pub fn write_scene(engine: &mut Engine, save_as_path: Option<&str>) -> Result<Op
         "scene saved"
     );
     Ok(saved_scene)
+}
+
+/// Refuses a save whose target changed outside the editor, and asks the person
+/// what to do with it.
+///
+/// # Errors
+///
+/// Returns the refusal when the file at `scene_file_path` holds content the
+/// editor did not read or write.
+fn refuse_changed_file(
+    engine: &mut Engine,
+    scene_path: &str,
+    scene_file_path: &Path,
+) -> Result<(), String> {
+    let Some(session) = engine.world_mut().get_resource_mut::<SceneSession>() else {
+        return Ok(());
+    };
+    if !has_foreign_content(&session.file_watch, scene_file_path) {
+        return Ok(());
+    }
+    session.file_watch.ask_before_replacing();
+    Err(format!(
+        "`{scene_path}` changed outside the editor; replace it or reload it first"
+    ))
+}
+
+/// The hash of the file content the loaded scene `guid` was built from.
+fn read_loaded_content_hash(engine: &Engine, guid: AssetGuid) -> Option<u64> {
+    engine
+        .world()
+        .get_resource::<AssetManager>()?
+        .find_standalone_content_hash(guid)
 }
 
 /// The guid the scene file at `scene_path` already carries, or `None` when it
@@ -362,6 +425,8 @@ pub fn is_document_command(command: &EditorCommand) -> bool {
         EditorCommand::SceneNew
             | EditorCommand::SceneOpen { .. }
             | EditorCommand::SceneSave
+            | EditorCommand::SceneReplaceFile
+            | EditorCommand::SceneKeepOpen
             | EditorCommand::SceneSaveAs { .. }
     )
 }

@@ -4185,6 +4185,16 @@ fn apply_asset_changes(host: &mut DevHost) -> usize {
                 if !is_wanted && !registry.is_loaded(assets, path) {
                     continue;
                 }
+                // The editor loads a file it writes at once, and the watcher
+                // reports the write afterwards. Nothing is left to read then.
+                if registry.is_file_content_loaded(assets, path) {
+                    debug!(
+                        target: telemetry_target::HOT_RELOAD,
+                        asset = source.as_str(),
+                        "[assets] the file's content is already loaded"
+                    );
+                    continue;
+                }
                 let import_outcome =
                     registry.import(assets, path, pill_engine::MetadataPolicy::CreateIfMissing);
                 match import_outcome {

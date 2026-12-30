@@ -59,10 +59,10 @@ use crate::asset_metadata::{
     MetadataPolicy, MetadataSource, PendingReimport, ReimportStart, METADATA_EXTENSION,
 };
 use crate::asset_standalone::{
-    default_standalone_document, normalize_standalone_document, standalone_document_json,
-    StandaloneAsset,
+    default_standalone_document, hash_file_content, normalize_standalone_document,
+    standalone_document_json, StandaloneAsset,
 };
-use crate::asset_store::pack_key;
+use crate::asset_store::{self, pack_key};
 use crate::resource::Resource;
 
 // =============================================================================
@@ -1348,6 +1348,29 @@ impl ImportRegistry {
             .is_ok_and(|functions| (functions.is_loaded)(assets, path))
     }
 
+    /// Whether the standalone asset loaded under `path`'s name already has the
+    /// value its file builds, so reading the file again changes nothing.
+    ///
+    /// It is `false` for a sourced asset, for a path nothing has loaded, for a
+    /// file that cannot be read, and for an asset code changed after it was
+    /// loaded. Code that writes a standalone file and loads it at once uses
+    /// this to recognize its own write when a file watcher reports it.
+    pub fn is_file_content_loaded(&self, assets: &AssetManager, path: &Path) -> bool {
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        if !extension.is_some_and(|extension| self.is_standalone_extension(extension)) {
+            return false;
+        }
+        let (Some(guid), Ok(bytes)) = (self.guid_by_path(assets, path), asset_store::read(path))
+        else {
+            return false;
+        };
+        assets.matches_standalone_source(
+            guid,
+            hash_file_content(&bytes),
+            self.content_version(assets, guid),
+        )
+    }
+
     /// Drop the asset loaded under `path`'s name, if there is one. A delete
     /// calls this once the file is gone, so a new file at the same path does
     /// not collide with the old asset's guid. The handles to the asset resolve
@@ -2066,6 +2089,58 @@ mod tests {
         assert!(registry
             .default_document(Text::metadata_type_name())
             .is_err());
+    }
+
+    /// A standalone file counts as loaded until its content or the loaded value
+    /// changes. A sourced file never does, because its settings can change
+    /// without it.
+    #[test]
+    fn a_standalone_file_is_loaded_until_it_or_its_value_changes() {
+        let res = ScratchRes::new("content-loaded");
+        let write_label = |body: &str| {
+            res.write(
+                "a.label",
+                &format!(
+                    r#"{{"format_version": 1, "asset_type": "{}", "guid": "0f9d3b1e6c554c0a9d5e2a7b8c1d4e6f", "asset": {body}}}"#,
+                    Label::metadata_type_name()
+                ),
+            );
+        };
+        write_label(r#"{"text": null}"#);
+        res.write("a.txt", "hello");
+        let text = ImportRegistrationMarker::<Text>::new();
+        let label = ImportRegistrationMarker::<Label>::new();
+        let mut registry = ImportRegistry::default();
+        registry.register::<Text>(text.alive()).unwrap();
+        registry
+            .register_standalone::<Label>(label.alive())
+            .unwrap();
+        let mut assets = AssetManager::new();
+        let label_path = Path::new("a.label");
+
+        assert!(!registry.is_file_content_loaded(&assets, label_path));
+        for path in ["a.label", "a.txt"] {
+            registry
+                .import(
+                    &mut assets,
+                    Path::new(path),
+                    MetadataPolicy::CreateIfMissing,
+                )
+                .unwrap();
+        }
+        assert!(registry.is_file_content_loaded(&assets, label_path));
+        assert!(!registry.is_file_content_loaded(&assets, Path::new("a.txt")));
+
+        // The same document written another way is other content.
+        write_label(r#"{ "text": null }"#);
+        assert!(!registry.is_file_content_loaded(&assets, label_path));
+        registry.reimport(&mut assets, label_path).unwrap();
+        assert!(registry.is_file_content_loaded(&assets, label_path));
+
+        // A value code changed is no longer the one the file builds.
+        let handle = assets.handle_by_name::<Label>("a.label").unwrap();
+        let _ = assets.get_mut(handle);
+        assert!(!registry.is_file_content_loaded(&assets, label_path));
     }
 
     /// A scan imports standalone files after every sourced one, so a label

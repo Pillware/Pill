@@ -586,6 +586,12 @@ pub enum EditorCommand {
     },
     /// Write the world to the open scene, keeping its guid.
     SceneSave,
+    /// Write the world to the open scene even though its file changed outside
+    /// the editor. The person's answer to a save that was held back.
+    SceneReplaceFile,
+    /// Keep the scene that is open although its file changed outside the
+    /// editor, and close the question about it.
+    SceneKeepOpen,
     /// Write the world to `path`, taking over that file's guid when it exists
     /// and a fresh one otherwise.
     SceneSaveAs {
@@ -752,6 +758,8 @@ impl EditorCommand {
             | EditorCommand::SceneNew
             | EditorCommand::SceneOpen { .. }
             | EditorCommand::SceneSave
+            | EditorCommand::SceneReplaceFile
+            | EditorCommand::SceneKeepOpen
             | EditorCommand::SceneSaveAs { .. } => {}
         }
         identifiers
@@ -887,6 +895,8 @@ impl EditorCommand {
             | EditorCommand::SceneNew
             | EditorCommand::SceneOpen { .. }
             | EditorCommand::SceneSave
+            | EditorCommand::SceneReplaceFile
+            | EditorCommand::SceneKeepOpen
             | EditorCommand::SceneSaveAs { .. } => {}
         }
     }
@@ -963,6 +973,8 @@ impl EditorCommand {
             | EditorCommand::SceneNew
             | EditorCommand::SceneOpen { .. }
             | EditorCommand::SceneSave
+            | EditorCommand::SceneReplaceFile
+            | EditorCommand::SceneKeepOpen
             | EditorCommand::SceneSaveAs { .. } => CommandFamily::Document,
             EditorCommand::ImportFiles { .. }
             | EditorCommand::RemoveFiles { .. }

@@ -128,9 +128,11 @@ pub fn import_scene_document(
         .get_resource_mut::<crate::asset::AssetManager>()
         .ok_or_else(|| "the engine has no AssetManager".to_string())?;
     // Step 3: Import the scene and read its document back out. The guid comes
-    // from the file's own header, which a standalone scene always carries.
+    // from the file's own header, which a standalone scene always carries. A
+    // scene that is already loaded is read again, because its file may have
+    // changed since.
     let scene_import = assets
-        .import_standalone_asset::<Scene>(Path::new(path))
+        .reimport_standalone::<Scene>(Path::new(path))
         .map_err(|error| format!("`{path}` did not load: {error}"))?;
     let guid = scene_import.guid;
     let document = assets

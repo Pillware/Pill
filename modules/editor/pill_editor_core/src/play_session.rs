@@ -147,6 +147,11 @@ impl EditorPlaySession {
             scene_session
                 .scene_revisions
                 .follow_play_session(&live_session.scene_revisions);
+            // The file is the same one, so what the session wrote to it is not
+            // a change from outside.
+            if scene_session.open_scene == live_session.open_scene {
+                scene_session.file_watch = live_session.file_watch.clone();
+            }
             *live_session = scene_session;
         }
         true

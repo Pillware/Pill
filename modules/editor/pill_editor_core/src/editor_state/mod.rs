@@ -1228,6 +1228,8 @@ pub struct EditorSnapshot {
     /// Whether the scene has edits that were not saved. The title bar draws an
     /// asterisk after the scene's name while it has.
     pub is_scene_unsaved: bool,
+    /// The question about the open scene's file that waits for an answer.
+    pub scene_file_question: Option<crate::scene_file::SceneFileQuestion>,
     /// Whether a scene file is open. Save greys out when nothing is.
     pub scene_open: bool,
     /// Where Save As writes by default: the open scene's path, or
@@ -1418,6 +1420,10 @@ impl EditorSnapshot {
                 .world()
                 .get_resource::<crate::scene_workflow::SceneSession>()
                 .is_some_and(crate::scene_workflow::SceneSession::is_unsaved),
+            scene_file_question: engine
+                .world()
+                .get_resource::<crate::scene_workflow::SceneSession>()
+                .and_then(|session| session.file_watch.question()),
             scene_open: engine
                 .world()
                 .get_resource::<crate::scene_workflow::SceneSession>()
@@ -1588,6 +1594,7 @@ impl EditorSnapshot {
             || previous.scene_name != current.scene_name
             || previous.is_scene_unsaved != current.is_scene_unsaved
             || previous.scene_open != current.scene_open
+            || previous.scene_file_question != current.scene_file_question
             || previous.scene_save_path != current.scene_save_path
         {
             changed_field_names.push("scene");

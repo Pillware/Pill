@@ -617,6 +617,11 @@ pub fn run_frame(
                 viewer.snapshot,
                 &mut viewer.overlay_regions,
             );
+            pill_editor_shell::shell::draw_scene_file_prompt(
+                ui.ctx(),
+                viewer.snapshot,
+                viewer.pending_editor_commands,
+            );
             pill_editor_shell::shell::draw_about_window(
                 ui.ctx(),
                 &mut menubar.about_open,

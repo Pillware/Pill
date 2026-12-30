@@ -67,6 +67,10 @@ from core.editor_log_tokens import (
     SAFE_MODE_RETRY_BUTTON_TOKEN,
     SAFE_MODE_RETRY_TOKEN,
     SAFE_MODE_TOKEN,
+    SCENE_FILE_CHANGED_TOKEN,
+    SCENE_FILE_MISSING_TOKEN,
+    SCENE_FILE_MOVED_TOKEN,
+    SCENE_KEPT_TOKEN,
     SCENE_NEW_TOKEN,
     SCENE_OPENED_TOKEN,
     SCENE_SAVED_TOKEN,
@@ -735,6 +739,72 @@ def check_unsaved_marker(session: EditorSession, scene_path: str) -> None:
     print_ok("every scene edit marked the scene unsaved, and undo and save cleared it")
 
 
+# Changes the saved scene's file outside the editor, and checks that the editor
+# asks about an edit, holds back the save that would lose it, follows a rename
+# and reports a delete. Ends with the scene saved under its first path.
+def check_scene_file_changes(
+    session: EditorSession, scene_path: str, scene_file: Path
+) -> None:
+    # The host reports the editor's own save too, so by the time an outside edit
+    # of the same file is noticed, that report was handled as well.
+    begin = session.length()
+    session.send("scene save {}".format(scene_path))
+    session.wait(re.escape(SCENE_SAVED_TOKEN), 60, "the save before the edits", begin)
+    session.wait(
+        re.escape("[assets] the file's content is already loaded"),
+        30,
+        "the host recognizing the editor's own save",
+        begin,
+    )
+    assert "[assets] reimported" not in session.read_since(begin), (
+        "the editor's own save was reimported"
+    )
+    assert SCENE_FILE_CHANGED_TOKEN not in session.read_since(begin), (
+        "the editor's own save was reported as a change"
+    )
+
+    begin = session.length()
+    edited_text = scene_file.read_text(encoding="utf-8") + "\n"
+    scene_file.write_text(edited_text, encoding="utf-8", newline="\n")
+    session.wait(re.escape(SCENE_FILE_CHANGED_TOKEN), 30, "the edited scene file", begin)
+    session.send("key Escape")
+    session.wait(re.escape(SCENE_KEPT_TOKEN), 30, "the scene kept open", begin)
+
+    begin = session.length()
+    session.send("scene save")
+    session.wait(
+        "changed outside the editor", 30, "the save that was held back", begin
+    )
+    assert scene_file.read_text(encoding="utf-8") == edited_text, (
+        "the save replaced the edited file without an answer"
+    )
+    session.send("scene replace")
+    session.wait(re.escape(SCENE_SAVED_TOKEN), 60, "the save that replaces", begin)
+    assert scene_file.read_text(encoding="utf-8") != edited_text
+    print_ok("an outside edit of the open scene asked before the save replaced it")
+
+    moved_file = scene_file.with_name("egui_suite_moved.scene")
+    try:
+        for source_file, target_file in (
+            (scene_file, moved_file),
+            (moved_file, scene_file),
+        ):
+            begin = session.length()
+            source_file.rename(target_file)
+            session.wait(
+                re.escape(SCENE_FILE_MOVED_TOKEN), 30, "the moved scene file", begin
+            )
+    finally:
+        moved_file.unlink(missing_ok=True)
+    begin = session.length()
+    scene_file.unlink()
+    session.wait(re.escape(SCENE_FILE_MISSING_TOKEN), 30, "the deleted file", begin)
+    session.send("scene save")
+    session.wait(re.escape(SCENE_SAVED_TOKEN), 60, "the scene saved again", begin)
+    assert scene_file.is_file(), "the save did not write the deleted scene again"
+    print_ok("a renamed scene file was followed and a deleted one was reported")
+
+
 def step_14_module_panels(session: EditorSession, binary: Path, project: str) -> None:
     # Step 14: module panels. The shell module registers an
     # editor panel of its own; the tab docks, the layout remembers it by panel
@@ -1059,6 +1129,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
             begin,
         )
         check_unsaved_marker(panels, scene_path)
+        check_scene_file_changes(panels, scene_path, scene_file)
         begin = panels.length()
         panels.send("scene new")
         panels.wait(re.escape(SCENE_NEW_TOKEN), 60, "the new scene", begin)

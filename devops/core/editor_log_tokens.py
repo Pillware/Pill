@@ -300,6 +300,10 @@ CONSOLE_DUMP_PATTERN = (
     + r"\s+wrap=(?P<wrap>true|false)"
 )
 QUIT_REQUESTED_TOKEN = "quit requested"
+SCENE_FILE_CHANGED_TOKEN = "scene file changed on disk"
+SCENE_FILE_MISSING_TOKEN = "scene file missing"
+SCENE_FILE_MOVED_TOKEN = "scene file moved"
+SCENE_KEPT_TOKEN = "scene kept open"
 SCENE_NEW_TOKEN = "scene new"
 SCENE_OPENED_TOKEN = "scene opened"
 SCENE_SAVED_TOKEN = "scene saved"
