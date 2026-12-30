@@ -4027,6 +4027,120 @@ mod tests {
         }
     }
 
+    /// Queues `commands` as one recorded step and applies it.
+    fn apply_recorded_step(engine: &mut Engine, commands: Vec<EditorCommand>) {
+        let world = engine.world_mut();
+        crate::commands::ensure_command_resources(world);
+        world
+            .get_resource_mut::<crate::commands::PendingEditorCommands>()
+            .expect("the command queue exists")
+            .push_recorded(commands, "test edit", None);
+        crate::drain::apply_pending_batches(engine, 0);
+    }
+
+    /// The command that deletes the note the reference tests point at.
+    fn build_note_delete() -> EditorCommand {
+        EditorCommand::DeleteAssetFile {
+            path: "a.note".to_owned(),
+        }
+    }
+
+    /// Undoing the delete of an asset brings its handle back, so the field that
+    /// names it resolves without being picked again. That holds after a redo
+    /// too, and while another asset was loaded in between.
+    #[test]
+    fn undoing_an_asset_delete_restores_the_references_to_it() {
+        let _mount = crate::test_support::lock_asset_mount();
+        let (mut engine, entity, component_type_name, test_directory) =
+            build_reference_engine("delete-undo");
+        apply_recorded_step(
+            &mut engine,
+            vec![pick_asset_reference(
+                entity,
+                &component_type_name,
+                Some("a.note"),
+            )],
+        );
+        let note_label = AssetReferenceLabel::Named("a.note".to_owned());
+        assert_eq!(read_note_field_label(&engine, entity), note_label);
+
+        apply_recorded_step(&mut engine, vec![build_note_delete()]);
+        assert!(!test_directory.join("a.note").exists());
+        assert_ne!(read_note_field_label(&engine, entity), note_label);
+        let failures = EditorCommand::apply(
+            &mut engine,
+            &[pick_asset_reference(
+                entity,
+                &component_type_name,
+                Some("b.note"),
+            )],
+        );
+        assert!(failures.is_empty(), "{failures:?}");
+
+        // The unrecorded pick above moved the field to the other note; put the
+        // deleted note's handle back the way the history does.
+        crate::drain::step_history(&mut engine, crate::drain::HistoryDirection::Undo);
+        crate::drain::apply_pending_batches(&mut engine, 0);
+        assert!(test_directory.join("a.note").exists());
+        crate::drain::step_history(&mut engine, crate::drain::HistoryDirection::Undo);
+        crate::drain::step_history(&mut engine, crate::drain::HistoryDirection::Redo);
+        crate::drain::apply_pending_batches(&mut engine, 0);
+        assert_eq!(read_note_field_label(&engine, entity), note_label);
+
+        // The field keeps the handle through a redo and a second undo.
+        crate::drain::step_history(&mut engine, crate::drain::HistoryDirection::Redo);
+        crate::drain::apply_pending_batches(&mut engine, 0);
+        assert_ne!(read_note_field_label(&engine, entity), note_label);
+        crate::drain::step_history(&mut engine, crate::drain::HistoryDirection::Undo);
+        crate::drain::apply_pending_batches(&mut engine, 0);
+        assert_eq!(read_note_field_label(&engine, entity), note_label);
+
+        let _ = std::fs::remove_dir_all(&test_directory);
+    }
+
+    /// A file deleted while the game runs stays deleted at Stop, and its undo
+    /// step moves to the document's history. A play-time entity edit does not.
+    #[test]
+    fn an_asset_deleted_during_play_can_be_undone_after_stop() {
+        let _mount = crate::test_support::lock_asset_mount();
+        let (mut engine, entity, component_type_name, test_directory) =
+            build_reference_engine("play-delete");
+        apply_recorded_step(
+            &mut engine,
+            vec![pick_asset_reference(
+                entity,
+                &component_type_name,
+                Some("a.note"),
+            )],
+        );
+        let note_label = AssetReferenceLabel::Named("a.note".to_owned());
+
+        engine.set_run_mode(pill_engine::RunMode::Editing);
+        let failures = EditorCommand::apply(&mut engine, &[EditorCommand::EnterPlay]);
+        assert!(failures.is_empty(), "{failures:?}");
+        apply_recorded_step(
+            &mut engine,
+            vec![pick_asset_reference(entity, &component_type_name, None)],
+        );
+        apply_recorded_step(&mut engine, vec![build_note_delete()]);
+        let failures = EditorCommand::apply(&mut engine, &[EditorCommand::ExitPlay]);
+        assert!(failures.is_empty(), "{failures:?}");
+
+        assert!(!test_directory.join("a.note").exists());
+        let undo_depth = engine
+            .world()
+            .get_resource::<crate::history::CommandHistory>()
+            .expect("the history exists")
+            .undo_depth();
+        assert_eq!(undo_depth, 2, "the pick before Play, and the delete");
+        crate::drain::step_history(&mut engine, crate::drain::HistoryDirection::Undo);
+        crate::drain::apply_pending_batches(&mut engine, 0);
+        assert!(test_directory.join("a.note").exists());
+        assert_eq!(read_note_field_label(&engine, entity), note_label);
+
+        let _ = std::fs::remove_dir_all(&test_directory);
+    }
+
     /// Picking an unloaded asset by path loads it and points the field at it.
     /// A guid names an asset just as well as its path, the recorded inverse
     /// restores the previous reference, and `None` clears the field.

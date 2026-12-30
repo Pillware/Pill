@@ -369,7 +369,8 @@ where
     pack_key(path).is_some_and(|name| assets.handle_by_name::<T>(&name).is_some())
 }
 
-/// Drop the `T` loaded under `path`'s normalized name, if any.
+/// Drop the `T` loaded under `path`'s normalized name, if any, and keep its
+/// handle for the asset that brings its guid back.
 fn remove_loaded<T>(assets: &mut AssetManager, path: &Path) -> bool
 where
     T: crate::asset::Asset + trait_type_map::TraitAccessible<dyn crate::asset::Asset>,
@@ -377,7 +378,7 @@ where
     let Some(handle) = pack_key(path).and_then(|name| assets.handle_by_name::<T>(&name)) else {
         return false;
     };
-    assets.remove(handle).is_some()
+    assets.remove_reserving_handle(handle).is_some()
 }
 
 /// The live asset a `T` handle with `index` and `generation` addresses, or
@@ -1349,8 +1350,9 @@ impl ImportRegistry {
 
     /// Drop the asset loaded under `path`'s name, if there is one. A delete
     /// calls this once the file is gone, so a new file at the same path does
-    /// not collide with the old asset's guid. Returns `false` when no asset was
-    /// loaded.
+    /// not collide with the old asset's guid. The handles to the asset resolve
+    /// again when a file with its guid is imported, which is what undoing the
+    /// delete does. Returns `false` when no asset was loaded.
     pub fn remove_loaded(&self, assets: &mut AssetManager, path: &Path) -> bool {
         self.functions_for_path(path)
             .is_ok_and(|functions| (functions.remove_loaded)(assets, path))

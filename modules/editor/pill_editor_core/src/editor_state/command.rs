@@ -354,6 +354,8 @@ pub enum EditorCommand {
         bytes: Vec<u8>,
         /// The `.meta` sidecar's bytes, when one existed.
         meta: Option<Vec<u8>>,
+        /// Whether the asset was loaded, so the restore loads it again.
+        was_loaded: bool,
     },
     /// Move or rename the asset at `from` to `to`, both relative to the
     /// asset directory.
@@ -875,6 +877,26 @@ impl EditorCommand {
             | EditorCommand::SceneSave
             | EditorCommand::SceneSaveAs { .. } => {}
         }
+    }
+
+    /// Whether the command changes files of the project and nothing in the
+    /// world.
+    ///
+    /// Such a change stays when a play session ends, because Stop restores the
+    /// world and not the disk, so its undo step has to stay as well.
+    pub fn edits_only_files(&self) -> bool {
+        self.family() == CommandFamily::Asset
+            || matches!(
+                self,
+                EditorCommand::SetEditorSettings { .. }
+                    | EditorCommand::SetProjectSetting { .. }
+                    | EditorCommand::ResetProjectSetting { .. }
+                    | EditorCommand::AddBuildTarget { .. }
+                    | EditorCommand::RenameBuildTarget { .. }
+                    | EditorCommand::DeleteBuildTarget { .. }
+                    | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
+                    | EditorCommand::RestoreSettingsFiles { .. }
+            )
     }
 
     /// The applier module that applies this command.

@@ -19,7 +19,8 @@
 //! So the editor saves these three values itself. The history is taken out of
 //! the world, not copied: a `CommandHistory` is the undo stack with its limits,
 //! and leaving an empty stack in its place means a play-time edit records
-//! somewhere harmless. The selection and the scene session are small values, so
+//! somewhere harmless. A step that only changed files is the exception: Stop
+//! leaves the files as they are, so it moves to the document's stack. The selection and the scene session are small values, so
 //! they are copied.
 //!
 //! The session resource is `Keep` too, so the engine leaves it alone as well.
@@ -115,9 +116,10 @@ impl EditorPlaySession {
 
     /// Puts the held editor state back, and drops it.
     ///
-    /// Returns whether a session was holding anything. The history left in the
-    /// world during the session is dropped, so a play-time step never stays in
-    /// the document's stack.
+    /// Returns whether a session was holding anything. The play-time steps that
+    /// only changed files are added to the document's stack, because Stop does
+    /// not take the files back. Every other play-time step is dropped with the
+    /// world it changed.
     pub fn restore(world: &mut World) -> bool {
         // Take the held state out first, so the borrow of the session ends
         // before the world is borrowed again.
@@ -128,7 +130,8 @@ impl EditorPlaySession {
             return false;
         };
         if let Some(history) = world.get_resource_mut::<CommandHistory>() {
-            *history = held_editor_state.history;
+            let play_time_history = std::mem::replace(&mut *history, held_editor_state.history);
+            history.adopt_file_steps(play_time_history);
         } else {
             world.insert_resource(held_editor_state.history);
         }

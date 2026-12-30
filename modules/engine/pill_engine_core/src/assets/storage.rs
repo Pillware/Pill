@@ -523,6 +523,14 @@ struct AssetColumnMetadata {
     /// `Default + Clone`). Entries are keyed by slot, so freeing the slot drops
     /// its entry.
     import_settings: HashMap<u32, serde_json::Value>,
+    /// The slots [`AssetManager::remove_reserving_handle`] emptied, by the guid
+    /// of the asset that was in them, each with the generation its handles
+    /// carry.
+    ///
+    /// A reserved slot is not in `free_slots`, so no other asset can take it.
+    /// That is what makes it safe to give the old generation back when an asset
+    /// with the guid arrives again.
+    reserved_slots: HashMap<AssetGuid, (u32, u32)>,
 }
 
 // =============================================================================
@@ -861,6 +869,15 @@ impl AssetManager {
     where
         T: Asset + TraitAccessible<dyn Asset>,
     {
+        self.add_in_reserved_slot(None, asset)
+    }
+
+    /// Stores `asset` in the slot reserved for `guid`, or as [`Self::add`] does
+    /// when no slot is reserved for it.
+    fn add_in_reserved_slot<T>(&mut self, guid: Option<AssetGuid>, asset: T) -> Handle<T>
+    where
+        T: Asset + TraitAccessible<dyn Asset>,
+    {
         // Step 1: Create the type's column and metadata if this is its first
         // asset, or refresh them if it is not.
         self.register::<T>();
@@ -875,17 +892,25 @@ impl AssetManager {
             .get_mut(&key)
             .expect("column metadata is created alongside the column");
 
-        // Step 2: Reuse a freed slot when one exists; otherwise add one and
-        // give it generation 0.
-        let index = match metadata.free_slots.pop() {
-            Some(index) => index,
-            None => {
-                let index = metadata.slot_rows.len() as u32;
-                metadata.slot_rows.push(0);
-                metadata.generations.push(0);
-                metadata.content_versions.push(0);
-                index
-            }
+        // Step 2: Take the slot reserved for the guid, with the generation its
+        // handles carry. Without one, reuse a freed slot when one exists;
+        // otherwise add one and give it generation 0.
+        let reserved_slot = guid.and_then(|guid| metadata.reserved_slots.remove(&guid));
+        let index = if let Some((index, generation)) = reserved_slot {
+            metadata.generations[index as usize] = generation;
+            // The handle is the one its holders knew, so only the content
+            // version tells them that the value is a new one.
+            let version = &mut metadata.content_versions[index as usize];
+            *version = version.wrapping_add(1);
+            index
+        } else if let Some(index) = metadata.free_slots.pop() {
+            index
+        } else {
+            let index = metadata.slot_rows.len() as u32;
+            metadata.slot_rows.push(0);
+            metadata.generations.push(0);
+            metadata.content_versions.push(0);
+            index
         };
         // Step 3: Put the value in a new row and point the slot at it. A
         // refilled slot never keeps the row its previous occupant used.
@@ -923,14 +948,32 @@ impl AssetManager {
     where
         T: Asset + TraitAccessible<dyn Asset>,
     {
-        let name = name.into();
-        // Checked before `add`, so a refused name cannot leave an unreachable
-        // asset behind in the column.
+        self.add_named_in_reserved_slot(name.into(), None, asset)
+    }
+
+    /// Stores `asset` under `name`, in the slot reserved for `guid` when there
+    /// is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AssetBindingError::NameInUse`] when `name` already addresses a
+    /// live asset.
+    fn add_named_in_reserved_slot<T>(
+        &mut self,
+        name: String,
+        guid: Option<AssetGuid>,
+        asset: T,
+    ) -> AssetBindingResult<Handle<T>>
+    where
+        T: Asset + TraitAccessible<dyn Asset>,
+    {
+        // Checked before the asset is stored, so a refused name cannot leave an
+        // unreachable asset behind in the column.
         if self.handle_by_name::<T>(&name).is_some() {
             return Err(AssetBindingError::NameInUse { name });
         }
 
-        let handle = self.add(asset);
+        let handle = self.add_in_reserved_slot(guid, asset);
         let metadata = self
             .metadata_of_mut::<T>()
             .expect("add created the column metadata");
@@ -983,7 +1026,7 @@ impl AssetManager {
     where
         T: Asset + TraitAccessible<dyn Asset>,
     {
-        let handle = self.add(asset);
+        let handle = self.add_in_reserved_slot(Some(guid), asset);
         self.bind_guid::<T>(guid, handle.index);
         handle
     }
@@ -1006,7 +1049,7 @@ impl AssetManager {
     where
         T: Asset + TraitAccessible<dyn Asset>,
     {
-        let handle = self.add_named(name, asset)?;
+        let handle = self.add_named_in_reserved_slot(name.into(), Some(guid), asset)?;
         self.bind_guid::<T>(guid, handle.index);
         Ok(handle)
     }
@@ -1189,6 +1232,32 @@ impl AssetManager {
     where
         T: Asset + TraitAccessible<dyn Asset>,
     {
+        self.take_from_slot(handle, false)
+    }
+
+    /// Removes the asset that `handle` refers to and keeps its slot for the
+    /// asset's guid.
+    ///
+    /// The handles stop resolving as after [`Self::remove`]. They resolve again
+    /// when an asset with the same guid is added, so a component keeps its
+    /// reference to an asset whose file is deleted and brought back. An asset
+    /// without a guid is removed as [`Self::remove`] does.
+    ///
+    /// The slot stays reserved for as long as the manager lives, which costs a
+    /// few bytes for each removed asset that never returns.
+    pub fn remove_reserving_handle<T>(&mut self, handle: Handle<T>) -> Option<T>
+    where
+        T: Asset + TraitAccessible<dyn Asset>,
+    {
+        self.take_from_slot(handle, true)
+    }
+
+    /// Takes the asset out of its slot, and either frees the slot or, when
+    /// `reserves_slot` is set and the asset has a guid, reserves it.
+    fn take_from_slot<T>(&mut self, handle: Handle<T>, reserves_slot: bool) -> Option<T>
+    where
+        T: Asset + TraitAccessible<dyn Asset>,
+    {
         if !self.is_live(handle) {
             return None;
         }
@@ -1233,7 +1302,17 @@ impl AssetManager {
         // slot is retired, so it can never make an old handle resolve again.
         let generation = &mut metadata.generations[handle.index as usize];
         *generation = generation.saturating_add(1);
-        if *generation < u32::MAX {
+        let is_retired = *generation == u32::MAX;
+        let reserved_guid = metadata
+            .guid_index
+            .key_of(handle.index)
+            .copied()
+            .filter(|_| reserves_slot);
+        if let Some(guid) = reserved_guid {
+            metadata
+                .reserved_slots
+                .insert(guid, (handle.index, handle.generation));
+        } else if !is_retired {
             metadata.free_slots.push(handle.index);
         }
 
@@ -1664,6 +1743,48 @@ mod tests {
         assert_eq!(stone.index(), grass.index());
         assert_eq!(assets.get_by_guid::<Texture>(guid), None);
         assert_eq!(assets.guid_of(stone), None);
+    }
+
+    /// A reserved slot goes to no other asset, and the old handle resolves
+    /// again only once an asset with the same guid arrives.
+    #[test]
+    fn a_reserved_handle_resolves_again_when_its_guid_returns() {
+        let mut assets = AssetManager::new();
+        let guid = AssetGuid::from_name("textures/grass");
+        let grass = assets
+            .add_named_with_guid("grass", guid, Texture(1))
+            .expect("the name is free");
+        let first_version = assets.content_version(grass);
+
+        for returned_value in [2, 3] {
+            assert!(assets.remove_reserving_handle(grass).is_some());
+            assert_eq!(assets.get(grass), None);
+            assert_eq!(assets.get_by_guid::<Texture>(guid), None);
+            let stone = assets.add(Texture(9));
+            assert_ne!(stone.index(), grass.index(), "the slot is reserved");
+
+            let returned = assets
+                .add_named_with_guid("grass", guid, Texture(returned_value))
+                .expect("the name is free again");
+            assert_eq!(returned, grass);
+            assert_eq!(assets.get(grass), Some(&Texture(returned_value)));
+        }
+        assert_ne!(
+            assets.content_version(grass),
+            first_version,
+            "a consumer that mirrors the asset sees a new value"
+        );
+    }
+
+    /// Without a guid nothing could claim the slot back, so it is freed.
+    #[test]
+    fn an_asset_without_a_guid_reserves_nothing() {
+        let mut assets = AssetManager::new();
+        let grass = assets.add(Texture(1));
+        assets.remove_reserving_handle(grass);
+        let stone = assets.add(Texture(2));
+        assert_eq!(stone.index(), grass.index());
+        assert_eq!(assets.get(grass), None);
     }
 
     /// Rebinding points the guid at the new asset and leaves the old one

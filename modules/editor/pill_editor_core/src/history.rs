@@ -209,6 +209,32 @@ impl CommandHistory {
         self.memory_used_bytes = 0;
     }
 
+    /// Pushes the applied steps of `finished_history` that only changed files,
+    /// in the order they ran, and drops its other steps.
+    ///
+    /// The end of a play session calls this with the steps recorded while the
+    /// game ran. The world those steps changed is gone, but the files are not.
+    pub fn adopt_file_steps(&mut self, finished_history: CommandHistory) {
+        let applied_entry_count = finished_history.applied_entry_count;
+        for mut history_entry in finished_history
+            .history_entries
+            .into_iter()
+            .take(applied_entry_count)
+        {
+            let edits_only_files = history_entry
+                .forward_commands
+                .iter()
+                .chain(&history_entry.inverse_commands)
+                .all(EditorCommand::edits_only_files);
+            if !edits_only_files || history_entry.forward_commands.is_empty() {
+                continue;
+            }
+            // The step is finished, so no later edit may merge into it.
+            history_entry.coalesce_key = None;
+            self.push(history_entry, 0, Duration::ZERO);
+        }
+    }
+
     /// Applies the limits the editor settings set and drops the oldest entries
     /// until the history is within both of them.
     ///
@@ -816,6 +842,7 @@ mod tests {
             path: "textures/helmet.png".to_string(),
             bytes: deleted_file_bytes.clone(),
             meta: Some(b"{\"guid\":\"abc\"}".to_vec()),
+            was_loaded: true,
         };
         let history_entry =
             HistoryEntry::new("delete asset", vec![forward_command], vec![inverse_command]);
