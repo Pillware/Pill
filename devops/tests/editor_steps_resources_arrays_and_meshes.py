@@ -32,6 +32,7 @@ from editor_step_support import (
     asset_row_capture,
     asset_row_pattern,
     last_log_match,
+    wait_for_frame_advance,
 )
 
 
@@ -43,6 +44,10 @@ def run_resources_arrays_and_meshes_steps(state: StepState) -> None:
     # Step 3a5: the Statistics tab. The shell times every
     # tab body and its own pass, so the tab's rows are measurements - and
     # the tabs this suite has opened already must have non-zero times.
+    # The console tab is drawn first, because a run of this area alone has not
+    # opened it.
+    session.send("panel console")
+    wait_for_frame_advance(session, "a frame drew the console tab")
     stats_begin = session.length()
     session.send("panel statistics")
     session.send("dump stats")
@@ -55,9 +60,9 @@ def run_resources_arrays_and_meshes_steps(state: StepState) -> None:
         )
     }
     assert measured, "the Statistics tab measured no tab body"
-    # The console tab was actively drawn for the whole console step, so it
-    # is the one row whose non-zero time is guaranteed; a dock leaf draws
-    # only its active tab, so the others depend on activation order.
+    # The console tab was drawn just above, so it is the one row whose
+    # non-zero time is guaranteed; a dock leaf draws only its active tab, so
+    # the others depend on activation order.
     assert measured.get("console", 0.0) > 0.0, (
         "the Statistics tab showed no time for the console tab: {}".format(measured)
     )

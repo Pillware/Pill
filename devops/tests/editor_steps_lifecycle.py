@@ -26,6 +26,8 @@ from core.suite_common import MODULE_RELOAD_COMPLETE_TOKEN
 from core.editor_log_tokens import (
     CADENCE_DUMP_TOKEN,
     CLIPBOARD_PASTED_TOKEN,
+    CLIPBOARD_WRITTEN_TOKEN,
+    ELEMENT_HANDLE_TOKEN,
     DOCK_DUMP_PATTERN,
     DOCK_LEAF_PATTERN,
     EDITOR_INTERRUPTED_TOKEN,
@@ -617,6 +619,122 @@ def step_13_no_overlay_posture(binary: Path, project: str) -> None:
         plain.close()
 
 
+# Waits until the title line says whether the suite's scene is unsaved.
+def wait_for_scene_title(
+    session: EditorSession, is_unsaved: bool, action: str, begin: int
+) -> None:
+    title = r"egui_suite\.scene \*" if is_unsaved else r"egui_suite\.scene"
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(SCENE_TITLE_TOKEN), r'\s+title="{}"'.format(title)
+        ),
+        60,
+        "the {} title after {}".format("unsaved" if is_unsaved else "saved", action),
+        begin,
+    )
+
+
+# Runs `commands`, waits for the scene to read as unsaved, then undoes the
+# edit and waits for the scene to read as saved again.
+def check_edit_marks_scene(session: EditorSession, action: str, commands: list) -> None:
+    begin = session.length()
+    for command in commands:
+        session.send(command)
+    wait_for_scene_title(session, True, action, begin)
+    begin = session.length()
+    session.send("command editor.undo")
+    wait_for_scene_title(session, False, "undoing {}".format(action), begin)
+
+
+# Edits the saved scene in every way a person can, and checks that each edit
+# marks it unsaved, that its undo clears the mark and that a selection never
+# sets it. Ends with the scene saved.
+def check_unsaved_marker(session: EditorSession, scene_path: str) -> None:
+    entities_dump = session.request(
+        "dump entities", re.escape(ENTITIES_DUMP_TOKEN), 60, "the scene's entities"
+    )
+    entity_components = re.findall(
+        log_layout.message_then_fields_pattern(
+            re.escape(ENTITY_ROW_TOKEN), r'\s+display="([^"]+)"\s+components="([^"]*)"'
+        ),
+        entities_dump,
+    )
+    showcase_entity = next(
+        display for display, component_names in entity_components if SHOWCASE_COMPONENT in component_names
+    )
+    placed_entity = next(
+        display for display, component_names in entity_components if "TransformComponent" in component_names
+    )
+
+    # The dump answers after the selection applied, so a title line the
+    # selection caused would be in the log by then.
+    begin = session.length()
+    session.send("select entity {}".format(showcase_entity))
+    session.send("select entity {}".format(placed_entity))
+    session.request(
+        "dump entities", re.escape(ENTITIES_DUMP_TOKEN), 60, "the list after selecting"
+    )
+    assert SCENE_TITLE_TOKEN not in session.read_since(begin), (
+        "selecting an entity changed the scene's title: {}".format(
+            session.read_since(begin)[-600:]
+        )
+    )
+
+    select_placed_entity = "select entity {}".format(placed_entity)
+    check_edit_marks_scene(
+        session,
+        "an Inspector edit",
+        ["edit set {} {} points[1].y 6.5".format(showcase_entity, SHOWCASE_COMPONENT)],
+    )
+    check_edit_marks_scene(
+        session,
+        "a gizmo drag",
+        [select_placed_entity, "gizmo translate", "gizmo drag x 30 0"],
+    )
+    # A drag needs the selected element's handle on screen first.
+    begin = session.length()
+    session.send("tool fixture")
+    session.send("select element 0")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(ELEMENT_HANDLE_TOKEN), r"[^\n]*element=0\s[^\n]*selected=true"
+        ),
+        30,
+        "the selected element's handle",
+        begin,
+    )
+    check_edit_marks_scene(session, "an element tool drag", ["gizmo drag z 0 -40"])
+    check_edit_marks_scene(
+        session, "a create", ["tool none", "command editor.entity_create"]
+    )
+    check_edit_marks_scene(
+        session, "a delete", [select_placed_entity, "command editor.entity_delete"]
+    )
+    if win_clipboard is not None:
+        begin = session.length()
+        session.send("select entity {}".format(showcase_entity))
+        session.send("command editor.copy")
+        session.wait(
+            re.escape(CLIPBOARD_WRITTEN_TOKEN), 30, "the copied entity", begin
+        )
+        check_edit_marks_scene(session, "a paste", ["command editor.paste"])
+
+    # The save moves to the redone edit, so undoing it leaves the saved state.
+    begin = session.length()
+    session.send("command editor.redo")
+    wait_for_scene_title(session, True, "a redo", begin)
+    begin = session.length()
+    session.send("scene save {}".format(scene_path))
+    wait_for_scene_title(session, False, "the save", begin)
+    begin = session.length()
+    session.send("command editor.undo")
+    wait_for_scene_title(session, True, "undoing past the save", begin)
+    begin = session.length()
+    session.send("scene save {}".format(scene_path))
+    wait_for_scene_title(session, False, "the last save", begin)
+    print_ok("every scene edit marked the scene unsaved, and undo and save cleared it")
+
+
 def step_14_module_panels(session: EditorSession, binary: Path, project: str) -> None:
     # Step 14: module panels. The shell module registers an
     # editor panel of its own; the tab docks, the layout remembers it by panel
@@ -940,6 +1058,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
             "the title naming the saved scene",
             begin,
         )
+        check_unsaved_marker(panels, scene_path)
         begin = panels.length()
         panels.send("scene new")
         panels.wait(re.escape(SCENE_NEW_TOKEN), 60, "the new scene", begin)
