@@ -12,12 +12,12 @@ use pill_renderer_api::gpu::TextureFormat;
 use pill_renderer_api::pass::{FrameContext, InitContext, Pass, PassIo, QueryHandle, Target};
 use pill_renderer_api::pipeline::Pipeline;
 use pill_renderer_api::{RenderViewport, GBUFFER_INSTANCE, GBUFFER_MOTION, GBUFFER_NORMALS};
+use pill_rendering_core::passes::files_draw_opaque;
 use pill_rendering_core::queries::{SceneDraw, SceneQuery};
 use pill_rendering_core::scene::ModelRows;
 use pill_rendering_shaders::{GBUFFER_PREPASS_FRAGMENT, GBUFFER_PREPASS_VERTEX};
 
 // Current crate
-use super::file::files_draw_opaque;
 use super::renderer;
 use crate::config::*;
 use crate::error::{created, ErrorContext, Result};

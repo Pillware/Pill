@@ -82,6 +82,11 @@ pub(crate) fn material_textures_id(material: RendererMaterialHandle) -> BindGrou
     BindGroupId::from_raw(pack(Table::AssetSecond, material))
 }
 
+/// An asset's GPU object, as a number an edited asset changes.
+pub(crate) fn asset_object_id(asset: impl SlotKey) -> u64 {
+    pack(Table::Asset, asset)
+}
+
 /// The id of the pipeline a shader asset was compiled to.
 pub(crate) fn shader_pipeline_id(shader: RendererShaderHandle) -> PipelineId {
     PipelineId::from_raw(pack(Table::Asset, shader))

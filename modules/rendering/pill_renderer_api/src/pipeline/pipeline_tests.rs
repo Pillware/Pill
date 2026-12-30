@@ -211,6 +211,15 @@ impl Gpu for NotingGpu {
     fn default_material(&self) -> Option<GpuMaterial> {
         None
     }
+
+    fn file_pass_groups(
+        &mut self,
+        _pass: &crate::ResolvedPass,
+        _inputs: &[(&str, TextureId, SamplerId)],
+        _built: Option<&FileGroupSource>,
+    ) -> Result<Option<FileGroups>> {
+        Ok(None)
+    }
 }
 
 impl NotingGpu {

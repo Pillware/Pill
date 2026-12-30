@@ -11,7 +11,7 @@ pub use pill_engine::asset_store::AssetScope;
 
 // Current crate
 use crate::error::Result;
-use crate::{AssetKey, CullMode, RenderViewport};
+use crate::{AssetKey, CullMode, RenderViewport, ResolvedPass};
 
 macro_rules! define_gpu_ids {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
@@ -278,6 +278,29 @@ pub struct GpuMaterial {
     pub moves_vertices: bool,
 }
 
+/// The GPU objects of a pass file's shader and textures. An edited one has another object.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileGroupSource(Vec<Option<u64>>);
+
+impl FileGroupSource {
+    pub fn new(objects: impl IntoIterator<Item = Option<u64>>) -> Self {
+        Self(objects.into_iter().collect())
+    }
+
+    pub fn is(&self, objects: impl IntoIterator<Item = Option<u64>>) -> bool {
+        self.0.iter().copied().eq(objects)
+    }
+}
+
+/// A pass file's values (group 2) and textures (group 3), what they were built from, and the
+/// texture slots the file fills that its shader lacks.
+pub struct FileGroups {
+    pub source: FileGroupSource,
+    pub values: Option<BindGroupId>,
+    pub textures: Option<BindGroupId>,
+    pub unknown_slots: Vec<String>,
+}
+
 /// What was made, freed and read between two calls of [`Gpu::take_scope`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GpuScope {
@@ -381,6 +404,15 @@ pub trait Gpu: Any {
 
     /// What a mesh is drawn with while its own material is not built.
     fn default_material(&self) -> Option<GpuMaterial>;
+
+    /// Groups 2 and 3 of a pass file, with `inputs` in its texture slots. `None` keeps the groups
+    /// from `built`: the shader is not on the GPU yet, or neither it nor a texture changed.
+    fn file_pass_groups(
+        &mut self,
+        pass: &ResolvedPass,
+        inputs: &[(&str, TextureId, SamplerId)],
+        built: Option<&FileGroupSource>,
+    ) -> Result<Option<FileGroups>>;
 }
 
 impl dyn Gpu {

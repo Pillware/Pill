@@ -9,19 +9,23 @@ use std::time::Duration;
 // External crates
 use pill_engine::ImportedAsset;
 use pill_renderer_api::gpu::*;
-use pill_renderer_api::AssetKey;
+use pill_renderer_api::{AssetKey, ResolvedPass};
 
 // Current crate
 use super::*;
-use crate::assets::{Mesh, Texture};
-use crate::error::created;
+use crate::assets::{Mesh, ShaderTextureKind, Texture};
+use crate::error::{created, ErrorContext};
 use crate::gpu::formats::{from_wgpu_format, to_wgpu_format};
 use crate::gpu::mesh_runs::depth_attachment;
 use crate::gpu::pass_objects::*;
 use crate::gpu::pass_pipelines::{find_shader, PipelineContext, ReadyPipeline};
 use crate::gpu::texture::{create_texture_with_view, write_texture_mip_level};
 use crate::overlay::set_viewport;
-use crate::resources::{RendererMaterialHandle, RendererMesh};
+use crate::resources::shader_bindings::shader_bind_groups;
+use crate::resources::{
+    check_slot_shape, RendererMaterialHandle, RendererMesh, RendererShaderHandle,
+    RendererTextureHandle,
+};
 
 /// Which of a frame's pipelines a pass belongs to, in the order they draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -685,6 +689,91 @@ impl Gpu for Renderer {
 
     fn default_material(&self) -> Option<GpuMaterial> {
         self.gpu_material(self.rendering_resources_manager.default_material())
+    }
+
+    fn file_pass_groups(
+        &mut self,
+        pass: &ResolvedPass,
+        inputs: &[(&str, TextureId, SamplerId)],
+        built: Option<&FileGroupSource>,
+    ) -> Result<Option<FileGroups>> {
+        let assets = &self.rendering_resources_manager;
+        let Some(shader) = pass
+            .shader
+            .and_then(|shader| assets.shader_of_key(shader.0))
+        else {
+            return Ok(None);
+        };
+        let texture = |key: &AssetKey| assets.texture_of_key(key.0);
+        let objects = || {
+            let textures = pass.textures.values().map(texture);
+            let textures = textures.map(|texture| texture.map(asset_object_id));
+            std::iter::once(Some(asset_object_id(shader))).chain(textures)
+        };
+        if built.is_some_and(|built| built.is(objects())) {
+            return Ok(None);
+        }
+        let source = FileGroupSource::new(objects());
+        let named: Vec<(String, RendererTextureHandle)> = pass
+            .textures
+            .iter()
+            .filter_map(|(slot, key)| Some((slot.clone(), texture(key)?)))
+            .collect();
+        let ([values, textures], unknown_slots) =
+            self.build_file_pass_groups(pass, shader, inputs, &named)?;
+        Ok(Some(FileGroups {
+            source,
+            values,
+            textures,
+            unknown_slots,
+        }))
+    }
+}
+
+impl Renderer {
+    /// Groups 2 and 3 of a pass file, and the slots it fills that its shader lacks.
+    fn build_file_pass_groups(
+        &mut self,
+        pass: &ResolvedPass,
+        shader: RendererShaderHandle,
+        inputs: &[(&str, TextureId, SamplerId)],
+        textures: &[(String, RendererTextureHandle)],
+    ) -> Result<([Option<BindGroupId>; 2], Vec<String>)> {
+        let storage = &self.state.renderer_resource_storage;
+        let Some(shader) = storage.shaders.get(shader) else {
+            return Ok(([None, None], Vec::new()));
+        };
+        let label = format!("pass {}", pass.name);
+        let groups = shader_bind_groups(
+            &self.state.device,
+            &self.state.queue,
+            storage,
+            &label,
+            shader,
+            &pass.parameters,
+            textures,
+            |slot_name, slot| {
+                let Some((_, texture, sampler)) = inputs.iter().find(|input| input.0 == slot_name)
+                else {
+                    return Ok(None);
+                };
+                if slot.kind != ShaderTextureKind::Depth {
+                    let dimension = wgpu::TextureViewDimension::D2;
+                    check_slot_shape(&label, slot_name, slot.kind, dimension)?;
+                }
+                let sampler = self.objects.sampler(*sampler);
+                let sampler = sampler.context("a pass keeps its samplers")?;
+                Ok(Some((self.view(*texture)?, sampler)))
+            },
+        )?;
+        let named = pass.inputs.keys().chain(pass.textures.keys());
+        let unknown_slots = named
+            .filter(|slot| !shader.texture_slots.contains_key(*slot))
+            .cloned()
+            .collect();
+        let groups = [groups.parameters, groups.textures];
+        let groups = groups.map(|group| group.map(|group| self.keep_bind_group(group)));
+        Ok((groups, unknown_slots))
     }
 }
 

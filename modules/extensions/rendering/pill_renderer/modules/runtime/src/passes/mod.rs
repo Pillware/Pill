@@ -1,13 +1,11 @@
 //! # Responsibilities
 //! - Holds the passes that need this renderer itself instead of only its `Gpu` interface.
 
-mod file;
 mod gbuffer;
 mod gbuffer_view;
 mod overlay;
 mod ui;
 
-pub(crate) use file::FilePasses;
 pub(crate) use gbuffer::{GBufferPass, GBufferTargets, OwnStages, ShaderParts};
 pub(crate) use gbuffer_view::{GBufferViewPass, Shown};
 pub(crate) use overlay::OverlayPass;

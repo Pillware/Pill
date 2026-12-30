@@ -5,6 +5,7 @@
 use std::any::type_name;
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // External crates
 use pill_engine::common_components::TransformComponent;
@@ -362,7 +363,11 @@ pub struct SurfaceFrame {
     pub clear_color: [f32; 4],
     pub generation: u64,
     pub(crate) written: Vec<TextureId>,
+    pub(crate) id: u64,
 }
+
+/// Numbers every surface frame, from one.
+static SURFACE_FRAMES: AtomicU64 = AtomicU64::new(1);
 
 impl SurfaceFrame {
     /// A frame nothing has drawn into yet.
@@ -374,6 +379,7 @@ impl SurfaceFrame {
             clear_color,
             generation: 0,
             written: Vec::new(),
+            id: SURFACE_FRAMES.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -430,6 +436,11 @@ impl<'a> FrameContext<'a> {
     /// The surface being drawn, and the part of it to draw into.
     pub fn view(&self) -> View {
         self.surface.view
+    }
+
+    /// Unique per surface frame, never 0.
+    pub fn surface_frame_id(&self) -> u64 {
+        self.surface.id
     }
 
     /// The texture behind a target on the surface being drawn.

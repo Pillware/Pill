@@ -3,14 +3,16 @@
 
 // Standard library
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 // External crates
 use pill_core::telemetry::telemetry_target;
 use pill_core::warn;
+use pill_engine::{AssetManager, Handle};
+use pill_renderer_api::error::{RendererError, Result};
 use pill_renderer_api::gpu::{
-    BindGroupId, Bindings, DepthUse, GpuObject, PipelineId, RenderPipelineDescriptor,
+    Bindings, DepthUse, FileGroups, GpuObject, PipelineId, RenderPipelineDescriptor,
     SamplerDescriptor, SamplerId, ShaderSource, TextureFormat, TextureId, VertexInput,
 };
 use pill_renderer_api::pass::{
@@ -21,69 +23,65 @@ use pill_renderer_api::{
     is_reserved_target_name, AppendPass, AssetKey, CullMode, PassKind, PassSurfaces, PassTarget,
     ResolvedPass, DEPTH_INPUT,
 };
-use pill_rendering_core::queries::SceneQuery;
+use pill_rendering::assets::RenderingPipeline;
+use pill_rendering::AppendPipeline;
 
 // Current crate
-use super::renderer;
-use crate::assets::ShaderTextureKind;
-use crate::error::{ErrorContext, RendererError, Result};
-use crate::resources::shader_bindings::shader_bind_groups;
-use crate::resources::{check_slot_shape, RendererShaderHandle, RendererTextureHandle};
-use crate::Renderer;
+use crate::frame::resolve_append_passes;
+use crate::queries::SceneQuery;
 
 /// What every target between pass files holds. Lit colours go well above 1.
 const TARGET_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
+/// The pass files of a pipeline file, to draw on every surface. None when it no longer resolves.
+pub fn file_passes_of(
+    assets: &AssetManager,
+    pipeline: Handle<RenderingPipeline>,
+) -> Vec<AppendPass> {
+    let files = AppendPipeline {
+        owner_package: String::new(),
+        pipeline,
+        surfaces: PassSurfaces::Every,
+        order: 0,
+    };
+    resolve_append_passes(assets, &[files])
+}
+
 /// The pass files of one pipeline, in the order they run.
-pub(crate) struct FilePasses {
+pub struct FilePasses {
     files: Vec<AppendPass>,
     handles: Vec<PassHandle<FilePass>>,
     scene: QueryHandle<SceneQuery>,
-    rest_is_drawn: Arc<AtomicBool>,
+    given: BTreeMap<String, Target>,
+    rest_drawn_in: Arc<AtomicU64>,
 }
 
 impl FilePasses {
-    /// Adds one pass per file, and the targets the files name.
-    pub(crate) fn add(pipeline: &mut Pipeline, files: Vec<AppendPass>) -> Self {
+    /// Adds one pass per file after the passes already there. Files read and write pipeline
+    /// targets by name; names the pipeline lacks are added.
+    pub fn add(pipeline: &mut Pipeline, files: Vec<AppendPass>) -> Self {
+        let given = given_targets(pipeline, &files);
         let scene = pipeline.query(SceneQuery::default());
-        let rest_is_drawn = Arc::default();
-        let passes = file_passes(
-            pipeline,
-            &files,
-            scene,
-            &mut BTreeMap::new(),
-            &rest_is_drawn,
-        );
+        let rest_drawn_in = Arc::default();
+        let passes = file_passes(pipeline, &files, scene, &given, &rest_drawn_in);
         Self {
             handles: passes.into_iter().map(|pass| pipeline.pass(pass)).collect(),
             files,
             scene,
-            rest_is_drawn,
+            given,
+            rest_drawn_in,
         }
-    }
-
-    /// Goes before every draw: the first pass that can draw then takes the unclaimed meshes.
-    pub(crate) fn start_surface(&self) {
-        self.rest_is_drawn.store(false, Ordering::Relaxed);
     }
 
     /// Takes over edited files, so each pass draws on until its new version is built. Returns
     /// `false` when a pass or a target came, went or moved, which takes a new pipeline.
-    pub(crate) fn update(&mut self, pipeline: &mut Pipeline, files: &[AppendPass]) -> bool {
+    pub fn update(&mut self, pipeline: &mut Pipeline, files: &[AppendPass]) -> bool {
         if self.files == files {
             return true;
         }
         let pairs = || self.files.iter().zip(files);
         if self.files.len() != files.len() || !pairs().all(|(old, new)| same_wiring(old, new)) {
             return false;
-        }
-        let mut targets = BTreeMap::new();
-        for file in files {
-            for name in offscreen_targets(&file.pass) {
-                if let Some(target) = pipeline.find_target(name) {
-                    targets.insert(name.to_owned(), target);
-                }
-            }
         }
         let claims_moved = pairs().any(|(old, new)| old.pass.shader != new.pass.shader);
         let changed: Vec<bool> = pairs()
@@ -93,8 +91,8 @@ impl FilePasses {
             pipeline,
             files,
             self.scene,
-            &mut targets,
-            &self.rest_is_drawn,
+            &self.given,
+            &self.rest_drawn_in,
         );
         for ((handle, pass), changed) in self.handles.iter().zip(passes).zip(changed) {
             if changed {
@@ -129,21 +127,28 @@ fn offscreen_targets(pass: &ResolvedPass) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The pipeline's targets that the files read.
+fn given_targets(pipeline: &Pipeline, files: &[AppendPass]) -> BTreeMap<String, Target> {
+    let read = files.iter().flat_map(|file| file.pass.inputs.values());
+    read.filter_map(|name| Some((name.clone(), pipeline.find_target(name)?)))
+        .collect()
+}
+
 /// Builds a pass per file. A target named first by a file gets that file's scale; a pass may
-/// read only what files before it write.
+/// read only what the pipeline gave or files before it write.
 fn file_passes(
     pipeline: &mut Pipeline,
     files: &[AppendPass],
     scene: QueryHandle<SceneQuery>,
-    targets: &mut BTreeMap<String, Target>,
-    rest_is_drawn: &Arc<AtomicBool>,
+    given: &BTreeMap<String, Target>,
+    rest_drawn_in: &Arc<AtomicU64>,
 ) -> Vec<FilePass> {
     let claimed: Vec<AssetKey> = files
         .iter()
         .filter(|file| file.pass.settings.kind == PassKind::Geometry)
         .filter_map(|file| file.pass.shader)
         .collect();
-    let mut written: BTreeMap<String, Target> = BTreeMap::new();
+    let mut written = given.clone();
     let mut passes = Vec::with_capacity(files.len());
     for file in files {
         let pass = &file.pass;
@@ -164,15 +169,14 @@ fn file_passes(
                 output_targets.push(match output {
                     PassTarget::Surface => pipeline.surface(),
                     PassTarget::Offscreen(name) => {
-                        *targets.entry(name.clone()).or_insert_with(|| {
-                            let divisor = pass.settings.target_scale;
+                        let divisor = pass.settings.target_scale;
+                        let target = pipeline.find_target(name).unwrap_or_else(|| {
                             pipeline.scaled_target(name, TARGET_FORMAT, divisor)
-                        })
+                        });
+                        written.insert(name.clone(), target);
+                        target
                     }
                 });
-            }
-            for name in offscreen_targets(pass) {
-                written.insert(name.to_owned(), targets[name]);
             }
         }
         // A material's own pipeline draws into the surface, so only a pass that does may take
@@ -189,7 +193,7 @@ fn file_passes(
             depth: pipeline.depth(),
             rest: may_take_rest.then(|| Rest {
                 claimed: claimed.clone(),
-                is_drawn: rest_is_drawn.clone(),
+                drawn_in: rest_drawn_in.clone(),
             }),
             has_checked_slots: false,
             refusal,
@@ -199,7 +203,7 @@ fn file_passes(
 }
 
 /// Whether the files draw the meshes of this shader and write their depth.
-pub(super) fn files_draw_opaque(files: &[ResolvedPass], shader: Option<AssetKey>) -> bool {
+pub fn files_draw_opaque(files: &[ResolvedPass], shader: Option<AssetKey>) -> bool {
     let of_meshes = || {
         let kind = PassKind::Geometry;
         files.iter().filter(move |file| file.settings.kind == kind)
@@ -252,10 +256,10 @@ fn refusal(pass: &ResolvedPass, written: &BTreeMap<String, Target>) -> Option<St
     }
 }
 
-/// The meshes whose shader is none of `claimed`. The first pass that draws them sets `is_drawn`.
+/// Meshes no file's shader claims, drawn by the first such pass in each surface frame.
 struct Rest {
     claimed: Vec<AssetKey>,
-    is_drawn: Arc<AtomicBool>,
+    drawn_in: Arc<AtomicU64>,
 }
 
 /// One pass file. `rest` is set on each pass that may draw the meshes no pass claims.
@@ -275,20 +279,7 @@ pub(crate) struct FileGpu {
     pipeline: Option<PipelineId>,
     linear: SamplerId,
     nearest: SamplerId,
-    groups: Option<Groups>,
-}
-
-/// What the groups were built from. An edited shader or texture has another handle.
-#[derive(Clone, PartialEq)]
-struct GroupSource {
-    shader: RendererShaderHandle,
-    textures: Vec<Option<RendererTextureHandle>>,
-}
-
-struct Groups {
-    source: GroupSource,
-    values: Option<BindGroupId>,
-    textures: Option<BindGroupId>,
+    groups: Option<FileGroups>,
 }
 
 impl Pass for FilePass {
@@ -416,6 +407,7 @@ impl FilePass {
     /// materials' pipelines. Without a shader, every mesh that way.
     fn draw_meshes(&self, gpu: &FileGpu, frame: &mut FrameContext<'_>) -> Result<()> {
         let view = frame.view();
+        let surface_frame = frame.surface_frame_id();
         let draws = frame.query(self.scene)?.draws(frame.gpu, &view);
         let instances = frame.query_gpu(self.scene)?.id;
         let mut pass = frame.begin(
@@ -434,10 +426,10 @@ impl FilePass {
                 pass.draw_mesh(&draw.mesh, draw.instances.clone());
             }
         }
-        let Some(Rest { claimed, is_drawn }) = &self.rest else {
+        let Some(Rest { claimed, drawn_in }) = &self.rest else {
             return Ok(());
         };
-        if is_drawn.swap(true, Ordering::Relaxed) {
+        if drawn_in.swap(surface_frame, Ordering::Relaxed) == surface_frame {
             return Ok(());
         }
         for draw in &draws {
@@ -468,7 +460,7 @@ impl FilePass {
         let (Some(pipeline), Some(shader)) = (gpu.pipeline, self.file.pass.shader) else {
             return Ok(());
         };
-        self.prepare_groups(gpu, shader, frame)?;
+        self.prepare_groups(gpu, frame)?;
         let Some(groups) = &gpu.groups else {
             return Ok(());
         };
@@ -487,12 +479,7 @@ impl FilePass {
 
     /// Builds groups 2 and 3 from the file's values and textures, again when the shader or a
     /// texture was rebuilt. Does nothing while the shader is not on the GPU.
-    fn prepare_groups(
-        &mut self,
-        gpu: &mut FileGpu,
-        shader: AssetKey,
-        frame: &mut FrameContext<'_>,
-    ) -> Result<()> {
+    fn prepare_groups(&mut self, gpu: &mut FileGpu, frame: &mut FrameContext<'_>) -> Result<()> {
         let mut inputs: Vec<(&str, TextureId, SamplerId)> = Vec::with_capacity(self.inputs.len());
         for (slot, target) in &self.inputs {
             let sampler = if *target == self.depth {
@@ -502,38 +489,23 @@ impl FilePass {
             };
             inputs.push((slot, frame.texture(*target)?, sampler));
         }
-        let pass = &self.file.pass;
-        let renderer = renderer(frame.gpu)?;
-        let assets = &renderer.rendering_resources_manager;
-        let Some(shader) = assets.shader_of_key(shader.0) else {
+        let built = gpu.groups.as_ref().map(|groups| &groups.source);
+        let Some(groups) = frame
+            .gpu
+            .file_pass_groups(&self.file.pass, &inputs, built)?
+        else {
             return Ok(());
         };
-        let source = GroupSource {
-            shader,
-            textures: pass
-                .textures
-                .values()
-                .map(|texture| assets.texture_of_key(texture.0))
-                .collect(),
-        };
-        let built = gpu.groups.as_ref();
-        if built.is_some_and(|groups| groups.source == source) {
-            return Ok(());
+        if !std::mem::replace(&mut self.has_checked_slots, true) {
+            for slot in &groups.unknown_slots {
+                warn!(
+                    target: telemetry_target::RENDERING,
+                    pass = self.file.pass.name.as_str(),
+                    slot = slot.as_str(),
+                    "pass fills a texture slot its shader does not have"
+                );
+            }
         }
-        let checks_slots = !std::mem::replace(&mut self.has_checked_slots, true);
-        let textures: Vec<(String, RendererTextureHandle)> = pass
-            .textures
-            .keys()
-            .zip(&source.textures)
-            .filter_map(|(slot, texture)| Some((slot.clone(), (*texture)?)))
-            .collect();
-        let [values, textures] =
-            renderer.file_pass_groups(pass, shader, &inputs, &textures, checks_slots)?;
-        let groups = Groups {
-            source,
-            values,
-            textures,
-        };
         if let Some(replaced) = gpu.groups.replace(groups) {
             for group in [replaced.values, replaced.textures].into_iter().flatten() {
                 frame.gpu.release(GpuObject::BindGroup(group));
@@ -543,62 +515,13 @@ impl FilePass {
     }
 }
 
-impl Renderer {
-    /// Groups 2 and 3 of a pass file. Slots it names and its shader lacks are logged once.
-    fn file_pass_groups(
-        &mut self,
-        pass: &ResolvedPass,
-        shader: RendererShaderHandle,
-        inputs: &[(&str, TextureId, SamplerId)],
-        textures: &[(String, RendererTextureHandle)],
-        report_unknown_slots: bool,
-    ) -> Result<[Option<BindGroupId>; 2]> {
-        let storage = &self.state.renderer_resource_storage;
-        let Some(shader) = storage.shaders.get(shader) else {
-            return Ok([None, None]);
-        };
-        let label = format!("pass {}", pass.name);
-        let groups = shader_bind_groups(
-            &self.state.device,
-            &self.state.queue,
-            storage,
-            &label,
-            shader,
-            &pass.parameters,
-            textures,
-            |slot_name, slot| {
-                let Some((_, texture, sampler)) = inputs.iter().find(|input| input.0 == slot_name)
-                else {
-                    return Ok(None);
-                };
-                if slot.kind != ShaderTextureKind::Depth {
-                    let dimension = wgpu::TextureViewDimension::D2;
-                    check_slot_shape(&label, slot_name, slot.kind, dimension)?;
-                }
-                let sampler = self.objects.sampler(*sampler);
-                let sampler = sampler.context("a pass keeps its samplers")?;
-                Ok(Some((self.view(*texture)?, sampler)))
-            },
-        )?;
-        if report_unknown_slots {
-            let named = pass.inputs.keys().chain(pass.textures.keys());
-            for slot in named.filter(|slot| !shader.texture_slots.contains_key(*slot)) {
-                warn!(
-                    target: telemetry_target::RENDERING,
-                    pass = pass.name.as_str(),
-                    slot = slot.as_str(),
-                    "pass fills a texture slot its shader does not have"
-                );
-            }
-        }
-        let groups = [groups.parameters, groups.textures];
-        Ok(groups.map(|group| group.map(|group| self.keep_bind_group(group))))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::passes::{
+        OpaqueInputs, OpaqueOutputs, OpaquePass, TonemapInputs, TonemapOutputs, TonemapPass,
+        TonemapSettings,
+    };
 
     fn file(name: &str, kind: PassKind, shader: Option<u64>, target: PassTarget) -> AppendPass {
         let mut pass = ResolvedPass {
@@ -621,13 +544,13 @@ mod tests {
     fn passes_of(files: &[AppendPass]) -> Vec<FilePass> {
         let mut pipeline = Pipeline::new("test");
         let scene = pipeline.query(SceneQuery::default());
-        let rest_is_drawn = Arc::default();
+        let rest_drawn_in = Arc::default();
         file_passes(
             &mut pipeline,
             files,
             scene,
-            &mut BTreeMap::new(),
-            &rest_is_drawn,
+            &BTreeMap::new(),
+            &rest_drawn_in,
         )
     }
 
@@ -675,6 +598,53 @@ mod tests {
             pass.io(&mut io);
             assert_eq!(io, PassIo::default());
         }
+    }
+
+    fn tonemap(lit: Target, ldr: Target) -> TonemapPass {
+        TonemapPass {
+            inputs: TonemapInputs { lit },
+            outputs: TonemapOutputs { ldr },
+            settings: TonemapSettings::default(),
+        }
+    }
+
+    #[test]
+    fn a_file_between_code_passes_reads_and_writes_their_targets() {
+        let mut pipeline = Pipeline::new("game");
+        let scene = pipeline.query(SceneQuery::default());
+        let (depth, surface) = (pipeline.depth(), pipeline.surface());
+        let hdr = pipeline.target("hdr", TextureFormat::Rgba16Float);
+        pipeline.pass(OpaquePass {
+            inputs: OpaqueInputs { scene },
+            outputs: OpaqueOutputs { color: hdr, depth },
+        });
+        let mut tint = file("tint", PassKind::Fullscreen, Some(1), offscreen("tinted"));
+        tint.pass.inputs = [("picture".to_owned(), "hdr".to_owned())].into();
+        let passes = FilePasses::add(&mut pipeline, vec![tint]);
+
+        assert!(passes.handles.len() == 1 && pipeline.find_target("hdr") == Some(hdr));
+        let tinted = pipeline
+            .find_target("tinted")
+            .expect("the file adds the target it names");
+        pipeline.pass(tonemap(tinted, surface));
+        pipeline
+            .check()
+            .expect("every pass reads what one before it wrote");
+    }
+
+    #[test]
+    fn a_code_pass_that_reads_a_file_target_before_the_file_is_refused() {
+        let mut pipeline = Pipeline::new("game");
+        let surface = pipeline.surface();
+        let tinted = pipeline.target("tinted", TextureFormat::Rgba16Float);
+        pipeline.pass(tonemap(tinted, surface));
+        let tint = file("tint", PassKind::Fullscreen, Some(1), offscreen("tinted"));
+        FilePasses::add(&mut pipeline, vec![tint]);
+
+        let refused = pipeline
+            .check()
+            .expect_err("the tonemap reads before the file writes");
+        assert!(refused.to_string().contains("tinted"), "{refused}");
     }
 
     #[test]

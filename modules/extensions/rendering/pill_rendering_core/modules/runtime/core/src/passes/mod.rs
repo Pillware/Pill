@@ -2,12 +2,14 @@
 //! - Holds the engine's passes, one per file with its inputs, outputs, settings, shaders and drawing.
 
 mod bloom;
+mod file;
 mod lens;
 mod opaque;
 mod sky;
 mod tonemap;
 
 pub use bloom::{BloomInputs, BloomOutputs, BloomPass, BloomSettings};
+pub use file::{file_passes_of, files_draw_opaque, FilePasses};
 pub use lens::{grain_tile, LensInputs, LensOutputs, LensPass, LensSettings, GRAIN_TILE_SIZE};
 pub use opaque::{OpaqueInputs, OpaqueOutputs, OpaquePass};
 pub use sky::{SkyInputs, SkyOutputs, SkyPass};

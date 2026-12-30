@@ -447,6 +447,15 @@ pub struct AppendPass {
     pub surfaces: PassSurfaces,
 }
 
+impl AppendPass {
+    pub fn on_every_surface(pass: &ResolvedPass) -> Self {
+        Self {
+            pass: pass.clone(),
+            surfaces: PassSurfaces::Every,
+        }
+    }
+}
+
 // =============================================================================
 // RenderFrame
 // =============================================================================

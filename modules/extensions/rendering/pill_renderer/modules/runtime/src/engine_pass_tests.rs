@@ -8,8 +8,8 @@ use pill_engine::{AssetManager, Handle, World};
 use pill_renderer_api::editor::{GBufferDebugView, SceneGrid, SelectionOutlines};
 use pill_renderer_api::pipeline::{clear_pipeline, set_pipeline, Pipeline};
 use pill_renderer_api::{
-    DebugDraw, DebugLifetime, DebugStyle, PassSurfaces, PillRenderer, SurfaceCameras, SurfaceId,
-    DEPTH_INPUT,
+    AppendPass, DebugDraw, DebugLifetime, DebugStyle, PassSurfaces, PillRenderer, SurfaceCameras,
+    SurfaceId, DEPTH_INPUT,
 };
 use pill_rendering::{
     Material, MaterialParameter, MeshRendererComponent, PassKind, PassTarget, PipelinePass,
@@ -29,6 +29,11 @@ use crate::windowless_tests::{
 
 /// Opaque and sky, both straight to the surface.
 fn lit_pipeline() -> Pipeline {
+    lit_pipeline_around(Vec::new())
+}
+
+/// Opaque, then `middle`, then sky, all straight to the surface.
+fn lit_pipeline_around(middle: Vec<AppendPass>) -> Pipeline {
     let mut pipeline = Pipeline::new("lit");
     let scene = pipeline.query(SceneQuery::default());
     let (color, depth) = (pipeline.surface(), pipeline.depth());
@@ -36,6 +41,9 @@ fn lit_pipeline() -> Pipeline {
         inputs: OpaqueInputs { scene },
         outputs: OpaqueOutputs { color, depth },
     });
+    if !middle.is_empty() {
+        FilePasses::add(&mut pipeline, middle);
+    }
     pipeline.pass(SkyPass {
         inputs: SkyInputs { depth },
         outputs: SkyOutputs { color },
@@ -43,10 +51,8 @@ fn lit_pipeline() -> Pipeline {
     pipeline
 }
 
-/// The same two passes as assets.
-fn install_lit_files(stage: &mut Stage) {
-    let world = stage.world();
-    let assets = world.get_resource_mut::<AssetManager>().expect("a store");
+/// Opaque and sky as pass files.
+fn lit_files(assets: &mut AssetManager) -> [Handle<RenderPass>; 2] {
     let shader = |guid| assets.handle_by_guid::<Shader>(guid).expect("installed");
     let opaque = RenderPass::new("test.opaque")
         .with_shader(shader(pbr_pipeline::SHADER_GUID))
@@ -54,11 +60,25 @@ fn install_lit_files(stage: &mut Stage) {
         .with_target(PassTarget::Surface);
     let sky = sky::sky_pass("test.sky", PassTarget::Surface, 1)
         .with_shader(shader(sky::EQUIRECT_SHADER_GUID));
+    [assets.add(opaque), assets.add(sky)]
+}
+
+fn pipeline_of(
+    assets: &mut AssetManager,
+    passes: &[Handle<RenderPass>],
+) -> Handle<RenderingPipeline> {
     let mut files = RenderingPipeline::new();
-    for pass in [opaque, sky] {
-        files.add_pass(assets.add(pass));
+    for pass in passes {
+        files.add_pass(*pass);
     }
-    let files = assets.add(files);
+    assets.add(files)
+}
+
+fn install_lit_files(stage: &mut Stage) {
+    let world = stage.world();
+    let assets = world.get_resource_mut::<AssetManager>().expect("a store");
+    let files = lit_files(assets);
+    let files = pipeline_of(assets, &files);
     draw_with_files(stage, files);
 }
 
@@ -114,11 +134,8 @@ fn pbr_files(assets: &mut AssetManager) -> Handle<RenderingPipeline> {
     let grain = assets.add(grain.expect("a square tile"));
     passes[5].textures.insert("grain".to_owned(), grain);
 
-    let mut files = RenderingPipeline::new();
-    for pass in passes {
-        files.add_pass(assets.add(pass));
-    }
-    assets.add(files)
+    let passes: Vec<_> = passes.into_iter().map(|pass| assets.add(pass)).collect();
+    pipeline_of(assets, &passes)
 }
 
 fn draw_with_files(stage: &mut Stage, files: Handle<RenderingPipeline>) {
@@ -163,10 +180,7 @@ fn depth_tint_shader(assets: &AssetManager) -> Shader {
         .expect("both stages set")
 }
 
-/// Appends the tint after every picture on the editor's surfaces.
-fn append_depth_tint(stage: &mut Stage) {
-    let world = stage.world();
-    let assets = world.get_resource_mut::<AssetManager>().expect("a store");
+fn depth_tint_file(assets: &mut AssetManager) -> Handle<RenderPass> {
     let shader = depth_tint_shader(assets);
     let shader = assets.add_named(DEPTH_TINT, shader).expect("a free name");
     let tint = RenderPass::new(DEPTH_TINT)
@@ -176,10 +190,15 @@ fn append_depth_tint(stage: &mut Stage) {
         .with_input("depth", DEPTH_INPUT)
         .with_parameter("tint", MaterialParameter::Color([0.9, 0.2, 0.6]))
         .with_blend(true);
-    let tint = assets.add_named(DEPTH_TINT, tint).expect("a free name");
-    let mut files = RenderingPipeline::new();
-    files.add_pass(tint);
-    let files = assets.add(files);
+    assets.add_named(DEPTH_TINT, tint).expect("a free name")
+}
+
+/// Appends the tint after every picture on the editor's surfaces.
+fn append_depth_tint(stage: &mut Stage) {
+    let world = stage.world();
+    let assets = world.get_resource_mut::<AssetManager>().expect("a store");
+    let tint = depth_tint_file(assets);
+    let files = pipeline_of(assets, &[tint]);
     world
         .get_resource_mut::<RenderingManager>()
         .expect("registered")
@@ -336,6 +355,61 @@ fn the_default_pipeline_draws_what_the_same_passes_as_files_draw() {
         looks.push(passes);
     }
     assert!(looks[0] != looks[1], "the profile changed nothing");
+}
+
+#[test]
+fn a_file_between_the_games_own_passes_draws_what_the_same_passes_as_files_draw() {
+    let Some(mut stage) = stage() else {
+        return;
+    };
+    let plain = pictures(&mut stage);
+    let assets = stage.world().get_resource_mut::<AssetManager>();
+    let assets = assets.expect("a store");
+    let [opaque, sky] = lit_files(assets);
+    let tint = depth_tint_file(assets);
+    let files = pipeline_of(assets, &[opaque, tint, sky]);
+    let middle = pipeline_of(assets, &[tint]);
+    let middle = file_passes_of(assets, middle);
+    draw_with_files(&mut stage, files);
+    let from_files = pictures(&mut stage);
+
+    set_pipeline(stage.world(), lit_pipeline_around(middle)).expect("a valid pipeline");
+    let passes = pictures(&mut stage);
+
+    assert_same("between", &from_files, &passes);
+    assert!(
+        passes[0] != plain[0] && passes[1] != plain[1],
+        "the tint shows nothing"
+    );
+}
+
+#[test]
+fn a_file_in_the_games_pipeline_draws_the_unclaimed_meshes_on_every_surface() {
+    let Some(mut stage) = stage() else {
+        return;
+    };
+    add_own_stage_spheres(stage.world());
+    install_lit_files(&mut stage);
+    let from_files = pictures(&mut stage);
+
+    let assets = stage.world().get_resource_mut::<AssetManager>();
+    let assets = assets.expect("a store");
+    let [opaque, _] = lit_files(assets);
+    let opaque = pipeline_of(assets, &[opaque]);
+    let mut pipeline = Pipeline::new("game");
+    FilePasses::add(&mut pipeline, file_passes_of(assets, opaque));
+    let depth = pipeline.depth();
+    let color = pipeline.surface();
+    pipeline.pass(SkyPass {
+        inputs: SkyInputs { depth },
+        outputs: SkyOutputs { color },
+    });
+    set_pipeline(stage.world(), pipeline).expect("a valid pipeline");
+    let first = pictures(&mut stage);
+    let next = pictures(&mut stage);
+
+    assert_same("rest", &from_files, &first);
+    assert_same("rest_next", &from_files, &next);
 }
 
 #[test]

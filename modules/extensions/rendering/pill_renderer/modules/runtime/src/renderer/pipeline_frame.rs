@@ -13,6 +13,7 @@ use pill_renderer_api::pipeline::{
 };
 use pill_renderer_api::{AppendPass, GBUFFER_PREFIX};
 use pill_rendering_core::default_pipeline::default_pipeline;
+use pill_rendering_core::passes::FilePasses;
 use pill_rendering_core::queries::OutlinedQuery;
 
 // Current crate
@@ -22,7 +23,7 @@ use super::*;
 use crate::gpu::pass_objects::{SURFACE_COLOR, SURFACE_DEPTH};
 use crate::gpu::pass_pipelines::PassPipelines;
 use crate::light_pipeline::{light_pipeline, LightOptions, LightPipeline, TracedRoles};
-use crate::passes::{FilePasses, OverlayPass, UiPass};
+use crate::passes::{OverlayPass, UiPass};
 
 /// What draws a frame. `replaced` pipelines wait until their successor drew once, so what both
 /// use is not compiled again.
@@ -147,11 +148,8 @@ impl FramePipelines {
     fn follow_choice(&mut self, world: &World, frame: &RenderFrame, files_changed: bool) {
         let chosen = active_pipeline(world);
         let files = || {
-            let every_surface = |pass: &ResolvedPass| AppendPass {
-                pass: pass.clone(),
-                surfaces: PassSurfaces::Every,
-            };
-            frame.passes.iter().map(every_surface).collect::<Vec<_>>()
+            let every_surface = frame.passes.iter().map(AppendPass::on_every_surface);
+            every_surface.collect::<Vec<_>>()
         };
         let next = match (&mut self.picture, chosen) {
             (Some(PicturePipeline::Chosen(current)), Some(chosen))
@@ -510,16 +508,14 @@ impl Renderer {
             if frame.gbuffer_view_on(id).is_none() {
                 // Only files say which meshes they draw. The depth of one that another picture
                 // leaves out would hide what is behind it.
-                match picture {
-                    PicturePipeline::Files(_, files) => files.start_surface(),
-                    _ => surface.clear_again(SURFACE_DEPTH),
+                if !matches!(picture, PicturePipeline::Files(..)) {
+                    surface.clear_again(SURFACE_DEPTH);
                 }
                 self.start_part(Part::Picture);
                 picture.with(|pipeline| pipeline.draw(self, frame, surface))?;
             }
         }
-        if let Some((appended, files)) = &mut pipelines.appended {
-            files.start_surface();
+        if let Some((appended, _)) = &mut pipelines.appended {
             self.start_part(Part::Appended);
             appended.draw(self, frame, surface)?;
         }
