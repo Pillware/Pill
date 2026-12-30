@@ -54,7 +54,7 @@ struct SceneState {
 }
 
 /// Tells whether the open scene differs from what was last saved or opened.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SceneRevisionTracker {
     /// The state the world shows.
     current_state: SceneState,

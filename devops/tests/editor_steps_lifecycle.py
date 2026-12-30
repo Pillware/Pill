@@ -73,6 +73,10 @@ from core.editor_log_tokens import (
     SCENE_KEPT_TOKEN,
     SCENE_NEW_TOKEN,
     SCENE_OPENED_TOKEN,
+    SCENE_RECOVERED_TOKEN,
+    SCENE_RECOVERY_DISCARDED_TOKEN,
+    SCENE_RECOVERY_OFFERED_TOKEN,
+    SCENE_RECOVERY_WRITTEN_TOKEN,
     SCENE_SAVED_TOKEN,
     SCENE_TITLE_TOKEN,
     SCENE_VIEW_RECT_TOKEN,
@@ -128,9 +132,6 @@ AREAS = (
         order=14,
         run=lambda context: step_11b_recovery_after_unclean_exit(
             context.binary, context.project
-        ),
-        sequence_only=(
-            "the recovery document the killed session had already autosaved"
         ),
     ),
     StepArea(
@@ -362,6 +363,223 @@ def step_11_layout_survives_restart(
         restart.close()
 
 
+# Waits until the editor writes `document_path` again after `written_before`, a
+# modification time in nanoseconds.
+def wait_for_rewrite(document_path: Path, written_before: int, change: str) -> None:
+    deadline = time.time() + 30
+    while time.time() < deadline and document_path.stat().st_mtime_ns == written_before:
+        time.sleep(0.1)
+    assert document_path.stat().st_mtime_ns != written_before, (
+        "{} did not reach the recovery document".format(change)
+    )
+
+
+# Kills a session's editor, so nothing cleans up what it saved for recovery.
+def kill_editor(session: EditorSession) -> None:
+    process = session.process
+    assert process is not None, "the session did not start"
+    process.kill()
+    process.wait(timeout=60)
+    session.close()
+
+
+# Quits a session's editor and checks that it ended cleanly.
+def quit_editor(session: EditorSession) -> None:
+    begin = session.length()
+    session.send("quit")
+    session.wait(re.escape(QUIT_REQUESTED_TOKEN), 30, "the survivor's quit", begin)
+    assert session.wait_exit(timeout=60) == 0, "the recovering editor did not exit 0"
+
+
+# Finds the entities that carry the showcase component. A recovered scene's
+# entities have new handles, so each caller looks them up again.
+def find_showcase_entities(session: EditorSession) -> list[str]:
+    entities_dump = session.request(
+        "dump entities", re.escape(ENTITIES_DUMP_TOKEN), 60, "the scene's entities"
+    )
+    showcase_entities = re.findall(
+        log_layout.message_then_fields_pattern(
+            re.escape(ENTITY_ROW_TOKEN),
+            r'\s+display="([^"]+)"\s+components="[^"]*' + SHOWCASE_COMPONENT,
+        ),
+        entities_dump,
+    )
+    assert showcase_entities, "no entity carries {}".format(SHOWCASE_COMPONENT)
+    return showcase_entities
+
+
+# Reads `lean`, the field the recovery step edits, from one showcase entity.
+def read_showcase_lean(session: EditorSession, entity: str) -> float:
+    answer = session.request(
+        "dump field {} {} lean".format(entity, SHOWCASE_COMPONENT),
+        re.escape(FIELD_TOKEN),
+        60,
+        "the showcase entity's lean",
+    )
+    lean_match = re.search(r"value=(?:F32\()?(-?[0-9.]+)", answer)
+    assert lean_match is not None, "no lean in the answer: {}".format(answer[-300:])
+    return float(lean_match.group(1))
+
+
+# Checks that the scene's showcase entities hold `expected_leans`, in any order:
+# a loaded scene may list its entities in another order than the one saved.
+def check_showcase_leans(
+    session: EditorSession, expected_leans: list[float], failure: str
+) -> None:
+    leans = sorted(
+        read_showcase_lean(session, entity) for entity in find_showcase_entities(session)
+    )
+    assert leans == sorted(expected_leans), "{}: {} instead of {}".format(
+        failure, leans, sorted(expected_leans)
+    )
+
+
+# Resets the layout and then the editor's settings, and checks that the floating
+# tab went back into the default groups and both settings files were put aside.
+def check_layout_and_factory_resets(survivor: EditorSession) -> None:
+    survivor.send("command editor.reset_layout")
+    reset_dock = survivor.request(
+        "dump dock", DOCK_DUMP_PATTERN, 60, "the dock after a reset"
+    )
+    assert re.search(r"surfaces=1\b", reset_dock), (
+        "the layout reset left a floating tab: {}".format(reset_dock)
+    )
+    print_ok("the layout reset put the default dock back")
+    begin = survivor.length()
+    survivor.write_keybindings({"preset": "blender"})
+    # A reset in the same frame would put the file aside unread, and the
+    # editor would have no shortcut change to report.
+    survivor.wait(
+        log_layout.message_then_fields_pattern(re.escape(EDITOR_KEYBINDINGS_APPLIED_TOKEN), r"\s+preset=blender"),
+        30,
+        "the Blender shortcuts applied before the reset",
+        begin,
+    )
+    begin = survivor.length()
+    survivor.send("command editor.reset_factory_settings")
+    survivor.wait(
+        re.escape(FACTORY_SETTINGS_RESTORED_TOKEN), 30, "the factory reset", begin
+    )
+    survivor.wait(
+        log_layout.message_then_fields_pattern(re.escape(EDITOR_KEYBINDINGS_APPLIED_TOKEN), r"\s+preset=pill\s+overrides=0"),
+        30,
+        "the default shortcuts applied after the reset",
+        begin,
+    )
+    # Nothing the running editor holds writes the settings files again.
+    state_directory = survivor.editor_state_directory
+    for file_name in ("editor_settings.yaml", "keybindings.yaml"):
+        assert not (state_directory / file_name).exists(), (
+            f"the factory reset left {file_name} behind"
+        )
+        assert (state_directory / f"{file_name}.bak").is_file(), (
+            f"the factory reset kept no copy of {file_name}"
+        )
+    print_ok("the factory reset put the settings files aside")
+
+
+# Checks the scene half of the recovery: `editor` edits a saved scene and is
+# killed twice. The first survivor recovers the edit and the second declines it.
+# Returns the dock dump of the first survivor, and leaves no editor running.
+def check_scene_recovery(editor: EditorSession, binary: Path, project: str) -> str:
+    scene_path = "scenes/egui_suite.scene"
+    scene_file = (MODULES_ROOT / project / "res" / scene_path).resolve()
+    recovery_file = editor.editor_state_directory / "editor_egui_recovery.yaml"
+
+    # Starts an editor over the killed one's state and waits for its offer.
+    def start_survivor(session_name: str) -> EditorSession:
+        survivor = EditorSession(
+            "egui",
+            session_name,
+            project=project,
+            test_seconds=180,
+            binary=binary,
+            sandbox=editor.sandbox,
+        )
+        survivor.start(editor_settings={"editor.continuous_redraw": True})
+        survivor.wait_for_match(
+            re.escape(SCENE_RECOVERY_OFFERED_TOKEN), 120, "the offered scene"
+        )
+        return survivor
+
+    try:
+        begin = editor.length()
+        editor.send("scene save {}".format(scene_path))
+        editor.wait(re.escape(SCENE_SAVED_TOKEN), 60, "the scene save", begin)
+        saved_text = scene_file.read_text(encoding="utf-8")
+        showcase_entities = find_showcase_entities(editor)
+        saved_leans = [
+            read_showcase_lean(editor, entity) for entity in showcase_entities
+        ]
+        # The first entity's lean moves to a value no other entity holds.
+        edited_leans = [saved_leans[0] + 0.25] + saved_leans[1:]
+        begin = editor.length()
+        editor.send(
+            "edit set {} {} lean {}".format(
+                showcase_entities[0], SHOWCASE_COMPONENT, edited_leans[0]
+            )
+        )
+        editor.wait(
+            re.escape(SCENE_RECOVERY_WRITTEN_TOKEN), 30, "the recovery copy", begin
+        )
+        kill_editor(editor)
+
+        survivor = start_survivor("recovered")
+        try:
+            survivor.wait_for_match(
+                re.escape(RECOVERED_STATE_TOKEN), 120, "the recovered state"
+            )
+            restored_dock = survivor.request(
+                "dump dock", DOCK_DUMP_PATTERN, 60, "the recovered dock"
+            )
+            begin = survivor.length()
+            survivor.send("key Enter")
+            survivor.wait(
+                re.escape(SCENE_RECOVERED_TOKEN), 60, "the recovered scene", begin
+            )
+            wait_for_scene_title(survivor, True, "the recovery", begin)
+            check_showcase_leans(
+                survivor, edited_leans, "the recovered scene does not hold the edit"
+            )
+            assert scene_file.read_text(encoding="utf-8") == saved_text, (
+                "the recovery wrote the scene file"
+            )
+            survivor.wait(
+                re.escape(SCENE_RECOVERY_WRITTEN_TOKEN), 30, "the copy written again", begin
+            )
+            print_ok("a killed editor's unsaved scene was recovered as unsaved")
+        finally:
+            kill_editor(survivor)
+
+        survivor = start_survivor("declined")
+        try:
+            begin = survivor.length()
+            survivor.send("scene discard_recovery")
+            survivor.wait(
+                re.escape(SCENE_RECOVERY_DISCARDED_TOKEN), 60, "the declined scene", begin
+            )
+            survivor.send("scene open {}".format(scene_path))
+            survivor.wait(re.escape(SCENE_OPENED_TOKEN), 60, "the saved scene", begin)
+            check_showcase_leans(
+                survivor, saved_leans, "the declined edit is in the opened scene"
+            )
+            assert scene_file.read_text(encoding="utf-8") == saved_text
+            check_layout_and_factory_resets(survivor)
+            quit_editor(survivor)
+        finally:
+            survivor.close()
+        assert not recovery_file.exists(), (
+            "the recovering editor's clean exit left the document behind"
+        )
+        assert not list(recovery_file.parent.glob("editor_egui_recovery_scene_*")), (
+            "the declined scene's recovery copy is still there"
+        )
+        print_ok("a declined scene stayed as last saved, and no copy was left")
+    finally:
+        scene_file.unlink(missing_ok=True)
+    return restored_dock
+
+
 def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
     # Step 11b: recovery after an unclean exit. A killed
     # editor leaves its dock and selection in the recovery document; the next
@@ -393,107 +611,26 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
                 recovery_file
             )
         )
+        # A tab switch changes no count of tabs or windows, only which tab is
+        # in front, so it shows that the whole arrangement is compared.
+        written_before = recovery_file.stat().st_mtime_ns
+        recovered.send("panel editor_settings")
+        wait_for_rewrite(recovery_file, written_before, "the tab switch")
         written_before = recovery_file.stat().st_mtime_ns
         recovered.send("undock entities")
-        recovered.wait_for_match(re.escape(EGUI_PANEL_UNDOCKED_TOKEN), 60, "the recovery undock"
+        recovered.wait_for_match(
+            re.escape(EGUI_PANEL_UNDOCKED_TOKEN), 60, "the recovery undock"
         )
-        deadline = time.time() + 30
-        while time.time() < deadline and recovery_file.stat().st_mtime_ns == written_before:
-            # The autosave also fires on change; wait for a newer mtime so the
-            # comparison below cannot read the previous write.
-            time.sleep(0.25)
-        assert recovery_file.stat().st_mtime_ns != written_before, (
-            "the undock did not reach the recovery document"
-        )
-        print_ok("the autosave recorded the rearranged dock")
+        wait_for_rewrite(recovery_file, written_before, "the undock")
+        print_ok("the autosave recorded the switched tab and the rearranged dock")
 
-        # The unclean exit: the process is killed, so nothing removes the file.
-        process = recovered.process
-        assert process is not None, "the recovery session did not start"
-        process.kill()
-        process.wait(timeout=60)
-        recovered.close()
-        assert recovery_file.exists(), (
-            "the killed editor's recovery document went away: {}".format(recovery_file)
+        restored_dock = check_scene_recovery(recovered, binary, project)
+        assert re.search(r"surfaces=2\b", restored_dock), (
+            "the rearranged dock did not come back from the recovery document: {}".format(
+                restored_dock
+            )
         )
-
-        survivor = EditorSession(
-            "egui",
-            "recovered",
-            project=project,
-            test_seconds=180,
-            binary=binary,
-            sandbox=recovered.sandbox,
-        )
-        survivor.start(editor_settings={"editor.continuous_redraw": True})
-        try:
-            survivor.wait_for_match(re.escape(RECOVERED_STATE_TOKEN),
-                120,
-                "the recovered state",
-            )
-            restored = survivor.request(
-                "dump dock", DOCK_DUMP_PATTERN, 60, "the recovered dock"
-            )
-            assert re.search(r"surfaces=2\b", restored), (
-                "the rearranged dock did not come back from the recovery document: {}".format(
-                    restored
-                )
-            )
-            # The reset puts the floating tab back into the default groups.
-            survivor.send("command editor.reset_layout")
-            reset_dock = survivor.request(
-                "dump dock", DOCK_DUMP_PATTERN, 60, "the dock after a reset"
-            )
-            assert re.search(r"surfaces=1\b", reset_dock), (
-                "the layout reset left a floating tab: {}".format(reset_dock)
-            )
-            print_ok("the layout reset put the default dock back")
-            # The factory reset puts both settings files aside, and nothing
-            # the running editor holds writes the settings file again.
-            begin = survivor.length()
-            survivor.write_keybindings({"preset": "blender"})
-            # A reset in the same frame would put the file aside unread, and the
-            # editor would have no shortcut change to report.
-            survivor.wait(
-                log_layout.message_then_fields_pattern(re.escape(EDITOR_KEYBINDINGS_APPLIED_TOKEN), r"\s+preset=blender"),
-                30,
-                "the Blender shortcuts applied before the reset",
-                begin,
-            )
-            begin = survivor.length()
-            survivor.send("command editor.reset_factory_settings")
-            survivor.wait(
-                re.escape(FACTORY_SETTINGS_RESTORED_TOKEN), 30, "the factory reset", begin
-            )
-            survivor.wait(
-                log_layout.message_then_fields_pattern(re.escape(EDITOR_KEYBINDINGS_APPLIED_TOKEN), r"\s+preset=pill\s+overrides=0"),
-                30,
-                "the default shortcuts applied after the reset",
-                begin,
-            )
-            state_directory = survivor.editor_state_directory
-            for file_name in ("editor_settings.yaml", "keybindings.yaml"):
-                assert not (state_directory / file_name).exists(), (
-                    f"the factory reset left {file_name} behind"
-                )
-                assert (state_directory / f"{file_name}.bak").is_file(), (
-                    f"the factory reset kept no copy of {file_name}"
-                )
-            print_ok("the factory reset put the settings files aside")
-            begin = survivor.length()
-            survivor.send("quit")
-            survivor.wait(
-                re.escape(QUIT_REQUESTED_TOKEN), 30, "the survivor's quit", begin
-            )
-            assert survivor.wait_exit(timeout=60) == 0, (
-                "the recovering editor did not exit 0"
-            )
-        finally:
-            survivor.close()
-        assert not recovery_file.exists(), (
-            "the recovering editor's clean exit left the document behind"
-        )
-        print_ok("a killed editor's dock came back, and its clean exit cleared it")
+        print_ok("a killed editor's dock came back, and a clean exit cleared it")
     finally:
         recovered.close()
 

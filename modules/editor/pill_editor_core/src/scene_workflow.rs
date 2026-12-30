@@ -41,7 +41,7 @@ use crate::scene_revision::SceneRevisionTracker;
 // =============================================================================
 
 /// Which `.scene` file the editor's world came from: its path and its guid.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OpenScene {
     /// The scene's path below the asset directory, `/`-separated.
     pub path: String,
@@ -393,7 +393,7 @@ fn generate_scene_guid() -> Result<AssetGuid, String> {
 
 /// Destroy every entity and return how many there were. A destroy that fails
 /// is ignored.
-fn clear_world(world: &mut World) -> usize {
+pub(crate) fn clear_world(world: &mut World) -> usize {
     let entities: Vec<_> = world
         .entity_rows()
         .into_iter()
@@ -407,7 +407,7 @@ fn clear_world(world: &mut World) -> usize {
 
 /// Forget the selection and the recorded history. Both name entities that
 /// belonged to the document this scene replaced.
-fn reset_document_state(world: &mut World) {
+pub(crate) fn reset_document_state(world: &mut World) {
     if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
         *selection = EditorSelection::default();
     }
@@ -427,6 +427,8 @@ pub fn is_document_command(command: &EditorCommand) -> bool {
             | EditorCommand::SceneSave
             | EditorCommand::SceneReplaceFile
             | EditorCommand::SceneKeepOpen
+            | EditorCommand::SceneRecover
+            | EditorCommand::SceneDiscardRecovery
             | EditorCommand::SceneSaveAs { .. }
     )
 }

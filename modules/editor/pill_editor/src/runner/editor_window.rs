@@ -241,11 +241,14 @@ pub(super) struct EditorWindow {
     /// The recovery document a previous run left behind. It is applied on the
     /// first frame where the shell's session exists.
     pub(super) recovery_document: Option<pill_editor_core::layout::RecoveryDocument>,
-    /// The state the last recovery write captured, so an unchanged editor
-    /// does not rewrite the document every frame.
-    pub(super) last_recovery_key: Option<String>,
-    /// When the recovery key was last compared, for the autosave's cadence.
-    pub(super) last_recovery_check: Option<Instant>,
+    /// The recovery document as it was last written, so an unchanged editor
+    /// does not rewrite it.
+    pub(super) written_recovery_text: Option<String>,
+    /// When the arrangement, the selection and the scene were last compared
+    /// with what is saved for recovery.
+    pub(super) last_recovery_check_at: Option<Instant>,
+    /// Whether the unsaved scene a previous run left was looked for.
+    pub(super) scene_recovery_started: bool,
     /// Whether the main window currently takes IME input.
     pub(super) ime_allowed: bool,
     /// The caret rectangle the IME candidate window follows, in logical
@@ -1166,8 +1169,9 @@ impl EditorWindow {
             drop_preview_path: None,
             systems_cache: pill_editor_core::editor_state::SystemsCache::default(),
             recovery_document: pill_editor_core::layout::read_recovery(),
-            last_recovery_key: None,
-            last_recovery_check: None,
+            written_recovery_text: None,
+            last_recovery_check_at: None,
+            scene_recovery_started: false,
             ime_allowed: false,
             ime_rect: None,
             asset_detail: None,

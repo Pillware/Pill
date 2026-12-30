@@ -108,6 +108,12 @@ impl SceneFileWatch {
         }
     }
 
+    /// The hash of the content the editor last read or wrote.
+    #[must_use]
+    pub(crate) fn known_content_hash(&self) -> Option<u64> {
+        self.known_content_hash
+    }
+
     /// What happened to the file since the editor last read or wrote it.
     #[must_use]
     pub fn change(&self) -> Option<SceneFileChange> {

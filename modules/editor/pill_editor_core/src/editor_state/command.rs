@@ -592,6 +592,10 @@ pub enum EditorCommand {
     /// Keep the scene that is open although its file changed outside the
     /// editor, and close the question about it.
     SceneKeepOpen,
+    /// Open the unsaved scene a previous run left, in place of the world.
+    SceneRecover,
+    /// Decline the unsaved scene a previous run left, and delete its copy.
+    SceneDiscardRecovery,
     /// Write the world to `path`, taking over that file's guid when it exists
     /// and a fresh one otherwise.
     SceneSaveAs {
@@ -760,6 +764,8 @@ impl EditorCommand {
             | EditorCommand::SceneSave
             | EditorCommand::SceneReplaceFile
             | EditorCommand::SceneKeepOpen
+            | EditorCommand::SceneRecover
+            | EditorCommand::SceneDiscardRecovery
             | EditorCommand::SceneSaveAs { .. } => {}
         }
         identifiers
@@ -897,6 +903,8 @@ impl EditorCommand {
             | EditorCommand::SceneSave
             | EditorCommand::SceneReplaceFile
             | EditorCommand::SceneKeepOpen
+            | EditorCommand::SceneRecover
+            | EditorCommand::SceneDiscardRecovery
             | EditorCommand::SceneSaveAs { .. } => {}
         }
     }
@@ -975,6 +983,8 @@ impl EditorCommand {
             | EditorCommand::SceneSave
             | EditorCommand::SceneReplaceFile
             | EditorCommand::SceneKeepOpen
+            | EditorCommand::SceneRecover
+            | EditorCommand::SceneDiscardRecovery
             | EditorCommand::SceneSaveAs { .. } => CommandFamily::Document,
             EditorCommand::ImportFiles { .. }
             | EditorCommand::RemoveFiles { .. }

@@ -42,7 +42,9 @@ use crate::scene_workflow::ChangedFilePolicy;
 /// - a scene cannot be imported, written or read back, or no guid can be read
 ///   or made for it;
 /// - a save finds no open scene, or the engine has no asset directory,
-///   registered asset types or `AssetManager` to write with.
+///   registered asset types or `AssetManager` to write with;
+/// - a save finds that the scene's file changed outside the editor;
+/// - a recovery is accepted or declined while no scene is offered.
 ///
 /// # Panics
 ///
@@ -332,6 +334,18 @@ pub(super) fn apply(
                 session.file_watch.dismiss_question();
             }
             pill_core::info!(target: telemetry_target::EDITOR, "scene kept open");
+            Ok(CommandOutcome::plain())
+        }
+
+        EditorCommand::SceneRecover => {
+            crate::scene_recovery::recover_scene(engine)
+                .map_err(|error| format!("{command:?}: {error}"))?;
+            Ok(CommandOutcome::plain())
+        }
+
+        EditorCommand::SceneDiscardRecovery => {
+            crate::scene_recovery::discard_recovery(engine.world_mut())
+                .map_err(|error| format!("{command:?}: {error}"))?;
             Ok(CommandOutcome::plain())
         }
 

@@ -741,7 +741,9 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
             EditorCommand::SceneNew
             | EditorCommand::SceneSave
             | EditorCommand::SceneReplaceFile
-            | EditorCommand::SceneKeepOpen => 0,
+            | EditorCommand::SceneKeepOpen
+            | EditorCommand::SceneRecover
+            | EditorCommand::SceneDiscardRecovery => 0,
             EditorCommand::SceneOpen { path } | EditorCommand::SceneSaveAs { path } => path.len(),
             // A settings write costs the directory, the path it writes and the
             // text of the value.

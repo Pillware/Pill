@@ -1540,6 +1540,10 @@ impl EditorWindow {
                 self.scripted_scene(EditorCommand::SceneReplaceFile)
             }
             ScriptedCommand::SceneKeepOpen => self.scripted_scene(EditorCommand::SceneKeepOpen),
+            ScriptedCommand::SceneRecover => self.scripted_scene(EditorCommand::SceneRecover),
+            ScriptedCommand::SceneDiscardRecovery => {
+                self.scripted_scene(EditorCommand::SceneDiscardRecovery)
+            }
             ScriptedCommand::DialogSetName(text) => self.scripted_dialog_set_name(&text),
             ScriptedCommand::DialogSubmit => self.scripted_dialog_submit(),
             ScriptedCommand::EditAsset(edit) => self.scripted_asset_edit(edit),

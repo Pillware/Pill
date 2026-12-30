@@ -222,6 +222,7 @@ pub mod requests;
 pub mod resources;
 /// Which state of the open scene the world shows and which the file holds.
 pub mod scene_file;
+pub mod scene_recovery;
 pub mod scene_revision;
 /// The open scene: its path, guid and unsaved marker, and the file operations
 /// behind New, Open, Save and Save As.

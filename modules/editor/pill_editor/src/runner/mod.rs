@@ -259,13 +259,12 @@ const GIZMO_DASH_FRACTION: f32 = 0.05;
 /// the listing at once instead of waiting for this cadence.
 const ASSET_REFRESH_FRAME_COUNT: u64 = 120;
 
-/// Time between checks of whether the recovery document's key changed, so the
-/// document is written at most once in that span instead of every frame.
+/// The time between two checks of whether the state saved for recovery changed,
+/// which is also the most a crash can lose.
 ///
-/// It is measured in time, not frames: 120 frames is two seconds at 60 FPS but
-/// over a minute on a software renderer, and a change must reach the file
-/// within the same span on either.
-const RECOVERY_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
+/// It is measured in time, not frames: a change must reach the file within the
+/// same span on a software renderer, which draws only a few frames a second.
+const RECOVERY_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Frames between unconditional re-reads of the editor's state files - the
 /// theme's layers poll on it, and the watchers in
@@ -2155,46 +2154,48 @@ impl EditorWindow {
         );
     }
 
-    /// Write the recovery document when the key built from the arrangement and
-    /// the selection changed. The key is compared on a slow cadence, so a
-    /// change reaches the file within [`RECOVERY_AUTOSAVE_INTERVAL`].
+    /// Saves what a run after a crash needs: the arrangement and the selection,
+    /// and a copy of a scene with unsaved edits.
+    ///
+    /// Each is written only when it changed, and compared at most once per
+    /// [`RECOVERY_AUTOSAVE_INTERVAL`]. The first check starts once the shell's
+    /// session exists. The modules are loaded by then, so the components of a
+    /// recovered scene are known.
     fn autosave_recovery(&mut self) {
-        // The first check runs at once, so the document exists from the first
-        // frames; later ones wait out the interval since the previous check.
-        let check_is_due = self
-            .last_recovery_check
+        let is_check_due = self
+            .last_recovery_check_at
             .is_none_or(|checked_at| checked_at.elapsed() >= RECOVERY_AUTOSAVE_INTERVAL);
-        if !(check_is_due || self.last_recovery_key.is_none()) {
+        if !is_check_due {
             return;
         }
-        self.last_recovery_check = Some(Instant::now());
-        let world = self.host.host_mut().engine_mut().world_mut();
+        let engine = self.host.host_mut().engine_mut();
+        let world = engine.world_mut();
         let Some(shell_state) = world.get_resource::<EditorShellState>() else {
             return;
         };
+        self.last_recovery_check_at = Some(Instant::now());
         let selection = world
             .get_resource::<EditorSelection>()
             .cloned()
             .unwrap_or_default();
-        let recovery_key = format!(
-            "{}|{}|{}|{}",
-            shell_state.dock.state().surfaces_count(),
-            shell_state.dock.panel_ids().len(),
-            selection
-                .entities()
-                .iter()
-                .map(|entity| entity.to_string())
-                .collect::<Vec<String>>()
-                .join(","),
-            selection.asset_path().unwrap_or("")
-        );
-        if self.last_recovery_key.as_deref() == Some(recovery_key.as_str()) {
-            return;
-        }
         let document =
             pill_editor_core::layout::RecoveryDocument::capture(&shell_state.dock, &selection);
-        self.last_recovery_key = Some(recovery_key);
-        pill_editor_core::layout::write_recovery(&document);
+        // The whole text is compared, so a tab switch or a moved splitter
+        // counts like any other change.
+        let document_text = serde_json::to_string(&document).ok();
+        if document_text != self.written_recovery_text {
+            self.written_recovery_text = document_text;
+            pill_editor_core::layout::write_recovery(&document);
+        }
+        if self.scene_recovery_started {
+            pill_editor_core::scene_recovery::autosave_scene(engine);
+        } else {
+            self.scene_recovery_started = true;
+            pill_editor_core::scene_recovery::start_scene_recovery(
+                world,
+                pill_editor_core::layout::layout_directory(),
+            );
+        }
     }
 
     /// Clears the Console's selected rows when a new entity or asset is
@@ -4866,8 +4867,11 @@ impl EditorWindow {
             );
         }
         self.save_window_placement();
-        // The run is ending on purpose: there is nothing left to recover.
+        // The run is ending on purpose: there is nothing left to recover, except
+        // an earlier scene the person was offered and did not answer about.
         pill_editor_core::layout::remove_recovery();
+        let world = self.host.host_mut().engine_mut().world_mut();
+        pill_editor_core::scene_recovery::finish_scene_recovery(world);
         self.quit_requested = true;
     }
 }
